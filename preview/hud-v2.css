@@ -1,0 +1,408 @@
+/* ==========================================================================
+   KRATOS HUD v2 — density, variety and overflow correction layer.
+   Loaded after styles.css. Breaks up the "every module is the same glass card"
+   rhythm: open instrument panels, asymmetric radii, turret gauges and a tighter
+   command ribbon. New kx-/hx- modules are styled in their own files.
+   ========================================================================== */
+
+.app-shell {
+  grid-template-rows: auto minmax(0, 1fr) auto auto auto;
+  transition: none;
+}
+
+/* Stronger star-map floor so the instruments sit in space, not on a flat sheet. */
+.atmosphere::before {
+  background-size: 72px 72px;
+  opacity: 0.84;
+}
+.atmosphere {
+  background:
+    radial-gradient(ellipse 50% 58% at 50% 47%, rgba(24, 132, 170, 0.22), transparent 64%),
+    radial-gradient(ellipse 36% 52% at 0% 46%, rgba(18, 78, 110, 0.3), transparent 72%),
+    radial-gradient(ellipse 36% 52% at 100% 44%, rgba(12, 70, 102, 0.3), transparent 72%),
+    radial-gradient(ellipse 72% 36% at 50% 108%, rgba(7, 53, 74, 0.55), transparent 70%),
+    linear-gradient(180deg, var(--ink-1), var(--ink-0));
+  background-color: var(--ink-0);
+}
+
+/* ─────────────────────────── TOP RIBBON ─────────────────────────── */
+
+.topbar {
+  position: relative;
+  z-index: 35;
+  margin: 10px 20px 0;
+  min-height: 54px;
+  padding: 7px 22px;
+  border-radius: 3px;
+  border: 0;
+  border-top: 1px solid rgba(var(--accent-rgb), 0.22);
+  border-bottom: 1px solid rgba(var(--accent-rgb), 0.2);
+  background:
+    linear-gradient(90deg, rgba(3, 15, 23, 0.9) 0%, rgba(12, 40, 55, 0.48) 22%, rgba(14, 46, 62, 0.38) 50%, rgba(12, 40, 55, 0.48) 78%, rgba(3, 15, 23, 0.9) 100%);
+  box-shadow:
+    0 1px 0 rgba(0, 0, 0, 0.5),
+    0 12px 34px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  -webkit-backdrop-filter: blur(18px) saturate(132%);
+  backdrop-filter: blur(18px) saturate(132%);
+}
+.topbar::before {
+  background: linear-gradient(90deg, var(--accent), transparent 18%, transparent 82%, var(--accent));
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  padding: 0 0 1px;
+  opacity: 0.7;
+}
+.topbar::after {
+  inset: 0;
+  background:
+    linear-gradient(90deg, transparent calc(50% - 1px), rgba(var(--accent-rgb), 0.55) 50%, transparent calc(50% + 1px)) top / 100% 1px no-repeat,
+    linear-gradient(90deg, transparent 0 2%, var(--accent) 2% 2.15%, transparent 2.15% 97.85%, var(--accent) 97.85% 98%, transparent 98%) bottom / 100% 2px no-repeat;
+  opacity: 0.5;
+}
+.brand-mark { width: 34px; height: 34px; }
+.brand-copy strong { font-size: 17px; letter-spacing: 0.34em; }
+.brand-copy span { font-size: 7px; letter-spacing: 0.16em; }
+.rail-clock span { font-size: 19px; }
+.rail-right { gap: 13px; }
+.model-button { border-radius: 8px 18px 8px 18px; padding: 5px 9px 5px 7px; }
+.throughput { padding-right: 4px; border-right: 1px solid rgba(150, 220, 240, 0.12); }
+
+/* ─────────────────────────── GRID & RAILS ─────────────────────────── */
+
+.hud-grid {
+  grid-template-columns: minmax(214px, 266px) minmax(0, 1fr) minmax(226px, 282px);
+  gap: 16px 18px;
+  padding: 11px 20px 4px;
+  align-items: stretch;
+}
+.rail { gap: 9px; }
+@media (min-width: 1221px) {
+  .rail {
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: none;
+    padding: 1px 2px 6px 1px;
+    -webkit-mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 14px), transparent 100%);
+    mask-image: linear-gradient(180deg, #000 0, #000 calc(100% - 14px), transparent 100%);
+  }
+  .rail::-webkit-scrollbar { display: none; }
+  .rail > * { flex-shrink: 0; }
+}
+
+.panel { padding: 11px 13px; }
+.panel-head { align-items: flex-start; gap: 8px; margin-bottom: 7px; }
+.panel-head > div { flex: 1 1 auto; min-width: 0; }
+.panel-head h2 { font-size: 14px; line-height: 1.15; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.eyebrow {
+  font-size: 7.5px;
+  letter-spacing: 0.15em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.tag { flex: 0 0 auto; }
+
+.center-stage { padding: 0; }
+.ring-wrap { width: min(100%, 64vh, 690px); }
+
+/* ─────────────────────────── VARIED MODULE SHAPES ─────────────────────────── */
+
+/* Identity: open lockup, no card around it. */
+.identity-panel {
+  padding: 5px 2px 9px;
+  margin-bottom: 1px;
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid rgba(150, 220, 240, 0.13);
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  overflow: visible;
+}
+.identity-panel::before,
+.identity-panel::after { display: none; }
+.identity-panel .identity-copy { flex: 1 1 auto; min-width: 0; padding-left: 11px; border-left: 2px solid rgba(var(--accent-rgb), 0.62); }
+.identity-copy h1 {
+  font-size: clamp(25px, 2vw, 34px);
+  letter-spacing: 0.12em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: clip;
+  max-width: 100%;
+}
+.identity-copy p { max-width: 22ch; overflow-wrap: anywhere; }
+.identity-tags span { flex: 0 0 auto; }
+.identity-panel .date-ring-wrap { flex: 0 0 auto; width: 90px; height: 90px; }
+
+/* Memory: open band with rules, letting the ring read as the hero. */
+.memory-panel {
+  padding: 10px 3px 9px;
+  border-radius: 0;
+  border: 0;
+  border-top: 1px solid rgba(150, 220, 240, 0.11);
+  border-bottom: 1px solid rgba(150, 220, 240, 0.11);
+  background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.045), transparent 44%);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.memory-panel::before,
+.memory-panel::after { display: none; }
+.memory-body { gap: 12px; }
+.memory-ring { width: 78px; height: 78px; }
+.memory-ring-core strong { font-size: 23px; }
+.memory-strip { height: 18px; margin-top: 7px; padding-top: 5px; }
+.stat-grid { gap: 5px 8px; }
+.stat-grid > div { min-width: 0; }
+.stat-grid dt { overflow: hidden; text-overflow: ellipsis; }
+.stat-grid dd { font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+
+/* Storage: shoulder-cut glass plate. */
+.storage-panel {
+  border-radius: 4px 24px 4px 4px;
+  padding-bottom: 10px;
+  background:
+    linear-gradient(112deg, rgba(64, 118, 138, 0.26), rgba(10, 31, 44, 0.58) 45%, rgba(4, 17, 26, 0.78));
+}
+.inline-stats > div { min-width: 0; }
+.inline-stats dt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.inline-stats dd { font-size: 8.5px; }
+
+/* Network: reversed corner cut, nearly open graph paper. */
+.network-panel {
+  border-radius: 22px 4px 22px 4px;
+  background:
+    linear-gradient(200deg, rgba(52, 108, 130, 0.24), rgba(5, 20, 30, 0.55) 42%, rgba(4, 16, 24, 0.74));
+}
+.network-foot > div { min-width: 0; }
+.network-foot strong { font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; }
+.chart-caption { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+
+/* Telemetry: square-cornered bracket plate with a luminous top edge. */
+.telemetry-panel {
+  border-radius: 4px 22px 4px 22px;
+  background:
+    linear-gradient(160deg, rgba(44, 98, 120, 0.3), rgba(6, 22, 33, 0.64) 46%, rgba(3, 14, 22, 0.8));
+}
+.telemetry-row { grid-template-columns: 54px minmax(0, 1fr) 46px; gap: 8px; }
+.telemetry-key { min-width: 0; }
+.telemetry-key small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.telemetry-foot > div { min-width: 0; }
+.telemetry-foot span { overflow: hidden; text-overflow: ellipsis; }
+.telemetry-foot strong { font-size: 9.5px; overflow: hidden; text-overflow: ellipsis; }
+
+/* Activity: open terminal strip instead of another glass card. */
+.activity-panel {
+  padding: 3px 2px 4px 12px;
+  border: 0;
+  border-left: 2px solid rgba(var(--accent-rgb), 0.42);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  overflow: visible;
+}
+.activity-panel::before,
+.activity-panel::after { display: none; }
+.activity-panel .panel-head { margin-bottom: 6px; padding-right: 4px; }
+.activity-panel { flex: 1 1 auto; min-height: 92px; max-height: 230px; }
+.activity-log { padding-right: 4px; max-height: 172px; }
+.activity-log li { grid-template-columns: 6px 40px minmax(0, 1fr); gap: 5px; font-size: 10px; }
+.activity-log li::before { width: 4px; height: 4px; }
+
+/* Capability shortcut: chamfered service hatch. */
+.capability-shortcut {
+  border-radius: 4px 20px 4px 20px;
+  padding: 9px 11px;
+  background: linear-gradient(110deg, rgba(var(--accent-rgb), 0.1), rgba(10, 33, 47, 0.52) 48%, rgba(4, 17, 26, 0.7));
+}
+.cap-shortcut-copy { min-width: 0; }
+.cap-shortcut-copy strong,
+.cap-shortcut-copy span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Now playing: compact capsule. */
+.now-playing { border-radius: 24px; padding: 9px 12px 11px; }
+.track-copy { min-width: 0; }
+
+/* ─────────────────────────── COMMAND DECK ─────────────────────────── */
+
+.command-zone { max-width: 1160px; padding: 2px 20px 0; }
+.command-deck {
+  padding: 8px 13px 10px;
+  border-radius: 18px 4px 18px 4px;
+  background:
+    linear-gradient(140deg, rgba(56, 110, 132, 0.36) 0%, rgba(11, 37, 52, 0.7) 38%, rgba(3, 14, 23, 0.9) 100%);
+}
+.command-topline {
+  flex-wrap: wrap;
+  white-space: normal;
+  row-gap: 3px;
+  column-gap: 9px 12px;
+  padding-bottom: 6px;
+  line-height: 1.3;
+}
+.command-label,
+.command-mode,
+.command-voice,
+.command-keys { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.command-voice { flex: 1 1 120px; margin-right: 0; }
+.command-keys { flex: 0 1 auto; margin-left: auto; }
+.command-form { border-radius: 6px 14px 6px 14px; }
+#commandInput { font-size: 13.5px; }
+.stop-pill { flex: 0 0 auto; }
+
+.app-footer {
+  padding: 5px 24px 7px;
+  gap: 4px 14px;
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.footer-disclaimer,
+.footer-meta { min-width: 0; overflow-wrap: anywhere; }
+
+/* ─────────────────────────── OVERFLOW GUARDS (shared components) ─────────────────────────── */
+
+.model-select { min-width: 0; }
+.model-button { max-width: 100%; }
+.model-copy { min-width: 0; }
+.model-copy strong { max-width: 150px; overflow: hidden; text-overflow: ellipsis; }
+.model-menu { max-width: calc(100vw - 24px); }
+.model-menu li { overflow-wrap: anywhere; }
+
+.confirm-copy { min-width: 0; }
+.confirm-copy strong,
+.confirm-copy small { overflow-wrap: anywhere; }
+.confirm-actions { min-width: 0; }
+.pill-button { max-width: 100%; }
+
+.response-toast { max-width: calc(100vw - 28px); }
+.response-copy { min-width: 0; }
+.response-copy p { overflow-wrap: anywhere; }
+
+.capability-sheet { max-width: 100vw; }
+.sheet-title { min-width: 0; }
+.sheet-title p { overflow-wrap: anywhere; }
+.cap-card { min-width: 0; }
+.cap-main { min-width: 0; }
+.cap-main p { overflow-wrap: anywhere; }
+.cap-id { max-width: 100%; overflow-wrap: anywhere; }
+.sheet-foot span { min-width: 0; overflow-wrap: anywhere; }
+
+.ring-topline { max-width: calc(100% - 26px); overflow: hidden; text-overflow: ellipsis; }
+.core-sub { overflow-wrap: anywhere; }
+.state-ladder { max-width: calc(100% - 18px); }
+
+/* ─────────────────────────── COMPACT HEIGHTS (1366x768 class laptops) ─────────────────────────── */
+
+@media (max-height: 900px) and (min-width: 1221px) {
+  .atmosphere::before { background-size: 64px 64px; }
+  .topbar { margin-top: 7px; min-height: 48px; padding: 5px 18px; }
+  .brand-mark { width: 30px; height: 30px; }
+  .brand-copy strong { font-size: 15px; }
+  .brand-copy span { font-size: 6.5px; }
+  .rail-clock span { font-size: 17px; }
+  .hud-grid { padding: 8px 20px 2px; gap: 12px 16px; }
+  .rail { gap: 7px; }
+  .panel { padding: 8px 11px; }
+  .panel-head { margin-bottom: 5px; }
+  .panel-head h2 { font-size: 12.5px; }
+  .eyebrow { font-size: 6.5px; }
+  .identity-panel { padding: 2px 1px 6px; }
+  .identity-panel .identity-copy { padding-left: 9px; }
+  .identity-copy h1 { font-size: 25px; }
+  .identity-copy p { font-size: 9.5px; line-height: 1.32; }
+  .identity-tags { margin-top: 5px; }
+  .identity-panel .date-ring-wrap { width: 74px; height: 74px; }
+  .date-ring-center strong { font-size: 21px; }
+  .date-ring-center span { font-size: 6.5px; }
+  .date-ring-center small { font-size: 5.5px; }
+  .memory-panel { padding: 7px 2px 6px; }
+  .memory-ring { width: 66px; height: 66px; }
+  .memory-ring-core strong { font-size: 19px; }
+  .memory-ring-core span { font-size: 5.5px; }
+  .memory-strip { height: 13px; margin-top: 5px; padding-top: 4px; }
+  .stat-grid { gap: 4px 7px; }
+  .stat-grid dt { font-size: 6px; }
+  .stat-grid dd { font-size: 9.5px; }
+  .storage-bar { height: 7px; margin: 1px 0 7px; }
+  .inline-stats { gap: 4px 9px; }
+  .inline-stats dt { font-size: 6px; letter-spacing: 0.06em; }
+  .inline-stats dd { font-size: 8px; }
+  .chart-wrap .mini-chart { height: 32px; }
+  .network-foot { margin-top: 4px; padding-top: 5px; }
+  .network-foot span { font-size: 5.5px; }
+  .network-foot strong { font-size: 8px; }
+  .telemetry-rows { gap: 4px; }
+  .telemetry-row { grid-template-columns: 46px minmax(0, 1fr) 42px; gap: 7px; }
+  .telemetry-key span { font-size: 8px; }
+  .telemetry-key small { font-size: 5.5px; }
+  .telemetry-row strong { font-size: 9.5px; }
+  .telemetry-foot { margin-top: 6px; padding-top: 5px; gap: 6px; }
+  .telemetry-foot span { font-size: 5.5px; }
+  .telemetry-foot strong { font-size: 8px; }
+  .activity-panel { padding: 2px 2px 2px 10px; max-height: 164px; }
+  .activity-log { max-height: 112px; }
+  .activity-log li { font-size: 9px; gap: 4px 5px; }
+  .activity-log li .log-time { font-size: 7px; }
+  .capability-shortcut { padding: 6px 10px; }
+  .cap-shortcut-icon { width: 29px; height: 29px; border-radius: 8px; }
+  .cap-shortcut-copy strong { font-size: 12.5px; }
+  .cap-shortcut-copy span { font-size: 8px; }
+  .now-playing { padding: 7px 11px 9px; gap: 9px; grid-template-columns: 38px minmax(0, 1fr) 30px; }
+  .album-art { width: 38px; height: 38px; border-radius: 10px; }
+  .album-art svg { width: 32px; height: 32px; }
+  .track-copy strong { font-size: 12px; }
+  .command-zone { padding-top: 1px; }
+  .command-deck { padding: 6px 12px 7px; }
+  .command-topline { padding-bottom: 4px; font-size: 6.5px; }
+  .command-form { padding: 4px 4px 4px 10px; }
+  #commandInput { height: 33px; font-size: 13px; }
+  .deck-button { width: 32px; height: 32px; }
+  .stop-pill { height: 32px; }
+  .app-footer { padding: 4px 24px 5px; font-size: 6.5px; }
+  .ring-wrap { width: min(100%, 62vh, 610px); }
+  .response-toast { top: 70px; }
+  .confirm-pill { bottom: 102px; }
+}
+
+/* ─────────────────────────── BREAKPOINTS ─────────────────────────── */
+
+@media (max-width: 1220px) {
+  .app-shell { grid-template-rows: none; }
+  .rail { overflow: visible; }
+  .hud-grid { gap: 14px 16px; padding: 12px 16px 4px; }
+  .identity-panel { padding: 2px 2px 8px; }
+  .memory-panel { padding: 10px 3px 9px; }
+  .activity-panel { padding: 3px 2px 4px 12px; overflow: hidden; }
+  .command-zone { padding: 2px 16px 0; }
+  .topbar { margin: 8px 14px 0; padding: 7px 14px; }
+}
+
+@media (max-width: 900px) {
+  .hud-grid { padding: 10px 14px 4px; }
+  .rail-left .identity-panel { border-bottom: 1px solid rgba(150, 220, 240, 0.13); }
+  .rail-left .memory-panel,
+  .rail-left .network-panel,
+  .rail-right .telemetry-panel,
+  .rail-right .capability-shortcut,
+  .rail-right .now-playing { overflow: hidden; }
+}
+
+@media (max-width: 640px) {
+  .topbar { margin: 6px 10px 0; padding: 8px 11px; }
+  .brand-lockup { gap: 8px; }
+  .brand-copy strong { font-size: 16px; letter-spacing: 0.28em; }
+  .rail-clock span { font-size: 16px; }
+  .identity-panel .identity-copy h1 { font-size: 28px; }
+  .identity-panel .date-ring-wrap { width: 82px; height: 82px; }
+  .command-deck { padding: 8px 10px 9px; }
+  .command-keys { display: none; }
+  .command-voice { flex-basis: 100%; }
+  .state-ladder span { padding: 5px 6px; font-size: 6px; letter-spacing: 0.07em; }
+  .ring-topline { font-size: 6px; }
+  .stop-pill { padding: 0 8px; font-size: 6.5px; }
+  .confirm-pill { left: 10px; right: 10px; width: auto; bottom: 112px; }
+}

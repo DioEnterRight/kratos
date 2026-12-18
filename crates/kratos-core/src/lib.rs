@@ -1,0 +1,34 @@
+//! Shared, platform-neutral types for Kratos.
+//!
+//! Everything in this crate is deterministic and safe to unit test on every OS.
+//! Win32, DXGI, X11, audio devices and GPU code live in the platform crates.
+
+pub mod config;
+pub mod safety;
+pub mod types;
+
+pub use config::{KratosConfig, Secrets};
+pub use safety::{ConfirmTicket, PendingConfirmation, SafetyGate, SafetyMode};
+pub use types::*;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum KratosError {
+    #[error("configuration error: {0}")]
+    Config(String),
+    #[error("desktop backend error: {0}")]
+    Backend(String),
+    #[error("action denied: {0}")]
+    Denied(String),
+    #[error("not configured: {0}")]
+    NotConfigured(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+pub type Result<T> = std::result::Result<T, KratosError>;

@@ -1,0 +1,98 @@
+name: Build Windows exe
+
+# Builds kratos.exe on a real Windows runner (MSVC, same toolchain as the
+# one-click script) and attaches it to the run as a downloadable artifact.
+# Pushing a tag like v0.1.0 also publishes the exe as a GitHub Release asset.
+#
+# No secrets are needed. The build does not require API keys; Kratos reads
+# those at run time on your own PC.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # only used by the release step on tag pushes
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-exe:
+    name: kratos.exe (Windows x64, MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.89 with the MSVC target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89.0"
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Build the release exe
+        run: cargo build --release -p kratos-app --locked
+
+      - name: Smoke-test the exe
+        shell: pwsh
+        run: |
+          $exe = "target\release\kratos.exe"
+          if (-not (Test-Path $exe)) { throw "kratos.exe was not produced" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "kratos --version failed" }
+          $caps = (& $exe capabilities --json) | ConvertFrom-Json
+          if ($caps.Count -ne 51) { throw "expected 51 capabilities, got $($caps.Count)" }
+          Write-Host "capabilities: $($caps.Count)"
+
+      - name: Report size and checksum
+        shell: pwsh
+        run: |
+          $exe = "target\release\kratos.exe"
+          $size = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          $note = if ($size -gt 22) { " (over the 22 MB budget)" } else { "" }
+          Write-Host "kratos.exe: $size MB$note"
+          Write-Host "sha256: $hash"
+          @(
+            "### kratos.exe (Windows x64, MSVC)"
+            ""
+            "- Size: **$size MB**$note"
+            "- SHA-256: ``$hash``"
+            "- Download it from the **Artifacts** section of this run."
+          ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      # Informational only: the exe is already built at this point, and a
+      # missing API key or audio device is expected on a bare runner.
+      - name: Run kratos doctor (informational)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          & .\target\release\kratos.exe doctor --json | Tee-Object -FilePath doctor-report.json | Out-Null
+
+      - name: Upload kratos.exe as an artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kratos-windows-x64
+          path: target/release/kratos.exe
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Attach kratos.exe to a GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release/kratos.exe
+          generate_release_notes: true

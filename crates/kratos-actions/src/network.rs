@@ -1,0 +1,696 @@
+use crate::host::{truncate, PlatformHooks};
+use kratos_core::{KratosError, Result};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
+
+pub fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(6).min(timeout))
+        .user_agent("Kratos/0.1 (+native-rust-desktop-assistant)")
+        .build()
+        .map_err(|e| KratosError::Backend(format!("http client: {e}")))
+}
+
+pub fn encode_query(text: &str) -> String {
+    url::form_urlencoded::byte_serialize(text.as_bytes()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Weather (Open-Meteo, no API key)
+// ---------------------------------------------------------------------------
+
+pub fn weather(lat: Option<f64>, lon: Option<f64>, place: &str) -> Result<Value> {
+    let http = client(Duration::from_secs(12))?;
+    let (lat, lon, label) = if let (Some(lat), Some(lon)) = (lat, lon) {
+        (lat, lon, place.to_string())
+    } else if !place.trim().is_empty() && !place.eq_ignore_ascii_case("auto") {
+        let v: Value = http
+            .get("https://geocoding-api.open-meteo.com/v1/search")
+            .query(&[("name", place), ("count", "1"), ("language", "en"), ("format", "json")])
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(|e| KratosError::Backend(format!("geocoding failed: {e}")))?;
+        let first = v["results"].get(0).ok_or_else(|| KratosError::Denied(format!("place not found: {place}")))?;
+        (
+            first["latitude"].as_f64().unwrap_or(0.0),
+            first["longitude"].as_f64().unwrap_or(0.0),
+            format!("{}, {}", first["name"].as_str().unwrap_or(place), first["country"].as_str().unwrap_or("")),
+        )
+    } else {
+        // IP-based coarse fallback; skipped if it fails. Users can pin coordinates in kratos.toml.
+        let ip: Value = http
+            .get("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,country")
+            .send()
+            .and_then(|r| r.json())
+            .map_err(|e| KratosError::Denied(format!("weather location is not configured and IP lookup failed: {e}")))?;
+        if ip["status"].as_str() != Some("success") {
+            return Err(KratosError::Denied("weather location is not configured; set [weather] latitude and longitude".into()));
+        }
+        (
+            ip["lat"].as_f64().unwrap_or(0.0),
+            ip["lon"].as_f64().unwrap_or(0.0),
+            format!("{}, {}", ip["city"].as_str().unwrap_or("Unknown"), ip["country"].as_str().unwrap_or("")),
+        )
+    };
+    let forecast: Value = http
+        .get("https://api.open-meteo.com/v1/forecast")
+        .query(&[
+            ("latitude", lat.to_string()),
+            ("longitude", lon.to_string()),
+            ("current", "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m".into()),
+            ("daily", "weather_code,temperature_2m_max,temperature_2m_min".into()),
+            ("forecast_days", "3".into()),
+            ("timezone", "auto".into()),
+        ])
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| KratosError::Backend(format!("forecast failed: {e}")))?;
+    let cur = &forecast["current"];
+    let temp = cur["temperature_2m"].as_f64().unwrap_or(0.0);
+    let code = cur["weather_code"].as_u64().unwrap_or(0);
+    let condition = weather_code(code);
+    Ok(json!({
+        "place": label,
+        "latitude": lat,
+        "longitude": lon,
+        "temperature_c": temp,
+        "feels_like_c": cur["apparent_temperature"].as_f64(),
+        "humidity_percent": cur["relative_humidity_2m"].as_u64(),
+        "wind_kph": cur["wind_speed_10m"].as_f64(),
+        "condition": condition,
+        "daily": forecast["daily"],
+        "summary": format!("{:.0}°C, {condition} in {label}", temp),
+    }))
+}
+
+fn weather_code(code: u64) -> &'static str {
+    match code {
+        0 => "clear sky",
+        1..=3 => "partly cloudy",
+        45 | 48 => "fog",
+        51..=57 => "drizzle",
+        61..=67 => "rain",
+        71..=77 => "snow",
+        80..=82 => "rain showers",
+        85 | 86 => "snow showers",
+        95..=99 => "thunderstorm",
+        _ => "variable",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Search
+// ---------------------------------------------------------------------------
+
+pub fn web_search(query: &str, searx_url: Option<&str>, brave_key: Option<&str>, limit: usize) -> Result<Value> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(KratosError::Denied("search query is empty".into()));
+    }
+    let http = client(Duration::from_secs(14))?;
+    let limit = limit.clamp(1, 10);
+
+    if let Some(base) = searx_url.filter(|u| !u.trim().is_empty()) {
+        let v: Value = http
+            .get(format!("{}/search", base.trim_end_matches('/')))
+            .query(&[("q", query), ("format", "json")])
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(|e| KratosError::Backend(format!("SearXNG search failed: {e}")))?;
+        let results: Vec<Value> = v["results"]
+            .as_array()
+            .map(|a| a.iter().take(limit).map(|r| json!({"title": r["title"], "url": r["url"], "snippet": r["content"]})).collect())
+            .unwrap_or_default();
+        return Ok(json!({"engine": "searxng", "query": query, "results": results}));
+    }
+
+    if let Some(key) = brave_key.filter(|k| !k.trim().is_empty()) {
+        let v: Value = http
+            .get("https://api.search.brave.com/res/v1/web/search")
+            .header("X-Subscription-Token", key)
+            .header("Accept", "application/json")
+            .query(&[("q", query), ("count", &limit.to_string())])
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json())
+            .map_err(|e| KratosError::Backend(format!("Brave search failed: {e}")))?;
+        let results: Vec<Value> = v["web"]["results"]
+            .as_array()
+            .map(|a| a.iter().take(limit).map(|r| json!({"title": r["title"], "url": r["url"], "snippet": r["description"]})).collect())
+            .unwrap_or_default();
+        return Ok(json!({"engine": "brave", "query": query, "results": results}));
+    }
+
+    // Keyless fallback: DuckDuckGo HTML endpoint. Parse result anchors defensively.
+    let html = http
+        .get("https://html.duckduckgo.com/html/")
+        .query(&[("q", query)])
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.text())
+        .map_err(|e| KratosError::Backend(format!("DuckDuckGo search failed: {e}")))?;
+    let results = parse_ddg(&html, limit);
+    if results.is_empty() {
+        return Err(KratosError::Backend("search returned no parsable results; configure SearXNG or BRAVE_SEARCH_API_KEY".into()));
+    }
+    Ok(json!({"engine": "duckduckgo-html", "query": query, "results": results}))
+}
+
+fn parse_ddg(html: &str, limit: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while out.len() < limit {
+        let Some(start) = rest.find("result__a") else { break };
+        let after = &rest[start..];
+        let Some(href_pos) = after.find("href=\"") else { break };
+        let href_rest = &after[href_pos + 6..];
+        let Some(href_end) = href_rest.find('"') else { break };
+        let raw_href = &href_rest[..href_end];
+        let Some(gt) = href_rest[href_end..].find('>') else { break };
+        let title_rest = &href_rest[href_end + gt + 1..];
+        let Some(title_end) = title_rest.find("</a>") else { break };
+        let title = strip_tags(&title_rest[..title_end]);
+        let url = unwrap_ddg_url(raw_href);
+        if url.starts_with("http") && !title.is_empty() {
+            let after_anchor = &title_rest[title_end..];
+            let snippet = after_anchor
+                .find("result__snippet")
+                .and_then(|p| after_anchor[p..].find('>').map(|g| p + g + 1))
+                .and_then(|p| after_anchor[p..].find("</a>").map(|e| strip_tags(&after_anchor[p..p + e])))
+                .unwrap_or_default();
+            out.push(json!({"title": title, "url": url, "snippet": truncate(&snippet, 300)}));
+        }
+        rest = &title_rest[title_end + 4..];
+    }
+    out
+}
+
+fn unwrap_ddg_url(raw: &str) -> String {
+    let raw = raw.replace("&amp;", "&");
+    // The redirect looks like `//duckduckgo.com/l/?uddg=<encoded>&rut=<token>`:
+    // the value after `uddg=` is itself percent-encoded, so isolate it before parsing.
+    for prefix in ["//duckduckgo.com/l/?uddg=", "/l/?uddg=", "https://duckduckgo.com/l/?uddg="] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let encoded = rest.split('&').next().unwrap_or("");
+            let pair = format!("uddg={encoded}");
+            if let Some((_, u)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
+                return u.to_string();
+            }
+        }
+    }
+    raw
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&").replace("&#x27;", "'").replace("&quot;", "\"").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// Network audit and LAN scanner
+// ---------------------------------------------------------------------------
+
+pub fn network_audit(url: Option<&str>) -> Result<Value> {
+    let mut out = json!({});
+    let table = listening_sockets();
+    out["listening"] = json!(table.clone());
+    out["listening_count"] = json!(table.len());
+    if let Some(url) = url.filter(|u| !u.is_empty()) {
+        crate::host::validate_url(url)?;
+        let http = client(Duration::from_secs(12))?;
+        let start = Instant::now();
+        match http.get(url).send() {
+            Ok(r) => {
+                out["https_check"] = json!({
+                    "url": url, "status": r.status().as_u16(), "ok": r.status().is_success(),
+                    "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0,
+                    "server": r.headers().get("server").and_then(|v| v.to_str().ok()),
+                });
+            }
+            Err(e) => { out["https_check"] = json!({"url": url, "ok": false, "error": e.to_string()}); }
+        }
+    }
+    Ok(out)
+}
+
+pub fn listening_sockets() -> Vec<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut rows = Vec::new();
+        for (file, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
+            let Ok(text) = std::fs::read_to_string(file) else { continue };
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 4 || cols[3] != "0A" {
+                    continue;
+                }
+                let (addr, port) = parse_proc_net_addr(cols[1], v6);
+                rows.push(json!({"proto": if v6 { "tcp6" } else { "tcp" }, "address": addr, "port": port, "state": "listen"}));
+            }
+        }
+        rows.sort_by_key(|r| r["port"].as_u64().unwrap_or(0));
+        rows.dedup_by(|a, b| a["proto"] == b["proto"] && a["port"] == b["port"] && a["address"] == b["address"]);
+        rows
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("netstat");
+        cmd.args(["-ano", "-p", "TCP"]);
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+        let Ok(output) = cmd.output() else { return Vec::new() };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 5 && cols[0].eq_ignore_ascii_case("TCP") && cols[3].eq_ignore_ascii_case("LISTENING") {
+                let (addr, port) = split_host_port(cols[1]);
+                rows.push(json!({"proto": "tcp", "address": addr, "port": port, "pid": cols[4].parse::<u32>().unwrap_or(0), "state": "listen"}));
+            }
+        }
+        rows
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_net_addr(raw: &str, v6: bool) -> (String, u16) {
+    let Some((hex_ip, hex_port)) = raw.split_once(':') else { return (String::new(), 0) };
+    let port = u16::from_str_radix(hex_port, 16).unwrap_or(0);
+    if v6 {
+        return (format!("[{}]", hex_ip), port);
+    }
+    let ip = u32::from_str_radix(hex_ip, 16).unwrap_or(0);
+    let bytes = ip.to_le_bytes();
+    (Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string(), port)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn split_host_port(raw: &str) -> (String, u16) {
+    if let Some(rest) = raw.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            return (format!("[{host}]"), port.parse().unwrap_or(0));
+        }
+    }
+    raw.rsplit_once(':').map(|(h, p)| (h.to_string(), p.parse().unwrap_or(0))).unwrap_or((raw.to_string(), 0))
+}
+
+pub fn local_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
+}
+
+pub fn scan_lan(subnet: Option<&str>, ports: &[u16], timeout_ms: u64, max_hosts: usize) -> Result<Value> {
+    let base: Ipv4Addr = if let Some(s) = subnet.filter(|s| !s.trim().is_empty()) {
+        // Accept "192.168.1", "192.168.1.0" and "192.168.1.0/24" (first three octets).
+        let trimmed = s.trim().trim_end_matches("/24").trim_end_matches('/');
+        let bad = || KratosError::Denied("subnet must look like 192.168.1, 192.168.1.0 or 192.168.1.0/24".into());
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if !(3..=4).contains(&parts.len()) {
+            return Err(bad());
+        }
+        let octet = |i: usize| parts[i].parse::<u8>().map_err(|_| bad());
+        Ipv4Addr::new(octet(0)?, octet(1)?, octet(2)?, 0)
+    } else {
+        let ip = local_ipv4().ok_or_else(|| KratosError::Backend("could not determine local IPv4 address; pass a subnet like 192.168.1".into()))?;
+        let o = ip.octets();
+        Ipv4Addr::new(o[0], o[1], o[2], 0)
+    };
+    let ports: Vec<u16> = if ports.is_empty() { vec![80, 443, 445, 22, 3389, 8080] } else { ports.iter().copied().take(12).collect() };
+    let host_count = max_hosts.clamp(8, 254);
+    let timeout = Duration::from_millis(timeout_ms.clamp(30, 800));
+    let base_num = u32::from(base);
+    let found = std::sync::Mutex::new(Vec::<Value>::new());
+    let workers = 24usize;
+    std::thread::scope(|scope| {
+        for worker in 0..workers {
+            let ports = &ports;
+            let found = &found;
+            scope.spawn(move || {
+                let mut host = 1usize + worker;
+                while host <= host_count {
+                    let ip = Ipv4Addr::from(base_num + host as u32);
+                    let mut open = Vec::new();
+                    for &port in ports {
+                        let addr = SocketAddr::new(IpAddr::V4(ip), port);
+                        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+                            open.push(port);
+                        }
+                    }
+                    if !open.is_empty() {
+                        if let Ok(mut guard) = found.lock() {
+                            guard.push(json!({"ip": ip.to_string(), "open_ports": open}));
+                        }
+                    }
+                    host += workers;
+                }
+            });
+        }
+    });
+    let mut hosts = found.into_inner().unwrap_or_default();
+    hosts.sort_by_key(|h| h["ip"].as_str().unwrap_or("").to_string());
+    Ok(json!({"subnet": format!("{base}/24"), "hosts_scanned": host_count, "ports": ports, "hosts": hosts, "host_count": hosts.len(), "arp": arp_table()}))
+}
+
+fn arp_table() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/net/arp") {
+        return text.lines().skip(1).filter(|l| !l.contains("00:00:00:00:00:00")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+    }
+    let command = if cfg!(target_os = "windows") { "arp -a" } else { "arp -an" };
+    crate::host::run_shell_portable(command, None, Duration::from_secs(4))
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).take(80).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub fn airspace(hooks: &dyn PlatformHooks) -> Result<Value> {
+    if !cfg!(target_os = "windows") {
+        return Err(KratosError::NotConfigured("wireless airspace scan uses the Windows WLAN service (netsh wlan)".into()));
+    }
+    let raw = hooks.run_shell("netsh wlan show networks mode=bssid", None)?;
+    let mut networks = Vec::new();
+    let mut current: Option<(String, String, Vec<Value>)> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("SSID ") && t.contains(':') {
+            if let Some((ssid, auth, radios)) = current.take() {
+                networks.push(json!({"ssid": ssid, "authentication": auth, "radios": radios}));
+            }
+            current = Some((t.split_once(':').map(|x| x.1.trim().to_string()).unwrap_or_default(), String::new(), Vec::new()));
+        } else if t.starts_with("Authentication") && current.is_some() {
+            if let Some((_, auth, _)) = current.as_mut() {
+                *auth = t.split_once(':').map(|x| x.1.trim().to_string()).unwrap_or_default();
+            }
+        } else if t.starts_with("BSSID") && current.is_some() {
+            if let Some((_, _, radios)) = current.as_mut() {
+                radios.push(json!({"bssid": t.split_once(':').map(|x| x.1.trim().to_string()).unwrap_or_default(), "signal": null}));
+            }
+        } else if t.starts_with("Signal") && current.is_some() {
+            if let Some((_, _, radios)) = current.as_mut() {
+                if let Some(last) = radios.last_mut() {
+                    last["signal"] = json!(t.split_once(':').map(|x| x.1.trim().to_string()).unwrap_or_default());
+                }
+            }
+        }
+    }
+    if let Some((ssid, auth, radios)) = current.take() {
+        networks.push(json!({"ssid": ssid, "authentication": auth, "radios": radios}));
+    }
+    if networks.is_empty() {
+        return Err(KratosError::Backend("No WLAN beacons reported. Enable Wi-Fi/location access or run outside a restricted session.".into()));
+    }
+    Ok(json!({"networks": networks, "count": networks.len()}))
+}
+
+// ---------------------------------------------------------------------------
+// Cloud probes, messaging, Home Assistant, Whisper
+// ---------------------------------------------------------------------------
+
+pub fn cloud_probe(urls: &[String]) -> Result<Value> {
+    if urls.is_empty() {
+        return Err(KratosError::Denied("pass at least one URL in args.urls".into()));
+    }
+    let http = client(Duration::from_secs(10))?;
+    let mut out = Vec::new();
+    for url in urls.iter().take(12) {
+        if crate::host::validate_url(url).is_err() {
+            out.push(json!({"url": url, "ok": false, "error": "invalid or non-http URL"}));
+            continue;
+        }
+        let start = Instant::now();
+        match http.get(url).send() {
+            Ok(r) => out.push(json!({"url": url, "ok": r.status().is_success(), "status": r.status().as_u16(), "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0})),
+            Err(e) => out.push(json!({"url": url, "ok": false, "error": e.to_string(), "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0})),
+        }
+    }
+    Ok(json!({"checks": out}))
+}
+
+pub fn telegram_send(token: &str, chat_id: &str, text: &str) -> Result<Value> {
+    if token.is_empty() || chat_id.is_empty() {
+        return Err(KratosError::NotConfigured("set KRATOS_TELEGRAM_BOT_TOKEN and KRATOS_TELEGRAM_CHAT_ID".into()));
+    }
+    let http = client(Duration::from_secs(15))?;
+    let v: Value = http
+        .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
+        .json(&json!({"chat_id": chat_id, "text": truncate(text, 3900), "disable_web_page_preview": true}))
+        .send()
+        .and_then(|r| r.json())
+        .map_err(|e| KratosError::Backend(format!("Telegram send failed: {e}")))?;
+    if v["ok"].as_bool() != Some(true) {
+        return Err(KratosError::Backend(format!("Telegram rejected message: {}", v["description"].as_str().unwrap_or("unknown error"))));
+    }
+    Ok(json!({"sent": true, "message_id": v["result"]["message_id"]}))
+}
+
+pub fn telegram_poll(token: &str, offset: Option<i64>) -> Result<Value> {
+    if token.is_empty() {
+        return Err(KratosError::NotConfigured("Telegram bot token is not configured".into()));
+    }
+    let http = client(Duration::from_secs(35))?;
+    let mut req = http.get(format!("https://api.telegram.org/bot{token}/getUpdates")).query(&[("timeout", "25"), ("allowed_updates", "[\"message\"]")]);
+    if let Some(o) = offset {
+        req = req.query(&[("offset", o.to_string())]);
+    }
+    let v: Value = req.send().and_then(|r| r.json()).map_err(|e| KratosError::Backend(format!("Telegram poll failed: {e}")))?;
+    if v["ok"].as_bool() != Some(true) {
+        return Err(KratosError::Backend(format!("Telegram poll rejected: {}", v["description"].as_str().unwrap_or("unknown error"))));
+    }
+    let updates: Vec<Value> = v["result"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|u| {
+                    let m = &u["message"];
+                    json!({
+                        "update_id": u["update_id"],
+                        "chat_id": m["chat"]["id"].to_string().trim_matches('"'),
+                        "user_id": m["from"]["id"].to_string().trim_matches('"'),
+                        "username": m["from"]["username"],
+                        "text": m["text"],
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({"updates": updates}))
+}
+
+pub fn whatsapp_send(bridge_url: &str, api_key: &str, to: &str, text: &str) -> Result<Value> {
+    if bridge_url.trim().is_empty() {
+        return Err(KratosError::NotConfigured("set [alerts].whatsapp_bridge_url to your WhatsApp Web bridge endpoint".into()));
+    }
+    crate::host::validate_url(bridge_url)?;
+    let http = client(Duration::from_secs(15))?;
+    let mut req = http.post(bridge_url).json(&json!({"to": to, "message": truncate(text, 3000)}));
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let status = req.send().map_err(|e| KratosError::Backend(format!("WhatsApp bridge send failed: {e}")))?;
+    let code = status.status().as_u16();
+    if !(200..300).contains(&code) {
+        return Err(KratosError::Backend(format!("WhatsApp bridge returned HTTP {code}")));
+    }
+    Ok(json!({"sent": true, "status": code}))
+}
+
+pub fn home_assistant_scene(base_url: &str, token: &str, entity_id: &str) -> Result<Value> {
+    if token.is_empty() {
+        return Err(KratosError::NotConfigured("set HOME_ASSISTANT_TOKEN or save Kratos:home-assistant in Windows Credential Manager".into()));
+    }
+    crate::host::validate_url(base_url)?;
+    let url = format!("{}/api/services/scene/turn_on", base_url.trim_end_matches('/'));
+    let http = client(Duration::from_secs(12))?;
+    let response = http
+        .post(&url)
+        .bearer_auth(token)
+        .json(&json!({"entity_id": entity_id}))
+        .send()
+        .map_err(|e| KratosError::Backend(format!("Home Assistant request failed: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(KratosError::Backend(format!("Home Assistant returned HTTP {}", status.as_u16())));
+    }
+    Ok(json!({"activated": entity_id, "status": status.as_u16()}))
+}
+
+pub fn transcribe(file: &std::path::Path, url: &str, model: &str, api_key: &str) -> Result<Value> {
+    crate::host::validate_url(url)?;
+    let bytes = std::fs::read(file).map_err(|e| KratosError::Denied(format!("cannot read audio file: {e}")))?;
+    if bytes.len() > 200 * 1024 * 1024 {
+        return Err(KratosError::Denied("audio exceeds 200 MB safety limit".into()));
+    }
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "audio.wav".into());
+    let part = reqwest::blocking::multipart::Part::bytes(bytes).file_name(name).mime_str("application/octet-stream").map_err(|e| KratosError::Other(e.to_string()))?;
+    let form = reqwest::blocking::multipart::Form::new().text("model", model.to_string()).part("file", part);
+    let http = client(Duration::from_secs(120))?;
+    let mut req = http.post(url).multipart(form);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let v: Value = req.send().and_then(|r| r.error_for_status()).and_then(|r| r.json()).map_err(|e| KratosError::Backend(format!("transcription failed: {e}")))?;
+    Ok(json!({"text": v["text"], "raw": v}))
+}
+
+// ---------------------------------------------------------------------------
+// Chromium DevTools Protocol (debug browser only)
+// ---------------------------------------------------------------------------
+
+pub fn cdp_targets(cdp_url: &str) -> Result<Vec<Value>> {
+    crate::host::validate_url(cdp_url)?;
+    let http = client(Duration::from_secs(4))?;
+    let v: Value = http
+        .get(format!("{}/json/list", cdp_url.trim_end_matches('/')))
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| KratosError::NotConfigured(format!("Chromium DevTools endpoint is not reachable at {cdp_url}; launch Chrome/Edge with --remote-debugging-port=9222 ({e})")))?;
+    Ok(v.as_array().cloned().unwrap_or_default())
+}
+
+pub fn cdp_call(cdp_url: &str, method: &str, params: Value) -> Result<Value> {
+    let targets = cdp_targets(cdp_url)?;
+    let target = targets
+        .iter()
+        .find(|t| t["type"].as_str() == Some("page") && t["webSocketDebuggerUrl"].is_string())
+        .or_else(|| targets.iter().find(|t| t["webSocketDebuggerUrl"].is_string()))
+        .ok_or_else(|| KratosError::Denied("no debuggable Chromium page target found".into()))?;
+    let ws_url = target["webSocketDebuggerUrl"].as_str().unwrap_or("");
+    if !ws_url.starts_with("ws://") {
+        return Err(KratosError::Denied("only local ws:// DevTools targets are accepted".into()));
+    }
+    let (mut socket, _) = tungstenite::connect(ws_url).map_err(|e| KratosError::Backend(format!("CDP WebSocket connect failed: {e}")))?;
+    let request = json!({"id": 1, "method": method, "params": params});
+    socket.send(tungstenite::Message::Text(request.to_string().into())).map_err(|e| KratosError::Backend(format!("CDP send failed: {e}")))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        match socket.read() {
+            Ok(tungstenite::Message::Text(text)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                    if v["id"].as_i64() == Some(1) {
+                        if let Some(err) = v.get("error") {
+                            return Err(KratosError::Backend(format!("CDP error: {err}")));
+                        }
+                        return Ok(v["result"].clone());
+                    }
+                }
+            }
+            Ok(tungstenite::Message::Ping(p)) => { let _ = socket.send(tungstenite::Message::Pong(p)); }
+            Ok(tungstenite::Message::Close(_)) => break,
+            Err(e) => return Err(KratosError::Backend(format!("CDP read failed: {e}"))),
+            _ => {}
+        }
+    }
+    Err(KratosError::Backend("CDP call timed out".into()))
+}
+
+pub fn browser_navigate(cdp_url: &str, url: &str) -> Result<Value> {
+    crate::host::validate_url(url)?;
+    cdp_call(cdp_url, "Page.navigate", json!({"url": url}))
+}
+
+pub fn browser_eval(cdp_url: &str, expression: &str) -> Result<Value> {
+    if expression.len() > 16_384 {
+        return Err(KratosError::Denied("script expression exceeds 16 KB".into()));
+    }
+    let result = cdp_call(cdp_url, "Runtime.evaluate", json!({"expression": expression, "returnByValue": true, "awaitPromise": true}))?;
+    if let Some(ex) = result.pointer("/exceptionDetails") {
+        return Err(KratosError::Backend(format!("page script threw: {}", truncate(&ex.to_string(), 300))));
+    }
+    Ok(json!({"value": result.pointer("/result/value").cloned().unwrap_or(Value::Null), "type": result.pointer("/result/type")}))
+}
+
+pub fn browser_click(cdp_url: &str, selector: &str) -> Result<Value> {
+    let sel = serde_json::to_string(selector).map_err(|e| KratosError::Other(e.to_string()))?;
+    let expr = format!("(() => {{ const el = document.querySelector({sel}); if (!el) return 'not-found'; el.scrollIntoView({{block:'center'}}); el.click(); return 'clicked'; }})()");
+    browser_eval(cdp_url, &expr)
+}
+
+pub fn browser_type(cdp_url: &str, selector: &str, text: &str) -> Result<Value> {
+    let sel = serde_json::to_string(selector).map_err(|e| KratosError::Other(e.to_string()))?;
+    let text = serde_json::to_string(text).map_err(|e| KratosError::Other(e.to_string()))?;
+    let expr = format!("(() => {{ const el = document.querySelector({sel}); if (!el) return 'not-found'; el.focus(); el.value = {text}; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); return 'typed'; }})()");
+    browser_eval(cdp_url, &expr)
+}
+
+/// Best-effort form payload sender for a local mock HTTP server in tests.
+pub fn post_json(url: &str, body: &Value) -> Result<Value> {
+    crate::host::validate_url(url)?;
+    let http = client(Duration::from_secs(8))?;
+    let resp = http.post(url).json(body).send().map_err(|e| KratosError::Backend(e.to_string()))?;
+    Ok(json!({"status": resp.status().as_u16()}))
+}
+
+#[allow(dead_code)]
+fn read_all(stream: &mut TcpStream) -> std::io::Result<String> {
+    let mut s = String::new();
+    stream.read_to_string(&mut s)?;
+    Ok(s)
+}
+
+#[allow(dead_code)]
+fn write_all(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    stream.write_all(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ddg_redirect_and_strips_markup() {
+        let html = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Frust%3Fa%3D1&amp;rut=abc">Rust <b>lang</b></a><a class="result__snippet">Fast &amp; safe systems</a>"#;
+        let out = parse_ddg(html, 5);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["url"], "https://example.com/rust?a=1");
+        assert_eq!(out[0]["title"], "Rust lang");
+        assert!(out[0]["snippet"].as_str().unwrap().contains("Fast & safe"));
+    }
+
+    #[test]
+    fn host_port_parser_handles_ipv6() {
+        assert_eq!(split_host_port("0.0.0.0:135"), ("0.0.0.0".into(), 135));
+        assert_eq!(split_host_port("[::]:445"), ("[::]".into(), 445));
+    }
+
+    #[test]
+    fn empty_search_is_rejected_before_network() {
+        assert!(web_search("  ", None, None, 5).is_err());
+    }
+
+    #[test]
+    fn lan_scan_finds_a_local_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                drop(stream);
+            }
+        });
+        let out = scan_lan(Some("127.0.0"), &[port], 120, 2).unwrap();
+        assert_eq!(out["host_count"], 1);
+        assert_eq!(out["hosts"][0]["ip"], "127.0.0.1");
+    }
+}

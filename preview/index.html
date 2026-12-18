@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#020609">
+  <meta name="description" content="KRATOS interactive HUD preview — a browser-only visual demonstration of the native desktop assistant.">
+  <title>KRATOS · Executive HUD Preview</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="hud-v2.css">
+  <link rel="stylesheet" href="holo.css">
+  <link rel="stylesheet" href="hud-extension.css">
+  <link rel="stylesheet" href="wires.css">
+  <link rel="stylesheet" href="hud-chrome.css">
+</head>
+<body>
+  <!-- Shared inline icon library. No external icon font or network asset is used. -->
+  <svg class="svg-library" aria-hidden="true" focusable="false">
+    <symbol id="i-mic" viewBox="0 0 24 24">
+      <rect x="9" y="3" width="6" height="11" rx="3"></rect>
+      <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7"></path>
+    </symbol>
+    <symbol id="i-send" viewBox="0 0 24 24">
+      <path d="M4 12h15M13 6l6 6-6 6"></path>
+    </symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24">
+      <rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"></rect>
+    </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24">
+      <path d="M6 6l12 12M18 6L6 18"></path>
+    </symbol>
+    <symbol id="i-search" viewBox="0 0 24 24">
+      <circle cx="10.5" cy="10.5" r="6.5"></circle>
+      <path d="M15.5 15.5L21 21"></path>
+    </symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24">
+      <rect x="4" y="4" width="6" height="6" rx="1"></rect>
+      <rect x="14" y="4" width="6" height="6" rx="1"></rect>
+      <rect x="4" y="14" width="6" height="6" rx="1"></rect>
+      <rect x="14" y="14" width="6" height="6" rx="1"></rect>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24">
+      <path d="M12 3l7 3v5c0 4.7-2.8 8.2-7 10-4.2-1.8-7-5.3-7-10V6l7-3z"></path>
+      <path d="M9 12l2.2 2.2L15.5 9.5"></path>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24">
+      <path d="M8 5.5l11 6.5-11 6.5z" fill="currentColor" stroke="none"></path>
+    </symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24">
+      <rect x="7" y="5" width="3.5" height="14" rx="1" fill="currentColor" stroke="none"></rect>
+      <rect x="13.5" y="5" width="3.5" height="14" rx="1" fill="currentColor" stroke="none"></rect>
+    </symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24">
+      <path d="M7 9.5l5 5 5-5"></path>
+    </symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24">
+      <path d="M5 12h14M13 6l6 6-6 6"></path>
+    </symbol>
+  </svg>
+
+  <!-- Canvas starfield is painted behind the whole application. -->
+  <canvas id="starfield" class="starfield" aria-hidden="true"></canvas>
+  <div class="atmosphere" aria-hidden="true"></div>
+
+  <!-- Hidden SVG filter bank: liquid-glass edge refraction and instrument glow. -->
+  <svg class="svg-library" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="liquid-refraction" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.009 0.024" numOctaves="2" seed="11" result="noise"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="11" xChannelSelector="R" yChannelSelector="G" result="displaced"></feDisplacementMap>
+        <feGaussianBlur in="displaced" stdDeviation="0.35"></feGaussianBlur>
+      </filter>
+      <filter id="liquid-refraction-strong" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.014 0.035" numOctaves="2" seed="4" result="noise"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="noise" scale="18" xChannelSelector="R" yChannelSelector="B" result="displaced"></feDisplacementMap>
+        <feGaussianBlur in="displaced" stdDeviation="0.45"></feGaussianBlur>
+      </filter>
+      <filter id="ringGlow" x="-30%" y="-30%" width="160%" height="160%">
+        <feGaussianBlur stdDeviation="4.5" result="blur"></feGaussianBlur>
+        <feMerge>
+          <feMergeNode in="blur"></feMergeNode>
+          <feMergeNode in="SourceGraphic"></feMergeNode>
+        </feMerge>
+      </filter>
+    </defs>
+  </svg>
+
+  <div class="app-shell" id="appShell" data-mode="idle" data-lume="2">
+    <!-- ───────────────────────── TOP STATUS RAIL ───────────────────────── -->
+    <header class="topbar glass">
+      <div class="brand-lockup" aria-label="KRATOS local executive assistant">
+        <svg class="brand-mark" viewBox="0 0 44 44" aria-hidden="true">
+          <circle cx="22" cy="22" r="19.5" class="bm-outer"></circle>
+          <circle cx="22" cy="22" r="14.5" class="bm-inner"></circle>
+          <path d="M16.5 12.5v19M16.5 22l9.5-9.5M18.5 21l8.2 10.5" class="bm-k"></path>
+          <circle cx="22" cy="22" r="2.2" class="bm-dot"></circle>
+          <path d="M22 1.5v4M22 38.5v4M1.5 22h4M38.5 22h4" class="bm-cross"></path>
+        </svg>
+        <div class="brand-copy">
+          <strong>KRATOS</strong>
+          <span>EXECUTIVE INTELLIGENCE · CORE 01</span>
+        </div>
+      </div>
+
+      <div class="rail-center">
+        <div class="rail-clock" aria-label="Local time">
+          <span id="clockTime">09:41:07</span>
+          <small id="clockDate">FRI · 18 DEC 2026</small>
+        </div>
+        <div class="status-badge" id="onlineBadge">
+          <span class="status-dot" aria-hidden="true"></span>
+          <strong>ONLINE</strong>
+          <span class="status-slash">/</span>
+          <span>LOCAL</span>
+        </div>
+      </div>
+
+      <div class="rail-right">
+        <div class="throughput" aria-label="Simulated network throughput">
+          <span class="micro-label">THROUGHPUT</span>
+          <div class="throughput-read">
+            <span class="t-up" id="throughputUp">↑ 4.8</span>
+            <span class="t-down" id="throughputDown">↓ 12.6</span>
+            <small>MB/S</small>
+          </div>
+        </div>
+        <div class="model-select" id="modelSelect">
+          <button class="model-button" id="modelButton" type="button" aria-haspopup="listbox" aria-expanded="false">
+            <span class="model-orbit" aria-hidden="true"></span>
+            <span class="model-copy">
+              <small>MODEL</small>
+              <strong id="modelLabel">KRATOS LOCAL · 8B</strong>
+            </span>
+            <svg class="icon icon-xs"><use href="#i-chevron"></use></svg>
+          </button>
+          <ul class="model-menu glass" id="modelMenu" role="listbox" aria-label="Model selector" hidden>
+            <li role="option" aria-selected="true" data-model="KRATOS LOCAL · 8B" tabindex="0">KRATOS LOCAL · 8B<small>on-device · ready</small></li>
+            <li role="option" aria-selected="false" data-model="LOCAL REASONER · 14B" tabindex="0">LOCAL REASONER · 14B<small>on-device · needs setup</small></li>
+            <li role="option" aria-selected="false" data-model="CLOUD RELAY · OPTIONAL" tabindex="0">CLOUD RELAY · OPTIONAL<small>remote · credentials required</small></li>
+          </ul>
+        </div>
+        <div class="hotkey-hint" aria-label="Press Alt plus Space to focus the command bar">
+          <kbd>Alt</kbd><span>+</span><kbd>Space</kbd>
+        </div>
+      </div>
+    </header>
+
+    <!-- ───────────────────────── THREE-RAIL HUD ───────────────────────── -->
+    <main class="hud-grid">
+      <!-- LEFT RAIL -->
+      <aside class="rail rail-left" aria-label="Identity, memory, storage, and network">
+        <section class="panel identity-panel glass" aria-labelledby="identityTitle">
+          <div class="identity-copy">
+            <span class="eyebrow">LOCAL SOVEREIGN SYSTEM</span>
+            <h1 id="identityTitle">KRATOS</h1>
+            <p>Executive assistant<br>with a hardware brake.</p>
+            <div class="identity-tags">
+              <span>RUST</span><span>NO CLOUD</span><span>v0.1</span>
+            </div>
+          </div>
+          <div class="date-ring-wrap" aria-label="Today's date ring">
+            <svg class="date-ring" viewBox="0 0 120 120" aria-hidden="true">
+              <circle cx="60" cy="60" r="52" class="dr-track"></circle>
+              <circle cx="60" cy="60" r="52" class="dr-ticks" pathLength="100"></circle>
+              <circle cx="60" cy="60" r="43" class="dr-inner"></circle>
+              <circle cx="60" cy="60" r="52" class="dr-progress" id="dateRingProgress" pathLength="100" stroke-dasharray="68 32"></circle>
+              <circle cx="60" cy="60" r="50" class="dr-orbit"></circle>
+            </svg>
+            <div class="date-ring-center">
+              <span id="dateMonth">DEC</span>
+              <strong id="dateDay">18</strong>
+              <small id="dateWeekday">FRIDAY</small>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel memory-panel glass" aria-labelledby="memoryTitle">
+          <header class="panel-head">
+            <div>
+              <span class="eyebrow">CEREBRO</span>
+              <h2 id="memoryTitle">Memory Core</h2>
+            </div>
+            <span class="tag tag-live"><i></i>INDEXED</span>
+          </header>
+          <div class="memory-body">
+            <div class="memory-ring" style="--value: 82" role="img" aria-label="Memory coherence 82 percent">
+              <div class="memory-ring-core">
+                <strong>82<small>%</small></strong>
+                <span>COHERENCE</span>
+              </div>
+            </div>
+            <dl class="stat-grid">
+              <div><dt>FRAGMENTS</dt><dd>14,208</dd></div>
+              <div><dt>RECALL</dt><dd>8 ms</dd></div>
+              <div><dt>PINNED</dt><dd id="pinnedCount">03</dd></div>
+              <div><dt>LAST WRITE</dt><dd id="lastWrite">JUST NOW</dd></div>
+            </dl>
+          </div>
+          <div class="memory-strip" aria-hidden="true">
+            <i style="--h: 34%"></i><i style="--h: 62%"></i><i style="--h: 46%"></i><i style="--h: 81%"></i><i style="--h: 54%"></i><i style="--h: 92%"></i><i style="--h: 39%"></i><i style="--h: 74%"></i><i style="--h: 58%"></i><i style="--h: 88%"></i><i style="--h: 43%"></i><i style="--h: 69%"></i><i style="--h: 95%"></i><i style="--h: 52%"></i><i style="--h: 77%"></i><i style="--h: 30%"></i><i style="--h: 64%"></i><i style="--h: 85%"></i>
+          </div>
+        </section>
+
+        <section class="panel storage-panel glass" aria-labelledby="storageTitle">
+          <header class="panel-head">
+            <div>
+              <span class="eyebrow">LOCAL VOLUME</span>
+              <h2 id="storageTitle">System Storage</h2>
+            </div>
+            <span class="head-value">512 <small>GB</small></span>
+          </header>
+          <div class="storage-bar" role="img" aria-label="Storage usage: 216 gigabytes free of 512">
+            <span class="sb-system" style="--w: 21%"></span>
+            <span class="sb-cache" style="--w: 13%"></span>
+            <span class="sb-vault" style="--w: 16%"></span>
+            <span class="sb-free" style="--w: 42%"></span>
+          </div>
+          <dl class="inline-stats">
+            <div><dt><i class="dot dot-ion"></i>SYSTEM</dt><dd>108 GB</dd></div>
+            <div><dt><i class="dot dot-soft"></i>CACHE</dt><dd>64 GB</dd></div>
+            <div><dt><i class="dot dot-white"></i>VECTORS</dt><dd>84 GB</dd></div>
+            <div><dt><i class="dot dot-empty"></i>FREE</dt><dd>216 GB</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel network-panel glass" aria-labelledby="networkTitle">
+          <header class="panel-head">
+            <div>
+              <span class="eyebrow">ENCRYPTED MESH</span>
+              <h2 id="networkTitle">Network</h2>
+            </div>
+            <span id="latencyRead">3.2 <small>MS</small></span>
+          </header>
+          <div class="chart-wrap">
+            <svg class="mini-chart" viewBox="0 0 220 50" preserveAspectRatio="none" aria-label="Simulated network throughput history">
+              <defs>
+                <linearGradient id="netFill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" stop-color="currentColor" stop-opacity=".28"></stop>
+                  <stop offset="1" stop-color="currentColor" stop-opacity="0"></stop>
+                </linearGradient>
+              </defs>
+              <line x1="0" y1="12" x2="220" y2="12" class="chart-grid"></line>
+              <line x1="0" y1="25" x2="220" y2="25" class="chart-grid"></line>
+              <line x1="0" y1="38" x2="220" y2="38" class="chart-grid"></line>
+              <path id="netArea" class="chart-area" d="M0 40 L20 34 L40 36 L60 24 L80 29 L100 17 L120 23 L140 13 L160 20 L180 10 L200 15 L220 8 L220 50 L0 50 Z"></path>
+              <polyline id="netLine" class="chart-line" points="0,40 20,34 40,36 60,24 80,29 100,17 120,23 140,13 160,20 180,10 200,15 220,8"></polyline>
+            </svg>
+            <span class="chart-caption">RX / TX · LAST 60 SECONDS</span>
+          </div>
+          <div class="network-foot">
+            <div><span>UPLINK</span><strong>4.8 <small>MB/s</small></strong></div>
+            <div><span>DOWNLINK</span><strong>12.6 <small>MB/s</small></strong></div>
+            <div><span>NODES</span><strong>06 <small>SEALED</small></strong></div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- CENTER STAGE -->
+      <section class="center-stage" aria-label="Kratos core instrument assembly">
+        <div class="ring-wrap" id="ringAssembly">
+          <svg id="coreRings" class="rings" viewBox="0 0 1000 1000" role="img" aria-label="Concentric live core radar ring">
+            <defs>
+              <linearGradient id="arcFade" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="currentColor" stop-opacity=".1"></stop>
+                <stop offset=".45" stop-color="currentColor" stop-opacity=".9"></stop>
+                <stop offset="1" stop-color="currentColor" stop-opacity=".18"></stop>
+              </linearGradient>
+              <radialGradient id="ringWash" cx="50%" cy="50%" r="50%">
+                <stop offset=".48" stop-color="currentColor" stop-opacity="0"></stop>
+                <stop offset=".72" stop-color="currentColor" stop-opacity=".035"></stop>
+                <stop offset="1" stop-color="currentColor" stop-opacity="0"></stop>
+              </radialGradient>
+            </defs>
+
+            <circle cx="500" cy="500" r="492" class="ring-wash"></circle>
+            <circle cx="500" cy="500" r="486" class="ring-line"></circle>
+            <circle cx="500" cy="500" r="458" class="ring-line ring-soft"></circle>
+            <circle cx="500" cy="500" r="414" class="ring-line ring-soft"></circle>
+            <circle cx="500" cy="500" r="382" class="ring-line"></circle>
+            <circle cx="500" cy="500" r="342" class="ring-line ring-soft"></circle>
+            <circle cx="500" cy="500" r="286" class="ring-line"></circle>
+            <circle cx="500" cy="500" r="262" class="ring-line ring-soft"></circle>
+            <circle cx="500" cy="500" r="180" class="ring-line"></circle>
+
+            <!-- Slowly rotating outer tick band with degree labels. -->
+            <g id="outerTicks" class="spin-cw spin-slow"></g>
+            <g id="outerLabels" class="spin-ccw spin-slower"></g>
+
+            <!-- Primary segmented arcs. -->
+            <g class="spin-cw spin-slower">
+              <circle cx="500" cy="500" r="432" class="ring-segment"></circle>
+              <circle cx="500" cy="500" r="398" class="ring-arc ring-arc-a"></circle>
+              <circle cx="500" cy="500" r="398" class="ring-arc ring-arc-b"></circle>
+            </g>
+            <g class="spin-ccw spin-slow">
+              <circle cx="500" cy="500" r="364" class="ring-dash"></circle>
+              <circle cx="500" cy="500" r="318" class="ring-segment ring-segment-fine"></circle>
+            </g>
+
+            <!-- Counter-rotating inner tracks. -->
+            <g class="spin-cw spin-mid">
+              <circle cx="500" cy="500" r="296" class="ring-arc ring-arc-c"></circle>
+              <circle cx="500" cy="500" r="272" class="ring-dash ring-dash-strong"></circle>
+            </g>
+            <g class="spin-ccw spin-fast">
+              <circle cx="500" cy="500" r="242" class="ring-arc ring-arc-d"></circle>
+              <path d="M500 236 A264 264 0 0 1 687 329" class="ring-sweep"></path>
+              <path d="M313 671 A264 264 0 0 1 236 500" class="ring-sweep"></path>
+            </g>
+
+            <!-- Glowing cyan particle ring, populated by app.js. -->
+            <g id="particleRing" class="spin-cw spin-particle" filter="url(#ringGlow)"></g>
+            <circle cx="500" cy="500" r="212" class="ring-ion-hair"></circle>
+            <circle cx="500" cy="500" r="180" class="ring-ion-inner"></circle>
+
+            <!-- Cardinal reticles and scanning sweep. -->
+            <g class="ring-reticles">
+              <path d="M500 8v22M500 970v22M8 500h22M970 500h22"></path>
+              <path d="M230 128l14 10M770 128l-14 10M230 872l14-10M770 872l-14-10"></path>
+              <circle cx="500" cy="34" r="7" class="reticle-dot"></circle>
+              <circle cx="500" cy="966" r="7" class="reticle-dot"></circle>
+              <circle cx="34" cy="500" r="7" class="reticle-dot"></circle>
+              <circle cx="966" cy="500" r="7" class="reticle-dot"></circle>
+            </g>
+            <g id="satelliteNodes"></g>
+            <g class="thinking-sweep" aria-hidden="true">
+              <path d="M500 500 L500 38 A462 462 0 0 1 839 268 Z" class="sweep-wedge"></path>
+            </g>
+          </svg>
+
+          <div class="core-orb" id="coreOrb">
+            <div class="core-halo" aria-hidden="true"></div>
+            <div class="core-inner">
+              <span class="core-wordmark">K R A T O S</span>
+              <span class="core-state" id="coreState">STANDBY</span>
+              <strong class="core-metric" id="coreMetric">87</strong>
+              <span class="core-metric-label" id="coreMetricLabel">SYNC INDEX</span>
+              <span class="core-sub" id="coreSub">AWAITING DIRECTIVE</span>
+              <span class="core-mirror" aria-hidden="true">87</span>
+            </div>
+          </div>
+
+          <div class="ring-topline" aria-hidden="true">
+            <span>QUANTUM CORE</span><i></i><span id="ringProtocol">PROTOCOL 07 · LOCAL</span><i></i><span>01</span>
+          </div>
+
+          <div class="state-ladder" id="stateLadder" aria-label="Core state">
+            <span data-mode="idle" class="is-active">IDLE</span>
+            <span data-mode="listening">LISTEN</span>
+            <span data-mode="thinking">THINK</span>
+            <span data-mode="executing">EXECUTE</span>
+            <span data-mode="halted">HALT</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT RAIL -->
+      <aside class="rail rail-right" aria-label="Telemetry, activity, capabilities, and media">
+        <section class="panel telemetry-panel glass" aria-labelledby="telemetryTitle">
+          <header class="panel-head">
+            <div>
+              <span class="eyebrow">HOST VITALS</span>
+              <h2 id="telemetryTitle">System Telemetry</h2>
+            </div>
+            <span class="tag tag-sim">SIMULATED PREVIEW</span>
+          </header>
+          <div class="telemetry-rows">
+            <div class="telemetry-row" style="--load: 34">
+              <div class="telemetry-key"><span>CPU</span><small>8 CORES</small></div>
+              <div class="telemetry-meter"><i class="telemetry-fill" style="--w: 34%"></i></div>
+              <strong id="cpuRead">34<small>%</small></strong>
+            </div>
+            <div class="telemetry-row" style="--load: 58">
+              <div class="telemetry-key"><span>GPU</span><small>COMPUTE</small></div>
+              <div class="telemetry-meter"><i class="telemetry-fill" style="--w: 58%"></i></div>
+              <strong id="gpuRead">58<small>%</small></strong>
+            </div>
+            <div class="telemetry-row" style="--load: 46">
+              <div class="telemetry-key"><span>RAM</span><small>OF 32 GB</small></div>
+              <div class="telemetry-meter"><i class="telemetry-fill" style="--w: 46%"></i></div>
+              <strong id="ramRead">14.7<small>GB</small></strong>
+            </div>
+            <div class="telemetry-row" style="--load: 22">
+              <div class="telemetry-key"><span>NPU</span><small>INFERENCE</small></div>
+              <div class="telemetry-meter"><i class="telemetry-fill" style="--w: 22%"></i></div>
+              <strong id="npuRead">22<small>%</small></strong>
+            </div>
+          </div>
+          <div class="telemetry-foot">
+            <div><span>CORE TEMP</span><strong id="tempRead">41.2 <small>°C</small></strong></div>
+            <div><span>INPUT LOOP</span><strong>12 <small>MS</small></strong></div>
+            <div><span>PROCESS</span><strong>16.3 <small>MB</small></strong></div>
+          </div>
+        </section>
+
+        <section class="panel activity-panel glass" aria-labelledby="activityTitle">
+          <header class="panel-head">
+            <div>
+              <span class="eyebrow">SESSION TRACE</span>
+              <h2 id="activityTitle">Activity Log</h2>
+            </div>
+            <button class="text-button" id="clearLogBtn" type="button">CLEAR</button>
+          </header>
+          <ol class="activity-log" id="activityLog" aria-live="polite" aria-relevant="additions"></ol>
+        </section>
+
+        <button class="capability-shortcut glass" id="openCapabilitiesBtn" type="button" aria-haspopup="dialog">
+          <span class="cap-shortcut-icon" aria-hidden="true">
+            <svg class="icon"><use href="#i-grid"></use></svg>
+          </span>
+          <span class="cap-shortcut-copy">
+            <small>CAPABILITY MATRIX</small>
+            <strong>51 native capabilities</strong>
+            <span>7 domains · inspect matrix</span>
+          </span>
+          <span class="cap-shortcut-arrow" aria-hidden="true">
+            <svg class="icon icon-sm"><use href="#i-arrow"></use></svg>
+          </span>
+        </button>
+
+        <section class="panel now-playing glass" aria-labelledby="nowPlayingTitle">
+          <div class="album-art" aria-hidden="true">
+            <svg viewBox="0 0 64 64">
+              <circle cx="32" cy="32" r="28" class="album-disc"></circle>
+              <circle cx="32" cy="32" r="20" class="album-groove"></circle>
+              <circle cx="32" cy="32" r="11" class="album-core"></circle>
+              <path d="M32 22v20M22 32h20" class="album-cross"></path>
+              <circle cx="32" cy="32" r="3" class="album-dot"></circle>
+            </svg>
+          </div>
+          <div class="track-copy">
+            <span class="eyebrow" id="nowPlayingTitle">NOW PLAYING</span>
+            <strong id="trackTitle">Tidal Lock</strong>
+            <small id="trackArtist">KRATOS SESSION · 03:42</small>
+          </div>
+          <button class="play-button" id="playBtn" type="button" aria-label="Play preview track" aria-pressed="false">
+            <svg class="icon icon-sm play-icon"><use href="#i-play"></use></svg>
+            <svg class="icon icon-sm pause-icon"><use href="#i-pause"></use></svg>
+          </button>
+          <div class="track-progress" aria-hidden="true"><i id="trackProgress"></i></div>
+        </section>
+      </aside>
+    </main>
+
+    <!-- ───────────────────────── COMMAND DECK ───────────────────────── -->
+    <section class="command-zone" aria-label="Command console">
+      <div class="command-deck glass">
+        <div class="command-topline">
+          <span class="command-label"><i class="pulse-dot"></i>DIRECTIVE CONSOLE</span>
+          <span class="command-mode" id="commandModeReadout">MODE / IDLE</span>
+          <span class="command-voice" id="voiceHint">VOICE MATRIX · STANDBY</span>
+          <span class="command-keys"><kbd>Ctrl</kbd>/<kbd>⌘</kbd><kbd>K</kbd> focus · <kbd>Enter</kbd> send</span>
+        </div>
+        <form class="command-form" id="commandForm" autocomplete="off">
+          <span class="prompt-glyph" aria-hidden="true">›</span>
+          <label class="sr-only" for="commandInput">Command KRATOS</label>
+          <input id="commandInput" name="command" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="240" placeholder="Issue a directive… try “help”, “coding mode”, or “remember …”">
+          <canvas id="waveform" class="waveform" width="180" height="36" aria-hidden="true"></canvas>
+          <button class="deck-button mic-button" id="micBtn" type="button" aria-label="Toggle simulated voice listening" title="Voice matrix (simulated)">
+            <svg class="icon"><use href="#i-mic"></use></svg>
+          </button>
+          <button class="deck-button send-button" id="sendBtn" type="submit" aria-label="Send command" title="Send (Enter)">
+            <svg class="icon"><use href="#i-send"></use></svg>
+          </button>
+          <button class="stop-pill" id="stopBtn" type="button" title="Engage safety brake">
+            <span class="stop-glow" aria-hidden="true"></span>
+            <svg class="icon icon-xs"><use href="#i-stop"></use></svg>
+            <span>RED STOP</span>
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <footer class="app-footer">
+      <span class="footer-disclaimer"><i></i>Interactive HUD preview · desktop control simulated</span>
+      <span class="footer-meta" id="footerMeta">LOCAL SESSION · NO TELEMETRY LEAVES THIS PAGE</span>
+    </footer>
+  </div>
+
+  <!-- Local response toast (composed by app.js). -->
+  <div class="response-toast glass" id="responseToast" role="status" aria-live="polite">
+    <span class="response-mark" aria-hidden="true"></span>
+    <div class="response-copy">
+      <small>KRATOS</small>
+      <p id="responseText"></p>
+    </div>
+    <button class="toast-close" id="responseClose" type="button" aria-label="Dismiss response">
+      <svg class="icon icon-xs"><use href="#i-close"></use></svg>
+    </button>
+  </div>
+
+  <!-- Two-step hardware-gated safety interlock. Never triggers from typed input. -->
+  <section class="confirm-pill glass" id="confirmPill" role="alertdialog" aria-modal="false" aria-labelledby="confirmTitle" aria-describedby="confirmCopy" data-stage="1">
+    <div class="confirm-badge" aria-hidden="true">
+      <svg class="icon"><use href="#i-shield"></use></svg>
+    </div>
+    <div class="confirm-copy">
+      <span class="eyebrow">SAFETY INTERLOCK · PHYSICAL CONFIRMATION REQUIRED</span>
+      <strong id="confirmTitle">Delete files</strong>
+      <small id="confirmCopy">Typed or MCP commands cannot arm this action.</small>
+    </div>
+    <div class="confirm-actions">
+      <button class="pill-button ghost" id="cancelConfirmBtn" type="button">Cancel</button>
+      <button class="pill-button primary" id="stageOneBtn" type="button">Confirm</button>
+      <button class="pill-button hold" id="holdConfirmBtn" type="button" hidden>
+        <span class="hold-fill" id="holdFill"></span>
+        <span class="hold-label" id="holdLabel">Hold to arm · 550 ms</span>
+      </button>
+      <button class="pill-button ghost" id="stageTwoBtn" type="button" hidden disabled>Yes, execute</button>
+    </div>
+  </section>
+
+  <!-- Slide-over capability matrix. -->
+  <div class="sheet-scrim" id="capabilityScrim"></div>
+  <aside class="capability-sheet glass" id="capabilitySheet" role="dialog" aria-modal="true" aria-labelledby="capabilitySheetTitle" aria-hidden="true">
+    <header class="sheet-head">
+      <div class="sheet-title">
+        <span class="eyebrow">KRATOS · CAPABILITY MATRIX</span>
+        <h2 id="capabilitySheetTitle">Native Capabilities</h2>
+        <p>51 capabilities across 7 domains. Status reflects local readiness in the desktop build.</p>
+      </div>
+      <button class="sheet-close" id="closeCapabilitiesBtn" type="button" aria-label="Close capability matrix">
+        <svg class="icon"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+
+    <div class="sheet-toolbar">
+      <label class="sheet-search" for="capabilitySearch">
+        <svg class="icon icon-sm"><use href="#i-search"></use></svg>
+        <input id="capabilitySearch" type="search" placeholder="Filter capabilities…" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="state-filters" id="stateFilters" role="group" aria-label="Filter by state">
+        <button class="filter-chip is-active" type="button" data-filter="all">ALL</button>
+        <button class="filter-chip" type="button" data-filter="Local">LOCAL</button>
+        <button class="filter-chip" type="button" data-filter="Needs setup">NEEDS SETUP</button>
+        <button class="filter-chip" type="button" data-filter="Hardware">HARDWARE</button>
+      </div>
+    </div>
+
+    <div class="capability-groups" id="capabilityGroups"></div>
+
+    <footer class="sheet-foot">
+      <span id="capabilityCount">SHOWING 51 OF 51</span>
+      <span>MCP INPUT IS READ-ONLY TO THIS SAFETY GATE · SIMULATED PREVIEW</span>
+    </footer>
+  </aside>
+
+  <script src="app.js" defer></script>
+  <script src="holo.js" defer></script>
+  <script src="hud-extension.js" defer></script>
+  <script src="wires.js" defer></script>
+  <script src="hud-chrome.js" defer></script>
+</body>
+</html>

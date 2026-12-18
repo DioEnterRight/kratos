@@ -1,0 +1,227 @@
+/* ==========================================================================
+   KRATOS · hud-chrome.css — perimeter instrument frame for the HUD preview
+   Paired with hud-chrome.js. Purely decorative: brackets, edge rulers and
+   micro readouts layered around the HUD. Nothing here receives pointer
+   events, so it can sit above the glass without blocking a single control.
+   ========================================================================== */
+
+.chrome-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 60; /* above the HUD glass (≤55) and below menus/dialogs (70+) */
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
+  font-family: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent, #5fe7ff);
+  /* Keep the frame clear of rounded display corners and notches. */
+  --chrome-pad: max(10px, env(safe-area-inset-top, 0px), env(safe-area-inset-left, 0px));
+}
+
+/* ───────────────────────── corner brackets ───────────────────────── */
+
+.chrome-corner {
+  position: absolute;
+  width: 30px;
+  height: 30px;
+  opacity: 0.78;
+}
+
+.chrome-corner::before,
+.chrome-corner::after {
+  content: "";
+  position: absolute;
+  background: currentColor;
+  box-shadow: 0 0 6px rgba(95, 231, 255, 0.45);
+  opacity: 0.85;
+}
+
+.chrome-corner::before {
+  width: 100%;
+  height: 1px;
+}
+
+.chrome-corner::after {
+  width: 1px;
+  height: 100%;
+}
+
+.chrome-corner.tl { top: var(--chrome-pad); left: var(--chrome-pad); }
+.chrome-corner.tr { top: var(--chrome-pad); right: var(--chrome-pad); }
+.chrome-corner.bl { bottom: var(--chrome-pad); left: var(--chrome-pad); }
+.chrome-corner.br { bottom: var(--chrome-pad); right: var(--chrome-pad); }
+
+.chrome-corner.tl::before,
+.chrome-corner.tl::after { top: 0; left: 0; }
+.chrome-corner.tr::before,
+.chrome-corner.tr::after { top: 0; right: 0; }
+.chrome-corner.bl::before,
+.chrome-corner.bl::after { bottom: 0; left: 0; }
+.chrome-corner.br::before,
+.chrome-corner.br::after { bottom: 0; right: 0; }
+
+/* Small accent dot on the outer tip of each bracket. */
+.chrome-corner i {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+  opacity: 0.9;
+}
+
+.chrome-corner.tl i { top: -2px; left: -2px; }
+.chrome-corner.tr i { top: -2px; right: -2px; }
+.chrome-corner.bl i { bottom: -2px; left: -2px; }
+.chrome-corner.br i { bottom: -2px; right: -2px; }
+
+/* Coordinate readout tucked beside each bracket, inside the viewport. */
+.chrome-coord {
+  position: absolute;
+  top: calc(var(--chrome-pad) + 3px);
+  font-size: 9px;
+  line-height: 1;
+  letter-spacing: 0.14em;
+  white-space: nowrap;
+  overflow: hidden;
+  max-width: 18ch;
+  padding: 2px 5px;
+  border-radius: 3px;
+  background: rgba(2, 8, 12, 0.55);
+  color: rgba(214, 244, 255, 0.78);
+  text-shadow: 0 0 6px rgba(95, 231, 255, 0.35);
+}
+
+.chrome-corner.tl .chrome-coord { left: 38px; }
+.chrome-corner.tr .chrome-coord { right: 38px; }
+.chrome-corner.bl .chrome-coord { bottom: 38px; top: auto; left: 0; }
+.chrome-corner.br .chrome-coord { bottom: 38px; top: auto; right: 0; }
+
+/* ───────────────────────── edge rulers ───────────────────────── */
+
+.chrome-rule {
+  position: absolute;
+  opacity: 0.5;
+  background-repeat: repeat;
+}
+
+.chrome-rule.top {
+  top: var(--chrome-pad);
+  left: calc(var(--chrome-pad) + 44px);
+  right: calc(var(--chrome-pad) + 44px);
+  height: 6px;
+  background-image:
+    repeating-linear-gradient(90deg, rgba(95, 231, 255, 0.55) 0 1px, transparent 1px 12px),
+    repeating-linear-gradient(90deg, rgba(95, 231, 255, 0.9) 0 1px, transparent 1px 60px);
+  background-size: 100% 4px, 100% 6px;
+  background-position: left bottom, left bottom;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent);
+}
+
+.chrome-rule.left {
+  left: var(--chrome-pad);
+  top: calc(var(--chrome-pad) + 44px);
+  bottom: calc(var(--chrome-pad) + 44px);
+  width: 6px;
+  background-image:
+    repeating-linear-gradient(180deg, rgba(95, 231, 255, 0.55) 0 1px, transparent 1px 12px),
+    repeating-linear-gradient(180deg, rgba(95, 231, 255, 0.9) 0 1px, transparent 1px 60px);
+  background-size: 4px 100%, 6px 100%;
+  background-position: right top, right top;
+  -webkit-mask-image: linear-gradient(180deg, transparent, #000 12%, #000 88%, transparent);
+  mask-image: linear-gradient(180deg, transparent, #000 12%, #000 88%, transparent);
+}
+
+/* Zone labels riding the right edge, vertically written. */
+.chrome-zone {
+  position: absolute;
+  right: calc(var(--chrome-pad) + 2px);
+  top: 50%;
+  transform: translateY(-50%) rotate(180deg);
+  writing-mode: vertical-rl;
+  font-size: 9px;
+  letter-spacing: 0.32em;
+  white-space: nowrap;
+  text-transform: uppercase;
+  color: rgba(214, 244, 255, 0.42);
+  pointer-events: none;
+}
+
+/* Slim bottom status strip between the lower brackets. */
+.chrome-strip {
+  position: absolute;
+  left: calc(var(--chrome-pad) + 44px);
+  right: calc(var(--chrome-pad) + 44px);
+  bottom: calc(var(--chrome-pad) + 4px);
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 9px;
+  line-height: 1;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  color: rgba(214, 244, 255, 0.5);
+}
+
+.chrome-strip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.chrome-strip b {
+  font-weight: 600;
+  color: rgba(95, 231, 255, 0.8);
+}
+
+/* ───────────────────────── modes & motion ───────────────────────── */
+
+.app-shell[data-mode="halted"] ~ .chrome-layer,
+body:has(.app-shell[data-mode="halted"]) .chrome-layer {
+  color: #ff5d6c;
+  opacity: 0.66;
+}
+
+.app-shell[data-mode="halted"] ~ .chrome-layer .chrome-corner::before,
+.app-shell[data-mode="halted"] ~ .chrome-layer .chrome-corner::after,
+body:has(.app-shell[data-mode="halted"]) .chrome-layer .chrome-corner::before,
+body:has(.app-shell[data-mode="halted"]) .chrome-layer .chrome-corner::after {
+  box-shadow: 0 0 6px rgba(255, 93, 108, 0.5);
+}
+
+/* A faint breathing glow on the corner dots; off when motion is reduced. */
+@media (prefers-reduced-motion: no-preference) {
+  .chrome-corner i {
+    animation: chrome-breathe 4.2s ease-in-out infinite;
+  }
+}
+
+@keyframes chrome-breathe {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+/* On touch screens the coordinate readouts are static and the right-edge
+   zone label is dropped to keep the narrow viewport uncluttered. */
+@media (pointer: coarse) {
+  .chrome-zone { display: none; }
+}
+
+/* Phones: short brackets, no coordinate readouts, no left ruler. */
+@media (max-width: 520px) {
+  .chrome-corner { width: 18px; height: 18px; }
+  .chrome-coord { display: none; }
+  .chrome-rule.left { display: none; }
+  .chrome-strip { left: calc(var(--chrome-pad) + 26px); right: calc(var(--chrome-pad) + 26px); letter-spacing: 0.12em; }
+  .chrome-strip span:last-child { display: none; }
+}
+
+@media (max-width: 360px) {
+  .chrome-strip { display: none; }
+}

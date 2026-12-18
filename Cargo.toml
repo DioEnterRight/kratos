@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kratos-core",
+    "crates/kratos-memory",
+    "crates/kratos-voice",
+    "crates/kratos-actions",
+    "crates/kratos-mcp",
+    "crates/kratos-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+authors = ["Kratos contributors"]
+repository = "https://github.com/example/kratos"
+
+[workspace.dependencies]
+anyhow = "1.0"
+arboard = "3.7"
+base64 = "0.22"
+bytemuck = { version = "1.25", features = ["derive"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+naga = { version = "30.0.2", features = ["wgsl-in"] }
+pollster = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "blocking", "multipart"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sysinfo = "=0.38.4"
+thiserror = "2.0"
+tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+url = "2.5"
+uuid = { version = "1.17", features = ["v4", "serde"] }
+cpal = "0.18.2"
+clap = { version = "4.5", features = ["derive"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tempfile = "3"
+wgpu = { version = "30.0.2", default-features = false, features = ["wgsl", "dx12", "metal", "vulkan", "gles", "std"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland"] }
+glyphon = "0.12.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 1

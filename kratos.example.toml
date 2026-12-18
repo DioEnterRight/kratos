@@ -1,0 +1,122 @@
+# Kratos configuration — every key with its default value.
+# Secrets are never stored here; set them in the environment or a sibling .env file.
+
+[general]
+assistant_name = "Kratos"
+wake_word = "kratos"
+hotkey = "Alt+Space"
+startup = false
+language = "auto"
+theme = "ion"
+animations = true
+max_fps = 60
+
+[brain]
+provider = "auto"
+model = "llama3.2"
+base_url = "http://127.0.0.1:11434/v1"
+api_key_env = "KRATOS_API_KEY"
+api_key_credential = "Kratos:api-key"
+fallback_provider = "ollama"
+fallback_model = "llama3.2"
+fallback_base_url = "http://127.0.0.1:11434/v1"
+temperature = 0.3499999940395355
+max_tokens = 1024
+request_timeout_secs = 90
+
+[voice]
+enabled = true
+stt_provider = "gemini_live"
+tts_provider = "gemini_live"
+whisper_url = "http://127.0.0.1:8080/v1/audio/transcriptions"
+whisper_model = "whisper-1"
+whisper_api_key_env = "WHISPER_API_KEY"
+tts_api_key_env = "OPENAI_API_KEY"
+tts_model = "gpt-4o-mini-tts"
+dsp_preset = "executive"
+input_sample_rate = 16000
+output_sample_rate = 24000
+barge_in = true
+gemini_model = "models/gemini-2.5-flash-native-audio-preview-09-2025"
+gemini_endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+gemini_key_env = "GEMINI_API_KEY"
+gemini_key_credential = "Kratos:gemini-api-key"
+edge_tts_voice = "en-US-GuyNeural"
+
+[safety]
+deadband_px = 24.0
+double_esc_ms = 420
+confirm_ttl_secs = 30
+confirm_destructive = true
+pause_on_physical_input = true
+excluded_from_capture = true
+
+[memory]
+max_entries = 25000
+vector_dim = 384
+auto_capture = true
+
+[iot]
+enabled = true
+home_assistant_url = "http://homeassistant.local:8123"
+token_env = "HOME_ASSISTANT_TOKEN"
+token_credential = "Kratos:home-assistant"
+
+[iot.presets]
+amber_focus = "scene.kratos_amber_focus"
+coding = "scene.kratos_coding_cyan"
+crimson_alert = "scene.kratos_crimson_alert"
+stealth_blackout = "scene.kratos_stealth_blackout"
+
+[alerts]
+telegram_bot_token_env = ""
+telegram_chat_id_env = ""
+telegram_bot_token_credential = ""
+whatsapp_bridge_url = ""
+whatsapp_api_key_env = ""
+allowed_telegram_users = []
+
+[chronos]
+enabled = true
+poll_ms = 2500
+overdrive_apps = [
+    "blender.exe",
+    "afterfx.exe",
+    "premiere.exe",
+    "rustc.exe",
+    "cargo.exe",
+    "unity.exe",
+    "unrealeditor.exe",
+]
+trim_working_set = false
+switch_power_plan = true
+idle_release_secs = 900
+watcher_interval_secs = 300
+
+[prometheus]
+enabled = false
+fuel = 50000000
+max_memory_mb = 64
+allow_network = false
+
+[gesture]
+enabled = false
+camera_index = 0
+frame_interval_ms = 66
+volume_step = 6
+
+[sentry]
+enabled = false
+camera_index = 0
+motion_threshold = 0.07999999821186066
+cooldown_secs = 45
+alert_on_motion = false
+
+[browser]
+cdp_url = "http://127.0.0.1:9222"
+default_search_url = "https://html.duckduckgo.com/html/?q="
+search_api_key_env = "BRAVE_SEARCH_API_KEY"
+youtube_home = "https://www.youtube.com"
+
+[weather]
+place = "auto"

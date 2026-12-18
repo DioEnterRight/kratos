@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+/dist/
+
+# Reports written by `scripts/build-windows.ps1` and by `kratos doctor` / `bench`
+/doctor-report.json
+/bench-report.json
+
+# Local configuration and secrets (never commit these)
+.env
+*.env
+kratos.toml
+cerebro.db
+cerebro.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# Workspace tooling artifacts
+.freecode*
+/uploads/
