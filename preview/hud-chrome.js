@@ -1,163 +1,170 @@
 /* ==========================================================================
-   KRATOS · hud-chrome.js — perimeter instrument frame for the HUD preview
-   Adds the thin corner brackets, edge rulers and coordinate readouts around
-   the glass. Loaded after wires.js. Decorative only: it reads a few pieces of
-   text that the preview already renders (mode, clock, capability count) and
-   never writes into app.js state, so nothing here is a live measurement —
-   the whole preview is simulated.
+   KRATOS · hud-chrome.js — perimeter frame and boot sequence
+   Corner brackets with live readouts (build, state/epoch, frame time,
+   pointer), edge rulers, a frame-time trace, the light sweep on every mode
+   change and the boot overlay that hands off to the HUD (click or any key
+   skips it). Purely decorative layers are aria-hidden in the markup.
    ========================================================================== */
 
 (() => {
   'use strict';
 
-  const body = document.body;
-  if (!body) return;
+  const K = window.KRATOS;
+  if (!K) return;
+  const { bus, loop, state, motion, quality, util } = K;
+  const { $, clamp, pad2 } = util;
+  const hud = $('hud');
 
-  const shell = document.getElementById('appShell');
-  const reduceMotion = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : { matches: false };
-  const coarse = window.matchMedia ? window.matchMedia('(pointer: coarse)') : { matches: false };
+  /* ───────────────────────── perimeter frame ───────────────────────── */
 
-  /* ───────────────────────── build the layer ───────────────────────── */
+  const layer = $('chromeLayer');
+  layer.innerHTML = '<div class="cc cc-tl"><span class="cc-read" id="ccBuild">KRATOS · MK-II · 0.2.0</span></div>'
+    + '<div class="cc cc-tr"><span class="cc-read" id="ccState">STATE STANDBY · EPOCH 0</span></div>'
+    + '<div class="cc cc-bl"><span class="cc-read" id="ccFrame">FRAME 16.7 ms</span></div>'
+    + '<div class="cc cc-br"><span class="cc-read" id="ccPointer">X 0000 · Y 0000</span></div>'
+    + '<div class="ruler ruler-top"></div><div class="ruler ruler-bottom"></div>'
+    + '<canvas class="frame-trace" id="frameTrace"></canvas>'
+    + '<div class="mode-sweep" id="sweepA"></div><div class="mode-sweep mode-sweep-b" id="sweepB"></div>';
 
-  const layer = document.createElement('div');
-  layer.className = 'chrome-layer';
-  layer.setAttribute('aria-hidden', 'true');
+  const ccState = $('ccState');
+  const ccFrame = $('ccFrame');
+  const ccPointer = $('ccPointer');
+  const sweepA = $('sweepA');
+  const sweepB = $('sweepB');
+  const trace = $('frameTrace');
+  const tg = trace.getContext('2d');
+  const MODE_WORD = { idle: 'STANDBY', listening: 'LISTENING', thinking: 'THINKING', executing: 'EXECUTING', speaking: 'SPEAKING', halted: 'HALTED' };
+  const pointer = { x: 0, y: 0, dirty: true };
+  let lastState = '';
+  let frameAcc = 0;
 
-  function make(tag, className, parent) {
-    const el = document.createElement(tag);
-    if (className) el.className = className;
-    (parent || layer).appendChild(el);
-    return el;
+  window.addEventListener('pointermove', (e) => {
+    pointer.x = e.clientX;
+    pointer.y = e.clientY;
+    pointer.dirty = true;
+  }, { passive: true });
+
+  function sweep() {
+    if (motion.reduced) return;
+    sweepA.classList.remove('is-running');
+    sweepB.classList.remove('is-running');
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      sweepA.classList.add('is-running');
+      sweepB.classList.add('is-running');
+    }));
   }
+  bus.on('mode', sweep);
+  sweepA.addEventListener('animationend', () => sweepA.classList.remove('is-running'));
+  sweepB.addEventListener('animationend', () => sweepB.classList.remove('is-running'));
 
-  // Corner brackets. The top two carry live pointer coordinates; the bottom
-  // two carry clock / capability readouts lifted from the HUD itself.
-  const corners = {};
-  for (const pos of ['tl', 'tr', 'bl', 'br']) {
-    const corner = make('div', `chrome-corner ${pos}`);
-    make('i', '', corner);
-    corners[pos] = make('span', 'chrome-coord', corner);
-  }
-  corners.tl.textContent = 'X:----  Y:----';
-  corners.tr.textContent = 'MODE: IDLE';
-  corners.bl.textContent = '--:--:--';
-  corners.br.textContent = '51 CAPS';
-
-  // Edge rulers + a thin status strip between the lower brackets.
-  make('div', 'chrome-rule top');
-  make('div', 'chrome-rule left');
-  const zone = make('div', 'chrome-zone');
-  zone.textContent = 'PERIMETER · SECTOR 01';
-
-  const strip = make('div', 'chrome-strip');
-  const stripLeft = make('span', '', strip);
-  const stripRight = make('span', '', strip);
-  stripLeft.innerHTML = 'KRATOS <b>HUD PREVIEW</b> · SIMULATED TELEMETRY';
-  stripRight.textContent = 'FRAME 0000 · POINTER STANDBY';
-
-  body.appendChild(layer);
-
-  /* ───────────────────────── readouts from the page ───────────────────────── */
-
-  const modeNames = { idle: 'IDLE', listening: 'LISTENING', thinking: 'THINKING', executing: 'EXECUTING', halted: 'HALTED' };
-
-  function currentMode() {
-    const raw = (shell && shell.dataset && shell.dataset.mode) || 'idle';
-    return modeNames[String(raw).toLowerCase()] || String(raw).toUpperCase();
-  }
-
-  function refreshMode() {
-    corners.tr.textContent = `MODE: ${currentMode()}`;
-  }
-
-  // Clock: mirror `#clockTime` whenever app.js (or anything else) rewrites it.
-  const clockEl = document.getElementById('clockTime');
-  function refreshClock() {
-    if (!clockEl) return;
-    if (!clockEl.__kratosChromeBound) {
-      clockEl.__kratosChromeBound = true;
-      new MutationObserver(refreshClock).observe(clockEl, { childList: true, characterData: true, subtree: true });
+  function drawTrace() {
+    const w = trace.clientWidth;
+    const h = trace.clientHeight;
+    if (!w || !h) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (trace.width !== Math.round(w * dpr)) {
+      trace.width = Math.round(w * dpr);
+      trace.height = Math.round(h * dpr);
     }
-    const text = (clockEl.textContent || '').trim();
-    if (text) corners.bl.textContent = `T ${text}`;
-  }
-
-  // Capability count: the sheet footer already renders "SHOWING 51 OF 51".
-  const countEl = document.getElementById('capabilityCount');
-  function refreshCount() {
-    if (!countEl) return;
-    if (!countEl.__kratosChromeBound) {
-      countEl.__kratosChromeBound = true;
-      new MutationObserver(refreshCount).observe(countEl, { childList: true, characterData: true, subtree: true });
+    const { history, cursor } = loop.stats;
+    const n = history.length;
+    tg.setTransform(dpr, 0, 0, dpr, 0, 0);
+    tg.clearRect(0, 0, w, h);
+    // 16.7 ms budget line.
+    const budgetY = h - (16.7 / 40) * h;
+    tg.strokeStyle = 'rgba(160, 230, 255, 0.18)';
+    tg.setLineDash([2, 3]);
+    tg.beginPath();
+    tg.moveTo(0, budgetY);
+    tg.lineTo(w, budgetY);
+    tg.stroke();
+    tg.setLineDash([]);
+    tg.beginPath();
+    let worst = 0;
+    for (let i = 0; i < n; i += 1) {
+      const v = history[(cursor + i) % n] || 16.7;
+      worst = Math.max(worst, v);
+      const x = (i / (n - 1)) * w;
+      const y = h - clamp(v / 40, 0, 1) * h;
+      if (i === 0) tg.moveTo(x, y);
+      else tg.lineTo(x, y);
     }
-    const match = /(\d+)\s+OF\s+(\d+)/i.exec(countEl.textContent || '');
-    if (match) corners.br.textContent = `${match[2]} CAPS`;
+    tg.strokeStyle = worst > 25 ? 'rgba(255, 196, 92, 0.85)' : state.halted ? 'rgba(255, 84, 107, 0.85)' : 'rgba(94, 232, 255, 0.85)';
+    tg.lineWidth = 1;
+    tg.stroke();
   }
 
-  refreshMode();
-  refreshClock();
-  refreshCount();
-
-  if (shell && typeof MutationObserver === 'function') {
-    new MutationObserver(refreshMode).observe(shell, { attributes: true, attributeFilter: ['data-mode'] });
-  }
-
-  /* ───────────────────────── pointer coordinates ───────────────────────── */
-
-  // Decorative, smoothed to one update per animation frame. Coarse pointers
-  // (touch) keep the placeholder dashes.
-  let pendingX = null;
-  let pendingY = null;
-  let raf = 0;
-  let frameCount = 0;
-
-  const coordText = (n) => String(Math.max(0, Math.round(n))).padStart(4, '0');
-
-  function paintFrame() {
-    raf = 0;
-    if (pendingX === null) return;
-    frameCount = (frameCount + 1) % 10000;
-    corners.tl.textContent = `X:${coordText(pendingX)}  Y:${coordText(pendingY)}`;
-    stripRight.textContent = `FRAME ${String(frameCount).padStart(4, '0')} · ${currentMode()}`;
-  }
-
-  function onPointerMove(event) {
-    if (coarse.matches) return;
-    pendingX = event.clientX;
-    pendingY = event.clientY;
-    if (!raf) {
-      if (typeof window.requestAnimationFrame === 'function') raf = window.requestAnimationFrame(paintFrame);
-      else paintFrame();
+  loop.add((dt) => {
+    const text = `STATE ${MODE_WORD[state.mode] || 'STANDBY'} · EPOCH ${state.epoch}`;
+    if (text !== lastState) {
+      ccState.textContent = text;
+      lastState = text;
     }
-  }
-
-  function onPointerGone() {
-    pendingX = null;
-    pendingY = null;
-    corners.tl.textContent = 'X:----  Y:----';
-    stripRight.textContent = `FRAME ${String(frameCount).padStart(4, '0')} · POINTER STANDBY`;
-  }
-
-  window.addEventListener('pointermove', onPointerMove, { passive: true });
-  window.addEventListener('pointerdown', onPointerMove, { passive: true });
-  document.addEventListener('pointerleave', onPointerGone, { passive: true });
-  window.addEventListener('blur', onPointerGone);
-
-  if (coarse.matches) {
-    corners.tl.textContent = 'X:----  Y:----';
-  }
-
-  // Keep the strip's frame counter coherent with the mode readout.
-  let lastMode = currentMode();
-  setInterval(() => {
-    const now = currentMode();
-    if (now !== lastMode) {
-      lastMode = now;
-      if (pendingX === null && stripRight.textContent) stripRight.textContent = `FRAME ${String(frameCount).padStart(4, '0')} · POINTER STANDBY`;
+    if (pointer.dirty) {
+      pointer.dirty = false;
+      ccPointer.textContent = `X ${String(Math.round(pointer.x)).padStart(4, '0')} · Y ${String(Math.round(pointer.y)).padStart(4, '0')} · Q${quality.tier}`;
     }
-  }, 1000);
+    frameAcc += dt;
+    if (frameAcc > 0.25) {
+      frameAcc = 0;
+      ccFrame.textContent = `FRAME ${loop.stats.frameMs.toFixed(1)} ms · ${Math.round(loop.stats.fps)} FPS`;
+    }
+    drawTrace();
+  }, { name: 'chrome', fps: 15 });
 
-  // Nothing depends on reduced motion here: coordinates only move when the
-  // pointer moves, and the CSS pulse on the corner dots is disabled there.
-  void reduceMotion;
+  /* ───────────────────────── boot sequence ───────────────────────── */
+
+  const boot = $('bootOverlay');
+  const lines = $('bootLines');
+  const progress = $('bootProgress');
+  const LINES = [
+    ['KERNEL', 'kratos 0.2.0 · x86_64-pc-windows-msvc'],
+    ['WGPU', 'DX12 adapter · liquid-glass compositor'],
+    ['CEREBRO', `${state.memories.toLocaleString('en-US')} memories · FTS5 + 384-D vectors`],
+    ['BRAIN', 'ollama → gemini-flash-latest → offline intents'],
+    ['VOICE', 'gemini_live · Charon · J.A.R.V.I.S. DSP'],
+    ['SAFETY', 'Esc Esc brake · 24 px takeover deadband'],
+    ['REGISTRY', `${(K.capabilities || []).length} capabilities armed`],
+  ];
+  let done = false;
+  const timers = [];
+
+  function finish() {
+    if (done) return;
+    done = true;
+    timers.forEach(clearTimeout);
+    progress.style.transform = 'scaleX(1)';
+    boot.classList.add('is-done');
+    hud.classList.remove('is-entering');
+    hud.classList.add('is-entered');
+    setTimeout(() => {
+      boot.hidden = true;
+      bus.emit({ event: 'boot:done' });
+    }, motion.reduced ? 0 : 380);
+    window.removeEventListener('keydown', skip, true);
+  }
+
+  function skip(e) {
+    if (e && e.type === 'keydown') {
+      if (e.key === 'Tab' || e.key === 'Shift') return;
+      e.stopPropagation(); // the skip key must not also reach the command bar or the Esc brake
+    }
+    finish();
+  }
+
+  hud.classList.add('is-entering');
+  progress.style.transition = motion.reduced ? 'none' : 'transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1)';
+  boot.addEventListener('click', skip);
+  window.addEventListener('keydown', skip, true);
+
+  const stepMs = motion.reduced ? 0 : 230;
+  LINES.forEach(([k, v], i) => {
+    timers.push(setTimeout(() => {
+      const li = document.createElement('li');
+      li.innerHTML = `<span>${pad2(i + 1)} ${k}</span> ${util.esc(v)} <b>OK</b>`;
+      lines.appendChild(li);
+      progress.style.transform = `scaleX(${((i + 1) / LINES.length).toFixed(3)})`;
+    }, 260 + i * stepMs));
+  });
+  timers.push(setTimeout(finish, motion.reduced ? 300 : 260 + LINES.length * stepMs + 520));
 })();

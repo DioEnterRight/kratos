@@ -1,0 +1,90 @@
+//! The seam between the runtime (brain, voice, watchers) and the native HUD.
+//!
+//! The HUD never calls the brain, the engine or the platform directly: it
+//! renders [`KratosEvent`]s and sends [`HudCommand`]s. Audio levels are read
+//! lock-free from `bus.levels` every frame.
+
+use kratos_core::{AssistantMode, EventBus, KratosConfig, KratosEvent, SafetyGate, SettingsSnapshot, SettingsUpdate};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+/// Requests from the HUD to the runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HudCommand {
+    /// A directive typed into the command bar.
+    Directive(String),
+    /// Mic button: start listening, or stop if already listening.
+    VoiceToggle,
+    /// Stop listening and speaking immediately (barge-in).
+    VoiceInterrupt,
+    /// The local hold-to-confirm gesture completed for this confirmation id.
+    Confirm(String),
+    /// Dismiss the pending confirmation (`None` = whatever is pending).
+    Cancel(Option<String>),
+    /// Release a latched hard stop (local keyboard/mouse only).
+    Resume,
+    /// The HUD STOP control.
+    HardStop,
+    /// Speak replies to typed directives aloud.
+    SpeakReplies(bool),
+    /// Compose and show (and speak) a fresh briefing.
+    Briefing,
+    /// Open the SETTINGS panel (gear chip, typed "settings", the orb menu's Settings petal).
+    /// The HUD opens the panel itself; the runtime answers with a fresh
+    /// [`KratosEvent::Settings`] snapshot (key presence re-read from the vault).
+    OpenSettings,
+    /// Apply the SETTINGS panel: keys to the DPAPI vault, the rest to kratos.toml,
+    /// then hot-reload secrets, the brain chain and the voice engine.
+    SaveSettings(SettingsUpdate),
+    /// Speak a short sample with the configured voice (Settings › Voice › Test voice).
+    TestVoice,
+    /// The HUD window is closing.
+    Quit,
+}
+
+/// Static facts the HUD shows in its chrome; live values arrive as events.
+#[derive(Debug, Clone, Default)]
+pub struct HudInfo {
+    pub version: String,
+    /// "ollama · llama3.2 → gemini · gemini-flash-latest → offline"
+    pub brain: String,
+    /// "gemini_live · Charon", "local_stt", "unavailable · reason"
+    pub voice_route: String,
+    pub capabilities: usize,
+    pub plugins: usize,
+    pub memories: u64,
+    pub host: String,
+    /// What the SETTINGS panel shows at start-up (updated by [`KratosEvent::Settings`]).
+    pub settings: SettingsSnapshot,
+}
+
+/// Everything `hud::run` needs.
+pub struct HudLink {
+    pub events: Receiver<KratosEvent>,
+    /// For `set_waker` (wake the event loop on new events) and `levels`.
+    pub bus: EventBus,
+    pub gate: Arc<SafetyGate>,
+    pub commands: Sender<HudCommand>,
+    pub config: Arc<KratosConfig>,
+    pub info: HudInfo,
+    pub initial_mode: AssistantMode,
+    /// Start minimized (sign-in startup entry).
+    pub minimized: bool,
+    /// Initial state of the spoken-replies toggle.
+    pub speak_replies: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_types_are_send_where_needed() {
+        fn assert_send<T: Send>() {}
+        assert_send::<HudCommand>();
+        assert_send::<Sender<HudCommand>>();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(HudCommand::Directive("status".into())).unwrap();
+        assert_eq!(rx.recv().unwrap(), HudCommand::Directive("status".into()));
+    }
+}

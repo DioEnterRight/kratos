@@ -1,11 +1,21 @@
 //! `kratos bench` — deterministic, hardware-independent measurements of the
-//! parts that can run anywhere: Cerebro memory (embed, remember, search),
-//! capability lookup and telemetry snapshots. GPU, capture and hook latency
-//! are measured on the Windows host by the HUD's own stream stats.
+//! parts that run anywhere: Cerebro memory (embed, remember, search), the
+//! offline intent engine, capability lookup, the event bus that feeds the HUD,
+//! a full offline agent turn and telemetry snapshots. Nothing here touches
+//! the desktop, the network or the user's data folder; GPU, capture and hook
+//! latency are measured on the Windows host by the HUD's own frame stats.
+//!
+//! JSON field names are stable: the build script and CI read
+//! `memory.{entries,search.p50_ms,search.p95_ms,remember_total_ms,embed_us_per_call}`
+//! and `telemetry.p50_ms`.
 
-use kratos_actions::{Telemetry, CAPABILITIES};
+use kratos_actions::intent::{self, IntentContext};
+use kratos_actions::{build_brain, Agent, CapabilityEngine, EngineContext, PortableHooks, Source, Telemetry, CAPABILITIES};
+use kratos_core::{AssistantMode, EventBus, FeedKind, KratosConfig, SafetyGate, Secrets, Speaker};
 use kratos_memory::{embed, Cerebro};
 use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize)]
@@ -18,14 +28,20 @@ pub struct Latency {
 
 impl Latency {
     pub fn from_samples(samples: &mut [f64]) -> Self {
-        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let n = samples.len();
-        if n == 0 {
-            return Self { p50_ms: 0.0, p95_ms: 0.0, max_ms: 0.0, samples: 0 };
-        }
-        let pick = |q: f64| samples[((n as f64 * q).ceil() as usize).saturating_sub(1).min(n - 1)];
-        Self { p50_ms: round3(pick(0.50)), p95_ms: round3(pick(0.95)), max_ms: round3(samples[n - 1]), samples: n }
+        let (p50, p95, max) = percentiles(samples);
+        Self { p50_ms: round3(p50), p95_ms: round3(p95), max_ms: round3(max), samples: samples.len() }
     }
+}
+
+/// Sorts in place and returns (p50, p95, max); zeros for no samples.
+fn percentiles(samples: &mut [f64]) -> (f64, f64, f64) {
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = samples.len();
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let pick = |q: f64| samples[((n as f64 * q).ceil() as usize).saturating_sub(1).min(n - 1)];
+    (pick(0.50), pick(0.95), samples[n - 1])
 }
 
 fn round3(v: f64) -> f64 {
@@ -43,6 +59,37 @@ pub struct MemoryBench {
     pub stats: kratos_memory::MemoryStats,
 }
 
+/// Offline intent parsing (the reflex path that never waits for a model).
+#[derive(Debug, Clone, Serialize)]
+pub struct IntentBench {
+    pub phrases: usize,
+    pub calls: usize,
+    pub p50_us: f64,
+    pub p95_us: f64,
+    pub max_us: f64,
+    /// Phrases that resolve to a reflex (run without a model round-trip).
+    pub reflexes: usize,
+}
+
+/// Event bus throughput: what the HUD and voice threads push per frame.
+#[derive(Debug, Clone, Serialize)]
+pub struct BusBench {
+    pub events: usize,
+    pub emit_ns_per_event: f64,
+    pub emit_per_sec: f64,
+    pub drain_per_sec: f64,
+}
+
+/// End-to-end agent turns on the offline brain and portable hooks.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentBench {
+    pub turns: usize,
+    pub latency: Latency,
+    pub reflex_p50_ms: f64,
+    pub reasoned_p50_ms: f64,
+    pub brain_chain: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchReport {
     pub version: String,
@@ -50,6 +97,9 @@ pub struct BenchReport {
     pub memory: MemoryBench,
     pub embed_throughput_per_sec: f64,
     pub capability_lookup_ns: f64,
+    pub intent: IntentBench,
+    pub event_bus: BusBench,
+    pub agent: AgentBench,
     pub telemetry: Latency,
     pub process_count: usize,
 }
@@ -67,6 +117,38 @@ const TOPICS: &[&str] = &[
     "gesture landmark model",
 ];
 
+/// Commands people actually give KRATOS, reflexes and free-form mixed.
+const PHRASES: &[&str] = &[
+    "open spotify",
+    "volume 30",
+    "mute",
+    "system status",
+    "what time is it",
+    "remind me in 10 minutes to stretch",
+    "set a timer for 25 minutes",
+    "coding mode",
+    "read my screen",
+    "scan the network",
+    "kratos, pause the music",
+    "next track",
+    "lock my pc",
+    "take a screenshot",
+    "what's using my cpu",
+    "tell me a joke about rust lifetimes",
+    "summarize what I worked on today",
+    "who are you",
+    "close notepad",
+    "search the web for wgpu liquid glass",
+    "brief me",
+    "how is my pc doing",
+    "draft a reply to the last email from priya",
+    "explain the borrow checker like I'm five",
+];
+
+/// Agent turns with no side effects outside the process: a direct answer,
+/// a read-only capability and a free-form sentence for the reasoning loop.
+const AGENT_PHRASES: &[&str] = &["what time is it", "system status", "tell me about the ocean"];
+
 /// Build a synthetic corpus that exercises FTS5, vectors and the entity graph.
 fn synthetic_entry(i: usize) -> String {
     let topic = TOPICS[i % TOPICS.len()];
@@ -75,12 +157,11 @@ fn synthetic_entry(i: usize) -> String {
         "note {i}: working on {project} {topic} with owner user{} on windows workstation; priority {}; status {}",
         i % 7,
         i % 5,
-        if i % 3 == 0 { "open" } else { "done" }
+        if i.is_multiple_of(3) { "open" } else { "done" }
     )
 }
 
-pub fn run(entries: usize) -> BenchReport {
-    let entries = entries.clamp(50, 20_000);
+fn bench_memory(entries: usize) -> (MemoryBench, f64) {
     let memory = Cerebro::open_in_memory().expect("in-memory Cerebro always opens");
 
     // Embedding throughput.
@@ -105,10 +186,18 @@ pub fn run(entries: usize) -> BenchReport {
 
     // Search: both lexical hits and semantic-only phrasing.
     let queries = [
-        "deployment pipeline", "shader", "keyboard hook", "deployment", "rust borrow", "home assistant", "port audit", "landmark", "overdrive", "cerebro",
+        "deployment pipeline",
+        "shader",
+        "keyboard hook",
+        "deployment",
+        "rust borrow",
+        "home assistant",
+        "port audit",
+        "landmark",
+        "overdrive",
+        "cerebro",
     ];
     let mut samples = Vec::with_capacity(60);
-    let mut hits = 0usize;
     let mut misses = 0usize;
     for round in 0..6 {
         for q in queries {
@@ -118,19 +207,27 @@ pub fn run(entries: usize) -> BenchReport {
             samples.push(t.elapsed().as_secs_f64() * 1000.0);
             if found.is_empty() {
                 misses += 1;
-            } else {
-                hits += found.len();
             }
         }
     }
-    let _ = hits;
     let search = Latency::from_samples(&mut samples);
     let bundle_chars = memory.context_bundle("deployment pipeline on kratos", 6).map(|s| s.chars().count()).unwrap_or(0);
     let stats = memory.stats().unwrap_or_default();
+    let bench = MemoryBench {
+        entries,
+        remember_total_ms: round3(remember_total_ms),
+        embed_us_per_call: round3(embed_us_per_call),
+        search,
+        search_misses: misses,
+        bundle_chars,
+        stats,
+    };
+    (bench, round3(embed_throughput_per_sec))
+}
 
-    // Capability lookup.
-    let lookup_start = Instant::now();
+fn bench_capability_lookup() -> f64 {
     const LOOKUPS: usize = 20_000;
+    let start = Instant::now();
     let mut found = 0usize;
     for i in 0..LOOKUPS {
         let id = CAPABILITIES[i % CAPABILITIES.len()].id;
@@ -138,81 +235,221 @@ pub fn run(entries: usize) -> BenchReport {
             found += 1;
         }
     }
-    let lookup_ns = lookup_start.elapsed().as_secs_f64() * 1e9 / LOOKUPS as f64;
-    assert_eq!(found, LOOKUPS);
+    let ns = start.elapsed().as_secs_f64() * 1e9 / LOOKUPS as f64;
+    std::hint::black_box(found);
+    (ns * 10.0).round() / 10.0
+}
 
-    // Telemetry snapshot.
+fn bench_intent() -> IntentBench {
+    const ROUNDS: usize = 40;
+    let ctx = IntentContext::default();
+    let reflexes = PHRASES.iter().filter(|p| intent::is_reflex(&intent::parse(p, &ctx))).count();
+    let mut samples = Vec::with_capacity(ROUNDS * PHRASES.len());
+    for _ in 0..ROUNDS {
+        for phrase in PHRASES {
+            let t = Instant::now();
+            let parsed = intent::parse(phrase, &ctx);
+            samples.push(t.elapsed().as_secs_f64() * 1e6);
+            std::hint::black_box(parsed);
+        }
+    }
+    let calls = samples.len();
+    let (p50, p95, max) = percentiles(&mut samples);
+    IntentBench { phrases: PHRASES.len(), calls, p50_us: round3(p50), p95_us: round3(p95), max_us: round3(max), reflexes }
+}
+
+fn bench_event_bus() -> BusBench {
+    const EVENTS: usize = 12_000;
+    let (bus, rx) = EventBus::channel();
+    let start = Instant::now();
+    for i in 0..EVENTS {
+        match i % 3 {
+            0 => bus.feed(FeedKind::Tool, "system_monitor", "CPU 12% · memory 41%", Some(true), Some(1.5)),
+            1 => bus.caption(Speaker::Kratos, "All systems nominal, sir.", i.is_multiple_of(2)),
+            _ => bus.mode(if i.is_multiple_of(2) { AssistantMode::Thinking } else { AssistantMode::Executing }),
+        }
+    }
+    let emit_secs = start.elapsed().as_secs_f64().max(1e-9);
+    let start = Instant::now();
+    let drained = rx.try_iter().count();
+    let drain_secs = start.elapsed().as_secs_f64().max(1e-9);
+    BusBench {
+        events: drained,
+        emit_ns_per_event: round3(emit_secs * 1e9 / EVENTS as f64),
+        emit_per_sec: (EVENTS as f64 / emit_secs).round(),
+        drain_per_sec: (drained as f64 / drain_secs).round(),
+    }
+}
+
+/// Scratch folder for the agent's plugin directory, removed afterwards.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Self {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("kratos-bench-{}-{nanos}", std::process::id()));
+        let _ = std::fs::create_dir_all(&path);
+        Self(path)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bench_agent() -> AgentBench {
+    const ROUNDS: usize = 3;
+    let scratch = ScratchDir::new();
+    let mut cfg = KratosConfig::default();
+    cfg.brain.provider = "offline".into();
+    cfg.brain.fallback_provider = "offline".into();
+    cfg.prometheus.enabled = false;
+    cfg.prometheus.plugin_dir = Some(scratch.0.join("plugins").to_string_lossy().into_owned());
+    let secrets = Secrets::default();
+    let brain = build_brain(&cfg, &secrets);
+    let brain_chain = brain.labels();
+    let ctx = EngineContext {
+        config: Arc::new(cfg),
+        config_path: scratch.0.join("kratos.toml"),
+        secrets,
+        hooks: Arc::new(PortableHooks::default()),
+        memory: Arc::new(Cerebro::open_in_memory().expect("in-memory Cerebro always opens")),
+        gate: Arc::new(SafetyGate::default()),
+        bus: EventBus::sink(),
+    };
+    let agent = Agent::new(Arc::new(CapabilityEngine::new(ctx)), brain);
+    let mut all = Vec::with_capacity(ROUNDS * AGENT_PHRASES.len());
+    let mut reflex = Vec::new();
+    let mut reasoned = Vec::new();
+    for _ in 0..ROUNDS {
+        for phrase in AGENT_PHRASES {
+            let t = Instant::now();
+            let reply = agent.handle(phrase, Source::Cli);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            all.push(ms);
+            if reply.provider == "reflex" || reply.provider == "local" {
+                reflex.push(ms);
+            } else {
+                reasoned.push(ms);
+            }
+        }
+    }
+    let turns = all.len();
+    AgentBench {
+        turns,
+        latency: Latency::from_samples(&mut all),
+        reflex_p50_ms: round3(percentiles(&mut reflex).0),
+        reasoned_p50_ms: round3(percentiles(&mut reasoned).0),
+        brain_chain,
+    }
+}
+
+fn bench_telemetry() -> (Latency, usize) {
     let mut telemetry = Telemetry::new();
     let _warmup = telemetry.snapshot();
-    let mut tele_samples = Vec::with_capacity(25);
+    let mut samples = Vec::with_capacity(25);
     let mut process_count = 0usize;
     for _ in 0..25 {
         let t = Instant::now();
         let snap = telemetry.snapshot();
-        tele_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        samples.push(t.elapsed().as_secs_f64() * 1000.0);
         process_count = snap.process_count;
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
-    let telemetry = Latency::from_samples(&mut tele_samples);
+    (Latency::from_samples(&mut samples), process_count)
+}
 
+pub fn run(entries: usize) -> BenchReport {
+    let entries = entries.clamp(50, 20_000);
+    let (memory, embed_throughput_per_sec) = bench_memory(entries);
+    let capability_lookup_ns = bench_capability_lookup();
+    let intent = bench_intent();
+    let event_bus = bench_event_bus();
+    let agent = bench_agent();
+    let (telemetry, process_count) = bench_telemetry();
     BenchReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         target: crate::platform::target_label().to_string(),
-        memory: MemoryBench {
-            entries,
-            remember_total_ms: round3(remember_total_ms),
-            embed_us_per_call: round3(embed_us_per_call),
-            search,
-            search_misses: misses,
-            bundle_chars,
-            stats,
-        },
-        embed_throughput_per_sec: round3(embed_throughput_per_sec),
-        capability_lookup_ns: (lookup_ns * 10.0).round() / 10.0,
+        memory,
+        embed_throughput_per_sec,
+        capability_lookup_ns,
+        intent,
+        event_bus,
+        agent,
         telemetry,
         process_count,
     }
 }
 
+/// "4.7 M/s"-style rate.
+fn rate(per_sec: f64) -> String {
+    match per_sec {
+        r if r >= 1e6 => format!("{:.1} M/s", r / 1e6),
+        r if r >= 1e3 => format!("{:.1} k/s", r / 1e3),
+        r => format!("{r:.0}/s"),
+    }
+}
+
 pub fn render_text(report: &BenchReport) -> String {
     let m = &report.memory;
-    format!(
-        "KRATOS BENCH  v{}  target {}\n\
-         \n\
-         Cerebro memory ({entries} entries)\n\
-           remember total   {remember:.1} ms\n\
-           search p50/p95   {p50:.2} / {p95:.2} ms  (max {max:.2} ms, {samples} queries, {misses} empty results)\n\
-           context bundle   {bundle} chars\n\
-           stored           {memories} memories · {entities} entities · {links} links\n\
-         \n\
-         Embeddings          {embed:.1} us/call  ({throughput:.0} calls/sec, 384-D)\n\
-         Capability lookup   {lookup:.1} ns/lookup  (51 registered)\n\
-         Telemetry snapshot  p50 {tp50:.2} ms · p95 {tp95:.2} ms  ({procs} processes)\n",
-        report.version,
-        report.target,
-        entries = m.entries,
-        remember = m.remember_total_ms,
-        p50 = m.search.p50_ms,
-        p95 = m.search.p95_ms,
-        max = m.search.max_ms,
-        samples = m.search.samples,
-        misses = m.search_misses,
-        bundle = m.bundle_chars,
-        memories = m.stats.memories,
-        entities = m.stats.entities,
-        links = m.stats.links,
-        embed = m.embed_us_per_call,
-        throughput = report.embed_throughput_per_sec,
-        lookup = report.capability_lookup_ns,
-        tp50 = report.telemetry.p50_ms,
-        tp95 = report.telemetry.p95_ms,
-        procs = report.process_count,
-    )
+    let i = &report.intent;
+    let b = &report.event_bus;
+    let a = &report.agent;
+    let rows: Vec<(String, String)> = vec![
+        ("remember total".into(), format!("{:.1} ms for {} entries", m.remember_total_ms, m.entries)),
+        (
+            "search p50/p95".into(),
+            format!(
+                "{:.2} / {:.2} ms  (max {:.2} ms, {} queries, {} empty results)",
+                m.search.p50_ms, m.search.p95_ms, m.search.max_ms, m.search.samples, m.search_misses
+            ),
+        ),
+        ("context bundle".into(), format!("{} chars", m.bundle_chars)),
+        ("stored".into(), format!("{} memories · {} entities · {} links", m.stats.memories, m.stats.entities, m.stats.links)),
+        ("embeddings".into(), format!("{:.1} us/call  ({:.0} calls/sec, 384-D)", m.embed_us_per_call, report.embed_throughput_per_sec)),
+        ("capability lookup".into(), format!("{:.1} ns/lookup  ({} registered)", report.capability_lookup_ns, CAPABILITIES.len())),
+        (
+            "intent parse".into(),
+            format!("p50 {:.1} us · p95 {:.1} us  ({} phrases, {} reflexes, {} calls)", i.p50_us, i.p95_us, i.phrases, i.reflexes, i.calls),
+        ),
+        (
+            "event bus".into(),
+            format!(
+                "emit {:.0} ns/event ({}) · drain {}  ({} events)",
+                b.emit_ns_per_event,
+                rate(b.emit_per_sec),
+                rate(b.drain_per_sec),
+                b.events
+            ),
+        ),
+        (
+            "offline agent turn".into(),
+            format!(
+                "p50 {:.2} ms · p95 {:.2} ms  (reflex p50 {:.2} ms · reasoned p50 {:.2} ms, {} turns)",
+                a.latency.p50_ms, a.latency.p95_ms, a.reflex_p50_ms, a.reasoned_p50_ms, a.turns
+            ),
+        ),
+        (
+            "telemetry snapshot".into(),
+            format!("p50 {:.2} ms · p95 {:.2} ms  ({} processes)", report.telemetry.p50_ms, report.telemetry.p95_ms, report.process_count),
+        ),
+    ];
+    let width = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut out = format!("KRATOS BENCH · v{} · {}\n\nCerebro memory ({} entries)\n", report.version, report.target, m.entries);
+    for (n, (key, value)) in rows.iter().enumerate() {
+        if n == 5 {
+            out.push_str("\nPipeline\n");
+        }
+        out.push_str(&format!("  {key:<width$}  {value}\n"));
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{render_text, run, Latency};
+    use super::*;
 
     #[test]
     fn latency_percentiles_are_ordered() {
@@ -224,6 +461,7 @@ mod tests {
         assert_eq!(l.max_ms, 10.0);
         let empty = Latency::from_samples(&mut []);
         assert_eq!(empty.samples, 0);
+        assert_eq!(percentiles(&mut []), (0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -236,8 +474,57 @@ mod tests {
         assert!(r.memory.search_misses <= 6, "at most a few paraphrase queries may miss: {}", r.memory.search_misses);
         assert!(r.embed_throughput_per_sec > 0.0);
         assert!(r.capability_lookup_ns > 0.0);
+        assert_eq!(r.intent.phrases, PHRASES.len());
+        assert_eq!(r.intent.calls, PHRASES.len() * 40);
+        assert!(r.intent.reflexes >= 10, "most everyday commands are reflexes: {}", r.intent.reflexes);
+        assert!(r.intent.p95_us >= r.intent.p50_us);
+        assert_eq!(r.event_bus.events, 12_000, "every emitted event is drained");
+        assert!(r.event_bus.emit_per_sec > 0.0 && r.event_bus.drain_per_sec > 0.0);
+        assert_eq!(r.agent.turns, 9);
+        assert_eq!(r.agent.brain_chain, vec!["offline · intent engine".to_string()]);
+        assert!(r.agent.reflex_p50_ms > 0.0 && r.agent.reasoned_p50_ms > 0.0, "{:?}", r.agent);
         let text = render_text(&r);
         assert!(text.contains("120 entries"));
         assert!(text.contains("51 registered"));
+        assert!(text.contains("offline agent turn"));
+        assert!(text.contains("intent parse"));
+    }
+
+    #[test]
+    fn json_keeps_the_fields_scripts_read() {
+        let json = serde_json::to_value(run(50)).unwrap();
+        for pointer in [
+            "/memory/entries",
+            "/memory/search/p50_ms",
+            "/memory/search/p95_ms",
+            "/memory/remember_total_ms",
+            "/memory/embed_us_per_call",
+            "/telemetry/p50_ms",
+        ] {
+            assert!(json.pointer(pointer).is_some_and(|v| v.is_number()), "{pointer} missing");
+        }
+        for pointer in ["/intent/p50_us", "/event_bus/emit_per_sec", "/agent/latency/p50_ms", "/capability_lookup_ns"] {
+            assert!(json.pointer(pointer).is_some_and(|v| v.is_number()), "{pointer} missing");
+        }
+    }
+
+    #[test]
+    fn rates_are_human_readable() {
+        assert_eq!(rate(4_700_000.0), "4.7 M/s");
+        assert_eq!(rate(12_500.0), "12.5 k/s");
+        assert_eq!(rate(950.0), "950/s");
+    }
+
+    #[test]
+    fn text_rows_are_aligned() {
+        let text = render_text(&run(50));
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("  ")).collect();
+        assert_eq!(rows.len(), 10);
+        // Keys contain single spaces only; at least two spaces separate the value.
+        let col = rows.iter().map(|r| r.trim_start().split("  ").next().unwrap().len()).max().unwrap() + 4;
+        for row in rows {
+            let chars: Vec<char> = row.chars().collect();
+            assert!(chars[col - 1] == ' ' && chars[col] != ' ', "value not at column {col}: {row:?}");
+        }
     }
 }

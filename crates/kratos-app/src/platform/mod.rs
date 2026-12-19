@@ -1,23 +1,69 @@
 //! Platform layer: the `PlatformHooks` implementation the rest of the app
-//! talks to. Portable behaviour (shell, telemetry, child-process launch) is
-//! shared; hardware features are added by the OS-specific module.
+//! talks to, plus a small facade of OS services (console handling, message
+//! boxes, single instance, global hotkeys and safety hooks, speech synthesis)
+//! with honest non-Windows fallbacks.
 //!
-//! Windows-specific code lives in `windows.rs` and is compiled only for
-//! `cfg(windows)`; it is type-checked with
-//! `cargo check --target x86_64-pc-windows-msvc`.
+//! Windows-specific code lives in `windows/` and is compiled only for
+//! `cfg(windows)`; it is type-checked from Linux with
+//! `cargo check --target x86_64-pc-windows-gnu` (see AGENTS.md). The pure
+//! decisions behind it (key names, motion curves, tiling geometry, quoting,
+//! hotkey parsing, secret file names) live in `logic/` and are unit tested on
+//! every OS.
 
+pub(crate) mod logic;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
-use kratos_actions::{PlatformHooks, PortableHooks};
-use kratos_core::{HealthCheck, KratosError, Result};
+// The pure helpers of the Windows media modules (pixel conversion, OCR line
+// shaping, media-status mapping, SAPI text escaping, volume rounding, WLAN
+// channel/security mapping) also run on non-Windows CI: each file keeps its
+// Win32/WinRT code behind `#[cfg(windows)]`.
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/audio.rs"]
+mod portable_audio;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/camera.rs"]
+mod portable_camera;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/media.rs"]
+mod portable_media;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/ocr.rs"]
+mod portable_ocr;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/onecore_tts.rs"]
+mod portable_onecore_tts;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/speech_rec.rs"]
+mod portable_speech_rec;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/tts.rs"]
+mod portable_tts;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/wlan.rs"]
+mod portable_wlan;
+
+use kratos_actions::{CameraFrame, PlatformHooks, PortableHooks};
+#[cfg(not(target_os = "windows"))]
+use kratos_core::KratosError;
+use kratos_core::{HealthCheck, Result, SafetyGate};
 use serde_json::{json, Value};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+/// Window class of the HUD, used to find and focus a running instance.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub const HUD_WINDOW_CLASS: &str = "KratosHud";
 
 /// The compile target this binary was built for, as a friendly label.
 pub fn target_label() -> &'static str {
-    #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+    #[cfg(all(target_os = "windows", target_pointer_width = "64", target_env = "msvc"))]
     {
         "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_os = "windows", target_pointer_width = "64", target_env = "gnu"))]
+    {
+        "x86_64-pc-windows-gnu"
     }
     #[cfg(not(all(target_os = "windows", target_pointer_width = "64")))]
     {
@@ -58,42 +104,903 @@ impl NativeHooks {
 
 impl PlatformHooks for NativeHooks {
     fn open_target(&self, target: &str, args: &[String]) -> Result<String> {
-        self.base.open_target(target, args)
+        #[cfg(target_os = "windows")]
+        {
+            windows::shell_open(target, args)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.base.open_target(target, args)
+        }
     }
 
     fn run_shell(&self, command: &str, cwd: Option<&str>) -> Result<String> {
         self.base.run_shell(command, cwd)
     }
 
+    fn camera_capture(&self, index: u32, frames: u32, interval_ms: u64) -> Result<Vec<CameraFrame>> {
+        #[cfg(target_os = "windows")]
+        {
+            windows::camera_capture(index, frames, interval_ms)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.base.camera_capture(index, frames, interval_ms)
+        }
+    }
+
     fn system_control(&self, op: &str, arg: &Value) -> Result<Value> {
         match op {
-            "snapshot" | "processes" | "desktop_dir" => self.base.system_control(op, arg),
+            "snapshot" | "processes" | "disks" | "desktop_dir" => self.base.system_control(op, arg),
             "host_info" => Ok(Self::host_info()),
-            #[cfg(target_os = "windows")]
-            "media" | "power_plan" | "trim_working_set" | "speak" | "act" | "list_windows" | "window_control" | "clipboard" | "overlay"
-            | "capture_screen" | "secret_store" | "secret_load" | "secret_remove" => windows::system_control(&self.base, op, arg),
-            _ => Err(KratosError::NotConfigured(format!(
-                "native control op `{op}` is not implemented on this backend ({})",
-                std::env::consts::OS
-            ))),
+            _ => {
+                #[cfg(target_os = "windows")]
+                {
+                    windows::system_control(&self.base, op, arg)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    Err(KratosError::NotConfigured(format!(
+                        "native control op `{op}` needs the Windows 11 backend (running on {})",
+                        std::env::consts::OS
+                    )))
+                }
+            }
         }
     }
 
     fn platform_checks(&self) -> Vec<HealthCheck> {
-        let mut checks = vec![HealthCheck::ok(
+        let checks = vec![HealthCheck::ok(
             "platform",
             "Platform backend",
-            format!("{} ({})", target_label(), if cfg!(target_os = "windows") { "native Windows hooks loaded" } else { "portable hooks; input capture/hooks are Windows-only" }),
+            format!(
+                "{} ({})",
+                target_label(),
+                if cfg!(target_os = "windows") { "native Windows hooks loaded" } else { "portable hooks; desktop control is Windows-only" }
+            ),
         )];
         #[cfg(target_os = "windows")]
-        checks.extend(windows::platform_checks());
+        let checks = {
+            let mut all = checks;
+            all.extend(windows::platform_checks());
+            all
+        };
         checks
     }
 }
 
+/// Synthesize speech into mono PCM for the voice engine.
+/// Windows: SAPI 5 rendered to memory. Elsewhere: `espeak-ng` when installed.
+pub fn synthesize_speech(text: &str, voice_hint: &str) -> Result<(Vec<f32>, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::tts::synthesize(text, voice_hint)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = voice_hint;
+        let out = std::process::Command::new("espeak-ng")
+            .args(["--stdout", "-s", "165", text])
+            .output()
+            .map_err(|_| KratosError::NotConfigured("local speech needs Windows SAPI (or espeak-ng on Linux)".into()))?;
+        if !out.status.success() {
+            return Err(KratosError::Backend("espeak-ng failed".into()));
+        }
+        kratos_voice::dsp::decode_wav(&out.stdout).map_err(KratosError::Backend)
+    }
+}
+
+/// The operating system's own speech recognizer, as far as KRATOS can use it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechAvailability {
+    /// Route label when this OS has a recognizer KRATOS drives (`windows_speech`).
+    pub engine: Option<String>,
+    /// `Ok(language tag)` when dictation can start now, `Err(how to enable it)` otherwise.
+    pub ready: std::result::Result<String, String>,
+}
+
+/// Probe the built-in speech recognizer (Windows: speech language + the
+/// "Online speech recognition" privacy switch). Never blocks for long.
+pub fn speech_recognition_status() -> SpeechAvailability {
+    #[cfg(target_os = "windows")]
+    {
+        SpeechAvailability { engine: Some(windows::speech_rec::ENGINE.to_string()), ready: windows::speech_rec::status() }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        SpeechAvailability { engine: None, ready: Err("this OS has no built-in speech recognizer KRATOS can use".into()) }
+    }
+}
+
+/// Start continuous dictation with the built-in recognizer (the voice engine's
+/// `SystemStt` route). Returns at once; results arrive through `events`.
+pub fn start_speech_recognition(
+    language: &str,
+    events: kratos_voice::SystemSttSink,
+) -> std::result::Result<kratos_voice::SystemSttGuard, String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::speech_rec::start(language, events)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (language, events);
+        Err("this OS has no built-in speech recognizer KRATOS can use".into())
+    }
+}
+
+/// Local speech for the voice engine: the Windows OneCore voices first (best
+/// installed voice, or `[voice].onecore_voice`, at `tts_rate` / `tts_pitch`),
+/// SAPI as the last fallback; `espeak-ng` elsewhere.
+pub fn synthesize_local(text: &str, voice: &kratos_core::config::VoiceConfig) -> Result<(Vec<f32>, u32)> {
+    #[cfg(target_os = "windows")]
+    {
+        match windows::onecore_tts::synthesize(text, &voice.onecore_voice, voice.tts_rate, voice.tts_pitch) {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                tracing::debug!("OneCore speech unavailable ({e}); using SAPI");
+                synthesize_speech(text, &voice.sapi_voice)
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        synthesize_speech(text, &voice.sapi_voice)
+    }
+}
+
+/// Installed OneCore voice names, best first (empty when there are none or off Windows).
+pub fn speech_voices() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::onecore_tts::voices().unwrap_or_default()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// The OneCore voice local speech uses with this configuration (doctor).
+pub fn chosen_speech_voice(hint: &str) -> Option<String> {
+    let voices = speech_voices();
+    let hint = hint.trim().to_ascii_lowercase();
+    if !hint.is_empty() {
+        if let Some(v) = voices.iter().find(|v| v.to_ascii_lowercase().contains(&hint)) {
+            return Some(v.clone());
+        }
+    }
+    voices.into_iter().next()
+}
+
+/// Global key and pointer events relevant to the assistant.
+// Only the Windows hooks produce these; other targets just match on them.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyEvent {
+    /// `Alt+Space`: summon the HUD and start listening.
+    Wake,
+    /// Double `Esc`: the hard stop fired (the gate is already latched).
+    Kill,
+    /// Physical mouse/keyboard input while an autonomous run was executing:
+    /// the run is paused (the gate is already updated).
+    PhysicalTakeover,
+    /// The push-to-talk combo was pressed (`true`) or released (`false`).
+    PushToTalk(bool),
+}
+
+/// True once the global hotkey / safety hook thread runs.
+pub fn hooks_running() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::hotkeys::is_running()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Arm the global hold-to-talk combo (`None` disarms it). Returns the armed
+/// combo's label, or why it cannot be armed.
+pub fn set_push_to_talk_hotkey(spec: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let hotkey = match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => Some(logic::keys::GlobalHotkey::parse(spec).ok_or_else(|| format!("invalid push-to-talk keys \"{spec}\""))?),
+        None => None,
+    };
+    #[cfg(target_os = "windows")]
+    {
+        Ok(windows::hotkeys::set_push_to_talk(hotkey))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match hotkey {
+            Some(_) => Err("push-to-talk keys need the Windows keyboard hook".into()),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Start the global hotkey + safety hook thread with the default `Alt+Space`
+/// wake key. The hooks update `gate` directly (hard stop on double Esc, pause
+/// on physical takeover beyond `deadband_px`) and report what happened on the
+/// returned channel. Kept for Contract A callers; the runtime uses
+/// [`spawn_hotkeys_with`] to honor `[general].hotkey`.
+#[allow(dead_code)]
+pub fn spawn_hotkeys(gate: Arc<SafetyGate>, double_esc_ms: u64, deadband_px: f32) -> Result<Receiver<HotkeyEvent>> {
+    spawn_hotkeys_with(gate, "Alt+Space", double_esc_ms, deadband_px)
+}
+
+/// [`spawn_hotkeys`] with a configurable wake hotkey such as `Ctrl+Shift+K`,
+/// `Win+J` or `Ctrl+Alt+F12` (an invalid string falls back to `Alt+Space`
+/// with a warning). A non-finite `deadband_px` (e.g. `f32::INFINITY`)
+/// disables the physical-takeover brake; the double-Esc kill switch always
+/// stays armed.
+pub fn spawn_hotkeys_with(gate: Arc<SafetyGate>, hotkey: &str, double_esc_ms: u64, deadband_px: f32) -> Result<Receiver<HotkeyEvent>> {
+    let (parsed, warning) = logic::keys::GlobalHotkey::parse_or_default(hotkey);
+    if let Some(warning) = warning {
+        tracing::warn!("{warning}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::hotkeys::spawn_listener(gate, parsed, double_esc_ms, deadband_px)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (gate, parsed, double_esc_ms, deadband_px);
+        Err(KratosError::NotConfigured("global hotkeys and safety hooks are Windows-only".into()))
+    }
+}
+
+// ==========================================================================
+// Console facade (owner: m2-exe) — BEGIN
+// `kratos.exe` is a GUI-subsystem binary and `kratos.com` its console
+// launcher; these functions decide what each invocation does with consoles
+// and standard handles. Windows backend: `windows/console.rs`; launcher
+// protocol: `kratos-console/src/protocol.rs`.
+// ==========================================================================
+
+/// The kratos.com ⇄ kratos.exe protocol, compiled from the launcher crate so
+/// both binaries share one definition.
+#[path = "../../../kratos-console/src/protocol.rs"]
+// kratos.exe uses the decoding half; kratos.com the encoding/launching half.
+#[allow(dead_code)]
+pub(crate) mod launcher_protocol;
+
+/// How an invocation uses the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleRole {
+    /// The HUD (no subcommand, or `run`): never attaches to a console; drops
+    /// inherited console handles and releases a waiting `kratos.com`.
+    Gui,
+    /// A console tool (`doctor`, `ask`, `--help`, …): attaches to the parent's
+    /// console, or opens one when Explorer started it with arguments.
+    Cli,
+    /// The MCP stdio server: stdin/stdout are the protocol channel. Attaches
+    /// like a console tool but never opens a console window.
+    StdioServer,
+}
+
+/// What [`prepare_console`] did; hand it back to [`finish_console`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConsoleSession {
+    /// stdout or stderr reaches a console, a pipe or a file someone can read.
+    pub visible_output: bool,
+    /// This process opened its own console window (Explorer launch with
+    /// arguments); it is kept on screen until Enter before exit.
+    pub allocated: bool,
+    /// Started by `kratos.com`.
+    pub via_launcher: bool,
+}
+
+/// Prepare the console and standard handles for `role`. Call once, first
+/// thing in `main` (it reads and removes the launcher's environment marker,
+/// which is only sound before other threads exist). Elsewhere than Windows
+/// the terminal is used as it is.
+pub fn prepare_console(role: ConsoleRole) -> ConsoleSession {
+    #[cfg(target_os = "windows")]
+    {
+        windows::console::prepare(role)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = role;
+        ConsoleSession { visible_output: true, allocated: false, via_launcher: false }
+    }
+}
+
+/// Last thing before exit: a console this process opened itself stays until
+/// Enter is pressed, so the output of a shortcut launch can be read.
+pub fn finish_console(session: &ConsoleSession) {
+    #[cfg(target_os = "windows")]
+    windows::console::finish(session);
+    #[cfg(not(target_os = "windows"))]
+    let _ = session;
+}
+
+/// True when stdout/stderr reach a console or a redirect.
+pub fn has_console() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::console::has_console()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// The pure rules behind the Windows console backend, unit-tested on every OS.
+// Only the Windows backend calls these outside the tests.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub mod console_policy {
+    use super::ConsoleRole;
+
+    /// What a standard handle points at.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum StdKind {
+        /// Null or invalid.
+        Missing,
+        /// A file.
+        Disk,
+        /// A pipe (MCP clients, captured output, `|`).
+        Pipe,
+        /// A console handle that works with the attached console.
+        Console,
+        /// A console handle that does not work with the attached console.
+        ForeignConsole,
+        /// Another character device: `NUL`, a serial port.
+        CharDevice,
+        /// A character device that was not probed (the HUD path).
+        UnprobedChar,
+        /// A valid handle of a type `GetFileType` does not know.
+        Other,
+    }
+
+    impl StdKind {
+        /// Output written here can be read by someone.
+        pub fn is_readable_output(self) -> bool {
+            matches!(self, StdKind::Disk | StdKind::Pipe | StdKind::Console)
+        }
+    }
+
+    /// What to do with one standard handle.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum HandleFix {
+        /// Leave it alone (redirects always are).
+        Keep,
+        /// Re-open `CONOUT$` / `CONIN$` of the attached console.
+        Reopen,
+        /// Empty the slot and close the handle.
+        Clear,
+    }
+
+    /// The fix for a handle of `kind` once the console is settled
+    /// (`have_console`: attached or allocated).
+    pub fn fix_for(role: ConsoleRole, kind: StdKind, have_console: bool) -> HandleFix {
+        match (role, kind) {
+            // A detached HUD must never write into somebody's terminal.
+            (ConsoleRole::Gui, StdKind::Console | StdKind::ForeignConsole | StdKind::UnprobedChar) => HandleFix::Clear,
+            (ConsoleRole::Gui, _) => HandleFix::Keep,
+            (_, StdKind::Missing | StdKind::ForeignConsole) if have_console => HandleFix::Reopen,
+            _ => HandleFix::Keep,
+        }
+    }
+
+    /// Open a console window of our own? Only for a console tool that Explorer
+    /// started with arguments (a shortcut, the Run box): no launcher, no
+    /// parent console, and stdout not redirected anywhere. Schedulers,
+    /// services and MCP clients never get a window.
+    pub fn should_allocate(role: ConsoleRole, via_launcher: bool, attached: bool, parent_is_shell: bool, stdout: StdKind) -> bool {
+        role == ConsoleRole::Cli && !via_launcher && !attached && parent_is_shell && stdout == StdKind::Missing
+    }
+
+    /// Wait for Enter before exit: only in a console we opened ourselves, and
+    /// only when stdin is that console.
+    pub fn should_pause(allocated: bool, stdin_is_console: bool) -> bool {
+        allocated && stdin_is_console
+    }
+
+    /// The Windows shell, as the image file name of the parent process
+    /// (`C:\Windows\explorer.exe`).
+    pub fn is_shell_parent(image_path: &str) -> bool {
+        image_path.rsplit(['\\', '/']).next().is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const ALL: [StdKind; 8] = [
+            StdKind::Missing,
+            StdKind::Disk,
+            StdKind::Pipe,
+            StdKind::Console,
+            StdKind::ForeignConsole,
+            StdKind::CharDevice,
+            StdKind::UnprobedChar,
+            StdKind::Other,
+        ];
+
+        #[test]
+        fn redirects_are_never_replaced() {
+            for role in [ConsoleRole::Gui, ConsoleRole::Cli, ConsoleRole::StdioServer] {
+                for have_console in [false, true] {
+                    for kind in [StdKind::Disk, StdKind::Pipe, StdKind::CharDevice, StdKind::Other] {
+                        assert_eq!(fix_for(role, kind, have_console), HandleFix::Keep, "{role:?} {kind:?} {have_console}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn the_hud_drops_every_console_handle() {
+            for kind in ALL {
+                let expected = if matches!(kind, StdKind::Console | StdKind::ForeignConsole | StdKind::UnprobedChar) {
+                    HandleFix::Clear
+                } else {
+                    HandleFix::Keep
+                };
+                assert_eq!(fix_for(ConsoleRole::Gui, kind, false), expected, "{kind:?}");
+                assert_eq!(fix_for(ConsoleRole::Gui, kind, true), expected, "{kind:?}");
+            }
+        }
+
+        #[test]
+        fn console_tools_repair_missing_and_foreign_handles_only_with_a_console() {
+            for role in [ConsoleRole::Cli, ConsoleRole::StdioServer] {
+                assert_eq!(fix_for(role, StdKind::Missing, true), HandleFix::Reopen);
+                assert_eq!(fix_for(role, StdKind::ForeignConsole, true), HandleFix::Reopen);
+                assert_eq!(fix_for(role, StdKind::Missing, false), HandleFix::Keep, "nothing to reopen without a console");
+                assert_eq!(fix_for(role, StdKind::Console, true), HandleFix::Keep);
+            }
+        }
+
+        #[test]
+        fn only_an_explorer_launch_of_a_console_tool_opens_a_window() {
+            assert!(should_allocate(ConsoleRole::Cli, false, false, true, StdKind::Missing));
+            assert!(!should_allocate(ConsoleRole::Gui, false, false, true, StdKind::Missing), "a double-click opens the HUD only");
+            assert!(!should_allocate(ConsoleRole::StdioServer, false, false, true, StdKind::Missing), "MCP never gets a window");
+            assert!(!should_allocate(ConsoleRole::Cli, true, false, true, StdKind::Missing), "kratos.com owns the console");
+            assert!(!should_allocate(ConsoleRole::Cli, false, true, true, StdKind::Missing), "already attached to a shell");
+            assert!(!should_allocate(ConsoleRole::Cli, false, false, false, StdKind::Missing), "schedulers and services stay windowless");
+            assert!(!should_allocate(ConsoleRole::Cli, false, false, true, StdKind::Pipe), "redirected output");
+            assert!(!should_allocate(ConsoleRole::Cli, false, false, true, StdKind::UnprobedChar));
+        }
+
+        #[test]
+        fn pauses_only_in_an_owned_interactive_console() {
+            assert!(should_pause(true, true));
+            assert!(!should_pause(true, false));
+            assert!(!should_pause(false, true));
+            assert!(!should_pause(false, false));
+        }
+
+        #[test]
+        fn the_shell_is_recognised_by_file_name() {
+            assert!(is_shell_parent(r"C:\Windows\explorer.exe"));
+            assert!(is_shell_parent(r"C:\WINDOWS\EXPLORER.EXE"));
+            assert!(is_shell_parent("explorer.exe"));
+            assert!(!is_shell_parent(r"C:\Windows\System32\cmd.exe"));
+            assert!(!is_shell_parent(r"C:\Program Files\PowerShell\7\pwsh.exe"));
+            assert!(!is_shell_parent(r"C:\tools\not-explorer.exe"));
+            assert!(!is_shell_parent(""));
+        }
+
+        #[test]
+        fn readable_outputs() {
+            let readable: Vec<StdKind> = ALL.into_iter().filter(|k| k.is_readable_output()).collect();
+            assert_eq!(readable, vec![StdKind::Disk, StdKind::Pipe, StdKind::Console]);
+        }
+    }
+}
+
+// Console facade (owner: m2-exe) — END
+// ==========================================================================
+
+// ==========================================================================
+
+/// Show a native message box (used for fatal errors without a console).
+pub fn message_box(title: &str, text: &str, error: bool) {
+    #[cfg(target_os = "windows")]
+    windows::message_box(title, text, error);
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = error;
+        eprintln!("{title}: {text}");
+    }
+}
+
+/// Claim the single HUD instance. Returns false when another HUD runs.
+pub fn claim_hud_instance() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::claim_hud_instance()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// Bring an already running HUD to the front. Returns true if one was found.
+pub fn activate_existing_hud() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::activate_existing_hud()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Keep a window out of screenshots and screen recordings.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn exclude_window_from_capture(hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::exclude_from_capture(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// Register or remove the per-user sign-in entry (`kratos run --minimized`).
+pub fn set_startup(enabled: bool) -> Result<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "kratos.exe".into());
+        windows::set_startup(&exe, enabled)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        Err(KratosError::NotConfigured("sign-in startup registration is Windows-only".into()))
+    }
+}
+
+/// True when the most recent key or mouse-button press seen by the safety
+/// hooks was injected (`SendInput` from any process) rather than physical.
+/// The HUD refuses press-and-hold confirmations made with injected input, so
+/// the model or another program cannot approve its own action.
+pub fn last_press_injected() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::hotkeys::last_press_injected()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Raise (`true`) or clear (`false`) the session-wide hard-stop latch shared by
+/// every KRATOS process (HUD, `kratos mcp`, CLI). The double-Esc hook raises it
+/// automatically; only a local resume may clear it. Returns false when the
+/// latch is unavailable (non-Windows).
+pub fn set_global_stop(active: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_global_stop(active)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = active;
+        false
+    }
+}
+
+/// Whether any KRATOS process of this session latched a hard stop that was not
+/// cleared locally yet. Check it before executing actions in processes that
+/// have no hooks of their own (`kratos mcp`).
+pub fn global_stop_active() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::global_stop_active()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+// ===== m2-orb: KRATOS cursor theme + orb overlay window helpers (additive block) =====
+// Windows implementation: `windows/cursor.rs` (declared here so the block is
+// self-contained); its portable bitmap helpers are tested on every OS.
+#[cfg(target_os = "windows")]
+#[path = "windows/cursor.rs"]
+mod orb_native;
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/cursor.rs"]
+mod portable_cursor;
+
+/// Install the KRATOS cursor set (arrow, hand, I-beam, busy ring, working)
+/// system-wide, tinted with `color` (sRGB 0..1) at the monitor `scale` and the
+/// user's pointer-size setting. Idempotent; undo with [`restore_system_cursors`].
+/// Returns false when unavailable (non-Windows) or when Windows refused it.
+pub fn apply_system_cursor_theme(color: [f32; 3], scale: f32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::apply_theme(color, scale)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (color, scale);
+        false
+    }
+}
+
+/// Reload the user's own cursor scheme (`SPI_SETCURSORS`). Safe to call any
+/// time, from any process: on exit, from the crash hook, `kratos cursor restore`.
+pub fn restore_system_cursors() {
+    #[cfg(target_os = "windows")]
+    orb_native::restore();
+}
+
+/// Work area (`[left, top, right, bottom]`, physical px) of the primary monitor.
+pub fn primary_work_area() -> Option<[i32; 4]> {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::primary_work_area()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Work area of the monitor nearest to a virtual-desktop point.
+pub fn work_area_at(x: i32, y: i32) -> Option<[i32; 4]> {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::work_area_at(x, y)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
+/// The pointer position in virtual-desktop physical pixels.
+pub fn cursor_screen_position() -> Option<[i32; 2]> {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::cursor_position()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// The system double-click time in milliseconds.
+pub fn double_click_ms() -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::double_click_ms()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        400
+    }
+}
+
+/// Clip a window (and its hit testing) to the union of `ellipses`
+/// (`[l, t, r, b]`), rounded rects (+ corner diameter) and polygons, all in
+/// client px — the orb overlay's shape (orb disc, radial menu, caption pill).
+pub fn set_window_region(hwnd: isize, ellipses: &[[i32; 4]], round_rects: &[([i32; 4], i32)], polygons: &[Vec<[i32; 2]>]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::set_region(hwnd, ellipses, round_rects, polygons)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, ellipses, round_rects, polygons);
+        false
+    }
+}
+
+/// Move and resize a window in one step (`[l, t, r, b]`, screen px) without
+/// activating it or changing its z-order.
+pub fn set_window_rect(hwnd: isize, rect: [i32; 4]) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::set_rect(hwnd, rect)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, rect);
+        false
+    }
+}
+
+/// Let an overlay window take keyboard focus (`WS_EX_NOACTIVATE` off) while
+/// its pop-up is open, or make it passive again.
+pub fn set_overlay_focusable(hwnd: isize, focusable: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::set_focusable(hwnd, focusable)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, focusable);
+        false
+    }
+}
+
+/// The foreground window's handle (`None` when nothing is active / non-Windows).
+pub fn foreground_window() -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::foreground_window()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Activate a window with a plain `SetForegroundWindow` (no synthetic key
+/// presses). False when Windows refused or the window is gone, hidden or minimized.
+pub fn bring_to_front(hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::bring_to_front(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
+/// A mouse button is physically held down right now (always false off Windows).
+pub fn mouse_button_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::mouse_button_down()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Make an overlay window passive: it never takes focus when shown or
+/// clicked (`WS_EX_NOACTIVATE`) and stays out of Alt+Tab (`WS_EX_TOOLWINDOW`).
+pub fn make_overlay_window_passive(hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::make_passive(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+// ===== end m2-orb =====
+
+// ---------------------------------------------------------------------------
+// HUD window composition + battery (m2-layout block)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+#[path = "windows/backdrop.rs"]
+mod backdrop;
+
+/// Windows 11 system backdrop behind the transparent HUD (`[hud].backdrop`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+    Auto,
+    None,
+    Mica,
+    Acrylic,
+    Tabbed,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Backdrop {
+    /// Parse `[hud].backdrop`; unknown names fall back to acrylic (`known = false`).
+    pub fn parse(name: &str) -> (Self, bool) {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "acrylic" | "" => (Self::Acrylic, true),
+            "mica" => (Self::Mica, true),
+            "tabbed" | "mica-alt" | "mica_alt" => (Self::Tabbed, true),
+            "none" | "off" => (Self::None, true),
+            "auto" => (Self::Auto, true),
+            _ => (Self::Acrylic, false),
+        }
+    }
+
+    /// `DWMWA_SYSTEMBACKDROP_TYPE` value (`DWMSBT_*`).
+    pub fn dwm_value(self) -> i32 {
+        match self {
+            Self::Auto => 0,
+            Self::None => 1,
+            Self::Mica => 2,
+            Self::Acrylic => 3,
+            Self::Tabbed => 4,
+        }
+    }
+}
+
+/// Which DWM attributes the window accepted.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackdropReport {
+    pub extended: bool,
+    pub dark_mode: bool,
+    pub backdrop: bool,
+    pub corners: bool,
+    pub border: bool,
+}
+
+/// Frameless HUD composition: frame extended over the client area (transparent mode),
+/// immersive dark mode, system backdrop, rounded corners, no border. Best effort.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn apply_window_backdrop(hwnd: isize, backdrop: Backdrop, transparent: bool) -> BackdropReport {
+    #[cfg(target_os = "windows")]
+    {
+        backdrop::apply(hwnd, backdrop, transparent)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd, backdrop, transparent);
+        BackdropReport::default()
+    }
+}
+
+/// Interpret `GetSystemPowerStatus`'s battery flag and percent (255 = unknown,
+/// flag 128 = no system battery, bit 8 = charging).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn battery_from_status(flag: u8, percent: u8) -> Option<(f32, bool)> {
+    let present = flag != 128 && flag != 255 && percent <= 100;
+    present.then(|| (f32::from(percent), flag & 8 != 0))
+}
+
+/// Battery charge (percent) and charging state; `None` without a battery or off Windows.
+pub fn battery_status() -> Option<(f32, bool)> {
+    #[cfg(target_os = "windows")]
+    {
+        backdrop::battery()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+// --- end of the m2-layout block ---
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use kratos_core::KratosError;
+
+    #[test]
+    fn hud_backdrop_names_and_battery_flags() {
+        assert_eq!(Backdrop::parse("Acrylic"), (Backdrop::Acrylic, true));
+        assert_eq!(Backdrop::parse("mica").0.dwm_value(), 2);
+        assert_eq!(Backdrop::parse("tabbed").0.dwm_value(), 4);
+        assert_eq!(Backdrop::parse("none").0.dwm_value(), 1);
+        assert_eq!(Backdrop::parse("frosted"), (Backdrop::Acrylic, false));
+        assert_eq!(battery_from_status(1, 64), Some((64.0, false)));
+        assert_eq!(battery_from_status(8 | 1, 41), Some((41.0, true)));
+        assert_eq!(battery_from_status(128, 255), None, "desktop without a battery");
+        assert_eq!(battery_from_status(255, 255), None);
+        if !cfg!(windows) {
+            assert_eq!(battery_status(), None);
+            assert_eq!(apply_window_backdrop(0, Backdrop::Acrylic, true), BackdropReport::default());
+        }
+    }
 
     #[test]
     fn host_info_lists_this_target() {
@@ -115,5 +1022,23 @@ mod tests {
         let hooks = NativeHooks::new();
         let snap = hooks.system_control("snapshot", &Value::Null).unwrap();
         assert!(snap.get("process_count").is_some());
+    }
+
+    #[test]
+    fn facade_is_safe_off_windows() {
+        if cfg!(windows) {
+            return;
+        }
+        assert_eq!(prepare_console(ConsoleRole::Cli), ConsoleSession { visible_output: true, allocated: false, via_launcher: false });
+        assert!(has_console());
+        assert!(claim_hud_instance());
+        assert!(!activate_existing_hud());
+        assert!(spawn_hotkeys(Arc::new(SafetyGate::default()), 420, 24.0).is_err());
+        assert!(spawn_hotkeys_with(Arc::new(SafetyGate::default()), "Ctrl+Shift+K", 420, f32::INFINITY).is_err());
+        assert!(spawn_hotkeys_with(Arc::new(SafetyGate::default()), "not a hotkey", 420, 24.0).is_err());
+        assert!(matches!(NativeHooks::new().system_control("volume", &json!({})), Err(KratosError::NotConfigured(_))));
+        assert!(!last_press_injected());
+        assert!(!set_global_stop(true));
+        assert!(!global_stop_active());
     }
 }

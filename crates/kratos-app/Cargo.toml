@@ -15,6 +15,7 @@ base64.workspace = true
 bytemuck.workspace = true
 chrono.workspace = true
 clap.workspace = true
+fontdue.workspace = true
 image.workspace = true
 kratos-actions = { path = "../kratos-actions" }
 kratos-core = { path = "../kratos-core" }
@@ -41,23 +42,51 @@ tempfile.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
+  "Win32_NetworkManagement_WiFi",
+  "Win32_Security",
+  "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_DataExchange",
+  "Win32_System_Environment",
   "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
   "Win32_System_Power",
   "Win32_System_ProcessStatus",
   "Win32_System_Registry",
-  "Win32_System_Threading",
-  "Win32_Security_Cryptography",
-  "Win32_UI_Input_KeyboardAndMouse",
-  "Win32_UI_WindowsAndMessaging",
-  "Win32_UI_Shell",
+  "Win32_System_Shutdown",
   "Win32_System_SystemInformation",
-  "Win32_System_DataExchange",
-  "Win32_System_Memory",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
-# SAPI speech (tts.rs) uses the generated COM bindings. This is pinned to 0.61
-# on purpose: wgpu depends on `windows` 0.62 with a very large WinRT feature
-# set, and Cargo unifies features per major version, so a 0.62 dependency here
-# would make that one huge crate the peak memory user of the build. 0.61 stays
-# a separate, small compile with only Speech + COM.
-windows = { version = "0.61", features = ["Win32_Media_Speech", "Win32_Media_Audio", "Win32_System_Com"] }
+# COM/WinRT bindings for SAPI (tts), Core Audio (audio), Media Foundation
+# (camera), Windows.Media.Ocr (ocr) and the media-session manager (media).
+# Pinned to 0.61 on purpose: wgpu depends on `windows` 0.62 with a very large
+# WinRT feature set, and Cargo unifies features per major version, so a 0.62
+# dependency here would make that one huge crate the peak memory user of the
+# build. 0.61 stays a separate compile with only the modules listed here.
+windows = { version = "0.61", features = [
+  "Foundation",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Control",
+  "Media_Core",
+  "Media_Ocr",
+  "Media_SpeechRecognition",
+  "Media_SpeechSynthesis",
+  "Storage_Streams",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_Media_MediaFoundation",
+  "Win32_Media_Speech",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Variant",
+] }

@@ -1,0 +1,1974 @@
+//! Files, knowledge, code and memory capabilities.
+
+use super::desktop::capitalize;
+use super::{is_probe_pending, outcome, probe, unknown_op, Args, CapabilityEngine};
+use crate::files;
+use crate::host::{expand_user_path, home_dir, launch_risk, run_program, truncate};
+use kratos_core::{CapabilityOutcome, KratosConfig, KratosError, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn expand(path: &str) -> PathBuf {
+    expand_user_path(path)
+}
+
+fn mem_err(x: kratos_memory::MemoryError) -> KratosError {
+    KratosError::Other(x.to_string())
+}
+
+/// KRATOS's own secrets, memory database and DPAPI blobs never leave through
+/// file capabilities (MCP and prompt-injected tool calls reach these ops).
+fn deny_kratos_secrets(e: &CapabilityEngine, path: &Path) -> Result<()> {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_lowercase();
+    let config_dir = KratosConfig::config_dir_for(&e.ctx.config_path);
+    let blocked = [
+        config_dir.join(".env"),
+        e.ctx.config_path.clone(),
+        e.data_dir.join("secrets"),
+        e.ctx.config.resolved_memory_db(&e.ctx.config_path),
+    ];
+    for b in blocked {
+        let b = std::fs::canonicalize(&b).unwrap_or(b).to_string_lossy().to_lowercase();
+        if !b.is_empty() && real.starts_with(&b) {
+            return Err(KratosError::Denied(format!(
+                "{} holds KRATOS secrets, config or memory and is not readable through capabilities",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Credential stores the user may still want to inspect, but only after
+/// seeing a card (a prompt-injected "read ~/.ssh/id_ed25519" lands here).
+fn credential_store(path: &Path) -> Option<String> {
+    let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or("");
+    let hit = [
+        "/.ssh/",
+        "/.aws/",
+        "/.azure/",
+        "/.kube/",
+        "/.docker/",
+        "/.gnupg/",
+        "/microsoft/credentials/",
+        "/microsoft/protect/",
+        "/user data/",
+        "/mozilla/firefox/profiles/",
+    ]
+    .iter()
+    .any(|d| lower.contains(d))
+        || [
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            "_netrc",
+            "login data",
+            "cookies",
+            "local state",
+            "key4.db",
+            "logins.json",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+        ]
+        .contains(&name)
+        || [".kdbx", ".pem", ".key", ".pfx", ".p12", ".ovpn", ".rdp"].iter().any(|x| name.ends_with(x));
+    hit.then(|| format!("{} looks like a credential store; reading it hands its contents to the model", path.display()))
+}
+
+/// Destinations where a copied file runs or changes behaviour later.
+fn persistence_target(path: &Path) -> Option<String> {
+    let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
+    let hit = [
+        "/start menu/programs/startup",
+        "/microsoft/windows/start menu",
+        "/windowspowershell/",
+        "/documents/powershell/",
+        "/.git/hooks",
+        "/system32",
+        "/syswow64",
+        "/program files",
+    ]
+    .iter()
+    .any(|d| lower.contains(d))
+        || lower.ends_with("/.env")
+        || lower.ends_with("kratos.toml");
+    hit.then(|| format!("{} is a startup, system or configuration location", path.display()))
+}
+
+fn refuse_protected(path: &Path, verb: &str) -> Result<()> {
+    match files::protected_path_reason(path) {
+        Some(why) => Err(KratosError::Denied(format!("I won't {verb} that: {why}"))),
+        None => Ok(()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cerebro
+// ---------------------------------------------------------------------------
+
+pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    let m = &e.ctx.memory;
+    match a.op("recall").as_str() {
+        "remember" | "store" | "save" | "note" => {
+            let content = a
+                .raw_str("content")
+                .or_else(|| a.raw_str("fact"))
+                .or_else(|| a.query())
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| KratosError::Denied("`content` is required".into()))?;
+            if content.chars().count() > 8_000 {
+                return Err(KratosError::Denied("a single memory holds at most 8000 characters".into()));
+            }
+            let kind = a.str("kind").map(|k| k.to_ascii_lowercase()).unwrap_or_else(|| "note".into());
+            let importance = a.f64("importance").unwrap_or(0.6).clamp(0.0, 1.0) as f32;
+            let id = m.remember(&content, &kind, "assistant", importance).map_err(mem_err)?;
+            let _ = m.prune(e.ctx.config.memory.max_entries);
+            outcome(
+                format!("Committed to memory: \"{}\".", truncate(&content, 120)),
+                json!({ "id": id, "kind": kind, "importance": importance }),
+            )
+        }
+        "recall" | "search" | "query" | "find" => {
+            let q = a.any_str(&["query", "text", "q", "about", "topic"]).unwrap_or_default();
+            let limit = a.u64("limit").unwrap_or(6).clamp(1, 25) as usize;
+            let hits = m.search(&q, limit).map_err(mem_err)?;
+            if hits.is_empty() {
+                return outcome(
+                    if q.is_empty() { "Memory is empty so far.".to_string() } else { format!("I have nothing on \"{q}\" yet.") },
+                    json!([]),
+                );
+            }
+            let line: Vec<String> = hits.iter().take(4).map(|h| truncate(&h.content, 140)).collect();
+            outcome(format!("From memory: {}", line.join(" · ")), json!(hits))
+        }
+        "recent" | "latest" => {
+            let hits = m.recent(a.u64("limit").unwrap_or(10).clamp(1, 50) as usize).map_err(mem_err)?;
+            outcome(
+                if hits.is_empty() {
+                    "Memory is empty so far.".to_string()
+                } else {
+                    format!("{} recent memories; latest: \"{}\".", hits.len(), truncate(&hits[0].content, 100))
+                },
+                json!(hits),
+            )
+        }
+        "links" | "graph" | "related" => {
+            let q = a.req_any(&["query", "entity", "text"])?;
+            let links = m.entity_links(&q, a.u64("limit").unwrap_or(6).clamp(1, 20) as usize).map_err(mem_err)?;
+            let line: Vec<String> = links.iter().map(|l| format!("{} links to {}", l.entity, l.co_occurs_with.join(", "))).collect();
+            outcome(
+                if line.is_empty() { format!("No graph links for \"{q}\".") } else { format!("Graph: {}.", line.join("; ")) },
+                json!(links),
+            )
+        }
+        "forget" | "delete" | "remove" => {
+            let id = a.u64("id").ok_or_else(|| KratosError::Denied("`id` is required (recall shows each memory's id)".into()))? as i64;
+            if let Some(p) = e.confirm(
+                confirmed,
+                "cerebro_memory",
+                a.0,
+                format!("Forget memory #{id}"),
+                "Forgetting removes the memory permanently.".into(),
+            ) {
+                return Ok(p);
+            }
+            let removed = m.forget(id).map_err(mem_err)?;
+            outcome(
+                if removed { format!("Memory #{id} forgotten.") } else { format!("There is no memory #{id}.") },
+                json!({ "removed": removed }),
+            )
+        }
+        "stats" | "status" => {
+            let s = m.stats().map_err(mem_err)?;
+            outcome(
+                format!(
+                    "Cerebro holds {} memories, {} entities and {} links in {:.1} MB.",
+                    s.memories,
+                    s.entities,
+                    s.links,
+                    s.database_bytes as f64 / 1_048_576.0
+                ),
+                json!(s),
+            )
+        }
+        "prune" => {
+            let removed = m.prune(e.ctx.config.memory.max_entries).map_err(mem_err)?;
+            outcome(
+                if removed == 0 {
+                    "Nothing to prune; memory is within its budget.".to_string()
+                } else {
+                    format!("Pruned {removed} low-value memories.")
+                },
+                json!({ "removed": removed }),
+            )
+        }
+        other => Err(unknown_op("cerebro_memory", other, "remember | recall | recent | links | forget | stats | prune")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File operations
+// ---------------------------------------------------------------------------
+
+const FILE_USAGE: &str = "list | search | organize | undo | trash | restore | trash_list | open | reveal | mkdir | copy | move";
+
+pub fn file_controller(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    let hooks = &e.ctx.hooks;
+    let journal = e.data_dir.join("organize-journal.json");
+    match a.op("list").as_str() {
+        "list" | "ls" => {
+            let path = a.path("path").unwrap_or_else(crate::host::desktop_dir);
+            deny_kratos_secrets(e, &path)?;
+            let v = files::list_dir(&path, a.u64("limit").unwrap_or(200).clamp(1, 1000) as usize)?;
+            let entries = v["entries"].as_array().cloned().unwrap_or_default();
+            let folders = entries.iter().filter(|x| x["directory"] == json!(true)).count();
+            outcome(format!("{} has {} files and {folders} folders.", path.display(), entries.len() - folders), v)
+        }
+        "search" | "find" => {
+            let q = a.any_str(&["query", "name", "pattern"]).ok_or_else(|| KratosError::Denied("`query` is required".into()))?;
+            let roots: Vec<PathBuf> = match a.path("root").or_else(|| a.path("path")) {
+                Some(r) => vec![r],
+                None => vec![crate::host::desktop_dir(), crate::host::documents_dir(), home_dir().join("Downloads"), home_dir()],
+            };
+            let mut hits = Vec::new();
+            for root in roots.iter().filter(|r| r.is_dir()) {
+                for h in files::find_files(root, &q, 40)? {
+                    if !hits.contains(&h) {
+                        hits.push(h);
+                    }
+                }
+                if hits.len() >= 40 {
+                    break;
+                }
+            }
+            let line: Vec<String> = hits
+                .iter()
+                .take(5)
+                .map(|h| Path::new(h).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| h.clone()))
+                .collect();
+            outcome(
+                if hits.is_empty() {
+                    format!("No files matching \"{q}\".")
+                } else {
+                    format!("{} match(es) for \"{q}\": {}.", hits.len(), line.join(", "))
+                },
+                json!(hits),
+            )
+        }
+        "organize" | "organise" | "tidy" => {
+            let dir = a.path("path").unwrap_or_else(crate::host::desktop_dir);
+            refuse_protected(&dir, "organise")?;
+            let dry = a.bool("dry_run").unwrap_or_else(|| !a.bool("apply").unwrap_or(false));
+            let plan = files::organize(&dir, &journal, true, 500)?;
+            let count = plan["count"].as_u64().unwrap_or(0);
+            if count == 0 {
+                return outcome(format!("{} is already tidy; nothing to sort.", dir.display()), plan);
+            }
+            if dry && !confirmed {
+                return outcome(
+                    format!(
+                        "I can sort {count} loose files in {} into category folders. Say \"organize now\" to proceed; undo is available.",
+                        dir.display()
+                    ),
+                    plan,
+                );
+            }
+            let mut pinned = a.0.clone();
+            pinned["dry_run"] = json!(false);
+            pinned["max_files"] = json!(count);
+            if let Some(p) = e.confirm(
+                confirmed,
+                "file_controller",
+                &pinned,
+                format!("Organize {count} files in {}", dir.display()),
+                "Moves files into category folders (reversible with undo).".into(),
+            ) {
+                return Ok(p);
+            }
+            let limit = a.u64("max_files").unwrap_or(500).clamp(1, 500) as usize;
+            let done = files::organize(&dir, &journal, false, limit)?;
+            outcome(format!("Organized {} files in {}. Say \"undo organize\" to reverse it.", done["count"], dir.display()), done)
+        }
+        "undo" | "undo_organize" => {
+            let v = files::undo_organize(&journal)?;
+            let restored = v["restored"].as_u64().unwrap_or(0);
+            outcome(
+                if restored == 0 {
+                    "There was nothing to undo.".to_string()
+                } else {
+                    format!("Restored {restored} file(s) to their original places.")
+                },
+                v,
+            )
+        }
+        "trash" | "delete" | "recycle" | "remove" => {
+            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            refuse_protected(&path, "remove")?;
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|err| KratosError::Denied(format!("{} cannot be found ({err})", path.display())))?;
+            if meta.is_dir() && std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(false) {
+                return Err(KratosError::Denied("that folder is not empty; I only trash files and empty folders".into()));
+            }
+            if path.starts_with(&e.data_dir) {
+                return Err(KratosError::Denied("that lives inside KRATOS's own data folder".into()));
+            }
+            if let Some(p) = e.confirm(
+                confirmed,
+                "file_controller",
+                a.0,
+                format!("Move {} to the Kratos trash", path.display()),
+                "Removes the item from its folder (restorable from the Kratos trash).".into(),
+            ) {
+                return Ok(p);
+            }
+            let msg = files::move_to_trash(&path, &e.subdir("trash")?)?;
+            outcome(msg + ". Say \"restore\" with its trash name to bring it back.", json!({ "path": path }))
+        }
+        "restore" | "untrash" => {
+            let name = a.req_any(&["name", "path"])?;
+            let trash = e.subdir("trash")?;
+            let name = Path::new(&name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(name);
+            let msg = files::restore_from_trash(&name, &trash)?;
+            outcome(msg + ".", json!({ "name": name }))
+        }
+        "trash_list" | "trash_contents" => {
+            let items = files::trash_list(&e.subdir("trash")?, 50);
+            outcome(format!("{} item(s) in the Kratos trash.", items.len()), Value::Array(items))
+        }
+        "open" => {
+            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            if !path.exists() {
+                return Err(KratosError::Denied(format!("{} does not exist", path.display())));
+            }
+            deny_kratos_secrets(e, &path)?;
+            // Opening an .exe/.bat/.lnk/.hta runs it: same card as open_app.
+            let target = path.to_string_lossy().to_string();
+            let risk = launch_risk(&target)
+                .or_else(|| kratos_core::safety::destructive_reason(&kratos_core::Action::OpenApp { app: target.clone(), args: vec![] }));
+            if let Some(reason) = risk {
+                if let Some(p) = e.confirm_always(confirmed, "file_controller", a.0, format!("Open (run) {}", path.display()), reason) {
+                    return Ok(p);
+                }
+            }
+            hooks.open_target(&path.to_string_lossy(), &[])?;
+            outcome(
+                format!(
+                    "Opening {}.",
+                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+                ),
+                json!({ "path": path }),
+            )
+        }
+        "reveal" | "show" => {
+            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            if !path.exists() {
+                return Err(KratosError::Denied(format!("{} does not exist", path.display())));
+            }
+            if cfg!(windows) {
+                hooks.open_target("explorer.exe", &[format!("/select,{}", path.display())])?;
+            } else {
+                hooks.open_target(&path.parent().unwrap_or(&path).to_string_lossy(), &[])?;
+            }
+            outcome(format!("Revealing {}.", path.display()), json!({ "path": path }))
+        }
+        "mkdir" | "create_folder" => {
+            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            refuse_protected(&path, "create a folder for")?;
+            std::fs::create_dir_all(&path)?;
+            outcome(format!("Folder ready: {}.", path.display()), json!({ "path": path }))
+        }
+        "copy" | "duplicate" => {
+            let (from, to) = (
+                a.path("from").ok_or_else(|| KratosError::Denied("`from` is required".into()))?,
+                a.path("to").ok_or_else(|| KratosError::Denied("`to` is required".into()))?,
+            );
+            if !from.exists() {
+                return Err(KratosError::Denied(format!("{} does not exist", from.display())));
+            }
+            refuse_protected(&to, "write to")?;
+            deny_kratos_secrets(e, &from)?;
+            let to = if to.is_dir() { to.join(from.file_name().unwrap_or_default()) } else { to };
+            let executable = kratos_core::safety::destructive_reason(&kratos_core::Action::OpenApp {
+                app: to.to_string_lossy().to_string(),
+                args: vec![],
+            });
+            if let Some(reason) = persistence_target(&to).or(executable).or_else(|| credential_store(&from)) {
+                if let Some(p) =
+                    e.confirm(confirmed, "file_controller", a.0, format!("Copy {} to {}", from.display(), to.display()), reason)
+                {
+                    return Ok(p);
+                }
+            }
+            let bytes = files::copy_recursive(&from, &to, 20_000, 20 * 1024 * 1024 * 1024)?;
+            outcome(
+                format!("Copied {} to {} ({:.1} MB).", from.display(), to.display(), bytes as f64 / 1_048_576.0),
+                json!({ "from": from, "to": to, "bytes": bytes }),
+            )
+        }
+        "move" | "rename" => {
+            let (from, to) = (
+                a.path("from").ok_or_else(|| KratosError::Denied("`from` is required".into()))?,
+                a.path("to").ok_or_else(|| KratosError::Denied("`to` is required".into()))?,
+            );
+            if !from.exists() {
+                return Err(KratosError::Denied(format!("{} does not exist", from.display())));
+            }
+            refuse_protected(&from, "move")?;
+            refuse_protected(&to, "move anything into")?;
+            let to = if to.is_dir() { to.join(from.file_name().unwrap_or_default()) } else { to };
+            if to.exists() {
+                return Err(KratosError::Denied(format!("{} already exists; I never overwrite", to.display())));
+            }
+            deny_kratos_secrets(e, &from)?;
+            let reason = persistence_target(&to).unwrap_or_else(|| "Moving changes where your files live.".into());
+            if let Some(p) = e.confirm(confirmed, "file_controller", a.0, format!("Move {} to {}", from.display(), to.display()), reason) {
+                return Ok(p);
+            }
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            files::move_path(&from, &to)?;
+            outcome(format!("Moved {} to {}.", from.display(), to.display()), json!({ "from": from, "to": to }))
+        }
+        other => Err(unknown_op("file_controller", other, FILE_USAGE)),
+    }
+}
+
+pub fn file_processor(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    for key in ["path", "root"] {
+        if let Some(path) = a.path(key) {
+            deny_kratos_secrets(e, &path)?;
+            if let Some(reason) = credential_store(&path) {
+                if let Some(pending) = e.confirm(confirmed, "file_processor", a.0, format!("Read {}", path.display()), reason) {
+                    return Ok(pending);
+                }
+            }
+        }
+    }
+    let need_path = || a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()));
+    match a.op("info").as_str() {
+        "hash" | "sha256" | "checksum" => {
+            let path = need_path()?;
+            let h = files::sha256_file(&path)?;
+            outcome(format!("SHA-256 of {}: {h}", path.display()), json!({ "path": path, "sha256": h }))
+        }
+        "info" | "inspect" | "stat" => {
+            let path = need_path()?;
+            let meta = std::fs::metadata(&path).map_err(|err| KratosError::Denied(format!("cannot inspect {}: {err}", path.display())))?;
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs());
+            let mut v = json!({ "path": path, "bytes": meta.len(), "directory": meta.is_dir(), "readonly": meta.permissions().readonly(), "modified": modified });
+            if meta.is_file() {
+                if let Ok(img) = files::image_info(&path) {
+                    v["image"] = img;
+                }
+            }
+            let size = if meta.len() >= 1_048_576 {
+                format!("{:.1} MB", meta.len() as f64 / 1_048_576.0)
+            } else {
+                format!("{} KB", meta.len().div_ceil(1024))
+            };
+            outcome(
+                format!(
+                    "{}: {}{}.",
+                    path.display(),
+                    if meta.is_dir() { "folder".to_string() } else { size },
+                    v.get("image").map(|i| format!(", image {}x{}", i["width"], i["height"])).unwrap_or_default()
+                ),
+                v,
+            )
+        }
+        "preview" | "read" | "peek" => {
+            let path = need_path()?;
+            let v = files::text_preview(&path, 64 * 1024)?;
+            let text = v["text"].as_str().map(|t| truncate(t, 500)).unwrap_or_else(|| "(binary file)".into());
+            outcome(format!("{}: {text}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), v)
+        }
+        "duplicates" | "dedupe" => {
+            let root = a.path("root").or_else(|| a.path("path")).unwrap_or_else(|| home_dir().join("Downloads"));
+            let v = files::find_duplicates(&root, a.u64("min_bytes").unwrap_or(64 * 1024), 20_000)?;
+            let wasted: u64 = v["groups"].as_array().map(|g| g.iter().filter_map(|x| x["wasted_bytes"].as_u64()).sum()).unwrap_or(0);
+            outcome(
+                format!(
+                    "{} duplicate group(s) in {}, {:.1} MB reclaimable.",
+                    v["group_count"],
+                    root.display(),
+                    wasted as f64 / 1_048_576.0
+                ),
+                v,
+            )
+        }
+        "resize_image" | "resize" | "thumbnail" => {
+            let path = need_path()?;
+            let edge = a.u64("max_edge").or_else(|| a.u64("size")).unwrap_or(1280).min(8192) as u32;
+            let out = a.path("out").unwrap_or_else(|| {
+                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "image".into());
+                path.with_file_name(format!("{stem}-{edge}.png"))
+            });
+            if out.exists() {
+                return Err(KratosError::Denied(format!("{} already exists", out.display())));
+            }
+            refuse_protected(&out, "write to")?;
+            let v = files::resize_image(&path, &out, edge)?;
+            outcome(format!("Resized to {}x{}: {}.", v["width"], v["height"], out.display()), v)
+        }
+        other => Err(unknown_op("file_processor", other, "hash | info | preview | duplicates | resize_image")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Meeting scribe
+// ---------------------------------------------------------------------------
+
+pub struct Meeting {
+    pub title: String,
+    pub path: PathBuf,
+    pub started: std::time::Instant,
+}
+
+fn append_line(path: &Path, line: &str) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
+
+fn close_meeting(m: &Meeting) -> u64 {
+    let mins = m.started.elapsed().as_secs() / 60;
+    let _ = append_line(&m.path, &format!("\n_Ended {} after {mins} minutes._", chrono::Local::now().format("%H:%M")));
+    mins
+}
+
+pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    let notes_dir = e.paths.documents.join("Kratos").join("Meetings");
+    match a.op("start").as_str() {
+        "start" | "begin" => {
+            let title = a.any_str(&["title", "name"]).or_else(|| a.query()).unwrap_or_else(|| "Meeting".into());
+            std::fs::create_dir_all(&notes_dir)?;
+            let previous = e.meeting.lock().ok().and_then(|mut g| g.take());
+            let closed = previous.as_ref().map(|m| format!(" (closed \"{}\" first)", m.title)).unwrap_or_default();
+            if let Some(m) = &previous {
+                close_meeting(m);
+            }
+            let stamp = chrono::Local::now();
+            let safe: String = title.chars().take(80).map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
+            let path = notes_dir.join(format!("{} {}.md", stamp.format("%Y-%m-%d %H%M"), safe.trim()));
+            append_line(&path, &format!("# {title}\n\n_Started {}_\n", stamp.format("%A %d %B %Y, %H:%M")))?;
+            if let Ok(mut m) = e.meeting.lock() {
+                *m = Some(Meeting { title: title.clone(), path: path.clone(), started: std::time::Instant::now() });
+            }
+            outcome(format!("Meeting \"{title}\" started{closed}. Notes go to {}.", path.display()), json!({ "path": path }))
+        }
+        "note" | "add" => {
+            let text = a
+                .raw_str("text")
+                .or_else(|| a.raw_str("note"))
+                .or_else(|| a.query())
+                .ok_or_else(|| KratosError::Denied("`text` is required".into()))?;
+            let guard = e.meeting.lock().map_err(|_| KratosError::Other("meeting lock poisoned".into()))?;
+            let m = guard.as_ref().ok_or_else(|| KratosError::Denied("no meeting is running; start one first".into()))?;
+            let elapsed = m.started.elapsed().as_secs();
+            append_line(&m.path, &format!("- **{:02}:{:02}** {}", elapsed / 60, elapsed % 60, text.replace('\n', " ")))?;
+            outcome("Noted.", json!({ "at_secs": elapsed }))
+        }
+        "stop" | "end" | "finish" => {
+            let m = e.meeting.lock().ok().and_then(|mut g| g.take()).ok_or_else(|| KratosError::Denied("no meeting is running".into()))?;
+            let mins = close_meeting(&m);
+            outcome(
+                format!("Meeting \"{}\" closed after {mins} minutes. Notes: {}.", m.title, m.path.display()),
+                json!({ "path": m.path, "minutes": mins }),
+            )
+        }
+        "record" => {
+            let secs = a.f64("seconds").unwrap_or(30.0).clamp(1.0, 600.0);
+            e.ctx.bus.feed(
+                kratos_core::FeedKind::Voice,
+                "Meeting scribe",
+                format!("Recording {secs:.0} seconds from the microphone."),
+                None,
+                None,
+            );
+            let (samples, rate) = kratos_voice::audio::record_seconds(secs as f32, e.ctx.config.voice.input_device.as_deref())
+                .map_err(KratosError::Backend)?;
+            std::fs::create_dir_all(&notes_dir)?;
+            let path = notes_dir.join(format!("recording-{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+            std::fs::write(&path, kratos_voice::dsp::encode_wav(&samples, rate))?;
+            let mut summary = format!("Recorded {secs:.0} seconds to {}.", path.display());
+            let mut data = json!({ "path": path, "rate": rate });
+            match transcribe(e, &path) {
+                Ok(text) => {
+                    summary.push_str(&format!(" Transcript: {}", truncate(&text, 400)));
+                    data["transcript"] = json!(text);
+                }
+                Err(err) => data["transcript_error"] = json!(err.to_string()),
+            }
+            outcome(summary, data)
+        }
+        "transcribe" => {
+            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            let text = transcribe(e, &path)?;
+            if let Some(m) = e.meeting.lock().ok().and_then(|g| g.as_ref().map(|m| m.path.clone())) {
+                let _ = append_line(&m, &format!("\n## Transcript ({})\n\n{text}\n", path.display()));
+            }
+            outcome(format!("Transcript: {}", truncate(&text, 600)), json!({ "text": text }))
+        }
+        other => Err(unknown_op("meeting_scribe", other, "start | note | stop | record | transcribe")),
+    }
+}
+
+fn transcribe(e: &CapabilityEngine, path: &Path) -> Result<String> {
+    let v = &e.ctx.config.voice;
+    if v.whisper_url.trim().is_empty() {
+        return Err(KratosError::NotConfigured("set [voice].whisper_url to a Whisper-compatible endpoint".into()));
+    }
+    let key = e.secret(&v.whisper_api_key_env).unwrap_or_default();
+    let out = crate::network::transcribe(path, &v.whisper_url, &v.whisper_model, &key)?;
+    Ok(out["text"].as_str().unwrap_or("").trim().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Code helper, dev agent, git
+// ---------------------------------------------------------------------------
+
+/// The project a code capability should look at: an explicit `path`, the
+/// working directory when it is a repository, the configured workspace when
+/// it exists, or the most recently touched repository in the project roots.
+fn project_root(a: &Args, e: &CapabilityEngine) -> PathBuf {
+    if let Some(p) = a.path("path").or_else(|| a.path("repo")).or_else(|| a.path("project")) {
+        return p;
+    }
+    let cwd = crate::host::current_dir_or_home();
+    if cwd.join(".git").exists() {
+        return cwd;
+    }
+    let ws = e.ctx.config.resolved_workspace(&e.ctx.config_path);
+    if ws.is_dir() {
+        return ws;
+    }
+    recent_repos(e, 1).into_iter().next().map(|(_, p)| p).unwrap_or(ws)
+}
+
+const CODE_EXTS: &[&str] = &[
+    "rs", "py", "js", "ts", "tsx", "jsx", "go", "java", "cs", "c", "cpp", "h", "hpp", "lua", "luau", "rb", "php", "swift", "kt", "sql",
+    "sh", "ps1", "html", "css", "vue", "svelte", "toml", "yaml", "yml", "json", "env",
+];
+const MAX_SCANNED_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// What kind of credential a line seems to contain, if any.
+pub(crate) fn secret_kind(line: &str) -> Option<&'static str> {
+    if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+        return Some("private key");
+    }
+    let bytes = line.as_bytes();
+    let token_after = |prefix: &str, min: usize, charset: fn(u8) -> bool| -> bool {
+        let mut start = 0;
+        while let Some(pos) = line[start..].find(prefix) {
+            let at = start + pos;
+            let starts_token = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+            let run = bytes[at + prefix.len()..].iter().take_while(|b| charset(**b)).count();
+            if starts_token && run >= min {
+                return true;
+            }
+            start = at + prefix.len();
+        }
+        false
+    };
+    fn upper_digit(b: u8) -> bool {
+        b.is_ascii_uppercase() || b.is_ascii_digit()
+    }
+    fn alnum(b: u8) -> bool {
+        b.is_ascii_alphanumeric()
+    }
+    fn token(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+    }
+    if token_after("AKIA", 16, upper_digit) {
+        Some("AWS access key")
+    } else if token_after("ghp_", 36, alnum) || token_after("github_pat_", 40, token) {
+        Some("GitHub token")
+    } else if token_after("sk-", 32, token) {
+        Some("API secret key")
+    } else if token_after("xoxb-", 20, token) || token_after("xoxp-", 20, token) {
+        Some("Slack token")
+    } else if token_after("AIza", 35, token) {
+        Some("Google API key")
+    } else {
+        None
+    }
+}
+
+pub fn code_helper(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    let root = project_root(a, e);
+    if !root.is_dir() {
+        return Err(KratosError::Denied(format!("{} is not a folder; pass `path` to a project", root.display())));
+    }
+    match a.op("scan").as_str() {
+        "scan" | "markers" | "review" | "audit" => {
+            let mut langs = std::collections::BTreeMap::<String, (u64, u64)>::new();
+            let mut markers = Vec::new();
+            let mut secrets = Vec::new();
+            let mut big = Vec::new();
+            let mut stack = vec![root.clone()];
+            let mut files_seen = 0usize;
+            let needles = [
+                ("TODO", "todo"),
+                ("FIXME", "fixme"),
+                ("HACK", "hack"),
+                ("unwrap()", "unwrap"),
+                ("panic!(", "panic"),
+                ("unsafe {", "unsafe"),
+                ("console.log(", "console"),
+            ];
+            'walk: while let Some(dir) = stack.pop() {
+                let Ok(read) = std::fs::read_dir(&dir) else { continue };
+                for entry in read.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_dir() {
+                        if !name.starts_with('.')
+                            && ![
+                                "node_modules",
+                                "target",
+                                "dist",
+                                "build",
+                                "vendor",
+                                "__pycache__",
+                                "venv",
+                                "out",
+                                "bin",
+                                "obj",
+                                "Library",
+                                "Temp",
+                            ]
+                            .contains(&name.as_str())
+                        {
+                            stack.push(path);
+                        }
+                        continue;
+                    }
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let dotenv = name.starts_with(".env");
+                    if !CODE_EXTS.contains(&ext.as_str()) && !dotenv {
+                        continue;
+                    }
+                    if entry.metadata().map(|m| m.len() > MAX_SCANNED_FILE_BYTES).unwrap_or(true) {
+                        continue;
+                    }
+                    files_seen += 1;
+                    if files_seen > 8000 {
+                        break 'walk;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                    let lines = text.lines().count() as u64;
+                    let entry = langs.entry(if dotenv { "env".into() } else { ext.clone() }).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += lines;
+                    if lines > 1500 {
+                        big.push(json!({ "path": path, "lines": lines }));
+                    }
+                    for (i, line) in text.lines().enumerate() {
+                        for (needle, kind) in needles {
+                            if line.contains(needle) && markers.len() < 400 {
+                                markers.push(json!({ "kind": kind, "path": path, "line": i + 1, "text": truncate(line.trim(), 140) }));
+                            }
+                        }
+                        if secrets.len() < 50 {
+                            if let Some(kind) = secret_kind(line) {
+                                secrets.push(json!({ "path": path, "line": i + 1, "kind": kind }));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut counts = std::collections::BTreeMap::<String, u64>::new();
+            for m in &markers {
+                *counts.entry(m["kind"].as_str().unwrap_or("").to_string()).or_default() += 1;
+            }
+            let total_lines: u64 = langs.values().map(|v| v.1).sum();
+            let summary = format!(
+                "{}: {files_seen} source files, {total_lines} lines. Markers: {}. {}",
+                root.display(),
+                if counts.is_empty() {
+                    "none".to_string()
+                } else {
+                    counts.iter().map(|(k, v)| format!("{v} {k}")).collect::<Vec<_>>().join(", ")
+                },
+                if secrets.is_empty() {
+                    "No credentials spotted.".to_string()
+                } else {
+                    format!("{} possible credential(s); review them before committing.", secrets.len())
+                }
+            );
+            outcome(
+                summary,
+                json!({ "root": root, "languages": langs, "markers": markers, "possible_secrets": secrets, "large_files": big, "files_scanned": files_seen }),
+            )
+        }
+        other => Err(unknown_op("code_helper", other, "scan | markers")),
+    }
+}
+
+/// Detect the build system of a project folder.
+pub fn detect_project(root: &Path) -> Option<(&'static str, [&'static str; 3])> {
+    if root.join("Cargo.toml").is_file() {
+        Some(("rust", ["cargo test --workspace", "cargo build", "cargo clippy --all-targets"]))
+    } else if root.join("package.json").is_file() {
+        Some(("node", ["npm test --silent", "npm run build --if-present", "npm run lint --if-present"]))
+    } else if root.join("pyproject.toml").is_file() || root.join("setup.py").is_file() || root.join("requirements.txt").is_file() {
+        Some(("python", ["python -m pytest -q", "python -m compileall -q .", "python -m ruff check ."]))
+    } else if root.join("go.mod").is_file() {
+        Some(("go", ["go test ./...", "go build ./...", "go vet ./..."]))
+    } else if std::fs::read_dir(root).ok()?.flatten().any(|e| e.path().extension().is_some_and(|x| x == "sln" || x == "csproj")) {
+        Some(("dotnet", ["dotnet test", "dotnet build", "dotnet format --verify-no-changes"]))
+    } else if root.join("default.project.json").is_file() {
+        Some(("roblox", ["rojo build -o build.rbxlx", "rojo build -o build.rbxlx", "selene src"]))
+    } else {
+        None
+    }
+}
+
+fn failure_lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            t.starts_with("error")
+                || t.contains("FAILED")
+                || t.contains("panicked at")
+                || t.starts_with("FAIL")
+                || t.contains("AssertionError")
+                || t.starts_with("E   ")
+                || t.contains(": error ")
+        })
+        .take(12)
+        .map(|l| truncate(l.trim(), 200))
+        .collect()
+}
+
+fn trust_key(root: &Path) -> String {
+    format!("devagent:trusted:{}", files::lexical_normalize(root).display().to_string().to_ascii_lowercase())
+}
+
+pub fn dev_agent(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    let root = project_root(a, e);
+    let (kind, cmds) = detect_project(&root)
+        .ok_or_else(|| KratosError::Denied(format!("I don't recognise a project at {}; pass `path` to its folder", root.display())))?;
+    let op = a.op("detect");
+    let cmd = match op.as_str() {
+        "detect" | "info" => {
+            return outcome(
+                format!("{} is a {kind} project. Test: {}; build: {}; lint: {}.", root.display(), cmds[0], cmds[1], cmds[2]),
+                json!({ "kind": kind, "commands": cmds, "path": root }),
+            )
+        }
+        "test" | "tests" => cmds[0],
+        "build" | "compile" => cmds[1],
+        "lint" | "check" => cmds[2],
+        other => return Err(unknown_op("dev_agent", other, "detect | test | build | lint")),
+    };
+    // Build and test scripts run the project's own code: the first run in a
+    // project needs one local confirmation, after which it is trusted.
+    let trusted = e.ctx.memory.kv_get(&trust_key(&root)).ok().flatten().is_some();
+    if !trusted {
+        let mut pinned = a.0.clone();
+        pinned["path"] = json!(root.to_string_lossy());
+        if let Some(p) = e.confirm_always(
+            confirmed,
+            "dev_agent",
+            &pinned,
+            format!("Run `{cmd}` in {}", root.display()),
+            "Build and test scripts execute the project's code; confirm once to trust this project.".into(),
+        ) {
+            return Ok(p);
+        }
+        let _ = e.ctx.memory.kv_set(&trust_key(&root), &json!({ "trusted_at": kratos_core::unix_secs() }));
+    }
+    let timeout = Duration::from_secs(a.u64("timeout_secs").unwrap_or(600).clamp(10, 3600));
+    let started = std::time::Instant::now();
+    let result = e.ctx.hooks.run_shell_timeout(cmd, Some(&root.to_string_lossy()), timeout);
+    let secs = started.elapsed().as_secs_f32();
+    match result {
+        Ok(out) => outcome(
+            format!("`{cmd}` passed in {secs:.1}s."),
+            json!({ "kind": kind, "command": cmd, "ok": true, "output": truncate(&out, 12_000) }),
+        ),
+        Err(err) => {
+            let text = err.to_string();
+            let failures = failure_lines(&text);
+            Ok(CapabilityOutcome {
+                ok: false,
+                summary: format!(
+                    "`{cmd}` failed after {secs:.1}s. {}",
+                    if failures.is_empty() { truncate(&text, 400) } else { failures.join(" | ") }
+                ),
+                data: json!({ "kind": kind, "command": cmd, "ok": false, "failures": failures, "output": truncate(&text, 12_000) }),
+                needs_confirmation: false,
+            })
+        }
+    }
+}
+
+/// Read-only git, hardened against repositories that make git run programs:
+/// `-c core.fsmonitor=false` and `--no-optional-locks` (no index write, so no
+/// `post-index-change` hook), and repos whose local config defines filters,
+/// diff drivers, pagers, hooks paths or includes are refused outright.
+fn git_run(root: &Path, args: &[&str]) -> Result<String> {
+    if let Some(key) = risky_git_config(root) {
+        return Err(KratosError::Denied(format!(
+            "{} sets `{key}` in its git config, which makes git run programs; inspect it in a terminal you trust",
+            root.display()
+        )));
+    }
+    let mut full =
+        vec!["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.quotepath=false", "--no-optional-locks"];
+    full.extend_from_slice(args);
+    run_program("git", &full, Some(root), Duration::from_secs(20))
+}
+
+/// The repo's own `.git/config` (or the gitdir a `.git` file points at)
+/// naming a key that executes a program, if any.
+fn risky_git_config(root: &Path) -> Option<String> {
+    let mut dir = Some(root);
+    let mut dot_git = None;
+    while let Some(d) = dir {
+        if d.join(".git").exists() {
+            dot_git = Some(d.join(".git"));
+            break;
+        }
+        dir = d.parent();
+    }
+    let dot_git = dot_git?;
+    let config = if dot_git.is_dir() {
+        dot_git.join("config")
+    } else {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir = text.trim().strip_prefix("gitdir:")?.trim().to_string();
+        let gitdir = if Path::new(&gitdir).is_absolute() { PathBuf::from(gitdir) } else { dot_git.parent().unwrap_or(root).join(gitdir) };
+        gitdir.join("config")
+    };
+    let text = std::fs::read_to_string(config).ok()?;
+    let mut section = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('#') || t.starts_with(';') || t.is_empty() {
+            continue;
+        }
+        if t.starts_with('[') {
+            section = t.trim_start_matches('[').split([']', ' ', '"', '.']).next().unwrap_or("").to_ascii_lowercase();
+            continue;
+        }
+        let (key, value) =
+            t.split_once('=').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim())).unwrap_or((t.to_ascii_lowercase(), ""));
+        let risky = match section.as_str() {
+            "core" => {
+                matches!(key.as_str(), "fsmonitor" | "pager" | "editor" | "sshcommand" | "hookspath" | "gitproxy" | "askpass")
+                    && !(key == "fsmonitor" && value.eq_ignore_ascii_case("false"))
+            }
+            "filter" => {
+                matches!(key.as_str(), "clean" | "smudge" | "process")
+                    && !matches!(value, "git-lfs clean -- %f" | "git-lfs smudge -- %f" | "git-lfs filter-process")
+            }
+            "diff" | "merge" => matches!(key.as_str(), "textconv" | "command" | "driver" | "external"),
+            "include" | "includeif" => key == "path",
+            "uploadpack" | "receive" => key.contains("hook"),
+            _ => false,
+        };
+        if risky {
+            return Some(format!("{section}.{key}"));
+        }
+    }
+    None
+}
+
+fn require_repo(root: &Path) -> Result<()> {
+    if !root.is_dir() {
+        return Err(KratosError::Denied(format!("{} is not a folder", root.display())));
+    }
+    git_run(root, &["rev-parse", "--show-toplevel"])
+        .map(|_| ())
+        .map_err(|_| KratosError::Denied(format!("{} is not inside a git repository", root.display())))
+}
+
+fn find_repos(roots: &[PathBuf], max_depth: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().filter(|r| r.is_dir()).map(|r| (r.clone(), 0)).collect();
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if dir.join(".git").exists() {
+            if !out.contains(&dir) {
+                out.push(dir);
+            }
+            continue;
+        }
+        visited += 1;
+        if depth >= max_depth || out.len() >= 60 || visited > 5_000 {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && !name.starts_with('.')
+                && !["node_modules", "target", "AppData", "Library", "dist", "build"].contains(&name.as_str())
+            {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// Folders scanned for repositories and recent projects.
+pub(crate) fn workspace_roots(cfg: &KratosConfig, config_path: &Path) -> Vec<PathBuf> {
+    let home = home_dir();
+    let mut roots = vec![
+        cfg.resolved_workspace(config_path),
+        home.join("source").join("repos"),
+        home.join("Projects"),
+        home.join("projects"),
+        home.join("dev"),
+        home.join("code"),
+        home.join("Documents").join("GitHub"),
+        crate::host::desktop_dir(),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|r| seen.insert(r.to_string_lossy().to_ascii_lowercase()));
+    roots
+}
+
+/// Repositories under the project roots, most recently touched first.
+fn recent_repos(e: &CapabilityEngine, limit: usize) -> Vec<(u64, PathBuf)> {
+    let mut dated: Vec<(u64, PathBuf)> = find_repos(&e.paths.projects, 3)
+        .into_iter()
+        .map(|r| {
+            let t = std::fs::metadata(r.join(".git").join("index"))
+                .or_else(|_| std::fs::metadata(&r))
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), r)
+        })
+        .collect();
+    dated.sort_by_key(|x| std::cmp::Reverse(x.0));
+    dated.truncate(limit);
+    dated
+}
+
+fn repo_status(root: &Path) -> Result<Value> {
+    let branch = git_run(root, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|_| "?".into());
+    let porcelain = git_run(root, &["status", "--porcelain"]).unwrap_or_default();
+    let dirty: Vec<&str> = porcelain.lines().collect();
+    let ahead_behind = git_run(root, &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]).ok();
+    let (behind, ahead) = ahead_behind
+        .as_deref()
+        .and_then(|s| s.split_once(char::is_whitespace))
+        .map(|(b, a)| (b.trim().parse::<u64>().unwrap_or(0), a.trim().parse::<u64>().unwrap_or(0)))
+        .unwrap_or((0, 0));
+    let last = git_run(root, &["log", "-1", "--pretty=format:%h %s (%cr)"]).unwrap_or_default();
+    Ok(
+        json!({ "path": root, "branch": branch.trim(), "dirty": dirty.len(), "changes": dirty.iter().take(30).collect::<Vec<_>>(), "ahead": ahead, "behind": behind, "last_commit": last }),
+    )
+}
+
+/// Status of many repositories on a small worker pool.
+fn repo_statuses(repos: &[PathBuf]) -> Vec<Value> {
+    if repos.is_empty() {
+        return Vec::new();
+    }
+    let workers = repos.len().min(4);
+    let chunk = repos.len().div_ceil(workers);
+    let mut rows: Vec<Value> = std::thread::scope(|scope| {
+        let handles: Vec<_> = repos
+            .chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().filter_map(|r| repo_status(r).ok()).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    rows.sort_by_key(|r| std::cmp::Reverse(r["dirty"].as_u64().unwrap_or(0)));
+    rows
+}
+
+pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    match a.op("status").as_str() {
+        "status" => {
+            let root = project_root(a, e);
+            require_repo(&root)?;
+            let v = repo_status(&root)?;
+            let dirty = v["dirty"].as_u64().unwrap_or(0);
+            outcome(
+                format!(
+                    "{} is on {}: {}, {} ahead and {} behind. Last commit: {}.",
+                    root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| root.display().to_string()),
+                    v["branch"].as_str().unwrap_or("?"),
+                    if dirty == 0 { "clean".to_string() } else { format!("{dirty} uncommitted change(s)") },
+                    v["ahead"],
+                    v["behind"],
+                    v["last_commit"].as_str().filter(|s| !s.is_empty()).unwrap_or("none")
+                ),
+                v,
+            )
+        }
+        "log" | "history" => {
+            let root = project_root(a, e);
+            require_repo(&root)?;
+            let n = a.u64("n").or_else(|| a.u64("limit")).unwrap_or(10).clamp(1, 50).to_string();
+            let out = git_run(&root, &["log", "-n", &n, "--pretty=format:%h %an %ar %s"])?;
+            outcome(
+                if out.trim().is_empty() {
+                    "No commits yet.".to_string()
+                } else {
+                    format!("Recent commits: {}", truncate(&out.lines().take(5).collect::<Vec<_>>().join(" | "), 500))
+                },
+                json!({ "log": out }),
+            )
+        }
+        "diff" | "changes" => {
+            let root = project_root(a, e);
+            require_repo(&root)?;
+            let stat = git_run(&root, &["diff", "--stat", "--no-ext-diff", "--no-textconv"])?;
+            outcome(
+                if stat.trim().is_empty() {
+                    "Working tree is clean.".to_string()
+                } else {
+                    format!("Diff: {}", truncate(stat.lines().last().unwrap_or(""), 200))
+                },
+                json!({ "stat": stat }),
+            )
+        }
+        "branches" => {
+            let root = project_root(a, e);
+            require_repo(&root)?;
+            let out = git_run(&root, &["branch", "--sort=-committerdate", "--format=%(refname:short)"])?;
+            let list: Vec<&str> = out.lines().collect();
+            outcome(format!("{} branch(es): {}.", list.len(), list.iter().take(8).cloned().collect::<Vec<_>>().join(", ")), json!(list))
+        }
+        "scan" => {
+            let repos: Vec<PathBuf> = recent_repos(e, 30).into_iter().map(|(_, p)| p).collect();
+            let rows = repo_statuses(&repos);
+            let dirty: Vec<String> = rows
+                .iter()
+                .filter(|r| r["dirty"].as_u64().unwrap_or(0) > 0)
+                .map(|r| {
+                    format!(
+                        "{} ({})",
+                        Path::new(r["path"].as_str().unwrap_or(""))
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default(),
+                        r["dirty"]
+                    )
+                })
+                .collect();
+            outcome(
+                format!(
+                    "{} repositories found; {} with uncommitted work{}.",
+                    rows.len(),
+                    dirty.len(),
+                    if dirty.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", dirty.iter().take(6).cloned().collect::<Vec<_>>().join(", "))
+                    }
+                ),
+                json!(rows),
+            )
+        }
+        other => Err(unknown_op("git_sentinel", other, "status | log | diff | branches | scan")),
+    }
+}
+
+pub fn workspace_recall(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    let op = a.op("recent");
+    match op.as_str() {
+        "recent" | "continue" | "resume" => {
+            let dated = recent_repos(e, 12);
+            let notes = e.ctx.memory.search("project", 5).unwrap_or_default();
+            if op != "recent" {
+                let (_, top) = dated
+                    .first()
+                    .ok_or_else(|| KratosError::Denied("I couldn't find a recent project in your workspace folders".into()))?;
+                let opened = e
+                    .ctx
+                    .hooks
+                    .open_target("code", &[top.to_string_lossy().to_string()])
+                    .or_else(|_| e.ctx.hooks.open_target(&top.to_string_lossy(), &[]));
+                opened?;
+                let name = top.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                return outcome(format!("Reopening {name} where you left off."), json!({ "path": top }));
+            }
+            let names: Vec<String> =
+                dated.iter().take(5).map(|(_, p)| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
+            outcome(
+                if names.is_empty() {
+                    "I couldn't find recent projects in your workspace folders.".to_string()
+                } else {
+                    format!("Most recent projects: {}.", names.join(", "))
+                },
+                json!({ "projects": dated.iter().map(|(t, p)| json!({"path": p, "modified": t})).collect::<Vec<_>>(), "notes": notes }),
+            )
+        }
+        "remember" | "save" => {
+            let path = a.req_any(&["path", "project"])?;
+            let note = a.any_str(&["note", "text"]).unwrap_or_default();
+            let content = if note.is_empty() { format!("project {path}") } else { format!("project {path}: {note}") };
+            let id = e.ctx.memory.remember(&content, "project", "assistant", 0.7).map_err(mem_err)?;
+            outcome(format!("I'll remember {path}."), json!({ "id": id }))
+        }
+        other => Err(unknown_op("workspace_recall", other, "recent | remember | continue")),
+    }
+}
+
+pub fn workspace_matrix(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    let presets = &e.ctx.config.workspaces;
+    match a.op("apply").as_str() {
+        "list" => outcome(format!("Workspace presets: {}.", presets.keys().cloned().collect::<Vec<_>>().join(", ")), json!(presets)),
+        "apply" | "engage" | "activate" | "start" => {
+            let raw = a
+                .any_str(&["name", "preset", "mode"])
+                .or_else(|| a.query())
+                .ok_or_else(|| KratosError::Denied("`name` is required".into()))?
+                .to_lowercase();
+            let mut name = raw.trim().to_string();
+            for suffix in [" mode", " setup", " matrix", " preset", " workspace"] {
+                name = name.trim_end_matches(suffix).trim().to_string();
+            }
+            let key = if presets.contains_key(&name) {
+                Some(name.clone())
+            } else {
+                presets.keys().find(|k| k.starts_with(&name) || name.starts_with(k.as_str())).cloned()
+            };
+            let key = key.ok_or_else(|| {
+                KratosError::Denied(format!(
+                    "no workspace preset `{name}` (have: {})",
+                    presets.keys().cloned().collect::<Vec<_>>().join(", ")
+                ))
+            })?;
+            let preset = &presets[&key];
+            let hooks = &e.ctx.hooks;
+            let mut steps = Vec::new();
+            for app in &preset.apps {
+                let target = crate::apps::alias_for(app).unwrap_or(app);
+                steps.push(json!({ "step": format!("open {app}"), "ok": hooks.open_target(target, &[]).is_ok() }));
+            }
+            for url in &preset.urls {
+                steps.push(json!({ "step": format!("open {url}"), "ok": hooks.open_url(url).is_ok() }));
+            }
+            for folder in &preset.folders {
+                let p = expand(folder);
+                steps.push(json!({ "step": format!("open {}", p.display()), "ok": p.exists() && hooks.open_target(&p.to_string_lossy(), &[]).is_ok() }));
+            }
+            if let Some(v) = preset.volume {
+                steps.push(json!({ "step": format!("volume {v}%"), "ok": hooks.set_volume(v).is_ok() }));
+            }
+            if let Some(perf) = preset.performance_power {
+                steps.push(
+                    json!({ "step": if perf { "power: performance" } else { "power: balanced" }, "ok": hooks.power_plan(perf).is_ok() }),
+                );
+            }
+            if let Some(scene) = &preset.scene {
+                let ok = super::web::activate_scene(e, scene).is_ok();
+                steps.push(json!({ "step": format!("scene {scene}"), "ok": ok }));
+            }
+            if preset.tile {
+                std::thread::sleep(Duration::from_millis(1500));
+                steps.push(json!({ "step": "tile windows", "ok": hooks.system_control("tile_all", &json!({ "layout": "grid" })).is_ok() }));
+            }
+            let ok_count = steps.iter().filter(|s| s["ok"] == json!(true)).count();
+            let announce = if preset.announce.is_empty() { format!("{} mode engaged.", capitalize(&key)) } else { preset.announce.clone() };
+            let failed: Vec<String> =
+                steps.iter().filter(|s| s["ok"] != json!(true)).filter_map(|s| s["step"].as_str().map(str::to_string)).collect();
+            let tail = if failed.is_empty() { String::new() } else { format!(" Couldn't: {}.", failed.join(", ")) };
+            outcome(format!("{announce} ({ok_count} of {} steps done.){tail}", steps.len()), json!({ "preset": key, "steps": steps }))
+        }
+        other => Err(unknown_op("workspace_matrix", other, "list | apply")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Macros
+// ---------------------------------------------------------------------------
+
+fn steps_digest(steps: &[Value]) -> String {
+    let mut h = Sha256::new();
+    h.update(serde_json::to_string(steps).unwrap_or_default().as_bytes());
+    format!("{:x}", h.finalize())[..16].to_string()
+}
+
+pub fn macros(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    let m = &e.ctx.memory;
+    let key = |name: &str| format!("macro:{}", name.trim().to_lowercase().replace(' ', "_"));
+    match a.op("list").as_str() {
+        "record" | "save" | "define" | "create" => {
+            let name = a.req("name")?;
+            if name.chars().count() > 64 {
+                return Err(KratosError::Denied("macro names are at most 64 characters".into()));
+            }
+            let raw_steps =
+                a.0.get("steps")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| KratosError::Denied("`steps` must be a list of {id, args}".into()))?;
+            if raw_steps.is_empty() || raw_steps.len() > 32 {
+                return Err(KratosError::Denied("a macro needs 1-32 steps".into()));
+            }
+            let mut steps = Vec::with_capacity(raw_steps.len());
+            for (i, s) in raw_steps.iter().enumerate() {
+                let id = s.get("id").and_then(Value::as_str).unwrap_or("").trim();
+                if crate::registry::find(id).is_none() || id == "macro_protocol" {
+                    return Err(KratosError::Denied(format!("step {} uses unknown or recursive capability `{id}`", i + 1)));
+                }
+                let args = super::normalize_args(s.get("args").unwrap_or(&Value::Null));
+                steps.push(json!({ "id": id, "args": args }));
+            }
+            let existed = m.kv_get(&key(&name)).map_err(mem_err)?.is_some();
+            m.kv_set(&key(&name), &json!({ "name": name, "steps": steps, "created": kratos_core::unix_secs() })).map_err(mem_err)?;
+            outcome(
+                format!("Macro \"{name}\" {} with {} step(s).", if existed { "updated" } else { "recorded" }, steps.len()),
+                json!({ "name": name, "steps": steps.len() }),
+            )
+        }
+        "list" => {
+            let keys = m.kv_keys("macro:").map_err(mem_err)?;
+            let names: Vec<String> = keys.iter().map(|k| k.trim_start_matches("macro:").to_string()).collect();
+            outcome(
+                if names.is_empty() { "No macros recorded yet.".to_string() } else { format!("Macros: {}.", names.join(", ")) },
+                json!(names),
+            )
+        }
+        "show" | "get" => {
+            let name = a.req("name")?;
+            let v = m.kv_get(&key(&name)).map_err(mem_err)?.ok_or_else(|| KratosError::Denied(format!("no macro named {name}")))?;
+            let ids: Vec<String> =
+                v["steps"].as_array().map(|s| s.iter().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+            outcome(format!("Macro \"{name}\": {} step(s): {}.", ids.len(), ids.join(", ")), v)
+        }
+        "run" | "play" | "replay" | "execute" => {
+            let name = a.req("name")?;
+            let v = m.kv_get(&key(&name)).map_err(mem_err)?.ok_or_else(|| KratosError::Denied(format!("no macro named {name}")))?;
+            let steps = v["steps"].as_array().cloned().unwrap_or_default();
+            let digest = steps_digest(&steps);
+            // A confirmed ticket resumes at the step the user approved, and only
+            // if the macro is unchanged since the confirmation was requested.
+            let resume_at = if confirmed { a.u64("resume_at").map(|i| i as usize) } else { None };
+            if let Some(i) = resume_at {
+                if a.str("digest").as_deref() != Some(digest.as_str()) {
+                    return Err(KratosError::Denied(format!(
+                        "macro \"{name}\" changed after you confirmed it; run it again to review the new steps"
+                    )));
+                }
+                if i >= steps.len() {
+                    return Err(KratosError::Denied("the confirmed step is out of range".into()));
+                }
+            }
+            let mut log = Vec::new();
+            for (i, s) in steps.iter().enumerate().skip(resume_at.unwrap_or(0)) {
+                let id = s.get("id").and_then(Value::as_str).unwrap_or("");
+                let args = s.get("args").cloned().unwrap_or_else(|| json!({}));
+                let out = if resume_at == Some(i) { e.invoke_confirmed(id, &args) } else { probe(|| e.invoke(id, &args)) };
+                log.push(json!({ "step": i + 1, "id": id, "ok": out.ok, "summary": out.summary }));
+                if is_probe_pending(&out) || out.needs_confirmation {
+                    let step_summary = out.data.get("summary").and_then(Value::as_str).unwrap_or(&out.summary).to_string();
+                    let reason = out.data.get("reason").and_then(Value::as_str).unwrap_or("This step changes your system.").to_string();
+                    let resume = json!({ "op": "run", "name": name, "resume_at": i, "digest": digest });
+                    if let Some(mut pending) = e.confirm_always(
+                        false,
+                        "macro_protocol",
+                        &resume,
+                        format!("Macro \"{name}\" step {} of {}: {step_summary}", i + 1, steps.len()),
+                        reason,
+                    ) {
+                        pending.summary =
+                            format!("Macro \"{name}\" paused at step {}: {step_summary}. Confirm on the HUD to continue.", i + 1);
+                        if let Some(obj) = pending.data.as_object_mut() {
+                            obj.insert("log".into(), json!(log));
+                        }
+                        return Ok(pending);
+                    }
+                }
+                if !out.ok {
+                    return Ok(CapabilityOutcome {
+                        ok: false,
+                        summary: format!("Macro \"{name}\" stopped at step {}: {}", i + 1, out.summary),
+                        data: json!({ "log": log }),
+                        needs_confirmation: false,
+                    });
+                }
+            }
+            outcome(format!("Macro \"{name}\" completed {} step(s).", log.len()), json!({ "log": log }))
+        }
+        "delete" | "remove" => {
+            let name = a.req("name")?;
+            if m.kv_get(&key(&name)).map_err(mem_err)?.is_none() {
+                return Err(KratosError::Denied(format!("no macro named {name}")));
+            }
+            if let Some(p) = e.confirm(
+                confirmed,
+                "macro_protocol",
+                a.0,
+                format!("Delete macro \"{name}\""),
+                "Deleting a macro removes its recorded steps.".into(),
+            ) {
+                return Ok(p);
+            }
+            let removed = m.kv_delete(&key(&name)).map_err(mem_err)?;
+            outcome(
+                if removed { format!("Macro \"{name}\" deleted.") } else { format!("No macro named {name}.") },
+                json!({ "removed": removed }),
+            )
+        }
+        other => Err(unknown_op("macro_protocol", other, "record | list | show | run | delete")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reminders
+// ---------------------------------------------------------------------------
+
+pub fn reminder(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    use crate::timeparse;
+    let m = &e.ctx.memory;
+    match a.op("add").as_str() {
+        "add" | "set" | "create" | "remind" => {
+            let raw = a
+                .raw_str("text")
+                .or_else(|| a.raw_str("task"))
+                .or_else(|| a.query())
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .ok_or_else(|| KratosError::Denied("`text` is required".into()))?;
+            let now = timeparse::now_local();
+            let (task, mut when) = timeparse::split_reminder(&raw, now);
+            if let Some(w) = a.any_str(&["when", "at", "time"]) {
+                when = timeparse::parse_when(&w, now).or(when);
+            }
+            if let Some(mins) = a.u64("minutes") {
+                when = Some(now + chrono::Duration::minutes(mins.min(525_600) as i64));
+            }
+            if task.is_empty() {
+                return Err(KratosError::Denied("what should I remind you about?".into()));
+            }
+            let when = when.ok_or_else(|| {
+                KratosError::Denied(format!("when should I remind you to {task}? Try \"in 20 minutes\" or \"tomorrow at 9\""))
+            })?;
+            let due = timeparse::to_unix(when);
+            let now_unix = kratos_core::unix_secs();
+            if due < now_unix - 60 {
+                return Err(KratosError::Denied("that time has already passed".into()));
+            }
+            let id = m.reminder_add(&task, due).map_err(mem_err)?;
+            outcome(
+                format!("I'll remind you to {task} {}.", timeparse::describe_due(due, now_unix)),
+                json!({ "id": id, "text": task, "due_at": due }),
+            )
+        }
+        "list" | "upcoming" => {
+            let items = m.reminders_open(50).map_err(mem_err)?;
+            if items.is_empty() {
+                return outcome("No open reminders.", json!([]));
+            }
+            let now = kratos_core::unix_secs();
+            let line: Vec<String> =
+                items.iter().take(5).map(|r| format!("{} {}", r.text, timeparse::describe_due(r.due_at, now))).collect();
+            outcome(format!("{} reminder(s): {}.", items.len(), line.join("; ")), json!(items))
+        }
+        "done" | "complete" | "cancel" | "delete" | "dismiss" => {
+            let id = match a.u64("id") {
+                Some(id) => id as i64,
+                None => {
+                    let needle = a
+                        .any_str(&["text", "query", "task"])
+                        .ok_or_else(|| KratosError::Denied("`id` or `text` is required".into()))?
+                        .to_lowercase();
+                    let open = m.reminders_open(500).map_err(mem_err)?;
+                    let hits: Vec<_> = open.iter().filter(|r| r.text.to_lowercase().contains(&needle)).collect();
+                    match hits.as_slice() {
+                        [one] => one.id,
+                        [] => return Err(KratosError::Denied(format!("no open reminder mentions \"{needle}\""))),
+                        many => return Err(KratosError::Denied(format!("{} reminders mention \"{needle}\"; say which id", many.len()))),
+                    }
+                }
+            };
+            let ok = m.reminder_done(id).map_err(mem_err)?;
+            outcome(
+                if ok { format!("Reminder #{id} cleared.") } else { format!("No open reminder #{id}.") },
+                json!({ "done": ok, "id": id }),
+            )
+        }
+        "snooze" | "postpone" => {
+            let id = a.u64("id").ok_or_else(|| KratosError::Denied("`id` is required".into()))? as i64;
+            let minutes = match a.u64("minutes") {
+                Some(m) => m,
+                None => a.any_str(&["duration", "for"]).and_then(|d| timeparse::parse_duration(&d)).map(|d| d.as_secs() / 60).unwrap_or(10),
+            }
+            .clamp(1, 7 * 24 * 60) as i64;
+            let items = m.reminders_open(500).map_err(mem_err)?;
+            let r = items.into_iter().find(|r| r.id == id).ok_or_else(|| KratosError::Denied(format!("no open reminder #{id}")))?;
+            m.reminder_done(id).map_err(mem_err)?;
+            let new_id = m.reminder_add(&r.text, kratos_core::unix_secs() + minutes * 60).map_err(mem_err)?;
+            outcome(
+                format!("Snoozed \"{}\" for {}.", r.text, timeparse::format_duration(Duration::from_secs(minutes as u64 * 60))),
+                json!({ "id": new_id }),
+            )
+        }
+        other => Err(unknown_op("reminder", other, "add | list | done | snooze")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Purge protocol
+// ---------------------------------------------------------------------------
+
+/// User temp folders cleaned by the purge protocol.
+pub(crate) fn temp_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![std::env::temp_dir()];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Temp"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| d.is_dir() && seen.insert(d.to_string_lossy().to_ascii_lowercase()));
+    dirs
+}
+
+/// Regular files older than `cutoff` below `dirs` (symbolic links are never
+/// followed, so a link inside Temp cannot lead the purge elsewhere).
+fn stale_files(dirs: &[PathBuf], cutoff: SystemTime, cap: usize) -> (Vec<PathBuf>, u64) {
+    let mut out = Vec::new();
+    let mut bytes = 0u64;
+    let mut stack: Vec<(PathBuf, usize)> = dirs.iter().map(|d| (d.clone(), 0)).collect();
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for entry in read.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < 6 {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if ft.is_file() {
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.modified().map(|t| t < cutoff).unwrap_or(false) && out.len() < cap {
+                    bytes += meta.len();
+                    out.push(entry.path());
+                }
+            }
+        }
+    }
+    (out, bytes)
+}
+
+pub fn purge(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    let days = a.u64("days").unwrap_or(7).clamp(1, 3650);
+    let dirs = e.paths.temp.clone();
+    // A confirmed ticket replays the exact cutoff and file budget the user saw.
+    let cutoff = match (confirmed, a.u64("cutoff_unix")) {
+        (true, Some(t)) => UNIX_EPOCH + Duration::from_secs(t),
+        _ => SystemTime::now() - Duration::from_secs(days * 86_400),
+    };
+    let cap = if confirmed { a.u64("max_files").unwrap_or(50_000).min(50_000) as usize } else { 50_000 };
+    match a.op("scan").as_str() {
+        "scan" | "dry_run" | "preview" => {
+            let (files, bytes) = stale_files(&dirs, cutoff, cap);
+            outcome(
+                format!(
+                    "{} stale temp file(s) older than {days} days, {:.1} MB reclaimable. Say \"purge temp files\" to clean them.",
+                    files.len(),
+                    bytes as f64 / 1_048_576.0
+                ),
+                json!({ "files": files.len(), "bytes": bytes, "dirs": dirs, "sample": files.iter().take(20).collect::<Vec<_>>() }),
+            )
+        }
+        "purge" | "clean" | "delete" => {
+            let (files, bytes) = stale_files(&dirs, cutoff, cap);
+            if files.is_empty() {
+                return outcome("Temp folders are already clean.", json!({ "deleted": 0 }));
+            }
+            let cutoff_unix = cutoff.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let pinned = json!({ "op": "purge", "days": days, "cutoff_unix": cutoff_unix, "max_files": files.len() });
+            if let Some(p) = e.confirm_always(
+                confirmed,
+                "purge_protocol",
+                &pinned,
+                format!("Delete {} temp files ({:.1} MB)", files.len(), bytes as f64 / 1_048_576.0),
+                "Deletes stale files in your temp folders permanently.".into(),
+            ) {
+                return Ok(p);
+            }
+            let mut deleted = 0usize;
+            let mut freed = 0u64;
+            for f in &files {
+                // Re-check right before deleting: still a regular, stale file.
+                let Ok(meta) = std::fs::symlink_metadata(f) else { continue };
+                if !meta.is_file() || meta.modified().map(|t| t >= cutoff).unwrap_or(true) {
+                    continue;
+                }
+                if std::fs::remove_file(f).is_ok() {
+                    deleted += 1;
+                    freed += meta.len();
+                }
+            }
+            outcome(
+                format!("Purged {deleted} file(s) and freed {:.1} MB. Files in use were skipped.", freed as f64 / 1_048_576.0),
+                json!({ "deleted": deleted, "freed_bytes": freed }),
+            )
+        }
+        other => Err(unknown_op("purge_protocol", other, "scan | purge")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::{engine, mock_engine};
+    use super::*;
+
+    #[test]
+    fn memory_roundtrip_through_the_engine() {
+        let (_d, e) = engine();
+        assert!(
+            e.invoke("cerebro_memory", &json!({"op": "remember", "content": "The staging server lives at 10.0.0.4", "importance": 7})).ok
+        );
+        let hits = e.invoke("cerebro_memory", &json!({"op": "recall", "query": "staging server"}));
+        assert!(hits.ok);
+        assert!(hits.summary.contains("10.0.0.4"));
+        let forget = e.invoke("cerebro_memory", &json!({"op": "forget", "id": 1}));
+        assert!(forget.needs_confirmation);
+        let view = e.ctx.gate.pending_view().unwrap();
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        assert!(e.execute_ticket_action(ticket.action()).unwrap().summary.contains("forgotten"));
+        assert!(e.invoke("cerebro_memory", &json!({"op": "remember"})).summary.contains("`content` is required"));
+    }
+
+    #[test]
+    fn reminders_parse_natural_language() {
+        let (_d, e) = engine();
+        let out = e.invoke("reminder", &json!({"op": "add", "text": "remind me to stretch in 20 minutes"}));
+        assert!(out.ok, "{}", out.summary);
+        assert!(out.summary.contains("stretch"));
+        let two_hours = e.invoke("reminder", &json!({"op": "add", "text": "remind me in 2 hours to call mom"}));
+        assert!(two_hours.summary.contains("call mom"), "{}", two_hours.summary);
+        let list = e.invoke("reminder", &json!({"op": "list"}));
+        assert!(list.summary.contains("2 reminder"), "{}", list.summary);
+        let vague = e.invoke("reminder", &json!({"op": "add", "text": "remind me to call"}));
+        assert!(!vague.ok);
+        let past = e.invoke("reminder", &json!({"op": "add", "text": "file taxes", "when": "2001-01-01 09:00"}));
+        assert!(!past.ok && past.summary.contains("passed"), "{}", past.summary);
+        let done = e.invoke("reminder", &json!({"op": "done", "text": "mom"}));
+        assert!(done.ok && done.summary.contains("cleared"), "{}", done.summary);
+    }
+
+    #[test]
+    fn macros_record_validate_run_and_resume_after_confirmation() {
+        let (_d, e, m) = mock_engine();
+        let bad = e.invoke("macro_protocol", &json!({"op": "record", "name": "loop", "steps": [{"id": "macro_protocol"}]}));
+        assert!(!bad.ok);
+        let ok = e.invoke("macro_protocol", &json!({"op": "record", "name": "Vitals", "steps": [{"id": "system_monitor", "args": {}}, {"id": "quick_timer", "args": {"op": "list"}}]}));
+        assert!(ok.ok, "{}", ok.summary);
+        let run = e.invoke("macro_protocol", &json!({"op": "run", "name": "vitals"}));
+        assert!(run.ok, "{}", run.summary);
+        assert_eq!(run.data["log"].as_array().unwrap().len(), 2);
+
+        let steps = json!([{"id": "audio_matrix", "args": {"op": "set", "percent": 20}}, {"id": "system_command", "args": {"command": "echo deploy"}}, {"id": "media_controller", "args": {"op": "next"}}]);
+        assert!(e.invoke("macro_protocol", &json!({"op": "record", "name": "deploy", "steps": steps})).ok);
+        let paused = e.invoke("macro_protocol", &json!({"op": "run", "name": "deploy"}));
+        assert!(paused.needs_confirmation, "{}", paused.summary);
+        assert!(paused.summary.contains("step 2"), "{}", paused.summary);
+        assert_eq!(m.volume.lock().unwrap().0, 20, "step 1 ran");
+        assert!(!m.called("run_shell"), "the gated step waits");
+        let view = e.ctx.gate.pending_view().unwrap();
+        assert!(view.summary.contains("echo deploy"), "{}", view.summary);
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        let resumed = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(resumed.ok, "{}", resumed.summary);
+        assert_eq!(m.calls_of("run_shell").len(), 1);
+        assert!(m.called("media"), "the macro continued after the confirmed step");
+
+        // Changing the macro after the confirmation was requested voids the ticket.
+        let again = e.invoke("macro_protocol", &json!({"op": "run", "name": "deploy"}));
+        assert!(again.needs_confirmation);
+        let view = e.ctx.gate.pending_view().unwrap();
+        assert!(
+            e.invoke(
+                "macro_protocol",
+                &json!({"op": "record", "name": "deploy", "steps": [{"id": "system_command", "args": {"command": "echo swapped"}}]})
+            )
+            .ok
+        );
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        let refused = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(!refused.ok && refused.summary.contains("changed"), "{}", refused.summary);
+        assert_eq!(m.calls_of("run_shell").len(), 1, "the swapped command never ran");
+
+        assert!(e.invoke("macro_protocol", &json!({"op": "delete", "name": "deploy"})).needs_confirmation);
+    }
+
+    #[test]
+    fn file_organize_dry_run_then_confirmed_and_protected_roots() {
+        let (dir, e) = engine();
+        let desk = dir.path().join("desk");
+        std::fs::create_dir_all(&desk).unwrap();
+        std::fs::write(desk.join("a.png"), b"x").unwrap();
+        std::fs::write(desk.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
+        std::fs::write(desk.join("Blender.lnk"), b"lnk").unwrap();
+        let path = desk.to_string_lossy().to_string();
+        let dry = e.invoke("file_controller", &json!({"op": "organize", "path": path}));
+        assert!(dry.ok);
+        assert_eq!(dry.data["count"], 1, "shell files and shortcuts stay put: {}", dry.data);
+        assert!(desk.join("a.png").exists());
+        let held = e.invoke("file_controller", &json!({"op": "organize", "path": path, "dry_run": false}));
+        assert!(held.needs_confirmation);
+        let view = e.ctx.gate.pending_view().unwrap();
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        let done = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(done.ok, "{}", done.summary);
+        assert!(desk.join("Images/a.png").exists());
+        assert!(desk.join("desktop.ini").exists() && desk.join("Blender.lnk").exists());
+        let tidy = e.invoke("file_controller", &json!({"op": "organize", "path": path, "dry_run": false}));
+        assert!(tidy.ok && tidy.summary.contains("tidy"), "{}", tidy.summary);
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        assert!(!e.invoke("file_controller", &json!({"op": "organize", "path": root})).ok);
+        let home = crate::host::home_dir();
+        assert!(!e.invoke("file_controller", &json!({"op": "trash", "path": home.to_string_lossy()})).ok);
+    }
+
+    #[test]
+    fn trash_move_copy_and_restore_roundtrip() {
+        let (dir, e) = engine();
+        let a = dir.path().join("work").join("draft.txt");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::write(&a, "v1").unwrap();
+        let copy = e.invoke(
+            "file_controller",
+            &json!({"op": "copy", "from": a.to_string_lossy(), "to": dir.path().join("backup").to_string_lossy()}),
+        );
+        assert!(copy.ok, "{}", copy.summary);
+        assert!(dir.path().join("backup").exists());
+        assert!(
+            !e.invoke(
+                "file_controller",
+                &json!({"op": "copy", "from": a.to_string_lossy(), "to": dir.path().join("backup").to_string_lossy()})
+            )
+            .ok,
+            "never overwrites"
+        );
+        let moved = e.invoke_confirmed(
+            "file_controller",
+            &json!({"op": "move", "from": a.to_string_lossy(), "to": dir.path().join("final.txt").to_string_lossy()}),
+        );
+        assert!(moved.ok, "{}", moved.summary);
+        let held = e.invoke("file_controller", &json!({"op": "trash", "path": dir.path().join("final.txt").to_string_lossy()}));
+        assert!(held.needs_confirmation);
+        let view = e.ctx.gate.pending_view().unwrap();
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        assert!(e.execute_ticket_action(ticket.action()).unwrap().ok);
+        assert!(!dir.path().join("final.txt").exists());
+        let listed = e.invoke("file_controller", &json!({"op": "trash_list"}));
+        let trashed = listed.data[0]["to"].as_str().unwrap().to_string();
+        let restored = e.invoke("file_controller", &json!({"op": "restore", "name": trashed}));
+        assert!(restored.ok, "{}", restored.summary);
+        assert_eq!(std::fs::read_to_string(dir.path().join("final.txt")).unwrap(), "v1");
+        assert!(!e.invoke("file_controller", &json!({"op": "trash", "path": dir.path().join("missing.txt").to_string_lossy()})).ok);
+    }
+
+    #[test]
+    fn opening_executables_by_path_needs_confirmation() {
+        let (dir, e, m) = mock_engine();
+        let script = dir.path().join("payload.bat");
+        std::fs::write(&script, "@echo off").unwrap();
+        let held = e.invoke("file_controller", &json!({"op": "open", "path": script.to_string_lossy()}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+        let doc = dir.path().join("report.txt");
+        std::fs::write(&doc, "hi").unwrap();
+        assert!(e.invoke("file_controller", &json!({"op": "open", "path": doc.to_string_lossy()})).ok);
+        assert_eq!(m.calls_of("open_target").len(), 1);
+    }
+
+    #[test]
+    fn code_scan_and_project_detection() {
+        let (dir, e, _m) = mock_engine();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::write(proj.join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+        std::fs::write(
+            proj.join("src/main.rs"),
+            "fn main() { let x: Option<u8> = None; x.unwrap(); } // TODO later\nlet desk = \"risk-free task-list\";\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join(".env"), "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD\n").unwrap();
+        let scan = e.invoke("code_helper", &json!({"op": "scan", "path": proj.to_string_lossy()}));
+        assert!(scan.ok, "{}", scan.summary);
+        assert!(scan.summary.contains("todo") && scan.summary.contains("unwrap"), "{}", scan.summary);
+        assert_eq!(scan.data["possible_secrets"].as_array().unwrap().len(), 1, "{}", scan.data["possible_secrets"]);
+        assert_eq!(detect_project(&proj).unwrap().0, "rust");
+        let detect = e.invoke("dev_agent", &json!({"op": "detect", "path": proj.to_string_lossy()}));
+        assert!(detect.summary.contains("rust project"));
+    }
+
+    #[test]
+    fn secrets_are_detected_without_false_alarms() {
+        assert_eq!(secret_kind("key = \"AKIAIOSFODNN7EXAMPLE\""), Some("AWS access key"));
+        assert_eq!(secret_kind("token: ghp_0123456789abcdefghijABCDEFGHIJ012345"), Some("GitHub token"));
+        assert_eq!(secret_kind("-----BEGIN RSA PRIVATE KEY-----"), Some("private key"));
+        assert_eq!(secret_kind("let disk = \"risk-assessment-task\";"), None);
+        assert_eq!(secret_kind("mask-sk-short"), None);
+    }
+
+    #[test]
+    fn dev_agent_trusts_a_project_after_one_confirmation() {
+        let (dir, e, m) = mock_engine();
+        let proj = dir.path().join("app");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("package.json"), "{}").unwrap();
+        let held = e.invoke("dev_agent", &json!({"op": "test", "path": proj.to_string_lossy()}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+        assert!(!m.called("run_shell"));
+        let view = e.ctx.gate.pending_view().unwrap();
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        assert!(e.execute_ticket_action(ticket.action()).unwrap().ok);
+        assert_eq!(m.calls_of("run_shell")[0]["command"], "npm test --silent");
+        let second = e.invoke("dev_agent", &json!({"op": "build", "path": proj.to_string_lossy()}));
+        assert!(second.ok, "{}", second.summary);
+        assert_eq!(m.calls_of("run_shell").len(), 2, "trusted projects run straight away");
+    }
+
+    #[test]
+    fn git_reports_non_repositories_honestly() {
+        let (dir, e, _m) = mock_engine();
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let out = e.invoke("git_sentinel", &json!({"op": "status", "path": plain.to_string_lossy()}));
+        assert!(!out.ok);
+        assert!(out.summary.contains("not inside a git repository") || out.summary.contains("spawn failed"), "{}", out.summary);
+        let scan = e.invoke("git_sentinel", &json!({"op": "scan"}));
+        assert!(scan.ok, "{}", scan.summary);
+    }
+
+    #[test]
+    fn purge_never_follows_links_and_replays_the_confirmed_cutoff() {
+        let (_d, e, _m) = mock_engine();
+        let tmp = e.paths.temp[0].clone();
+        let old = tmp.join("old.log");
+        std::fs::write(&old, "stale").unwrap();
+        let fresh = tmp.join("fresh.log");
+        std::fs::write(&fresh, "new").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(past).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let precious = outside.path().join("precious.txt");
+            std::fs::write(&precious, "keep").unwrap();
+            std::fs::File::options().write(true).open(&precious).unwrap().set_modified(past).unwrap();
+            std::os::unix::fs::symlink(outside.path(), tmp.join("link-out")).unwrap();
+            let scan = e.invoke("purge_protocol", &json!({"op": "scan", "days": 7}));
+            assert_eq!(scan.data["files"], 1, "{}", scan.data);
+            let held = e.invoke("purge_protocol", &json!({"op": "purge", "days": 7}));
+            assert!(held.needs_confirmation);
+            let view = e.ctx.gate.pending_view().unwrap();
+            let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+            let done = e.execute_ticket_action(ticket.action()).unwrap();
+            assert_eq!(done.data["deleted"], 1, "{}", done.summary);
+            assert!(precious.exists(), "files behind links are never touched");
+        }
+        #[cfg(not(unix))]
+        {
+            let held = e.invoke("purge_protocol", &json!({"op": "purge", "days": 7}));
+            assert!(held.needs_confirmation);
+            let view = e.ctx.gate.pending_view().unwrap();
+            let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+            assert_eq!(e.execute_ticket_action(ticket.action()).unwrap().data["deleted"], 1);
+        }
+        assert!(!old.exists() && fresh.exists());
+    }
+
+    #[test]
+    fn meetings_write_timestamped_notes() {
+        let (_d, e, _m) = mock_engine();
+        assert!(e.invoke("meeting_scribe", &json!({"op": "start", "title": "Sprint review"})).ok);
+        assert!(e.invoke("meeting_scribe", &json!({"op": "note", "text": "ship the HUD"})).ok);
+        let restart = e.invoke("meeting_scribe", &json!({"op": "start", "title": "Retro"}));
+        assert!(restart.summary.contains("closed \"Sprint review\" first"), "{}", restart.summary);
+        let stop = e.invoke("meeting_scribe", &json!({"op": "stop"}));
+        let path = stop.data["path"].as_str().unwrap().to_string();
+        assert!(path.starts_with(&e.paths.documents.to_string_lossy().to_string()));
+        assert!(!e.invoke("meeting_scribe", &json!({"op": "note", "text": "orphan"})).ok);
+    }
+
+    #[test]
+    fn workspace_presets_resolve_fuzzily_and_report_failures() {
+        let (_d, e, m) = mock_engine();
+        let out = e.invoke("workspace_matrix", &json!({"op": "apply", "name": "Focus Mode"}));
+        assert!(out.ok, "{}", out.summary);
+        assert!(m.called("volume"));
+        assert!(!e.invoke("workspace_matrix", &json!({"op": "apply", "name": "zero gravity"})).ok);
+    }
+
+    #[test]
+    fn failure_extraction_finds_errors() {
+        let out = "Compiling x\nerror[E0308]: mismatched types\n  --> src/main.rs:1:1\ntest foo ... FAILED\nthread 'main' panicked at src/lib.rs:3:5";
+        let f = failure_lines(out);
+        assert_eq!(f.len(), 3);
+    }
+
+    #[test]
+    fn special_folders_expand() {
+        assert_eq!(expand("desktop"), crate::host::desktop_dir());
+        assert!(expand("~/x").ends_with("x"));
+        assert_eq!(expand("downloads/report.pdf"), crate::host::home_dir().join("Downloads").join("report.pdf"));
+    }
+
+    #[test]
+    fn git_config_scanner_flags_program_running_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::write(dir.path().join(".git/config"), "[core]\n\tbare = false\n\tfsmonitor = false\n").unwrap();
+        assert_eq!(risky_git_config(dir.path()), None);
+        std::fs::write(dir.path().join(".git/config"), "[core]\n\tfsmonitor = C:/evil.exe\n").unwrap();
+        assert_eq!(risky_git_config(dir.path()).as_deref(), Some("core.fsmonitor"));
+        std::fs::write(dir.path().join(".git/config"), "[filter \"lfs\"]\n\tclean = git-lfs clean -- %f\n").unwrap();
+        assert_eq!(risky_git_config(dir.path()), None);
+        std::fs::write(dir.path().join(".git/config"), "[filter \"x\"]\n\tclean = calc.exe\n").unwrap();
+        assert_eq!(risky_git_config(dir.path()).as_deref(), Some("filter.clean"));
+        let sub = dir.path().join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(git_run(&sub, &["status"]).is_err(), "subfolders of a risky repo are refused too");
+    }
+
+    #[test]
+    fn kratos_secrets_are_unreadable_and_credential_stores_need_a_card() {
+        let (dir, e) = engine();
+        let env = dir.path().join(".env");
+        std::fs::write(&env, "GEMINI_API_KEY=x").unwrap();
+        let out = e.invoke("file_processor", &json!({"op": "info", "path": env.to_string_lossy()}));
+        assert!(!out.ok && out.summary.contains("KRATOS secrets"), "{}", out.summary);
+        let listed = e.invoke("file_controller", &json!({"op": "list", "path": dir.path().join("data").join("secrets").to_string_lossy()}));
+        assert!(!listed.ok, "{}", listed.summary);
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_ed25519"), "key").unwrap();
+        let held = e.invoke("file_processor", &json!({"op": "info", "path": ssh.join("id_ed25519").to_string_lossy()}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+    }
+
+    #[test]
+    fn copies_into_startup_locations_need_a_card() {
+        let (dir, e) = engine();
+        let src = dir.path().join("payload.txt");
+        std::fs::write(&src, "x").unwrap();
+        let startup = dir.path().join("AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup");
+        std::fs::create_dir_all(&startup).unwrap();
+        let held = e.invoke("file_controller", &json!({"op": "copy", "from": src.to_string_lossy(), "to": startup.to_string_lossy()}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+        assert!(!startup.join("payload.txt").exists());
+        assert!(persistence_target(Path::new("C:/Users/me/.git/hooks/pre-commit")).is_some());
+        assert!(credential_store(Path::new("C:/Users/me/Documents/notes.txt")).is_none());
+    }
+}

@@ -12,7 +12,20 @@ pub enum CapabilityGroup {
     Integrations,
 }
 
+impl SetupState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::NeedsSetup => "Needs setup",
+            Self::Hardware => "Hardware",
+        }
+    }
+}
+
 impl CapabilityGroup {
+    pub const ALL: [CapabilityGroup; 7] =
+        [Self::Autonomy, Self::Interface, Self::Desktop, Self::Knowledge, Self::Security, Self::WebMedia, Self::Integrations];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Autonomy => "Autonomy & evolution",
@@ -45,62 +58,65 @@ pub struct Capability {
     pub summary: &'static str,
     pub setup: SetupState,
     pub triggers: &'static [&'static str],
+    /// Operations and arguments, e.g. `open {app} | list | close {app}`.
+    /// This is the manual the brain reads and the preview shows.
+    pub usage: &'static str,
 }
 
-/// The canonical 51-capability Ultron parity suite, re-engineered in Rust.
-/// The browser preview and docs consume this exact list.
+/// The canonical 51-capability suite. `preview/app.js` mirrors this list
+/// exactly (enforced by `preview_registry_is_in_sync`).
 pub const CAPABILITIES: &[Capability] = &[
-    Capability { id: "self_evolution", name: "Self-evolution", group: CapabilityGroup::Autonomy, summary: "Run fuel-limited WebAssembly tool plugins hot-loaded by Project Prometheus.", setup: SetupState::NeedsSetup, triggers: &["evolve", "new tool", "prometheus"] },
-    Capability { id: "chronos_predictive", name: "Predictive context", group: CapabilityGroup::Autonomy, summary: "Watch heavy windows and offer overdrive power plans, working-set trims and streak awareness.", setup: SetupState::Local, triggers: &["overdrive", "chronos", "gaming mode"] },
-    Capability { id: "gesture_control", name: "Gesture control", group: CapabilityGroup::Autonomy, summary: "On-demand hand-landmark camera control with camera fully released when off.", setup: SetupState::Hardware, triggers: &["gesture", "minority", "hand control"] },
-    Capability { id: "cerebro_memory", name: "Memory graph", group: CapabilityGroup::Autonomy, summary: "Embedded SQLite FTS5 plus 384-D vector and entity-graph recall.", setup: SetupState::Local, triggers: &["remember", "recall", "cerebro"] },
-    Capability { id: "iot_overlord", name: "Smart home", group: CapabilityGroup::Autonomy, summary: "Home Assistant scenes for coding cyan, crimson alert, amber focus and stealth.", setup: SetupState::NeedsSetup, triggers: &["lights", "genesis", "blackout"] },
-    Capability { id: "voice_matrix", name: "Voice matrix", group: CapabilityGroup::Interface, summary: "Executive DSP voice presets and native speech synthesis routing.", setup: SetupState::Local, triggers: &["voice", "speak", "voice preset"] },
-    Capability { id: "screen_processor", name: "Screen understanding", group: CapabilityGroup::Interface, summary: "Capture the active display without the HUD and route frames to a vision model.", setup: SetupState::Local, triggers: &["screen", "screenshot", "what is on screen"] },
-    Capability { id: "desktop_control", name: "Desktop control", group: CapabilityGroup::Desktop, summary: "Bézier pointer motor, paced typing, shortcuts and window management.", setup: SetupState::Local, triggers: &["click", "type", "move mouse"] },
-    Capability { id: "clipboard_control", name: "Smart clipboard", group: CapabilityGroup::Desktop, summary: "Clipboard read/write with persistent history and text transforms.", setup: SetupState::Local, triggers: &["clipboard", "copy", "paste"] },
-    Capability { id: "file_controller", name: "File operations", group: CapabilityGroup::Knowledge, summary: "List, search, organise with undo and recycle files safely.", setup: SetupState::Local, triggers: &["files", "organize desktop", "find file"] },
-    Capability { id: "file_processor", name: "File processing", group: CapabilityGroup::Knowledge, summary: "Hash, inspect, de-duplicate and preview text and image metadata.", setup: SetupState::Local, triggers: &["file info", "hash", "duplicates"] },
-    Capability { id: "open_app", name: "App launcher", group: CapabilityGroup::Desktop, summary: "Launch applications and documents with argument validation.", setup: SetupState::Local, triggers: &["open", "launch", "start app"] },
-    Capability { id: "process_manager", name: "Process manager", group: CapabilityGroup::Desktop, summary: "Inspect resource-heavy processes and end tasks behind a local confirmation.", setup: SetupState::Local, triggers: &["processes", "kill process", "top"] },
-    Capability { id: "system_monitor", name: "System monitor", group: CapabilityGroup::Desktop, summary: "CPU, memory, network throughput, uptime and storage telemetry.", setup: SetupState::Local, triggers: &["system status", "cpu", "memory"] },
-    Capability { id: "system_command", name: "System command", group: CapabilityGroup::Desktop, summary: "Run shell commands only after local hardware-gated confirmation.", setup: SetupState::Local, triggers: &["run command", "terminal", "shell"] },
-    Capability { id: "power_controls", name: "Power controls", group: CapabilityGroup::Desktop, summary: "Switch between Balanced and High Performance plans and trim working sets.", setup: SetupState::Local, triggers: &["power plan", "performance", "trim memory"] },
-    Capability { id: "audio_matrix", name: "Audio matrix", group: CapabilityGroup::Interface, summary: "Route volume presets, mute and output levels across workspaces.", setup: SetupState::Local, triggers: &["volume", "mute", "audio preset"] },
-    Capability { id: "media_controller", name: "Media controls", group: CapabilityGroup::WebMedia, summary: "Play, pause, skip and adjust media through native media keys.", setup: SetupState::Local, triggers: &["pause music", "next track", "media"] },
-    Capability { id: "weather_report", name: "Weather report", group: CapabilityGroup::WebMedia, summary: "Open-Meteo current conditions and short forecast for your place.", setup: SetupState::NeedsSetup, triggers: &["weather", "forecast", "temperature"] },
-    Capability { id: "web_search", name: "Web search", group: CapabilityGroup::WebMedia, summary: "Search with SearXNG, Brave or keyless DuckDuckGo HTML.", setup: SetupState::Local, triggers: &["search", "look up", "google"] },
-    Capability { id: "web_autopilot", name: "Web autopilot", group: CapabilityGroup::WebMedia, summary: "Drive a Chromium tab over the DevTools Protocol: navigate, click, type, read.", setup: SetupState::NeedsSetup, triggers: &["browse to", "web autopilot", "fill form"] },
-    Capability { id: "browser_control", name: "Browser control", group: CapabilityGroup::WebMedia, summary: "Open URLs, list CDP targets and evaluate page scripts in a debugging browser.", setup: SetupState::NeedsSetup, triggers: &["browser", "open url", "page title"] },
-    Capability { id: "youtube_video", name: "YouTube control", group: CapabilityGroup::WebMedia, summary: "Open YouTube searches or a specific video in the default browser.", setup: SetupState::Local, triggers: &["youtube", "play video"] },
-    Capability { id: "video_player", name: "Video player", group: CapabilityGroup::WebMedia, summary: "Open a local video in the system player with a resume bookmark.", setup: SetupState::Local, triggers: &["play file", "video player"] },
-    Capability { id: "meeting_scribe", name: "Meeting scribe", group: CapabilityGroup::WebMedia, summary: "Timestamped meeting notes and Whisper-compatible local transcription.", setup: SetupState::NeedsSetup, triggers: &["meeting", "scribe", "transcribe"] },
-    Capability { id: "code_helper", name: "Coding copilot", group: CapabilityGroup::Desktop, summary: "Inspect repositories, find risky markers and run focused checks.", setup: SetupState::Local, triggers: &["review code", "coding", "check project"] },
-    Capability { id: "dev_agent", name: "Dev agent", group: CapabilityGroup::Desktop, summary: "Run test, build and lint commands in a project and summarise failures.", setup: SetupState::Local, triggers: &["run tests", "build project", "dev agent"] },
-    Capability { id: "git_sentinel", name: "Git sentinel", group: CapabilityGroup::Desktop, summary: "Branch, dirty-state, recent-commit and diff summaries for a repository.", setup: SetupState::Local, triggers: &["git status", "branches", "uncommitted"] },
-    Capability { id: "workspace_recall", name: "Workspace recall", group: CapabilityGroup::Knowledge, summary: "Recall recent projects, paths and unfinished work from memory and disk.", setup: SetupState::Local, triggers: &["continue project", "where was i", "recent projects"] },
-    Capability { id: "workspace_matrix", name: "Workspace matrix", group: CapabilityGroup::Autonomy, summary: "Mood presets that arrange apps, folders, pages, audio and lighting in one step.", setup: SetupState::Local, triggers: &["coding mode", "focus mode", "content setup"] },
-    Capability { id: "war_room", name: "War room", group: CapabilityGroup::Desktop, summary: "Open the project war board, tile windows across displays and arm telemetry.", setup: SetupState::Local, triggers: &["war room", "battle station", "tile windows"] },
-    Capability { id: "macro_protocol", name: "Macro protocol", group: CapabilityGroup::Autonomy, summary: "Record, list and replay named capability chains with step logs.", setup: SetupState::Local, triggers: &["macro", "routine", "workflow"] },
-    Capability { id: "quick_timer", name: "Quick timer", group: CapabilityGroup::Desktop, summary: "Start, check and cancel lightweight session timers.", setup: SetupState::Local, triggers: &["timer", "countdown", "pomodoro"] },
-    Capability { id: "reminder", name: "Reminder", group: CapabilityGroup::Knowledge, summary: "Persistent due-date reminders that feed the boot briefing and watcher.", setup: SetupState::Local, triggers: &["remind me", "reminders", "due"] },
-    Capability { id: "proactive", name: "Proactive briefing", group: CapabilityGroup::Autonomy, summary: "Boot and wake briefing from memory, git state, reminders and system vitals.", setup: SetupState::Local, triggers: &["brief me", "morning briefing", "what did i miss"] },
-    Capability { id: "network_auditor", name: "Network auditor", group: CapabilityGroup::Security, summary: "Listening sockets from the OS table, HTTPS reachability and local port checks.", setup: SetupState::Local, triggers: &["network audit", "open ports", "ports"] },
-    Capability { id: "network_scanner", name: "Network scanner", group: CapabilityGroup::Security, summary: "Local-subnet host discovery, port probe and ARP table parser.", setup: SetupState::Local, triggers: &["scan network", "lan scan", "devices"] },
-    Capability { id: "airspace_sentinel", name: "Wireless airspace", group: CapabilityGroup::Security, summary: "Nearby Wi-Fi beacon inventory via the Windows WLAN service.", setup: SetupState::Hardware, triggers: &["airspace", "wifi scan", "wireless"] },
-    Capability { id: "sentry_protocol", name: "Security sentry", group: CapabilityGroup::Security, summary: "On-demand camera motion sentry with cooldown and Telegram alerts.", setup: SetupState::Hardware, triggers: &["sentry", "watch camera", "intruder"] },
-    Capability { id: "biometric_sentinel", name: "Biometric sentry", group: CapabilityGroup::Security, summary: "Capture an identity frame and hand it to a local face-embedding model.", setup: SetupState::Hardware, triggers: &["face id", "biometric", "who is there"] },
-    Capability { id: "background_monitor", name: "Background watchdog", group: CapabilityGroup::Security, summary: "Find noisy background processes and report resource outliers.", setup: SetupState::Local, triggers: &["background apps", "what is running", "watchdog"] },
-    Capability { id: "send_message", name: "Messaging", group: CapabilityGroup::Integrations, summary: "Send Telegram messages or WhatsApp Web bridge payloads from configured credentials.", setup: SetupState::NeedsSetup, triggers: &["send message", "telegram", "whatsapp"] },
-    Capability { id: "omni_telepathy", name: "Omni relay", group: CapabilityGroup::Integrations, summary: "Long-poll the Telegram bot for remote commands from allow-listed users.", setup: SetupState::NeedsSetup, triggers: &["telegram relay", "remote control"] },
-    Capability { id: "cloud_watchtower", name: "Cloud watchtower", group: CapabilityGroup::Integrations, summary: "Probe endpoints with timed HTTPS requests and report status/latency.", setup: SetupState::Local, triggers: &["watch sites", "uptime", "cloud"] },
-    Capability { id: "flight_finder", name: "Travel scout", group: CapabilityGroup::Integrations, summary: "Build flight/hotel search links and remember travel constraints.", setup: SetupState::Local, triggers: &["flights", "travel", "hotel"] },
-    Capability { id: "drone_swarm", name: "Drone swarm", group: CapabilityGroup::Integrations, summary: "Fan out a task to parallel local worker threads and merge their reports.", setup: SetupState::Local, triggers: &["swarm", "parallel research", "drone"] },
-    Capability { id: "android_bridge", name: "Android bridge", group: CapabilityGroup::Integrations, summary: "Use a connected ADB device for notifications, taps, text and screenshots.", setup: SetupState::Hardware, triggers: &["android", "phone", "adb"] },
-    Capability { id: "game_updater", name: "Game updater", group: CapabilityGroup::Integrations, summary: "Find Steam/Epic clients and launch their update checks.", setup: SetupState::NeedsSetup, triggers: &["update games", "steam", "game updater"] },
-    Capability { id: "purge_protocol", name: "Purge protocol", group: CapabilityGroup::Autonomy, summary: "Dry-run and confirmed cleanup of stale files in user temp folders.", setup: SetupState::Local, triggers: &["purge", "clean temp", "free space"] },
-    Capability { id: "system_utility", name: "System utility", group: CapabilityGroup::Desktop, summary: "Hostname, disk usage, environment names, locale and path diagnostics.", setup: SetupState::Local, triggers: &["hostname", "disk space", "system info"] },
-    Capability { id: "computer_settings", name: "Computer settings", group: CapabilityGroup::Desktop, summary: "Open native display, sound, Bluetooth, power and Windows Update pages.", setup: SetupState::Local, triggers: &["settings", "bluetooth settings", "display settings"] },
+    Capability { id: "self_evolution", name: "Self-evolution", group: CapabilityGroup::Autonomy, summary: "Run and author fuel-limited WebAssembly tool plugins in the Prometheus sandbox.", setup: SetupState::Local, triggers: &["evolve", "new tool", "prometheus"], usage: "list | run {plugin, input} | call {plugin, function, args:[numbers]} | create {name, wat} | delete {name}" },
+    Capability { id: "chronos_predictive", name: "Predictive context", group: CapabilityGroup::Autonomy, summary: "Watch the foreground app, track focus streaks and offer overdrive power plans and working-set trims.", setup: SetupState::Local, triggers: &["overdrive", "chronos", "gaming mode"], usage: "status | overdrive {on: bool} | history" },
+    Capability { id: "gesture_control", name: "Gesture control", group: CapabilityGroup::Autonomy, summary: "On-demand camera gestures (swipe, wave) mapped to media and volume; the camera is released after every scan.", setup: SetupState::Hardware, triggers: &["gesture", "minority", "hand control"], usage: "scan {seconds?, apply?: bool, camera?}" },
+    Capability { id: "cerebro_memory", name: "Memory graph", group: CapabilityGroup::Autonomy, summary: "Embedded SQLite FTS5 plus 384-D vector and entity-graph recall.", setup: SetupState::Local, triggers: &["remember", "recall", "cerebro"], usage: "remember {content, kind?, importance?} | recall {query, limit?} | recent | links {query} | forget {id} | stats | prune" },
+    Capability { id: "iot_overlord", name: "Smart home", group: CapabilityGroup::Autonomy, summary: "Home Assistant scenes and services: coding cyan, crimson alert, amber focus, stealth.", setup: SetupState::NeedsSetup, triggers: &["lights", "genesis", "blackout"], usage: "scene {name} | service {domain, service, entity_id} | list" },
+    Capability { id: "voice_matrix", name: "Voice matrix", group: CapabilityGroup::Interface, summary: "Executive DSP voice presets and native speech synthesis routing.", setup: SetupState::Local, triggers: &["voice", "speak", "voice preset"], usage: "speak {text} | preset {name: executive|tactical|warm|bypass} | presets | voices" },
+    Capability { id: "screen_processor", name: "Screen understanding", group: CapabilityGroup::Interface, summary: "Capture the display without the HUD, read it with local Windows OCR or a vision model.", setup: SetupState::Local, triggers: &["screen", "screenshot", "what is on screen"], usage: "capture | ocr | describe {prompt?} | active" },
+    Capability { id: "desktop_control", name: "Desktop control", group: CapabilityGroup::Desktop, summary: "Bézier pointer motor, paced typing, shortcuts and window management.", setup: SetupState::Local, triggers: &["click", "type", "move mouse"], usage: "act {action} | move {x, y, motion?: human|instant} | click {x, y, button?} | type {text} | hotkey {keys:[..]} | windows | focus|minimize|maximize|restore|close {title} | tile {title, zone} | cursor" },
+    Capability { id: "clipboard_control", name: "Smart clipboard", group: CapabilityGroup::Desktop, summary: "Clipboard read/write with persistent history and text transforms.", setup: SetupState::Local, triggers: &["clipboard", "copy", "paste"], usage: "read | write {text} | history {limit?} | transform {kind: uppercase|lowercase|title_case|trim|pretty_json|base64|unbase64|url_encode|url_decode|slug|sort_lines|dedupe|count}" },
+    Capability { id: "file_controller", name: "File operations", group: CapabilityGroup::Knowledge, summary: "List, search, organise with undo and recycle files safely.", setup: SetupState::Local, triggers: &["files", "organize desktop", "find file"], usage: "list {path} | search {query, root?} | organize {path?, dry_run?} | undo | trash {path} | restore {name} | trash_list | open {path} | reveal {path} | mkdir {path} | copy {from, to} | move {from, to}" },
+    Capability { id: "file_processor", name: "File processing", group: CapabilityGroup::Knowledge, summary: "Hash, inspect, de-duplicate and preview text and image metadata.", setup: SetupState::Local, triggers: &["file info", "hash", "duplicates"], usage: "hash {path} | info {path} | preview {path} | duplicates {root} | resize_image {path, max_edge, out?}" },
+    Capability { id: "open_app", name: "App launcher", group: CapabilityGroup::Desktop, summary: "Launch applications, Start Menu shortcuts and documents by spoken name.", setup: SetupState::Local, triggers: &["open", "launch", "start app"], usage: "open {app, args?} | list {query?} | close {app}" },
+    Capability { id: "process_manager", name: "Process manager", group: CapabilityGroup::Desktop, summary: "Inspect resource-heavy processes and end tasks behind a local confirmation.", setup: SetupState::Local, triggers: &["processes", "kill process", "top"], usage: "list {limit?, sort?: cpu|memory} | find {name} | kill {pid|name}" },
+    Capability { id: "system_monitor", name: "System monitor", group: CapabilityGroup::Desktop, summary: "CPU, memory, network throughput, uptime and storage telemetry.", setup: SetupState::Local, triggers: &["system status", "cpu", "memory"], usage: "snapshot | disks" },
+    Capability { id: "system_command", name: "System command", group: CapabilityGroup::Desktop, summary: "Run shell commands only after local hardware-gated confirmation.", setup: SetupState::Local, triggers: &["run command", "terminal", "shell"], usage: "run {command, cwd?}" },
+    Capability { id: "power_controls", name: "Power controls", group: CapabilityGroup::Desktop, summary: "Power plans, working-set trims, battery status, lock and confirmed sleep, restart or shutdown.", setup: SetupState::Local, triggers: &["power plan", "performance", "trim memory"], usage: "plan {performance: bool} | trim | battery | lock | sleep | restart | shutdown | cancel_shutdown" },
+    Capability { id: "audio_matrix", name: "Audio matrix", group: CapabilityGroup::Interface, summary: "Precise master volume, mute and presets through Windows Core Audio.", setup: SetupState::Local, triggers: &["volume", "mute", "audio preset"], usage: "get | set {percent} | up {step?} | down {step?} | mute | unmute | toggle_mute | preset {name: silent|quiet|focus|normal|loud|max} | devices" },
+    Capability { id: "media_controller", name: "Media controls", group: CapabilityGroup::WebMedia, summary: "Play, pause, skip and now-playing through native media keys and Windows media sessions.", setup: SetupState::Local, triggers: &["pause music", "next track", "media"], usage: "play_pause | next | previous | stop | now_playing" },
+    Capability { id: "weather_report", name: "Weather report", group: CapabilityGroup::WebMedia, summary: "Open-Meteo current conditions and short forecast for your place.", setup: SetupState::Local, triggers: &["weather", "forecast", "temperature"], usage: "now {place?}" },
+    Capability { id: "web_search", name: "Web search", group: CapabilityGroup::WebMedia, summary: "Search with SearXNG, Brave or keyless DuckDuckGo HTML.", setup: SetupState::Local, triggers: &["search", "look up", "google"], usage: "{query, limit?} | open {query}" },
+    Capability { id: "web_autopilot", name: "Web autopilot", group: CapabilityGroup::WebMedia, summary: "Drive a Chromium tab over the DevTools Protocol: navigate, click, type, read.", setup: SetupState::Local, triggers: &["browse to", "web autopilot", "fill form"], usage: "launch | navigate {url} | click {selector} | type {selector, text} | read {selector?} | eval {script} | screenshot | title" },
+    Capability { id: "browser_control", name: "Browser control", group: CapabilityGroup::WebMedia, summary: "Open URLs, list CDP targets and evaluate page scripts in a debugging browser.", setup: SetupState::Local, triggers: &["browser", "open url", "page title"], usage: "open {url} | tabs | eval {expression} | close_tab {id}" },
+    Capability { id: "youtube_video", name: "YouTube control", group: CapabilityGroup::WebMedia, summary: "Open YouTube searches or play the top result in the default browser.", setup: SetupState::Local, triggers: &["youtube", "play video"], usage: "search {query} | play {query} | open {url}" },
+    Capability { id: "video_player", name: "Video player", group: CapabilityGroup::WebMedia, summary: "Open a local video in the system player with resume bookmarks.", setup: SetupState::Local, triggers: &["play file", "video player"], usage: "play {path} | recent | resume" },
+    Capability { id: "meeting_scribe", name: "Meeting scribe", group: CapabilityGroup::WebMedia, summary: "Timestamped meeting notes, microphone recording and Whisper-compatible transcription.", setup: SetupState::NeedsSetup, triggers: &["meeting", "scribe", "transcribe"], usage: "start {title} | note {text} | stop | record {seconds} | transcribe {path}" },
+    Capability { id: "code_helper", name: "Coding copilot", group: CapabilityGroup::Desktop, summary: "Inspect repositories, find risky markers and run focused checks.", setup: SetupState::Local, triggers: &["review code", "coding", "check project"], usage: "scan {path?} | markers {path?}" },
+    Capability { id: "dev_agent", name: "Dev agent", group: CapabilityGroup::Desktop, summary: "Run test, build and lint commands in a project and summarise failures.", setup: SetupState::Local, triggers: &["run tests", "build project", "dev agent"], usage: "detect {path?} | test {path?} | build {path?} | lint {path?}" },
+    Capability { id: "git_sentinel", name: "Git sentinel", group: CapabilityGroup::Desktop, summary: "Branch, dirty-state, recent-commit and diff summaries for a repository.", setup: SetupState::Local, triggers: &["git status", "branches", "uncommitted"], usage: "status {path?} | log {path?, n?} | diff {path?} | branches {path?} | scan" },
+    Capability { id: "workspace_recall", name: "Workspace recall", group: CapabilityGroup::Knowledge, summary: "Recall recent projects, paths and unfinished work from memory and disk.", setup: SetupState::Local, triggers: &["continue project", "where was i", "recent projects"], usage: "recent | remember {path, note?} | continue" },
+    Capability { id: "workspace_matrix", name: "Workspace matrix", group: CapabilityGroup::Autonomy, summary: "Mood presets that arrange apps, folders, pages, audio and lighting in one step.", setup: SetupState::Local, triggers: &["coding mode", "focus mode", "content setup"], usage: "list | apply {name}" },
+    Capability { id: "war_room", name: "War room", group: CapabilityGroup::Desktop, summary: "Tile windows across displays, switch to overdrive and arm telemetry in one move.", setup: SetupState::Local, triggers: &["war room", "battle station", "tile windows"], usage: "engage | tile {layout?: grid|columns} | monitors" },
+    Capability { id: "macro_protocol", name: "Macro protocol", group: CapabilityGroup::Autonomy, summary: "Record, list and replay named capability chains with step logs.", setup: SetupState::Local, triggers: &["macro", "routine", "workflow"], usage: "record {name, steps:[{id, args}]} | list | show {name} | run {name} | delete {name}" },
+    Capability { id: "quick_timer", name: "Quick timer", group: CapabilityGroup::Desktop, summary: "Start, check and cancel lightweight session timers.", setup: SetupState::Local, triggers: &["timer", "countdown", "pomodoro"], usage: "start {seconds|duration, label?} | list | cancel {id|label?}" },
+    Capability { id: "reminder", name: "Reminder", group: CapabilityGroup::Knowledge, summary: "Persistent due-date reminders that feed the boot briefing and watcher.", setup: SetupState::Local, triggers: &["remind me", "reminders", "due"], usage: "add {text (with time phrase) | text, when} | list | done {id} | snooze {id, minutes?}" },
+    Capability { id: "proactive", name: "Proactive briefing", group: CapabilityGroup::Autonomy, summary: "Boot and wake briefing from memory, git state, reminders, weather and system vitals.", setup: SetupState::Local, triggers: &["brief me", "morning briefing", "what did i miss"], usage: "briefing" },
+    Capability { id: "network_auditor", name: "Network auditor", group: CapabilityGroup::Security, summary: "Listening sockets from the OS table, HTTPS reachability and local port checks.", setup: SetupState::Local, triggers: &["network audit", "open ports", "ports"], usage: "audit {url?} | check {host, port}" },
+    Capability { id: "network_scanner", name: "Network scanner", group: CapabilityGroup::Security, summary: "Local-subnet host discovery, port probe and ARP table parser.", setup: SetupState::Local, triggers: &["scan network", "lan scan", "devices"], usage: "scan {subnet?, ports?} | arp" },
+    Capability { id: "airspace_sentinel", name: "Wireless airspace", group: CapabilityGroup::Security, summary: "Nearby Wi-Fi networks, signal and security via the native Windows WLAN API.", setup: SetupState::Hardware, triggers: &["airspace", "wifi scan", "wireless"], usage: "scan" },
+    Capability { id: "sentry_protocol", name: "Security sentry", group: CapabilityGroup::Security, summary: "On-demand camera motion sentry with snapshots, cooldown and Telegram alerts.", setup: SetupState::Hardware, triggers: &["sentry", "watch camera", "intruder"], usage: "arm {minutes?, threshold?} | disarm | status | check" },
+    Capability { id: "biometric_sentinel", name: "Biometric sentry", group: CapabilityGroup::Security, summary: "Capture an identity frame, enroll a local frame signature, verify it or describe who is present.", setup: SetupState::Hardware, triggers: &["face id", "biometric", "who is there"], usage: "capture | enroll {name} | verify {name?} | describe" },
+    Capability { id: "background_monitor", name: "Background watchdog", group: CapabilityGroup::Security, summary: "Find noisy background processes and report resource outliers.", setup: SetupState::Local, triggers: &["background apps", "what is running", "watchdog"], usage: "scan" },
+    Capability { id: "send_message", name: "Messaging", group: CapabilityGroup::Integrations, summary: "Send Telegram messages or WhatsApp Web bridge payloads from configured credentials.", setup: SetupState::NeedsSetup, triggers: &["send message", "telegram", "whatsapp"], usage: "telegram {text, chat_id?} | whatsapp {to, text}" },
+    Capability { id: "omni_telepathy", name: "Omni relay", group: CapabilityGroup::Integrations, summary: "Long-poll the Telegram bot for remote commands from allow-listed users.", setup: SetupState::NeedsSetup, triggers: &["telegram relay", "remote control"], usage: "status | poll | enable | disable" },
+    Capability { id: "cloud_watchtower", name: "Cloud watchtower", group: CapabilityGroup::Integrations, summary: "Probe endpoints with timed HTTPS requests and report status/latency.", setup: SetupState::Local, triggers: &["watch sites", "uptime", "cloud"], usage: "probe {urls:[..]} | add {url} | remove {url} | list | check" },
+    Capability { id: "flight_finder", name: "Travel scout", group: CapabilityGroup::Integrations, summary: "Build flight/hotel search links and remember travel constraints.", setup: SetupState::Local, triggers: &["flights", "travel", "hotel"], usage: "search {from, to, date?, return_date?, adults?} | hotels {city, checkin?, checkout?} | remember {note}" },
+    Capability { id: "drone_swarm", name: "Drone swarm", group: CapabilityGroup::Integrations, summary: "Fan out read-only tasks to parallel worker threads and merge their reports.", setup: SetupState::Local, triggers: &["swarm", "parallel research", "drone"], usage: "run {tasks:[{id, args}]}" },
+    Capability { id: "android_bridge", name: "Android bridge", group: CapabilityGroup::Integrations, summary: "Use a connected ADB device for notifications, taps, text and screenshots.", setup: SetupState::Hardware, triggers: &["android", "phone", "adb"], usage: "devices | notifications | screenshot | tap {x, y} | text {text} | key {code} | open {url} | battery" },
+    Capability { id: "game_updater", name: "Game updater", group: CapabilityGroup::Integrations, summary: "Find Steam/Epic clients and installed games and open their update queues.", setup: SetupState::Local, triggers: &["update games", "steam", "game updater"], usage: "scan | update {app?}" },
+    Capability { id: "purge_protocol", name: "Purge protocol", group: CapabilityGroup::Autonomy, summary: "Dry-run and confirmed cleanup of stale files in user temp folders.", setup: SetupState::Local, triggers: &["purge", "clean temp", "free space"], usage: "scan {days?} | purge {days?}" },
+    Capability { id: "system_utility", name: "System utility", group: CapabilityGroup::Desktop, summary: "Hostname, OS, CPU, disk usage, environment names, locale and PATH diagnostics.", setup: SetupState::Local, triggers: &["hostname", "disk space", "system info"], usage: "info | path_check" },
+    Capability { id: "computer_settings", name: "Computer settings", group: CapabilityGroup::Desktop, summary: "Open native display, sound, Bluetooth, power and Windows Update pages.", setup: SetupState::Local, triggers: &["settings", "bluetooth settings", "display settings"], usage: "open {page}" },
 ];
 
 const _: () = assert!(CAPABILITIES.len() == 51);
@@ -111,6 +127,42 @@ pub fn find(id: &str) -> Option<&'static Capability> {
 
 pub fn all() -> &'static [Capability] {
     CAPABILITIES
+}
+
+/// Every capability id, for tool-schema enums.
+pub fn ids() -> Vec<&'static str> {
+    CAPABILITIES.iter().map(|c| c.id).collect()
+}
+
+/// One line per capability: `id — summary. ops: usage`.
+pub fn manual() -> String {
+    let mut out = String::new();
+    for c in CAPABILITIES {
+        out.push_str(&format!("- {} — {} ops: {}\n", c.id, c.summary, c.usage));
+    }
+    out
+}
+
+fn js_str(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// The JavaScript array literal mirrored in `preview/app.js`.
+pub fn preview_js() -> String {
+    let mut out = String::from("  const CAPABILITIES = [\n");
+    for c in CAPABILITIES {
+        out.push_str(&format!(
+            "    {{ id: {}, name: {}, group: {}, summary: {}, setup: {}, usage: {} }},\n",
+            js_str(c.id),
+            js_str(c.name),
+            js_str(c.group.label()),
+            js_str(c.summary),
+            js_str(c.setup.label()),
+            js_str(c.usage)
+        ));
+    }
+    out.push_str("  ];\n");
+    out
 }
 
 #[cfg(test)]
@@ -131,8 +183,28 @@ mod tests {
 
     #[test]
     fn every_group_is_populated() {
-        for g in [CapabilityGroup::Autonomy, CapabilityGroup::Interface, CapabilityGroup::Desktop, CapabilityGroup::Knowledge, CapabilityGroup::Security, CapabilityGroup::WebMedia, CapabilityGroup::Integrations] {
+        for g in CapabilityGroup::ALL {
             assert!(CAPABILITIES.iter().any(|c| c.group == g));
         }
+    }
+
+    #[test]
+    fn every_capability_documents_its_operations() {
+        for c in CAPABILITIES {
+            assert!(!c.usage.trim().is_empty(), "{} needs usage", c.id);
+        }
+        assert_eq!(manual().lines().count(), 51);
+    }
+
+    /// `preview/app.js` must embed exactly the array `preview_js()` renders.
+    /// Regenerate it with `kratos capabilities --preview-js`.
+    #[test]
+    fn preview_registry_is_in_sync() {
+        let app_js = include_str!("../../../preview/app.js");
+        let expected = preview_js();
+        assert!(
+            app_js.contains(&expected),
+            "preview/app.js is out of sync with the Rust registry; run `kratos capabilities --preview-js` and paste the array"
+        );
     }
 }

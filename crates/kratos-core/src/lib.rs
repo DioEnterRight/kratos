@@ -4,11 +4,16 @@
 //! Win32, DXGI, X11, audio devices and GPU code live in the platform crates.
 
 pub mod config;
+pub mod events;
+pub mod persona;
 pub mod safety;
+pub mod settings;
 pub mod types;
 
 pub use config::{KratosConfig, Secrets};
+pub use events::{ActiveContext, EventBus, FeedEntry, FeedKind, KratosEvent, LiveLevels, LiveStats, Speaker, ToastLevel, SPECTRUM_BINS};
 pub use safety::{ConfirmTicket, PendingConfirmation, SafetyGate, SafetyMode};
+pub use settings::{SecretValue, SettingsSnapshot, SettingsUpdate};
 pub use types::*;
 
 use thiserror::Error;
@@ -32,3 +37,13 @@ pub enum KratosError {
 }
 
 pub type Result<T> = std::result::Result<T, KratosError>;
+
+/// Milliseconds since the Unix epoch (0 if the clock is before 1970).
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Seconds since the Unix epoch (0 if the clock is before 1970).
+pub fn unix_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}

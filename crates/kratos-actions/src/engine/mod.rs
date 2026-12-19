@@ -1,0 +1,751 @@
+//! The capability engine: real implementations of all 51 capabilities.
+//!
+//! Every invocation flows through [`CapabilityEngine::invoke`]. Operations
+//! that can destroy data, end processes, run shell commands or speak for the
+//! user are never executed on the first call: the engine files a pending
+//! confirmation with the hardware safety gate and returns
+//! `needs_confirmation`. The pending ticket carries the exact
+//! `Action::Capability` (with any targets pinned at request time) that
+//! [`CapabilityEngine::execute_ticket_action`] runs after the local HUD
+//! confirmation.
+//!
+//! Confirmations come in two tiers. Reversible or low-stakes operations
+//! (organising files, moving to the Kratos trash, closing a window, forgetting
+//! a memory) honour `[safety].confirm_destructive`. Irreversible or
+//! high-stakes ones (shell commands, ending processes, permanent deletion,
+//! power transitions, messages to other people, launching unknown
+//! executables) always require the local confirmation, whatever the config.
+
+mod autonomy;
+mod desktop;
+mod knowledge;
+mod security;
+mod web;
+
+use crate::apps::AppEntry;
+use crate::brain::Brain;
+use crate::host::PlatformHooks;
+use crate::prometheus::Prometheus;
+use crate::telemetry::Telemetry;
+use kratos_core::{
+    Action, ActiveContext, CapabilityOutcome, EventBus, FeedKind, KratosConfig, KratosError, Result, SafetyGate, Secrets, ToastLevel,
+};
+use kratos_memory::Cerebro;
+use serde_json::{json, Value};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+pub use autonomy::ChronosState;
+pub use security::SentryHandle;
+
+/// Shared services every capability may use.
+#[derive(Clone)]
+pub struct EngineContext {
+    pub config: Arc<KratosConfig>,
+    pub config_path: PathBuf,
+    pub secrets: Secrets,
+    pub hooks: Arc<dyn PlatformHooks>,
+    pub memory: Arc<Cerebro>,
+    pub gate: Arc<SafetyGate>,
+    pub bus: EventBus,
+}
+
+/// Speech callback installed by the voice engine (DSP-treated TTS).
+pub type Speaker = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Timer {
+    pub id: u64,
+    pub label: String,
+    pub seconds: u64,
+    #[serde(skip)]
+    pub due: Instant,
+}
+
+impl Timer {
+    pub fn remaining(&self) -> Duration {
+        self.due.saturating_duration_since(Instant::now())
+    }
+}
+
+/// Folders the engine writes to or scans, resolved once at start-up.
+#[derive(Debug, Clone)]
+pub(crate) struct EnginePaths {
+    /// Meeting notes go to `documents/Kratos/Meetings`.
+    pub documents: PathBuf,
+    /// Roots the purge protocol cleans.
+    pub temp: Vec<PathBuf>,
+    /// Roots scanned for git repositories and recent projects.
+    pub projects: Vec<PathBuf>,
+}
+
+pub struct CapabilityEngine {
+    pub ctx: EngineContext,
+    pub(crate) telemetry: Mutex<Telemetry>,
+    pub(crate) timers: Mutex<Vec<Timer>>,
+    pub(crate) next_timer: AtomicU64,
+    pub(crate) prometheus: Prometheus,
+    pub(crate) vision: RwLock<Option<Arc<dyn Brain>>>,
+    pub(crate) speaker: RwLock<Option<Speaker>>,
+    pub(crate) app_index: Mutex<Option<(Instant, Vec<AppEntry>)>>,
+    pub(crate) chronos: Mutex<ChronosState>,
+    pub(crate) sentry: Mutex<Option<SentryHandle>>,
+    pub(crate) relay_enabled: AtomicBool,
+    pub(crate) meeting: Mutex<Option<knowledge::Meeting>>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) paths: EnginePaths,
+}
+
+/// Typed access to a JSON argument object.
+pub struct Args<'a>(pub &'a Value);
+
+/// The first number in `text` ("40", "40%", "40 percent", "-12.5").
+fn leading_number(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let start = t.find(|c: char| c.is_ascii_digit() || c == '-' || c == '.')?;
+    let rest = &t[start..];
+    let end = rest
+        .char_indices()
+        .find(|(i, c)| !(c.is_ascii_digit() || *c == '.' || (*c == '-' && *i == 0)))
+        .map(|(i, _)| i)
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+impl<'a> Args<'a> {
+    pub fn op(&self, default: &str) -> String {
+        self.0
+            .get("op")
+            .or_else(|| self.0.get("action"))
+            .or_else(|| self.0.get("operation"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase().replace([' ', '-'], "_"))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    pub fn str(&self, key: &str) -> Option<String> {
+        match self.0.get(key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+
+    pub fn raw_str(&self, key: &str) -> Option<String> {
+        self.0.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    pub fn req(&self, key: &str) -> Result<String> {
+        self.str(key).ok_or_else(|| KratosError::Denied(format!("`{key}` is required")))
+    }
+
+    /// First present string among `keys`.
+    pub fn any_str(&self, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|k| self.str(k))
+    }
+
+    /// First present string among `keys`, or an error naming the first key.
+    pub fn req_any(&self, keys: &[&str]) -> Result<String> {
+        self.any_str(keys).ok_or_else(|| KratosError::Denied(format!("`{}` is required", keys.first().copied().unwrap_or("value"))))
+    }
+
+    pub fn u64(&self, key: &str) -> Option<u64> {
+        match self.0.get(key) {
+            Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)),
+            Some(Value::String(s)) => leading_number(s).filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64),
+            _ => None,
+        }
+    }
+
+    pub fn f64(&self, key: &str) -> Option<f64> {
+        match self.0.get(key) {
+            Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()),
+            Some(Value::String(s)) => leading_number(s).filter(|f| f.is_finite()),
+            _ => None,
+        }
+    }
+
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        match self.0.get(key) {
+            Some(Value::Bool(b)) => Some(*b),
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "on" | "1" | "y" => Some(true),
+                "false" | "no" | "off" | "0" | "n" => Some(false),
+                _ => None,
+            },
+            Some(Value::Number(n)) => Some(n.as_f64().unwrap_or(0.0) != 0.0),
+            _ => None,
+        }
+    }
+
+    pub fn list(&self, key: &str) -> Vec<String> {
+        match self.0.get(key) {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| match v {
+                    Value::String(s) => Some(s.trim().to_string()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                })
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Some(Value::String(s)) => s.split([',', '\n']).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Free text: `query`, `text`, `q` or `input`.
+    pub fn query(&self) -> Option<String> {
+        ["query", "text", "q", "input", "prompt"].iter().find_map(|k| self.str(k))
+    }
+
+    /// A user path argument, expanded (`~`, `%VAR%`, "desktop/...").
+    pub fn path(&self, key: &str) -> Option<PathBuf> {
+        self.str(key).map(|p| crate::host::expand_user_path(&p))
+    }
+}
+
+/// Accept args as an object, a JSON-encoded string, or free text.
+pub fn normalize_args(args: &Value) -> Value {
+    match args {
+        Value::Object(_) => args.clone(),
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(v @ Value::Object(_)) => v,
+            _ if s.trim().is_empty() => json!({}),
+            _ => json!({ "query": s }),
+        },
+        Value::Null => json!({}),
+        other => json!({ "query": other.to_string() }),
+    }
+}
+
+pub(crate) fn outcome(summary: impl Into<String>, data: Value) -> Result<CapabilityOutcome> {
+    Ok(CapabilityOutcome::with_data(summary, data))
+}
+
+pub(crate) fn unknown_op(id: &str, op: &str, usage: &str) -> KratosError {
+    KratosError::Denied(format!("{id} has no operation `{op}`; operations: {usage}"))
+}
+
+/// Upper bound on a spoken summary; the full result stays in `data`.
+const MAX_SUMMARY_CHARS: usize = 1_200;
+/// Capabilities may invoke capabilities (macros, `act` with a capability
+/// action); this bounds the nesting so a self-referencing macro cannot
+/// recurse until the stack overflows.
+const MAX_NESTING: u32 = 4;
+
+// The initializers are already `const`; clippy on the windows-gnu std build still
+// reports `missing_const_for_thread_local` for the expansion.
+thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+    #[allow(clippy::missing_const_for_thread_local)]
+    static PROBE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Restores a thread-local `Cell` value when dropped (also on unwind).
+struct Restore<T: Copy + 'static> {
+    key: &'static std::thread::LocalKey<Cell<T>>,
+    value: T,
+}
+
+impl<T: Copy + 'static> Drop for Restore<T> {
+    fn drop(&mut self) {
+        let value = self.value;
+        self.key.with(|c| c.set(value));
+    }
+}
+
+/// Run `f` in probe mode: capabilities that would file a confirmation return
+/// a `needs_confirmation` outcome describing it instead of filing it. Used to
+/// pause macros at a destructive step with one macro-level confirmation.
+pub(crate) fn probe<T>(f: impl FnOnce() -> T) -> T {
+    let previous = PROBE.with(|p| p.replace(true));
+    let _restore = Restore { key: &PROBE, value: previous };
+    f()
+}
+
+/// True when an outcome is a probe-mode "would need confirmation" marker.
+pub(crate) fn is_probe_pending(out: &CapabilityOutcome) -> bool {
+    out.needs_confirmation && out.data.get("probe").and_then(Value::as_bool) == Some(true)
+}
+
+impl CapabilityEngine {
+    pub fn new(ctx: EngineContext) -> Self {
+        let data_dir = kratos_core::config::user_data_dir();
+        let plugin_dir = ctx.config.resolved_plugin_dir(&ctx.config_path);
+        let prometheus = Prometheus::new(plugin_dir, ctx.config.prometheus.fuel, ctx.config.prometheus.max_memory_mb);
+        if ctx.config.prometheus.enabled {
+            if let Err(e) = prometheus.seed_examples() {
+                tracing::warn!("could not seed Prometheus examples: {e}");
+            }
+        }
+        let relay = ctx.config.alerts.relay_enabled;
+        let paths = EnginePaths {
+            documents: crate::host::documents_dir(),
+            temp: knowledge::temp_dirs(),
+            projects: knowledge::workspace_roots(&ctx.config, &ctx.config_path),
+        };
+        Self {
+            ctx,
+            telemetry: Mutex::new(Telemetry::new()),
+            timers: Mutex::new(Vec::new()),
+            next_timer: AtomicU64::new(1),
+            prometheus,
+            vision: RwLock::new(None),
+            speaker: RwLock::new(None),
+            app_index: Mutex::new(None),
+            chronos: Mutex::new(ChronosState::default()),
+            sentry: Mutex::new(None),
+            relay_enabled: AtomicBool::new(relay),
+            meeting: Mutex::new(None),
+            data_dir,
+            paths,
+        }
+    }
+
+    /// Install a vision-capable brain for screen and camera descriptions.
+    pub fn set_vision(&self, brain: Option<Arc<dyn Brain>>) {
+        if let Ok(mut v) = self.vision.write() {
+            *v = brain;
+        }
+    }
+
+    /// Install the voice engine's speaker (DSP-treated speech).
+    pub fn set_speaker(&self, speaker: Option<Speaker>) {
+        if let Ok(mut s) = self.speaker.write() {
+            *s = speaker;
+        }
+    }
+
+    pub fn config(&self) -> &KratosConfig {
+        &self.ctx.config
+    }
+
+    pub fn address(&self) -> String {
+        self.ctx.config.address()
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) fn subdir(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.data_dir.join(name);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    pub(crate) fn secret(&self, env_name: &str) -> Option<String> {
+        if env_name.trim().is_empty() {
+            return None;
+        }
+        if let Some(v) = self.ctx.secrets.get(env_name) {
+            return Some(v.to_string());
+        }
+        // Fall back to the DPAPI store (`kratos secret set NAME`).
+        self.ctx
+            .hooks
+            .system_control("secret_load", &json!({ "name": env_name }))
+            .ok()
+            .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_string))
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn say(&self, text: &str) -> Result<String> {
+        let speaker = self.speaker.read().ok().and_then(|s| s.clone());
+        match speaker {
+            Some(speak) => speak(text),
+            None => self.ctx.hooks.speak(text),
+        }
+    }
+
+    /// File a local confirmation for a reversible / low-stakes operation
+    /// unless this call already carries one. Honours
+    /// `[safety].confirm_destructive`.
+    pub(crate) fn confirm(&self, confirmed: bool, id: &str, args: &Value, summary: String, reason: String) -> Option<CapabilityOutcome> {
+        if confirmed || !self.ctx.config.safety.confirm_destructive {
+            return None;
+        }
+        Some(self.file_confirmation(id, args, summary, reason))
+    }
+
+    /// File a local confirmation for an irreversible / high-stakes operation.
+    /// These always need the local confirmation, whatever the config says.
+    pub(crate) fn confirm_always(
+        &self,
+        confirmed: bool,
+        id: &str,
+        args: &Value,
+        summary: String,
+        reason: String,
+    ) -> Option<CapabilityOutcome> {
+        if confirmed {
+            return None;
+        }
+        Some(self.file_confirmation(id, args, summary, reason))
+    }
+
+    fn file_confirmation(&self, id: &str, args: &Value, summary: String, reason: String) -> CapabilityOutcome {
+        // Head *and* tail survive (a padded payload cannot hide past a cut),
+        // and bidi / zero-width tricks are stripped before the card renders.
+        let summary = kratos_core::safety::display_for_confirmation(&summary, 600);
+        if PROBE.with(Cell::get) {
+            return CapabilityOutcome {
+                ok: false,
+                summary: format!("Needs your confirmation: {summary}"),
+                data: json!({ "probe": true, "id": id, "args": args, "summary": summary, "reason": reason }),
+                needs_confirmation: true,
+            };
+        }
+        let action = Action::Capability { id: id.to_string(), args: args.clone(), summary };
+        let view = self.ctx.gate.request_confirmation(action, reason);
+        self.ctx.bus.confirm(Some(view.clone()));
+        self.ctx.bus.feed(FeedKind::Safety, "Confirmation required", format!("{} — {}", view.summary, view.reason), None, None);
+        CapabilityOutcome::pending(view)
+    }
+
+    /// Invoke a capability. Destructive operations return a pending confirmation.
+    pub fn invoke(&self, id: &str, args: &Value) -> CapabilityOutcome {
+        self.invoke_inner(id, args, false)
+    }
+
+    /// Invoke after the local, hardware-gated confirmation.
+    pub fn invoke_confirmed(&self, id: &str, args: &Value) -> CapabilityOutcome {
+        self.invoke_inner(id, args, true)
+    }
+
+    fn invoke_inner(&self, id: &str, args: &Value, confirmed: bool) -> CapabilityOutcome {
+        let args = normalize_args(args);
+        if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped {
+            return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+        }
+        let Some(cap) = crate::registry::find(id.trim()) else {
+            return CapabilityOutcome::error(format!("Unknown capability `{id}`. Known ids: {}", crate::registry::ids().join(", ")));
+        };
+        let depth = DEPTH.with(Cell::get);
+        if depth >= MAX_NESTING {
+            return CapabilityOutcome::error(format!("{} refused: capability calls may nest at most {MAX_NESTING} levels deep.", cap.name));
+        }
+        DEPTH.with(|d| d.set(depth + 1));
+        let _restore = Restore { key: &DEPTH, value: depth };
+        let mut out = match self.dispatch(cap.id, &args, confirmed) {
+            Ok(outcome) => outcome,
+            Err(KratosError::NotConfigured(msg)) => CapabilityOutcome {
+                ok: false,
+                summary: format!("{} needs setup: {msg}", cap.name),
+                data: json!({ "setup": cap.setup, "error": "not_configured" }),
+                needs_confirmation: false,
+            },
+            Err(KratosError::Denied(msg)) => CapabilityOutcome {
+                ok: false,
+                summary: format!("{}: {}", cap.name, sentence(&msg)),
+                data: json!({ "error": "denied" }),
+                needs_confirmation: false,
+            },
+            Err(KratosError::Backend(msg)) => CapabilityOutcome {
+                ok: false,
+                summary: format!("{} hit a backend fault: {}", cap.name, sentence(&msg)),
+                data: json!({ "error": "backend" }),
+                needs_confirmation: false,
+            },
+            Err(KratosError::Io(err)) => CapabilityOutcome {
+                ok: false,
+                summary: format!("{} failed on the file system: {}", cap.name, sentence(&err.to_string())),
+                data: json!({ "error": "io" }),
+                needs_confirmation: false,
+            },
+            Err(err) => CapabilityOutcome {
+                ok: false,
+                summary: format!("{} failed: {}", cap.name, sentence(&err.to_string())),
+                data: json!({ "error": "other" }),
+                needs_confirmation: false,
+            },
+        };
+        if out.summary.chars().count() > MAX_SUMMARY_CHARS {
+            out.summary = crate::host::truncate(&out.summary, MAX_SUMMARY_CHARS);
+        }
+        out
+    }
+
+    fn dispatch(&self, id: &str, args: &Value, confirmed: bool) -> Result<CapabilityOutcome> {
+        let a = Args(args);
+        match id {
+            "self_evolution" => autonomy::self_evolution(self, &a, confirmed),
+            "chronos_predictive" => autonomy::chronos(self, &a),
+            "gesture_control" => security::gesture(self, &a),
+            "cerebro_memory" => knowledge::cerebro(self, &a, confirmed),
+            "iot_overlord" => web::iot(self, &a),
+            "voice_matrix" => autonomy::voice_matrix(self, &a),
+            "screen_processor" => desktop::screen(self, &a),
+            "desktop_control" => desktop::desktop_control(self, &a, confirmed),
+            "clipboard_control" => desktop::clipboard(self, &a),
+            "file_controller" => knowledge::file_controller(self, &a, confirmed),
+            "file_processor" => knowledge::file_processor(self, &a, confirmed),
+            "open_app" => desktop::open_app(self, &a, confirmed),
+            "process_manager" => desktop::process_manager(self, &a, confirmed),
+            "system_monitor" => desktop::system_monitor(self, &a),
+            "system_command" => desktop::system_command(self, &a, confirmed),
+            "power_controls" => desktop::power(self, &a, confirmed),
+            "audio_matrix" => desktop::audio(self, &a),
+            "media_controller" => desktop::media(self, &a),
+            "weather_report" => web::weather(self, &a),
+            "web_search" => web::search(self, &a),
+            "web_autopilot" => web::autopilot(self, &a, confirmed),
+            "browser_control" => web::browser(self, &a, confirmed),
+            "youtube_video" => web::youtube(self, &a),
+            "video_player" => web::video_player(self, &a),
+            "meeting_scribe" => knowledge::meeting(self, &a),
+            "code_helper" => knowledge::code_helper(self, &a),
+            "dev_agent" => knowledge::dev_agent(self, &a, confirmed),
+            "git_sentinel" => knowledge::git_cap(self, &a),
+            "workspace_recall" => knowledge::workspace_recall(self, &a),
+            "workspace_matrix" => knowledge::workspace_matrix(self, &a),
+            "war_room" => desktop::war_room(self, &a),
+            "macro_protocol" => knowledge::macros(self, &a, confirmed),
+            "quick_timer" => desktop::timer(self, &a),
+            "reminder" => knowledge::reminder(self, &a),
+            "proactive" => autonomy::proactive(self, &a),
+            "network_auditor" => security::network_auditor(self, &a),
+            "network_scanner" => security::network_scanner(self, &a),
+            "airspace_sentinel" => security::airspace(self, &a),
+            "sentry_protocol" => security::sentry(self, &a),
+            "biometric_sentinel" => security::biometric(self, &a),
+            "background_monitor" => security::background(self, &a),
+            "send_message" => web::send_message(self, &a, confirmed),
+            "omni_telepathy" => web::relay(self, &a),
+            "cloud_watchtower" => web::watchtower(self, &a),
+            "flight_finder" => web::flights(self, &a),
+            "drone_swarm" => autonomy::swarm(self, &a),
+            "android_bridge" => web::android(self, &a),
+            "game_updater" => web::games(self, &a),
+            "purge_protocol" => knowledge::purge(self, &a, confirmed),
+            "system_utility" => desktop::system_utility(self, &a),
+            "computer_settings" => desktop::settings(self, &a),
+            other => Err(KratosError::Denied(format!("capability `{other}` has no handler"))),
+        }
+    }
+
+    /// Run a confirmed `Action::Capability` from the safety gate ticket.
+    pub fn execute_ticket_action(&self, action: &Action) -> Option<CapabilityOutcome> {
+        match action {
+            Action::Capability { id, args, .. } => Some(self.invoke_confirmed(id, args)),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Watchers driven by the runtime (timers, reminders, Chronos)
+    // -----------------------------------------------------------------------
+
+    /// Fire finished timers. Returns the announcements made.
+    pub fn tick_timers(&self) -> Vec<String> {
+        let done: Vec<Timer> = match self.timers.lock() {
+            Ok(mut timers) => {
+                let now = Instant::now();
+                let (finished, active): (Vec<Timer>, Vec<Timer>) = timers.drain(..).partition(|t| t.due <= now);
+                *timers = active;
+                finished
+            }
+            Err(_) => Vec::new(),
+        };
+        let address = self.address();
+        let mut said = Vec::new();
+        for t in done {
+            let text = if t.label.is_empty() {
+                format!("{address}, your {} timer is complete.", crate::timeparse::format_duration(Duration::from_secs(t.seconds)))
+            } else {
+                format!("{address}, your {} timer is complete.", t.label)
+            };
+            self.ctx.bus.toast(ToastLevel::Success, text.clone());
+            self.ctx.bus.feed(FeedKind::Proactive, "Timer complete", text.clone(), Some(true), None);
+            let _ = self.say(&text);
+            said.push(text);
+        }
+        said
+    }
+
+    /// Announce reminders whose time has come.
+    pub fn tick_reminders(&self) -> Vec<String> {
+        let due = self.ctx.memory.reminders_take_due(kratos_core::unix_secs()).unwrap_or_default();
+        let address = self.address();
+        let mut said = Vec::new();
+        for r in due {
+            let text = format!("Reminder, {address}: {}.", r.text.trim_end_matches('.'));
+            self.ctx.bus.toast(ToastLevel::Warning, text.clone());
+            self.ctx.bus.feed(FeedKind::Proactive, "Reminder", text.clone(), None, None);
+            self.ctx.bus.emit(kratos_core::KratosEvent::Summon);
+            let _ = self.say(&text);
+            said.push(text);
+        }
+        said
+    }
+
+    /// One Chronos observation: foreground context, focus streak, overdrive.
+    pub fn tick_chronos(&self) -> Option<ActiveContext> {
+        autonomy::chronos_tick(self)
+    }
+
+    /// Background watchdog sweep; emits proactive notes for outliers.
+    pub fn tick_watchdog(&self) -> Option<String> {
+        security::watchdog_tick(self)
+    }
+
+    /// Current telemetry snapshot (shared sampler).
+    pub fn snapshot(&self) -> kratos_core::SystemSnapshot {
+        self.telemetry.lock().map(|mut t| t.snapshot()).unwrap_or_default()
+    }
+
+    /// Compose the boot / wake briefing text.
+    pub fn briefing(&self, include_weather: bool) -> String {
+        autonomy::compose_briefing(self, include_weather)
+    }
+
+    pub fn relay_enabled(&self) -> bool {
+        self.relay_enabled.load(Ordering::SeqCst)
+    }
+
+    /// One Telegram relay poll: returns `(chat_id, user, text)` for messages
+    /// from allow-listed users and advances the stored offset.
+    pub fn relay_poll(&self) -> Result<Vec<(String, String, String)>> {
+        web::relay_poll(self)
+    }
+
+    pub fn relay_reply(&self, chat_id: &str, text: &str) -> Result<()> {
+        web::relay_reply(self, chat_id, text)
+    }
+
+    pub fn timers(&self) -> Vec<Timer> {
+        self.timers.lock().map(|t| t.clone()).unwrap_or_default()
+    }
+
+    pub fn plugin_dir(&self) -> PathBuf {
+        self.prometheus.dir().to_path_buf()
+    }
+}
+
+/// Make an error message read as a sentence: capitalised, one final period.
+fn sentence(msg: &str) -> String {
+    let trimmed = msg.trim().trim_end_matches(['.', ';', ':']);
+    let mut s = desktop::capitalize(trimmed);
+    if !s.ends_with(['!', '?']) {
+        s.push('.');
+    }
+    s
+}
+
+#[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{engine, mock_engine};
+    use super::*;
+
+    #[test]
+    fn args_accept_strings_numbers_and_json_text() {
+        let v = json!({"op": "Kill Process", "pid": "42", "flag": "yes", "list": "a, b", "pct": "40 percent", "neg": "-3.5", "arr": ["x", 7, true]});
+        let a = Args(&v);
+        assert_eq!(a.op("x"), "kill_process");
+        assert_eq!(a.u64("pid"), Some(42));
+        assert_eq!(a.u64("pct"), Some(40));
+        assert_eq!(a.f64("neg"), Some(-3.5));
+        assert_eq!(a.u64("neg"), None);
+        assert_eq!(a.bool("flag"), Some(true));
+        assert_eq!(a.list("list"), vec!["a", "b"]);
+        assert_eq!(a.list("arr"), vec!["x", "7", "true"]);
+        assert_eq!(normalize_args(&json!("{\"op\":\"list\"}"))["op"], "list");
+        assert_eq!(normalize_args(&json!("open the pod bay doors"))["query"], "open the pod bay doors");
+        assert_eq!(normalize_args(&Value::Null), json!({}));
+        assert_eq!(leading_number("volume 35%"), Some(35.0));
+        assert_eq!(leading_number("none"), None);
+    }
+
+    #[test]
+    fn unknown_capabilities_and_ops_fail_cleanly() {
+        let (_d, e) = engine();
+        assert!(!e.invoke("teleport", &json!({})).ok);
+        let out = e.invoke("system_monitor", &json!({"op": "dance"}));
+        assert!(!out.ok);
+        assert!(out.summary.contains("operations"), "{}", out.summary);
+        assert_eq!(out.data["error"], "denied");
+    }
+
+    #[test]
+    fn every_registered_capability_has_a_handler() {
+        let (_d, e, _m) = mock_engine();
+        for cap in crate::registry::CAPABILITIES {
+            let out = e.invoke(cap.id, &json!({"op": "__probe__"}));
+            assert!(!out.summary.contains("has no handler"), "{} is not wired: {}", cap.id, out.summary);
+        }
+    }
+
+    #[test]
+    fn hard_stop_blocks_every_capability() {
+        let (_d, e) = engine();
+        e.ctx.gate.hard_stop();
+        let out = e.invoke("system_monitor", &json!({}));
+        assert!(!out.ok);
+        assert!(out.summary.contains("Hard stop"));
+    }
+
+    #[test]
+    fn timers_fire_and_announce() {
+        let (_d, e, m) = mock_engine();
+        let out = e.invoke("quick_timer", &json!({"op": "start", "seconds": 0, "label": "tea"}));
+        assert!(out.ok, "{}", out.summary);
+        std::thread::sleep(Duration::from_millis(10));
+        let said = e.tick_timers();
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("tea"));
+        assert!(e.timers().is_empty());
+        assert!(m.called("speak"), "the timer announcement is spoken");
+    }
+
+    #[test]
+    fn nesting_is_bounded_so_self_referencing_macros_cannot_overflow_the_stack() {
+        let (_d, e, _m) = mock_engine();
+        let step = json!({"id": "desktop_control", "args": {"op": "act", "action": {"type": "capability", "id": "macro_protocol", "args": {"op": "run", "name": "ouroboros"}}}});
+        assert!(e.invoke("macro_protocol", &json!({"op": "record", "name": "ouroboros", "steps": [step]})).ok);
+        let out = e.invoke("macro_protocol", &json!({"op": "run", "name": "ouroboros"}));
+        assert!(!out.ok);
+        // desktop_control refuses to host a nested macro outright.
+        assert!(out.summary.contains("cannot run inside desktop_control"), "{}", out.summary);
+
+        // A macro that calls itself directly is stopped by the depth bound.
+        let direct = json!({"id": "macro_protocol", "args": {"op": "run", "name": "snake"}});
+        if e.invoke("macro_protocol", &json!({"op": "record", "name": "snake", "steps": [direct]})).ok {
+            let out = e.invoke("macro_protocol", &json!({"op": "run", "name": "snake"}));
+            assert!(!out.ok);
+            assert!(out.summary.contains("nest") || out.data.to_string().contains("nest"), "{}", out.summary);
+        }
+    }
+
+    #[test]
+    fn summaries_are_bounded_and_errors_read_as_sentences() {
+        let (_d, e, _m) = mock_engine();
+        let long = "word ".repeat(2000);
+        let out = e.invoke("clipboard_control", &json!({"op": "write", "text": long}));
+        assert!(out.ok);
+        assert!(out.summary.chars().count() <= MAX_SUMMARY_CHARS + 20);
+        let err = e.invoke("desktop_control", &json!({"op": "focus"}));
+        assert_eq!(err.summary, "Desktop control: `title` is required.");
+    }
+
+    #[test]
+    fn confirm_destructive_false_relaxes_only_reversible_operations() {
+        let (_d, e, _m) = super::test_support::mock_engine_with(|cfg| cfg.safety.confirm_destructive = false);
+        // Reversible: forgetting a memory runs straight away.
+        let id = e.ctx.memory.remember("temporary note", "note", "test", 0.5).unwrap();
+        let forget = e.invoke("cerebro_memory", &json!({"op": "forget", "id": id}));
+        assert!(forget.ok, "{}", forget.summary);
+        // High-stakes: shell commands still need the local confirmation.
+        let shell = e.invoke("system_command", &json!({"command": "echo hi"}));
+        assert!(shell.needs_confirmation);
+    }
+}

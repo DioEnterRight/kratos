@@ -9,9 +9,90 @@ pub fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(6).min(timeout))
-        .user_agent("Kratos/0.1 (+native-rust-desktop-assistant)")
+        .user_agent(concat!("Kratos/", env!("CARGO_PKG_VERSION"), " (+native-rust-desktop-assistant)"))
         .build()
         .map_err(|e| KratosError::Backend(format!("http client: {e}")))
+}
+
+/// Public internet endpoints go through here. Unit tests never touch the
+/// network: every public URL is rerouted to a closed loopback port, so the
+/// failure paths run fast and deterministically.
+#[cfg(not(test))]
+pub(crate) fn public(url: &str) -> String {
+    url.to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn public(url: &str) -> String {
+    static CLOSED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let base = CLOSED.get_or_init(|| {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(9);
+        format!("http://127.0.0.1:{port}")
+    });
+    match url::Url::parse(url) {
+        Ok(u) => format!("{base}{}{}", u.path(), u.query().map(|q| format!("?{q}")).unwrap_or_default()),
+        Err(_) => base.clone(),
+    }
+}
+
+/// A resolved weather location (coordinates plus a spoken label).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GeoPoint {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub label: String,
+}
+
+/// Geocode a place name with Open-Meteo (no API key).
+pub fn geocode(place: &str) -> Result<GeoPoint> {
+    let http = client(Duration::from_secs(10))?;
+    let v: Value = http
+        .get(public("https://geocoding-api.open-meteo.com/v1/search"))
+        .query(&[("name", place), ("count", "1"), ("language", "en"), ("format", "json")])
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| KratosError::Backend(format!("geocoding failed: {e}")))?;
+    let first = v["results"].get(0).ok_or_else(|| KratosError::Denied(format!("I couldn't find a place called \"{place}\"")))?;
+    let (Some(latitude), Some(longitude)) = (first["latitude"].as_f64(), first["longitude"].as_f64()) else {
+        return Err(KratosError::Backend("geocoder returned no coordinates".into()));
+    };
+    let country = first["country"].as_str().unwrap_or("");
+    let name = first["name"].as_str().unwrap_or(place);
+    Ok(GeoPoint { latitude, longitude, label: if country.is_empty() { name.to_string() } else { format!("{name}, {country}") } })
+}
+
+/// Coarse location from the public IP: HTTPS first, then a plain-HTTP fallback.
+pub fn ip_location() -> Result<GeoPoint> {
+    let http = client(Duration::from_secs(8))?;
+    if let Ok(v) = http.get(public("https://ipwho.is/")).send().and_then(|r| r.error_for_status()).and_then(|r| r.json::<Value>()) {
+        if v["success"].as_bool() == Some(true) {
+            if let (Some(latitude), Some(longitude)) = (v["latitude"].as_f64(), v["longitude"].as_f64()) {
+                return Ok(GeoPoint {
+                    latitude,
+                    longitude,
+                    label: format!("{}, {}", v["city"].as_str().unwrap_or("your area"), v["country"].as_str().unwrap_or(""))
+                        .trim_end_matches(", ")
+                        .to_string(),
+                });
+            }
+        }
+    }
+    let ip: Value = http
+        .get(public("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,country"))
+        .send()
+        .and_then(|r| r.json())
+        .map_err(|e| KratosError::Denied(format!("weather location is not configured and IP lookup failed: {e}")))?;
+    if ip["status"].as_str() != Some("success") {
+        return Err(KratosError::Denied("weather location is not configured; set [weather] latitude and longitude".into()));
+    }
+    Ok(GeoPoint {
+        latitude: ip["lat"].as_f64().unwrap_or(0.0),
+        longitude: ip["lon"].as_f64().unwrap_or(0.0),
+        label: format!("{}, {}", ip["city"].as_str().unwrap_or("Unknown"), ip["country"].as_str().unwrap_or(""))
+            .trim_end_matches(", ")
+            .to_string(),
+    })
 }
 
 pub fn encode_query(text: &str) -> String {
@@ -23,46 +104,30 @@ pub fn encode_query(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn weather(lat: Option<f64>, lon: Option<f64>, place: &str) -> Result<Value> {
-    let http = client(Duration::from_secs(12))?;
-    let (lat, lon, label) = if let (Some(lat), Some(lon)) = (lat, lon) {
-        (lat, lon, place.to_string())
-    } else if !place.trim().is_empty() && !place.eq_ignore_ascii_case("auto") {
-        let v: Value = http
-            .get("https://geocoding-api.open-meteo.com/v1/search")
-            .query(&[("name", place), ("count", "1"), ("language", "en"), ("format", "json")])
-            .send()
-            .and_then(|r| r.error_for_status())
-            .and_then(|r| r.json())
-            .map_err(|e| KratosError::Backend(format!("geocoding failed: {e}")))?;
-        let first = v["results"].get(0).ok_or_else(|| KratosError::Denied(format!("place not found: {place}")))?;
-        (
-            first["latitude"].as_f64().unwrap_or(0.0),
-            first["longitude"].as_f64().unwrap_or(0.0),
-            format!("{}, {}", first["name"].as_str().unwrap_or(place), first["country"].as_str().unwrap_or("")),
-        )
-    } else {
-        // IP-based coarse fallback; skipped if it fails. Users can pin coordinates in kratos.toml.
-        let ip: Value = http
-            .get("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,country")
-            .send()
-            .and_then(|r| r.json())
-            .map_err(|e| KratosError::Denied(format!("weather location is not configured and IP lookup failed: {e}")))?;
-        if ip["status"].as_str() != Some("success") {
-            return Err(KratosError::Denied("weather location is not configured; set [weather] latitude and longitude".into()));
+    let point = if let (Some(latitude), Some(longitude)) = (lat, lon) {
+        GeoPoint {
+            latitude,
+            longitude,
+            label: if place.trim().is_empty() || place.eq_ignore_ascii_case("auto") { "your location".into() } else { place.to_string() },
         }
-        (
-            ip["lat"].as_f64().unwrap_or(0.0),
-            ip["lon"].as_f64().unwrap_or(0.0),
-            format!("{}, {}", ip["city"].as_str().unwrap_or("Unknown"), ip["country"].as_str().unwrap_or("")),
-        )
+    } else if !place.trim().is_empty() && !place.eq_ignore_ascii_case("auto") {
+        geocode(place)?
+    } else {
+        ip_location()?
     };
+    forecast_at(&point)
+}
+
+/// Current conditions and a three-day outlook for a resolved location.
+pub fn forecast_at(point: &GeoPoint) -> Result<Value> {
+    let http = client(Duration::from_secs(12))?;
     let forecast: Value = http
-        .get("https://api.open-meteo.com/v1/forecast")
+        .get(public("https://api.open-meteo.com/v1/forecast"))
         .query(&[
-            ("latitude", lat.to_string()),
-            ("longitude", lon.to_string()),
+            ("latitude", point.latitude.to_string()),
+            ("longitude", point.longitude.to_string()),
             ("current", "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m".into()),
-            ("daily", "weather_code,temperature_2m_max,temperature_2m_min".into()),
+            ("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max".into()),
             ("forecast_days", "3".into()),
             ("timezone", "auto".into()),
         ])
@@ -71,20 +136,21 @@ pub fn weather(lat: Option<f64>, lon: Option<f64>, place: &str) -> Result<Value>
         .and_then(|r| r.json())
         .map_err(|e| KratosError::Backend(format!("forecast failed: {e}")))?;
     let cur = &forecast["current"];
-    let temp = cur["temperature_2m"].as_f64().unwrap_or(0.0);
+    let temp = cur["temperature_2m"].as_f64().ok_or_else(|| KratosError::Backend("forecast had no current temperature".into()))?;
     let code = cur["weather_code"].as_u64().unwrap_or(0);
     let condition = weather_code(code);
+    let label = &point.label;
     Ok(json!({
         "place": label,
-        "latitude": lat,
-        "longitude": lon,
+        "latitude": point.latitude,
+        "longitude": point.longitude,
         "temperature_c": temp,
         "feels_like_c": cur["apparent_temperature"].as_f64(),
         "humidity_percent": cur["relative_humidity_2m"].as_u64(),
         "wind_kph": cur["wind_speed_10m"].as_f64(),
         "condition": condition,
         "daily": forecast["daily"],
-        "summary": format!("{:.0}°C, {condition} in {label}", temp),
+        "summary": format!("{:.0} degrees and {condition} in {label}", temp),
     }))
 }
 
@@ -132,7 +198,7 @@ pub fn web_search(query: &str, searx_url: Option<&str>, brave_key: Option<&str>,
 
     if let Some(key) = brave_key.filter(|k| !k.trim().is_empty()) {
         let v: Value = http
-            .get("https://api.search.brave.com/res/v1/web/search")
+            .get(public("https://api.search.brave.com/res/v1/web/search"))
             .header("X-Subscription-Token", key)
             .header("Accept", "application/json")
             .query(&[("q", query), ("count", &limit.to_string())])
@@ -149,7 +215,7 @@ pub fn web_search(query: &str, searx_url: Option<&str>, brave_key: Option<&str>,
 
     // Keyless fallback: DuckDuckGo HTML endpoint. Parse result anchors defensively.
     let html = http
-        .get("https://html.duckduckgo.com/html/")
+        .get(public("https://html.duckduckgo.com/html/"))
         .query(&[("q", query)])
         .send()
         .and_then(|r| r.error_for_status())
@@ -242,7 +308,9 @@ pub fn network_audit(url: Option<&str>) -> Result<Value> {
                     "server": r.headers().get("server").and_then(|v| v.to_str().ok()),
                 });
             }
-            Err(e) => { out["https_check"] = json!({"url": url, "ok": false, "error": e.to_string()}); }
+            Err(e) => {
+                out["https_check"] = json!({"url": url, "ok": false, "error": e.to_string()});
+            }
         }
     }
     Ok(out)
@@ -280,7 +348,9 @@ pub fn listening_sockets() -> Vec<Value> {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 5 && cols[0].eq_ignore_ascii_case("TCP") && cols[3].eq_ignore_ascii_case("LISTENING") {
                 let (addr, port) = split_host_port(cols[1]);
-                rows.push(json!({"proto": "tcp", "address": addr, "port": port, "pid": cols[4].parse::<u32>().unwrap_or(0), "state": "listen"}));
+                rows.push(
+                    json!({"proto": "tcp", "address": addr, "port": port, "pid": cols[4].parse::<u32>().unwrap_or(0), "state": "listen"}),
+                );
             }
         }
         rows
@@ -332,9 +402,16 @@ pub fn scan_lan(subnet: Option<&str>, ports: &[u16], timeout_ms: u64, max_hosts:
             return Err(bad());
         }
         let octet = |i: usize| parts[i].parse::<u8>().map_err(|_| bad());
-        Ipv4Addr::new(octet(0)?, octet(1)?, octet(2)?, 0)
+        let base = Ipv4Addr::new(octet(0)?, octet(1)?, octet(2)?, 0);
+        let o = base.octets();
+        // Scanning someone else's network from this PC is abuse; stay local.
+        if !(base.is_private() || base.is_loopback() || base.is_link_local() || (o[0] == 100 && (o[1] & 0xC0) == 64)) {
+            return Err(KratosError::Denied("LAN scans are limited to private, loopback, link-local and CGNAT subnets".into()));
+        }
+        base
     } else {
-        let ip = local_ipv4().ok_or_else(|| KratosError::Backend("could not determine local IPv4 address; pass a subnet like 192.168.1".into()))?;
+        let ip = local_ipv4()
+            .ok_or_else(|| KratosError::Backend("could not determine local IPv4 address; pass a subnet like 192.168.1".into()))?;
         let o = ip.octets();
         Ipv4Addr::new(o[0], o[1], o[2], 0)
     };
@@ -371,13 +448,20 @@ pub fn scan_lan(subnet: Option<&str>, ports: &[u16], timeout_ms: u64, max_hosts:
     });
     let mut hosts = found.into_inner().unwrap_or_default();
     hosts.sort_by_key(|h| h["ip"].as_str().unwrap_or("").to_string());
-    Ok(json!({"subnet": format!("{base}/24"), "hosts_scanned": host_count, "ports": ports, "hosts": hosts, "host_count": hosts.len(), "arp": arp_table()}))
+    Ok(
+        json!({"subnet": format!("{base}/24"), "hosts_scanned": host_count, "ports": ports, "hosts": hosts, "host_count": hosts.len(), "arp": arp_table()}),
+    )
 }
 
-fn arp_table() -> Vec<String> {
+pub(crate) fn arp_table() -> Vec<String> {
     #[cfg(target_os = "linux")]
     if let Ok(text) = std::fs::read_to_string("/proc/net/arp") {
-        return text.lines().skip(1).filter(|l| !l.contains("00:00:00:00:00:00")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        return text
+            .lines()
+            .skip(1)
+            .filter(|l| !l.contains("00:00:00:00:00:00"))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
     }
     let command = if cfg!(target_os = "windows") { "arp -a" } else { "arp -an" };
     crate::host::run_shell_portable(command, None, Duration::from_secs(4))
@@ -419,9 +503,35 @@ pub fn airspace(hooks: &dyn PlatformHooks) -> Result<Value> {
         networks.push(json!({"ssid": ssid, "authentication": auth, "radios": radios}));
     }
     if networks.is_empty() {
-        return Err(KratosError::Backend("No WLAN beacons reported. Enable Wi-Fi/location access or run outside a restricted session.".into()));
+        return Err(KratosError::Backend(
+            "No WLAN beacons reported. Enable Wi-Fi/location access or run outside a restricted session.".into(),
+        ));
     }
     Ok(json!({"networks": networks, "count": networks.len()}))
+}
+
+/// Split one `nmcli -t` line on unescaped colons (`\:` is a literal colon).
+pub fn split_nmcli_fields(line: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    if let Some(last) = fields.last_mut() {
+                        last.push(next);
+                    }
+                }
+            }
+            ':' => fields.push(String::new()),
+            other => {
+                if let Some(last) = fields.last_mut() {
+                    last.push(other);
+                }
+            }
+        }
+    }
+    fields
 }
 
 // ---------------------------------------------------------------------------
@@ -454,11 +564,12 @@ pub fn telegram_send(token: &str, chat_id: &str, text: &str) -> Result<Value> {
     }
     let http = client(Duration::from_secs(15))?;
     let v: Value = http
-        .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
+        .post(public(&format!("https://api.telegram.org/bot{token}/sendMessage")))
         .json(&json!({"chat_id": chat_id, "text": truncate(text, 3900), "disable_web_page_preview": true}))
         .send()
         .and_then(|r| r.json())
-        .map_err(|e| KratosError::Backend(format!("Telegram send failed: {e}")))?;
+        // reqwest errors print their URL, and this URL carries the bot token.
+        .map_err(|e| KratosError::Backend(format!("Telegram send failed: {}", e.without_url())))?;
     if v["ok"].as_bool() != Some(true) {
         return Err(KratosError::Backend(format!("Telegram rejected message: {}", v["description"].as_str().unwrap_or("unknown error"))));
     }
@@ -470,11 +581,14 @@ pub fn telegram_poll(token: &str, offset: Option<i64>) -> Result<Value> {
         return Err(KratosError::NotConfigured("Telegram bot token is not configured".into()));
     }
     let http = client(Duration::from_secs(35))?;
-    let mut req = http.get(format!("https://api.telegram.org/bot{token}/getUpdates")).query(&[("timeout", "25"), ("allowed_updates", "[\"message\"]")]);
+    let mut req = http
+        .get(public(&format!("https://api.telegram.org/bot{token}/getUpdates")))
+        .query(&[("timeout", "25"), ("allowed_updates", "[\"message\"]")]);
     if let Some(o) = offset {
         req = req.query(&[("offset", o.to_string())]);
     }
-    let v: Value = req.send().and_then(|r| r.json()).map_err(|e| KratosError::Backend(format!("Telegram poll failed: {e}")))?;
+    let v: Value =
+        req.send().and_then(|r| r.json()).map_err(|e| KratosError::Backend(format!("Telegram poll failed: {}", e.without_url())))?;
     if v["ok"].as_bool() != Some(true) {
         return Err(KratosError::Backend(format!("Telegram poll rejected: {}", v["description"].as_str().unwrap_or("unknown error"))));
     }
@@ -518,7 +632,9 @@ pub fn whatsapp_send(bridge_url: &str, api_key: &str, to: &str, text: &str) -> R
 
 pub fn home_assistant_scene(base_url: &str, token: &str, entity_id: &str) -> Result<Value> {
     if token.is_empty() {
-        return Err(KratosError::NotConfigured("set HOME_ASSISTANT_TOKEN or save Kratos:home-assistant in Windows Credential Manager".into()));
+        return Err(KratosError::NotConfigured(
+            "set HOME_ASSISTANT_TOKEN or save Kratos:home-assistant in Windows Credential Manager".into(),
+        ));
     }
     crate::host::validate_url(base_url)?;
     let url = format!("{}/api/services/scene/turn_on", base_url.trim_end_matches('/'));
@@ -543,14 +659,21 @@ pub fn transcribe(file: &std::path::Path, url: &str, model: &str, api_key: &str)
         return Err(KratosError::Denied("audio exceeds 200 MB safety limit".into()));
     }
     let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "audio.wav".into());
-    let part = reqwest::blocking::multipart::Part::bytes(bytes).file_name(name).mime_str("application/octet-stream").map_err(|e| KratosError::Other(e.to_string()))?;
+    let part = reqwest::blocking::multipart::Part::bytes(bytes)
+        .file_name(name)
+        .mime_str("application/octet-stream")
+        .map_err(|e| KratosError::Other(e.to_string()))?;
     let form = reqwest::blocking::multipart::Form::new().text("model", model.to_string()).part("file", part);
     let http = client(Duration::from_secs(120))?;
     let mut req = http.post(url).multipart(form);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
-    let v: Value = req.send().and_then(|r| r.error_for_status()).and_then(|r| r.json()).map_err(|e| KratosError::Backend(format!("transcription failed: {e}")))?;
+    let v: Value = req
+        .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.json())
+        .map_err(|e| KratosError::Backend(format!("transcription failed: {e}")))?;
     Ok(json!({"text": v["text"], "raw": v}))
 }
 
@@ -566,7 +689,11 @@ pub fn cdp_targets(cdp_url: &str) -> Result<Vec<Value>> {
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.json())
-        .map_err(|e| KratosError::NotConfigured(format!("Chromium DevTools endpoint is not reachable at {cdp_url}; launch Chrome/Edge with --remote-debugging-port=9222 ({e})")))?;
+        .map_err(|e| {
+            KratosError::NotConfigured(format!(
+                "Chromium DevTools endpoint is not reachable at {cdp_url}; launch Chrome/Edge with --remote-debugging-port=9222 ({e})"
+            ))
+        })?;
     Ok(v.as_array().cloned().unwrap_or_default())
 }
 
@@ -583,7 +710,9 @@ pub fn cdp_call(cdp_url: &str, method: &str, params: Value) -> Result<Value> {
     }
     let (mut socket, _) = tungstenite::connect(ws_url).map_err(|e| KratosError::Backend(format!("CDP WebSocket connect failed: {e}")))?;
     let request = json!({"id": 1, "method": method, "params": params});
-    socket.send(tungstenite::Message::Text(request.to_string().into())).map_err(|e| KratosError::Backend(format!("CDP send failed: {e}")))?;
+    socket
+        .send(tungstenite::Message::Text(request.to_string().into()))
+        .map_err(|e| KratosError::Backend(format!("CDP send failed: {e}")))?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         match socket.read() {
@@ -597,7 +726,9 @@ pub fn cdp_call(cdp_url: &str, method: &str, params: Value) -> Result<Value> {
                     }
                 }
             }
-            Ok(tungstenite::Message::Ping(p)) => { let _ = socket.send(tungstenite::Message::Pong(p)); }
+            Ok(tungstenite::Message::Ping(p)) => {
+                let _ = socket.send(tungstenite::Message::Pong(p));
+            }
             Ok(tungstenite::Message::Close(_)) => break,
             Err(e) => return Err(KratosError::Backend(format!("CDP read failed: {e}"))),
             _ => {}

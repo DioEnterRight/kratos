@@ -6,7 +6,7 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
@@ -21,10 +21,7 @@ pub struct AudioDeviceInfo {
 
 /// cpal 0.18 exposes a device's name through its description.
 fn device_name(device: &cpal::Device) -> String {
-    device
-        .description()
-        .map(|desc| desc.name().to_string())
-        .unwrap_or_else(|_| device.to_string())
+    device.description().map(|desc| desc.name().to_string()).unwrap_or_else(|_| device.to_string())
 }
 
 fn input_devices() -> Result<Vec<(cpal::Device, AudioDeviceInfo)>, String> {
@@ -74,6 +71,41 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>, String> {
 /// One chunk of captured mono audio at the device's native rate.
 pub type CaptureChunk = (u32, Vec<f32>);
 
+/// Records fatal stream errors reported by the backend's error callback so the
+/// voice engine can rebuild a stream after a device is unplugged or the
+/// audio service restarts. Benign notifications (an xrun, a rerouted default
+/// device, refused realtime priority) are ignored.
+#[derive(Default)]
+pub struct StreamFault {
+    failed: AtomicBool,
+    message: Mutex<String>,
+}
+
+impl StreamFault {
+    /// True for errors after which the stream will not deliver audio again.
+    pub fn is_fatal(kind: cpal::ErrorKind) -> bool {
+        !matches!(kind, cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun)
+    }
+
+    fn report(&self, label: &str, err: &cpal::Error) {
+        if !Self::is_fatal(err.kind()) {
+            return;
+        }
+        if let Ok(mut m) = self.message.lock() {
+            *m = format!("{label}: {err}");
+        }
+        self.failed.store(true, Ordering::Release);
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub fn message(&self) -> String {
+        self.message.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+}
+
 /// Handle to a live microphone stream. Dropping it stops capture.
 pub struct CaptureHandle {
     _stream: Stream,
@@ -82,6 +114,7 @@ pub struct CaptureHandle {
     pub device_name: String,
     chunks: Receiver<CaptureChunk>,
     dropped_chunks: Arc<AtomicUsize>,
+    fault: Arc<StreamFault>,
 }
 
 impl CaptureHandle {
@@ -95,9 +128,25 @@ impl CaptureHandle {
         self.chunks.recv().map_err(|_| "capture stream closed".to_string())
     }
 
+    /// Blocking receive bounded by `timeout`; `None` on timeout or when the
+    /// stream has closed.
+    pub fn recv_chunk_timeout(&self, timeout: std::time::Duration) -> Option<CaptureChunk> {
+        self.chunks.recv_timeout(timeout).ok()
+    }
+
     /// Number of chunks discarded because the consumer fell behind.
     pub fn dropped_chunks(&self) -> usize {
         self.dropped_chunks.load(Ordering::Relaxed)
+    }
+
+    /// The device reported a fatal error (unplugged, service restarted).
+    pub fn has_failed(&self) -> bool {
+        self.fault.failed()
+    }
+
+    /// Description of the fatal error, empty while the stream is healthy.
+    pub fn failure(&self) -> String {
+        self.fault.message()
     }
 }
 
@@ -114,7 +163,14 @@ fn pick_device(
     devices.into_iter().find(|(_, info)| info.is_default).ok_or_else(|| format!("no default {fallback} device"))
 }
 
-fn run_input<T>(device: &cpal::Device, config: StreamConfig, tx: SyncSender<CaptureChunk>, dropped: Arc<AtomicUsize>, label: &str) -> Result<Stream, String>
+fn run_input<T>(
+    device: &cpal::Device,
+    config: StreamConfig,
+    tx: SyncSender<CaptureChunk>,
+    dropped: Arc<AtomicUsize>,
+    fault: Arc<StreamFault>,
+    label: &str,
+) -> Result<Stream, String>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
@@ -140,7 +196,7 @@ where
                     dropped.fetch_add(1, Ordering::Relaxed);
                 }
             },
-            move |err| eprintln!("[kratos-voice] input stream error on {err_label}: {err}"),
+            move |err| fault.report(&err_label, &err),
             None,
         )
         .map_err(|e| format!("cannot open input stream: {e}"))?;
@@ -149,18 +205,26 @@ where
 }
 
 /// Dispatch over the device's native sample format.
-fn build_input(device: &cpal::Device, config: StreamConfig, format: SampleFormat, tx: SyncSender<CaptureChunk>, dropped: Arc<AtomicUsize>, label: &str) -> Result<Stream, String> {
+fn build_input(
+    device: &cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    tx: SyncSender<CaptureChunk>,
+    dropped: Arc<AtomicUsize>,
+    fault: Arc<StreamFault>,
+    label: &str,
+) -> Result<Stream, String> {
     match format {
-        SampleFormat::I8 => run_input::<i8>(device, config, tx, dropped, label),
-        SampleFormat::I16 => run_input::<i16>(device, config, tx, dropped, label),
-        SampleFormat::I32 => run_input::<i32>(device, config, tx, dropped, label),
-        SampleFormat::I64 => run_input::<i64>(device, config, tx, dropped, label),
-        SampleFormat::U8 => run_input::<u8>(device, config, tx, dropped, label),
-        SampleFormat::U16 => run_input::<u16>(device, config, tx, dropped, label),
-        SampleFormat::U32 => run_input::<u32>(device, config, tx, dropped, label),
-        SampleFormat::U64 => run_input::<u64>(device, config, tx, dropped, label),
-        SampleFormat::F32 => run_input::<f32>(device, config, tx, dropped, label),
-        SampleFormat::F64 => run_input::<f64>(device, config, tx, dropped, label),
+        SampleFormat::I8 => run_input::<i8>(device, config, tx, dropped, fault, label),
+        SampleFormat::I16 => run_input::<i16>(device, config, tx, dropped, fault, label),
+        SampleFormat::I32 => run_input::<i32>(device, config, tx, dropped, fault, label),
+        SampleFormat::I64 => run_input::<i64>(device, config, tx, dropped, fault, label),
+        SampleFormat::U8 => run_input::<u8>(device, config, tx, dropped, fault, label),
+        SampleFormat::U16 => run_input::<u16>(device, config, tx, dropped, fault, label),
+        SampleFormat::U32 => run_input::<u32>(device, config, tx, dropped, fault, label),
+        SampleFormat::U64 => run_input::<u64>(device, config, tx, dropped, fault, label),
+        SampleFormat::F32 => run_input::<f32>(device, config, tx, dropped, fault, label),
+        SampleFormat::F64 => run_input::<f64>(device, config, tx, dropped, fault, label),
         other => Err(format!("unsupported input sample format: {other}")),
     }
 }
@@ -175,7 +239,8 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, String>
     let config: StreamConfig = supported.into();
     let (tx, rx) = sync_channel::<CaptureChunk>(32);
     let dropped = Arc::new(AtomicUsize::new(0));
-    let stream = build_input(&device, config, format, tx, dropped.clone(), &info.name)?;
+    let fault = Arc::new(StreamFault::default());
+    let stream = build_input(&device, config, format, tx, dropped.clone(), fault.clone(), &info.name)?;
     Ok(CaptureHandle {
         _stream: stream,
         sample_rate: config.sample_rate,
@@ -183,13 +248,319 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, String>
         device_name: info.name,
         chunks: rx,
         dropped_chunks: dropped,
+        fault,
     })
+}
+
+/// Record `seconds` of mono audio from the default (or named) microphone.
+/// Returns the samples and their sample rate.
+pub fn record_seconds(seconds: f32, device_name: Option<&str>) -> Result<(Vec<f32>, u32), String> {
+    let capture = start_capture(device_name)?;
+    let rate = capture.sample_rate;
+    let wanted = (seconds.max(0.1) * rate as f32) as usize;
+    let mut samples = Vec::with_capacity(wanted);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f32(seconds + 3.0);
+    while samples.len() < wanted {
+        if std::time::Instant::now() > deadline {
+            return Err("the microphone stopped delivering audio".into());
+        }
+        match capture.chunks.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok((_, chunk)) => samples.extend_from_slice(&chunk),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Err("capture stream closed".into()),
+        }
+    }
+    samples.truncate(wanted);
+    Ok((samples, rate))
+}
+
+/// Samples kept by a [`PlaybackTap`] (a power of two, ≥ two FFT windows).
+pub const TAP_LEN: usize = 4096;
+
+/// Lock-free record of the most recent samples the output device actually
+/// consumed (silence included). The realtime callback writes one relaxed
+/// atomic store per frame and never blocks; the voice thread copies the
+/// newest window out for the speech spectrum. A read that races a callback
+/// can mix two adjacent periods, which only nudges one display frame.
+pub struct PlaybackTap {
+    ring: Box<[AtomicU32]>,
+    written: AtomicUsize,
+}
+
+impl Default for PlaybackTap {
+    fn default() -> Self {
+        Self { ring: (0..TAP_LEN).map(|_| AtomicU32::new(0)).collect(), written: AtomicUsize::new(0) }
+    }
+}
+
+impl PlaybackTap {
+    #[inline]
+    fn cursor(&self) -> usize {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn put(&self, position: usize, value: f32) {
+        self.ring[position & (TAP_LEN - 1)].store(value.to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn commit(&self, position: usize) {
+        self.written.store(position, Ordering::Release);
+    }
+
+    /// Append samples as if the device had just played them.
+    pub fn record(&self, samples: &[f32]) {
+        let mut position = self.cursor();
+        for &s in samples {
+            self.put(position, s);
+            position = position.wrapping_add(1);
+        }
+        self.commit(position);
+    }
+
+    /// Copy the newest `out.len()` played samples (at most [`TAP_LEN`]),
+    /// oldest first; slots never written read as silence. Returns how many
+    /// samples have been played in total, so callers can tell fresh audio.
+    pub fn latest(&self, out: &mut [f32]) -> usize {
+        let end = self.written.load(Ordering::Acquire);
+        let n = out.len().min(TAP_LEN);
+        let missing = n.saturating_sub(end);
+        for (i, slot) in out[..n].iter_mut().enumerate() {
+            *slot = if i < missing {
+                0.0
+            } else {
+                let position = end.wrapping_sub(n).wrapping_add(i);
+                f32::from_bits(self.ring[position & (TAP_LEN - 1)].load(Ordering::Relaxed))
+            };
+        }
+        out[n..].fill(0.0);
+        end
+    }
+}
+
+/// Shared queue behind a [`StreamingPlayer`]: the realtime callback pops,
+/// the voice thread pushes. `level` is the RMS of the most recent callback;
+/// `tap` holds what the device played most recently.
+pub struct StreamQueue {
+    samples: Mutex<std::collections::VecDeque<f32>>,
+    level: AtomicU32,
+    played: AtomicUsize,
+    /// Samples waiting; mirrored here so pollers never contend for the queue lock
+    /// with the realtime callback (lock contention used to cause audible dropouts).
+    pending: AtomicUsize,
+    fault: StreamFault,
+    tap: PlaybackTap,
+}
+
+/// Gentle limiter for the device: transparent below 0.8, smoothly saturating above,
+/// so DSP peaks never hard-clip into crackle.
+fn soft_clip(v: f32) -> f32 {
+    let a = v.abs();
+    if a <= 0.8 {
+        v
+    } else {
+        let over = (a - 0.8) / 0.2;
+        (0.8 + 0.2 * over.tanh()).copysign(v)
+    }
+}
+
+impl StreamQueue {
+    fn new() -> Self {
+        Self {
+            samples: Mutex::new(std::collections::VecDeque::new()),
+            level: AtomicU32::new(0),
+            played: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            fault: StreamFault::default(),
+            tap: PlaybackTap::default(),
+        }
+    }
+
+    /// The samples the device consumed most recently (see [`PlaybackTap`]).
+    pub fn tap(&self) -> &PlaybackTap {
+        &self.tap
+    }
+
+    pub fn push(&self, samples: &[f32]) {
+        if let Ok(mut q) = self.samples.lock() {
+            q.extend(samples.iter().copied());
+            self.pending.store(q.len(), Ordering::Relaxed);
+        }
+    }
+
+    /// Drop everything queued (barge-in, hard stop).
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.samples.lock() {
+            q.clear();
+        }
+        self.pending.store(0, Ordering::Relaxed);
+        self.level.store(0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn queued(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    pub fn played(&self) -> usize {
+        self.played.load(Ordering::Relaxed)
+    }
+
+    /// The output device reported a fatal error.
+    pub fn has_failed(&self) -> bool {
+        self.fault.failed()
+    }
+
+    pub fn failure(&self) -> String {
+        self.fault.message()
+    }
+}
+
+/// A continuously running output stream fed from a queue: the right shape
+/// for streamed model audio and for chaining synthesized sentences.
+pub struct StreamingPlayer {
+    _stream: Stream,
+    pub queue: Arc<StreamQueue>,
+    pub sample_rate: u32,
+    pub device_name: String,
+}
+
+impl StreamingPlayer {
+    /// Queue mono samples recorded at `rate`; they are resampled to the device rate.
+    pub fn push(&self, samples: &[f32], rate: u32) {
+        if rate == self.sample_rate || rate == 0 {
+            self.queue.push(samples);
+        } else {
+            let mut rs = crate::dsp::LinearResampler::new(rate, self.sample_rate);
+            self.queue.push(&rs.process(samples));
+        }
+    }
+
+    pub fn clear(&self) {
+        self.queue.clear();
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.queue.queued() == 0
+    }
+
+    /// Samples still waiting to reach the device.
+    pub fn queued(&self) -> usize {
+        self.queue.queued()
+    }
+
+    /// RMS of the most recent device callback (0..1, linear).
+    pub fn level(&self) -> f32 {
+        self.queue.level()
+    }
+
+    /// Samples written to the device since the player opened.
+    pub fn played(&self) -> usize {
+        self.queue.played()
+    }
+
+    /// Copy the newest samples the device played (at the device rate,
+    /// oldest first) into `out`; returns the running total of played samples.
+    pub fn recent(&self, out: &mut [f32]) -> usize {
+        self.queue.tap.latest(out)
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.queue.has_failed()
+    }
+
+    pub fn failure(&self) -> String {
+        self.queue.failure()
+    }
+}
+
+fn run_streaming<T>(device: &cpal::Device, config: StreamConfig, queue: Arc<StreamQueue>, label: &str) -> Result<Stream, String>
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let channels = config.channels.max(1) as usize;
+    let err_label = label.to_string();
+    let err_queue = queue.clone();
+    let stream = device
+        .build_output_stream(
+            config,
+            move |data: &mut [T], _: &_| {
+                let mut sum = 0.0f32;
+                let mut n = 0usize;
+                let mut tap_at = queue.tap.cursor();
+                // Never block the realtime thread for long: the producer only holds the
+                // lock to append, so a few quick retries almost always succeed.
+                let mut guard = None;
+                for _ in 0..256 {
+                    if let Ok(g) = queue.samples.try_lock() {
+                        guard = Some(g);
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                for frame in data.chunks_mut(channels) {
+                    let v = soft_clip(guard.as_mut().and_then(|q| q.pop_front()).unwrap_or(0.0));
+                    sum += v * v;
+                    n += 1;
+                    queue.tap.put(tap_at, v);
+                    tap_at = tap_at.wrapping_add(1);
+                    let out: T = T::from_sample(v);
+                    for s in frame.iter_mut() {
+                        *s = out;
+                    }
+                }
+                if let Some(q) = guard.as_ref() {
+                    queue.pending.store(q.len(), Ordering::Relaxed);
+                }
+                drop(guard);
+                queue.tap.commit(tap_at);
+                let rms = if n > 0 { (sum / n as f32).sqrt() } else { 0.0 };
+                queue.level.store(rms.to_bits(), Ordering::Relaxed);
+                queue.played.fetch_add(n, Ordering::Relaxed);
+            },
+            move |err| err_queue.fault.report(&err_label, &err),
+            None,
+        )
+        .map_err(|e| format!("cannot open output stream: {e}"))?;
+    stream.play().map_err(|e| format!("cannot start output stream: {e}"))?;
+    Ok(stream)
+}
+
+/// Open a streaming player on the default (or named) output device.
+pub fn start_streaming_player(device_name: Option<&str>) -> Result<StreamingPlayer, String> {
+    let candidates = output_devices()?;
+    let (device, info) = pick_device(candidates, device_name, "output")?;
+    let supported = device.default_output_config().map_err(|e| format!("speaker \"{}\" has no usable output config: {e}", info.name))?;
+    let format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+    let rate = config.sample_rate;
+    let queue = Arc::new(StreamQueue::new());
+    let stream = match format {
+        SampleFormat::I16 => run_streaming::<i16>(&device, config, queue.clone(), &info.name)?,
+        SampleFormat::I32 => run_streaming::<i32>(&device, config, queue.clone(), &info.name)?,
+        SampleFormat::U16 => run_streaming::<u16>(&device, config, queue.clone(), &info.name)?,
+        SampleFormat::F32 => run_streaming::<f32>(&device, config, queue.clone(), &info.name)?,
+        SampleFormat::F64 => run_streaming::<f64>(&device, config, queue.clone(), &info.name)?,
+        other => return Err(format!("unsupported output sample format: {other}")),
+    };
+    Ok(StreamingPlayer { _stream: stream, queue, sample_rate: rate, device_name: info.name })
+}
+
+/// RMS level of a capture chunk mapped to a 0..1 meter value.
+pub fn meter(samples: &[f32]) -> f32 {
+    let db = crate::dsp::to_db(crate::dsp::rms(samples));
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
 struct PlaybackState {
     samples: Mutex<Vec<f32>>,
     position: AtomicUsize,
     finished: AtomicBool,
+    fault: StreamFault,
 }
 
 /// Handle to a playback stream. `is_finished` becomes true once every sample
@@ -204,6 +575,11 @@ pub struct PlaybackHandle {
 impl PlaybackHandle {
     pub fn is_finished(&self) -> bool {
         self.state.finished.load(Ordering::Acquire)
+    }
+
+    /// The device failed during playback (the buffer did not finish).
+    pub fn has_failed(&self) -> bool {
+        self.state.fault.failed()
     }
 
     /// Block until playback completes or `timeout` elapses. Returns true when
@@ -227,6 +603,7 @@ where
     let channels = config.channels.max(1) as usize;
     let err_label = label.to_string();
     let cb_state = state.clone();
+    let err_state = state.clone();
     let stream = device
         .build_output_stream(
             config,
@@ -248,7 +625,13 @@ where
                     cb_state.finished.store(true, Ordering::Release);
                 }
             },
-            move |err| eprintln!("[kratos-voice] output stream error on {err_label}: {err}"),
+            move |err| {
+                err_state.fault.report(&err_label, &err);
+                // A dead device never drains: release anyone waiting on it.
+                if err_state.fault.failed() {
+                    err_state.finished.store(true, Ordering::Release);
+                }
+            },
             None,
         )
         .map_err(|e| format!("cannot open output stream: {e}"))?;
@@ -256,7 +639,13 @@ where
     Ok(stream)
 }
 
-fn build_output(device: &cpal::Device, config: StreamConfig, format: SampleFormat, state: Arc<PlaybackState>, label: &str) -> Result<Stream, String> {
+fn build_output(
+    device: &cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    state: Arc<PlaybackState>,
+    label: &str,
+) -> Result<Stream, String> {
     match format {
         SampleFormat::I8 => run_output::<i8>(device, config, state, label),
         SampleFormat::I16 => run_output::<i16>(device, config, state, label),
@@ -295,6 +684,7 @@ pub fn play_samples(samples: &[f32], rate: u32, device_name: Option<&str>) -> Re
         samples: Mutex::new(ready),
         position: AtomicUsize::new(0),
         finished: AtomicBool::new(false),
+        fault: StreamFault::default(),
     });
     let stream = build_output(&device, config, format, state.clone(), &info.name)?;
     Ok(PlaybackHandle { _stream: stream, state, sample_rate: device_rate, device_name: info.name })
@@ -318,10 +708,78 @@ mod tests {
     }
 
     #[test]
+    fn stream_queue_push_clear_and_meter() {
+        let q = StreamQueue::new();
+        q.push(&[0.1, 0.2, 0.3]);
+        assert_eq!(q.queued(), 3);
+        q.clear();
+        assert_eq!(q.queued(), 0);
+        assert_eq!(meter(&[0.0; 64]), 0.0);
+        assert!(meter(&[0.5; 64]) > 0.8);
+    }
+
+    #[test]
+    fn playback_tap_returns_the_newest_samples_oldest_first() {
+        let tap = PlaybackTap::default();
+        let mut out = vec![9.0f32; 8];
+        assert_eq!(tap.latest(&mut out), 0);
+        assert_eq!(out, vec![0.0; 8], "nothing played yet reads as silence");
+        tap.record(&[1.0, 2.0, 3.0]);
+        assert_eq!(tap.latest(&mut out), 3);
+        assert_eq!(out, vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]);
+        // Wrap the ring several times: only the newest window survives.
+        let long: Vec<f32> = (0..(TAP_LEN * 2 + 5)).map(|i| i as f32).collect();
+        tap.record(&long);
+        let mut window = vec![0.0f32; 1024];
+        let total = tap.latest(&mut window);
+        assert_eq!(total, 3 + long.len());
+        let newest = *long.last().unwrap();
+        assert_eq!(window[1023], newest);
+        assert_eq!(window[0], newest - 1023.0);
+        assert!(window.windows(2).all(|w| w[1] - w[0] == 1.0));
+        // Asking for more than the ring holds pads the excess with silence.
+        let mut huge = vec![5.0f32; TAP_LEN + 10];
+        tap.latest(&mut huge);
+        assert!(huge[TAP_LEN..].iter().all(|v| *v == 0.0));
+        assert_eq!(huge[TAP_LEN - 1], newest);
+        let q = StreamQueue::new();
+        q.tap().record(&[0.5; 4]);
+        let mut four = [0.0f32; 4];
+        assert_eq!(q.tap().latest(&mut four), 4);
+        assert_eq!(four, [0.5; 4]);
+    }
+
+    #[test]
+    fn stream_faults_ignore_benign_notifications() {
+        assert!(!StreamFault::is_fatal(cpal::ErrorKind::Xrun));
+        assert!(!StreamFault::is_fatal(cpal::ErrorKind::DeviceChanged));
+        assert!(!StreamFault::is_fatal(cpal::ErrorKind::RealtimeDenied));
+        assert!(StreamFault::is_fatal(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(StreamFault::is_fatal(cpal::ErrorKind::StreamInvalidated));
+        let fault = StreamFault::default();
+        fault.report("speaker", &cpal::Error::new(cpal::ErrorKind::Xrun));
+        assert!(!fault.failed());
+        fault.report("speaker", &cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        assert!(fault.failed());
+        assert!(fault.message().starts_with("speaker:"));
+        let q = StreamQueue::new();
+        assert!(!q.has_failed());
+        assert!(q.failure().is_empty());
+    }
+
+    #[test]
     fn unknown_device_is_reported() {
         match start_capture(Some("definitely-not-a-real-microphone-xyz")) {
             Ok(_) => panic!("a nonexistent microphone name should never open a stream"),
             Err(err) => assert!(err.contains("not found") || err.contains("no default"), "unexpected error: {err}"),
         }
+    }
+
+    #[test]
+    fn soft_clip_is_transparent_then_saturates() {
+        assert_eq!(super::soft_clip(0.5), 0.5);
+        assert!(super::soft_clip(3.0) <= 1.0 && super::soft_clip(3.0) > 0.95);
+        assert!(super::soft_clip(0.9) < 0.9 && super::soft_clip(0.9) > 0.85);
+        assert!(super::soft_clip(-3.0) >= -1.0);
     }
 }

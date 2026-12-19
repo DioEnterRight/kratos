@@ -5,7 +5,7 @@ use std::time::Duration;
 
 /// Top-level `kratos.toml`. Secrets are never stored in this file: only the
 /// names of environment variables / Windows Credential Manager targets.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KratosConfig {
     pub general: GeneralConfig,
@@ -21,6 +21,11 @@ pub struct KratosConfig {
     pub sentry: SentryConfig,
     pub browser: BrowserConfig,
     pub weather: WeatherConfig,
+    pub hud: HudConfig,
+    pub orb: OrbConfig,
+    pub persona: PersonaConfig,
+    /// Named "workspace matrix" presets: `[workspaces.coding]`, ...
+    pub workspaces: BTreeMap<String, WorkspacePreset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +40,14 @@ pub struct GeneralConfig {
     pub animations: bool,
     pub max_fps: u32,
     pub workspace_dir: Option<String>,
+    /// How KRATOS addresses you ("sir", "ma'am", your name, or empty).
+    pub honorific: String,
+    /// Your name, used in briefings. Empty keeps it formal.
+    pub user_name: String,
+    /// Show the boot briefing in the HUD when it opens.
+    pub greet_on_start: bool,
+    /// Speak the boot briefing aloud (skipped for `run --minimized`).
+    pub speak_on_start: bool,
 }
 
 impl Default for GeneralConfig {
@@ -45,10 +58,14 @@ impl Default for GeneralConfig {
             hotkey: "Alt+Space".into(),
             startup: false,
             language: "auto".into(),
-            theme: "ion".into(),
+            theme: "orb".into(),
             animations: true,
-            max_fps: 60,
+            max_fps: 144,
             workspace_dir: None,
+            honorific: "sir".into(),
+            user_name: String::new(),
+            greet_on_start: true,
+            speak_on_start: true,
         }
     }
 }
@@ -56,7 +73,7 @@ impl Default for GeneralConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrainConfig {
-    /// `auto`, `ollama`, `openai`, `deepseek`, `gemini_live`.
+    /// `auto`, `ollama`, `openai`, `deepseek`, `gemini`, `offline`.
     pub provider: String,
     pub model: String,
     pub base_url: String,
@@ -66,9 +83,16 @@ pub struct BrainConfig {
     pub fallback_provider: String,
     pub fallback_model: String,
     pub fallback_base_url: String,
+    #[serde(serialize_with = "tidy_f32")]
     pub temperature: f32,
     pub max_tokens: u32,
     pub request_timeout_secs: u64,
+    /// Upper bound on tool rounds per directive before KRATOS reports back.
+    pub max_tool_rounds: u32,
+    /// Conversation turns kept in the prompt (older turns stay in Cerebro).
+    pub history_turns: u32,
+    /// Extra standing instructions appended to the system prompt.
+    pub persona_notes: String,
 }
 
 impl Default for BrainConfig {
@@ -85,6 +109,9 @@ impl Default for BrainConfig {
             temperature: 0.35,
             max_tokens: 1024,
             request_timeout_secs: 90,
+            max_tool_rounds: 6,
+            history_turns: 12,
+            persona_notes: String::new(),
         }
     }
 }
@@ -95,9 +122,10 @@ pub struct VoiceConfig {
     pub enabled: bool,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
-    /// `gemini_live`, `openai_stt`, `offline_onnx`.
+    /// `gemini_live`, `whisper` (any Whisper-compatible HTTP endpoint), `openai_stt`,
+    /// `windows_speech` (the built-in Windows recognizer) or `auto`.
     pub stt_provider: String,
-    /// `gemini_live`, `windows_sapi`, `edge_tts`, `openai_tts`.
+    /// `gemini_live`, `windows_sapi`, `openai_tts`.
     pub tts_provider: String,
     pub whisper_url: String,
     pub whisper_model: String,
@@ -112,7 +140,34 @@ pub struct VoiceConfig {
     pub gemini_endpoint: String,
     pub gemini_key_env: String,
     pub gemini_key_credential: String,
-    pub edge_tts_voice: String,
+    /// Gemini Live prebuilt voice (Charon, Puck, Kore, Fenrir, Orus, ...).
+    pub gemini_voice: String,
+    /// `push_to_talk` (Alt+Space / mic button opens one turn) or
+    /// `continuous` (stays open after each reply until toggled off).
+    pub voice_mode: String,
+    /// Speak replies to typed directives aloud (the HUD's VOICE chip; voice turns are always spoken).
+    pub speak_replies: bool,
+    /// Windows OneCore voice for local speech: substring of an installed voice name
+    /// (e.g. "Guy", "Aria", "Natural"). Empty = the best installed voice, picked automatically.
+    pub onecore_voice: String,
+    /// Speaking rate for the OneCore voice (0.5..=3.0; 1.0 = normal).
+    #[serde(serialize_with = "tidy_f32")]
+    pub tts_rate: f32,
+    /// Pitch for the OneCore voice (0.0..=2.0; 1.0 = normal, lower = deeper).
+    #[serde(serialize_with = "tidy_f32")]
+    pub tts_pitch: f32,
+    /// Hold-to-talk key combination while voice_mode = "push_to_talk" (e.g. "Ctrl+Space", "Alt+Shift+K").
+    pub ptt_hotkey: String,
+    /// OpenAI-compatible speech endpoint used by `tts_provider = "openai_tts"`.
+    pub tts_url: String,
+    pub tts_voice: String,
+    /// Substring of an installed Windows voice name (SAPI), e.g. "David".
+    pub sapi_voice: String,
+    /// Spatial J.A.R.V.I.S. treatment on synthesized speech.
+    pub jarvis_fx: bool,
+    /// 0..1 strength of the spatial treatment.
+    #[serde(serialize_with = "tidy_f32")]
+    pub fx_amount: f32,
 }
 
 impl Default for VoiceConfig {
@@ -132,11 +187,24 @@ impl Default for VoiceConfig {
             input_sample_rate: 16_000,
             output_sample_rate: 24_000,
             barge_in: true,
-            gemini_model: "models/gemini-2.5-flash-native-audio-preview-09-2025".into(),
-            gemini_endpoint: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent".into(),
+            gemini_model: "models/gemini-2.5-flash-native-audio-preview-12-2025".into(),
+            gemini_endpoint:
+                "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+                    .into(),
             gemini_key_env: "GEMINI_API_KEY".into(),
             gemini_key_credential: "Kratos:gemini-api-key".into(),
-            edge_tts_voice: "en-US-GuyNeural".into(),
+            gemini_voice: "Charon".into(),
+            voice_mode: "push_to_talk".into(),
+            speak_replies: true,
+            onecore_voice: String::new(),
+            tts_rate: 1.05,
+            tts_pitch: 0.9,
+            ptt_hotkey: "Ctrl+Space".into(),
+            tts_url: "https://api.openai.com/v1/audio/speech".into(),
+            tts_voice: "onyx".into(),
+            sapi_voice: String::new(),
+            jarvis_fx: true,
+            fx_amount: 0.55,
         }
     }
 }
@@ -144,6 +212,7 @@ impl Default for VoiceConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SafetyConfig {
+    #[serde(serialize_with = "tidy_f32")]
     pub deadband_px: f32,
     pub double_esc_ms: u64,
     pub confirm_ttl_secs: u64,
@@ -218,6 +287,8 @@ pub struct AlertsConfig {
     pub whatsapp_bridge_url: String,
     pub whatsapp_api_key_env: String,
     pub allowed_telegram_users: Vec<String>,
+    /// Long-poll the Telegram bot for remote commands (`omni_telepathy`).
+    pub relay_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,7 +308,15 @@ impl Default for ChronosConfig {
         Self {
             enabled: true,
             poll_ms: 2500,
-            overdrive_apps: vec!["blender.exe".into(), "afterfx.exe".into(), "premiere.exe".into(), "rustc.exe".into(), "cargo.exe".into(), "unity.exe".into(), "unrealeditor.exe".into()],
+            overdrive_apps: vec![
+                "blender.exe".into(),
+                "afterfx.exe".into(),
+                "premiere.exe".into(),
+                "rustc.exe".into(),
+                "cargo.exe".into(),
+                "unity.exe".into(),
+                "unrealeditor.exe".into(),
+            ],
             trim_working_set: false,
             switch_power_plan: true,
             idle_release_secs: 900,
@@ -254,12 +333,11 @@ pub struct PrometheusConfig {
     /// wasmtime fuel per plugin invocation.
     pub fuel: u64,
     pub max_memory_mb: u32,
-    pub allow_network: bool,
 }
 
 impl Default for PrometheusConfig {
     fn default() -> Self {
-        Self { enabled: false, plugin_dir: None, fuel: 50_000_000, max_memory_mb: 64, allow_network: false }
+        Self { enabled: true, plugin_dir: None, fuel: 50_000_000, max_memory_mb: 64 }
     }
 }
 
@@ -284,6 +362,7 @@ impl Default for GestureConfig {
 pub struct SentryConfig {
     pub enabled: bool,
     pub camera_index: u32,
+    #[serde(serialize_with = "tidy_f32")]
     pub motion_threshold: f32,
     pub cooldown_secs: u64,
     pub alert_on_motion: bool,
@@ -333,6 +412,212 @@ impl Default for WeatherConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HudConfig {
+    /// Keep the HUD above other windows.
+    pub always_on_top: bool,
+    /// Initial window size in logical pixels.
+    pub width: u32,
+    pub height: u32,
+    /// Show the frame rate in the title bar and the status chrome.
+    pub show_fps: bool,
+    /// Frame rate while nothing is animating (the reactor keeps breathing).
+    pub idle_fps: u32,
+    /// Frameless, per-pixel transparent window: the HUD floats over the desktop.
+    /// Falls back to an opaque deep-space backdrop when the GPU cannot compose alpha.
+    pub transparent: bool,
+    /// Windows 11 system backdrop behind the transparent HUD: acrylic | mica | tabbed | none.
+    pub backdrop: String,
+    /// Layers drift with the cursor (depth parallax). Off with general.animations = false.
+    pub parallax: bool,
+    /// Start in the sealed "SYSTEM LOCKED" vault state; the first wake (Alt+Space, a click on
+    /// the core or orb, any directive, or saying "unlock") plays the unlock sequence.
+    pub lock_on_start: bool,
+    /// Re-seal after this many idle seconds (0 = never).
+    pub relock_after_secs: u64,
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self {
+            always_on_top: false,
+            width: 1600,
+            height: 900,
+            show_fps: true,
+            idle_fps: 30,
+            transparent: false,
+            backdrop: "acrylic".into(),
+            parallax: true,
+            lock_on_start: true,
+            relock_after_secs: 0,
+        }
+    }
+}
+
+/// The particle orb overlay: KRATOS's always-on-top presence while you work in other apps.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OrbConfig {
+    pub enabled: bool,
+    /// auto = when the HUD is not the foreground window; always; never.
+    pub show: String,
+    /// Orb colour as #RRGGBB (the orb's right-click menu can change it live).
+    pub color: String,
+    /// Orb window side in logical pixels.
+    pub size: u32,
+    /// Particles in the orb (GPU-instanced; 500..=60000).
+    pub particles: u32,
+    /// Starting corner of the primary display's work area: bottom-right | bottom-left | top-right | top-left.
+    /// Dragging the orb elsewhere is remembered.
+    pub corner: String,
+    /// Apply the matching KRATOS cursor theme system-wide while KRATOS runs (restored on exit).
+    pub system_cursor: bool,
+}
+
+impl Default for OrbConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show: "auto".into(),
+            color: "#FF3B1F".into(),
+            size: 120,
+            particles: 12_000,
+            corner: "bottom-right".into(),
+            system_cursor: true,
+        }
+    }
+}
+
+/// How much KRATOS says (see [`crate::persona`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersonaConfig {
+    /// caveman (≤12 words, default) | brief (≤2 short sentences) | normal.
+    pub style: String,
+}
+
+impl Default for PersonaConfig {
+    fn default() -> Self {
+        Self { style: crate::persona::DEFAULT_STYLE.into() }
+    }
+}
+
+/// Parses `#RRGGBB` (or `RRGGBB`) into linear-ish 0..1 sRGB components.
+pub fn parse_hex_color(text: &str) -> Option<[f32; 3]> {
+    let hex = text.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(|b| f32::from(b) / 255.0);
+    Some([byte(0)?, byte(2)?, byte(4)?])
+}
+
+/// One "workspace matrix" preset: apps, pages and folders opened together,
+/// plus optional volume, power plan and Home Assistant scene.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct WorkspacePreset {
+    pub apps: Vec<String>,
+    pub urls: Vec<String>,
+    pub folders: Vec<String>,
+    pub volume: Option<u8>,
+    /// Key of an `[iot.presets]` scene or a raw Home Assistant entity id.
+    pub scene: Option<String>,
+    pub performance_power: Option<bool>,
+    /// Arrange the opened windows across displays after launching.
+    pub tile: bool,
+    pub announce: String,
+}
+
+/// Serializes an `f32` through its shortest decimal form so `config init` writes
+/// `temperature = 0.35` instead of the widened `0.3499999940395355`.
+fn tidy_f32<S: serde::Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    let shortest: f64 = value.to_string().parse().unwrap_or(f64::from(*value));
+    serializer.serialize_f64(shortest)
+}
+
+pub fn default_workspaces() -> BTreeMap<String, WorkspacePreset> {
+    let mut map = BTreeMap::new();
+    map.insert(
+        "coding".into(),
+        WorkspacePreset {
+            apps: vec!["code".into(), "wt".into()],
+            urls: vec!["https://github.com".into()],
+            folders: Vec::new(),
+            volume: Some(25),
+            scene: Some("coding".into()),
+            performance_power: Some(true),
+            tile: true,
+            announce: "Coding matrix engaged. Editor, terminal and repositories are up.".into(),
+        },
+    );
+    map.insert(
+        "focus".into(),
+        WorkspacePreset {
+            apps: Vec::new(),
+            urls: Vec::new(),
+            folders: Vec::new(),
+            volume: Some(10),
+            scene: Some("amber_focus".into()),
+            performance_power: None,
+            tile: false,
+            announce: "Focus mode. I'll keep distractions to a minimum.".into(),
+        },
+    );
+    map.insert(
+        "content".into(),
+        WorkspacePreset {
+            apps: vec!["obs64".into()],
+            urls: vec!["https://studio.youtube.com".into()],
+            folders: Vec::new(),
+            volume: Some(45),
+            scene: None,
+            performance_power: Some(true),
+            tile: true,
+            announce: "Content setup is live. Studio and capture are ready.".into(),
+        },
+    );
+    map.insert(
+        "gaming".into(),
+        WorkspacePreset {
+            apps: vec!["steam".into()],
+            urls: Vec::new(),
+            folders: Vec::new(),
+            volume: Some(60),
+            scene: Some("stealth_blackout".into()),
+            performance_power: Some(true),
+            tile: false,
+            announce: "Gaming mode. Overdrive power plan is active.".into(),
+        },
+    );
+    map
+}
+
+impl Default for KratosConfig {
+    fn default() -> Self {
+        Self {
+            general: GeneralConfig::default(),
+            brain: BrainConfig::default(),
+            voice: VoiceConfig::default(),
+            safety: SafetyConfig::default(),
+            memory: MemoryConfig::default(),
+            iot: IotConfig::default(),
+            alerts: AlertsConfig::default(),
+            chronos: ChronosConfig::default(),
+            prometheus: PrometheusConfig::default(),
+            gesture: GestureConfig::default(),
+            sentry: SentryConfig::default(),
+            browser: BrowserConfig::default(),
+            weather: WeatherConfig::default(),
+            hud: HudConfig::default(),
+            orb: OrbConfig::default(),
+            persona: PersonaConfig::default(),
+            workspaces: default_workspaces(),
+        }
+    }
+}
+
 /// Secret values loaded from process environment and an optional `env` file.
 /// The map is deliberately not `Serialize`/`Debug` so it cannot leak into logs.
 #[derive(Clone, Default)]
@@ -375,9 +660,54 @@ impl Secrets {
     pub fn insert_for_test(&mut self, key: &str, value: &str) {
         self.values.insert(key.into(), value.into());
     }
+
+    /// Fills every name in `names` that the environment and `.env` left unset from a
+    /// credential store — on Windows the DPAPI vault behind `kratos secret set`.
+    /// Environment values always win; empty or missing store entries are skipped.
+    pub fn with_credential_store(mut self, names: &[String], load: impl Fn(&str) -> Option<String>) -> Self {
+        for name in names {
+            let name = name.trim();
+            if name.is_empty() || self.get(name).is_some() {
+                continue;
+            }
+            if let Some(value) = load(name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                self.values.insert(name.to_string(), value);
+            }
+        }
+        self
+    }
+
+    /// Whether `name` resolved to a non-empty value (never exposes the value).
+    pub fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
 }
 
 impl KratosConfig {
+    /// Every secret name the configuration refers to: the `*_env` variable names and the
+    /// `*_credential` vault names, de-duplicated and sorted. Values are never part of the config.
+    pub fn secret_names(&self) -> Vec<String> {
+        let mut names = vec![
+            self.brain.api_key_env.clone(),
+            self.brain.api_key_credential.clone(),
+            self.voice.gemini_key_env.clone(),
+            self.voice.gemini_key_credential.clone(),
+            self.voice.whisper_api_key_env.clone(),
+            self.voice.tts_api_key_env.clone(),
+            self.iot.token_env.clone(),
+            self.iot.token_credential.clone(),
+            self.alerts.telegram_bot_token_env.clone(),
+            self.alerts.telegram_chat_id_env.clone(),
+            self.alerts.telegram_bot_token_credential.clone(),
+            self.alerts.whatsapp_api_key_env.clone(),
+            self.browser.search_api_key_env.clone(),
+        ];
+        names.retain(|n| !n.trim().is_empty());
+        names.sort();
+        names.dedup();
+        names
+    }
+
     pub fn from_toml(text: &str) -> crate::Result<Self> {
         let cfg: Self = toml::from_str(text).map_err(|e| crate::KratosError::Config(e.to_string()))?;
         cfg.validate()?;
@@ -398,7 +728,7 @@ impl KratosConfig {
 
     pub fn validate(&self) -> crate::Result<()> {
         let provider = self.brain.provider.to_ascii_lowercase();
-        let known = ["auto", "ollama", "openai", "deepseek", "gemini_live", "gemini"];
+        let known = ["auto", "ollama", "openai", "deepseek", "gemini_live", "gemini", "offline", "lmstudio", "openrouter", "groq"];
         if !known.contains(&provider.as_str()) {
             return Err(crate::KratosError::Config(format!(
                 "unknown brain.provider `{}` (expected one of {})",
@@ -411,6 +741,66 @@ impl KratosConfig {
         }
         if self.general.max_fps == 0 || self.general.max_fps > 240 {
             return Err(crate::KratosError::Config("general.max_fps must be 1..=240".into()));
+        }
+        if !matches!(self.hud.backdrop.as_str(), "acrylic" | "mica" | "tabbed" | "none") {
+            return Err(crate::KratosError::Config(format!(
+                "hud.backdrop must be acrylic, mica, tabbed or none, not `{}`",
+                self.hud.backdrop
+            )));
+        }
+        if parse_hex_color(&self.orb.color).is_none() {
+            return Err(crate::KratosError::Config(format!("orb.color must look like #00E5FF, not `{}`", self.orb.color)));
+        }
+        if !matches!(self.orb.show.as_str(), "auto" | "always" | "never") {
+            return Err(crate::KratosError::Config(format!("orb.show must be auto, always or never, not `{}`", self.orb.show)));
+        }
+        if !matches!(self.orb.corner.as_str(), "bottom-right" | "bottom-left" | "top-right" | "top-left") {
+            return Err(crate::KratosError::Config(format!(
+                "orb.corner must be bottom-right, bottom-left, top-right or top-left, not `{}`",
+                self.orb.corner
+            )));
+        }
+        if !(500..=60_000).contains(&self.orb.particles) || !(64..=512).contains(&self.orb.size) {
+            return Err(crate::KratosError::Config("orb.particles must be 500..=60000 and orb.size 64..=512".into()));
+        }
+        if self.hud.idle_fps == 0 || self.hud.idle_fps > 240 {
+            return Err(crate::KratosError::Config("hud.idle_fps must be 1..=240".into()));
+        }
+        if !crate::persona::STYLES.contains(&self.persona.style.as_str()) {
+            return Err(crate::KratosError::Config(format!(
+                "persona.style must be caveman, brief or normal, not `{}`",
+                self.persona.style
+            )));
+        }
+        if !(0.5..=3.0).contains(&self.voice.tts_rate) || !(0.0..=2.0).contains(&self.voice.tts_pitch) {
+            return Err(crate::KratosError::Config("voice.tts_rate must be 0.5..=3.0 and voice.tts_pitch 0.0..=2.0".into()));
+        }
+        if !matches!(self.voice.voice_mode.as_str(), "push_to_talk" | "continuous") {
+            return Err(crate::KratosError::Config(format!(
+                "voice.voice_mode must be `push_to_talk` or `continuous`, not `{}`",
+                self.voice.voice_mode
+            )));
+        }
+        if !matches!(self.voice.tts_provider.as_str(), "gemini_live" | "windows_sapi" | "openai_tts" | "auto") {
+            return Err(crate::KratosError::Config(format!(
+                "voice.tts_provider must be gemini_live, windows_sapi, openai_tts or auto, not `{}`",
+                self.voice.tts_provider
+            )));
+        }
+        if !matches!(self.voice.stt_provider.as_str(), "gemini_live" | "whisper" | "openai_stt" | "windows_speech" | "auto") {
+            return Err(crate::KratosError::Config(format!(
+                "voice.stt_provider must be gemini_live, whisper, openai_stt, windows_speech or auto, not `{}`",
+                self.voice.stt_provider
+            )));
+        }
+        if !(0.0..=1.0).contains(&self.voice.fx_amount) {
+            return Err(crate::KratosError::Config("voice.fx_amount must be between 0 and 1".into()));
+        }
+        if self.prometheus.fuel == 0 || self.prometheus.max_memory_mb == 0 {
+            return Err(crate::KratosError::Config("[prometheus] fuel and max_memory_mb must be positive".into()));
+        }
+        if self.brain.max_tool_rounds == 0 || self.brain.max_tool_rounds > 24 {
+            return Err(crate::KratosError::Config("brain.max_tool_rounds must be 1..=24".into()));
         }
         Ok(())
     }
@@ -431,6 +821,24 @@ impl KratosConfig {
         }
     }
 
+    pub fn resolved_plugin_dir(&self, config_path: &Path) -> PathBuf {
+        match &self.prometheus.plugin_dir {
+            Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
+            Some(p) => Self::config_dir_for(config_path).join(p),
+            None => user_data_dir().join("plugins"),
+        }
+    }
+
+    /// Address used in speech and briefings, e.g. "sir" or "Dexter".
+    pub fn address(&self) -> String {
+        let h = self.general.honorific.trim();
+        if !h.is_empty() {
+            h.to_string()
+        } else {
+            self.general.user_name.trim().to_string()
+        }
+    }
+
     pub fn resolved_workspace(&self, config_path: &Path) -> PathBuf {
         match &self.general.workspace_dir {
             Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
@@ -441,10 +849,7 @@ impl KratosConfig {
 }
 
 pub fn dirs_home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub fn user_data_dir() -> PathBuf {
@@ -497,6 +902,34 @@ mod tests {
     }
 
     #[test]
+    fn default_workspaces_and_new_sections_roundtrip() {
+        let cfg = KratosConfig::default();
+        assert!(cfg.workspaces.contains_key("coding"));
+        let text = toml::to_string(&cfg).unwrap();
+        let back = KratosConfig::from_toml(&text).unwrap();
+        assert_eq!(back.workspaces, cfg.workspaces);
+        assert_eq!(back.hud.idle_fps, 30);
+        assert_eq!(back.voice.gemini_voice, "Charon");
+        assert_eq!(back.address(), "sir");
+    }
+
+    #[test]
+    fn rejects_bad_voice_mode_and_tts_provider() {
+        let mut cfg = KratosConfig::default();
+        cfg.voice.voice_mode = "telepathy".into();
+        assert!(cfg.validate().is_err());
+        let mut cfg = KratosConfig::default();
+        cfg.voice.tts_provider = "edge_tts".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_keys_are_ignored() {
+        let cfg = KratosConfig::from_toml("[voice]\nedge_tts_voice = \"en-US-GuyNeural\"\n").unwrap();
+        assert_eq!(cfg.voice.gemini_voice, "Charon");
+    }
+
+    #[test]
     fn env_file_does_not_override_process_env() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("env");
@@ -506,5 +939,72 @@ mod tests {
         let s = s.with_env_file(&file);
         assert_eq!(s.get("A"), Some("from-process"));
         assert_eq!(s.get("B"), Some("quoted"));
+    }
+
+    #[test]
+    fn floats_serialize_in_their_shortest_form() {
+        let body = toml::to_string_pretty(&KratosConfig::default()).expect("serialize");
+        assert!(body.contains("temperature = 0.35"), "{body}");
+        assert!(body.contains("fx_amount = 0.55"), "{body}");
+        assert!(body.contains("motion_threshold = 0.08"), "{body}");
+        let back: KratosConfig = toml::from_str(&body).expect("roundtrip");
+        assert!((back.brain.temperature - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shipped_example_config_matches_the_defaults() {
+        let example: KratosConfig = toml::from_str(include_str!("../../../kratos.example.toml")).expect("kratos.example.toml parses");
+        example.validate().expect("example validates");
+        let as_value = |cfg: &KratosConfig| toml::Value::try_from(cfg).expect("serialize");
+        assert_eq!(
+            as_value(&example),
+            as_value(&KratosConfig::default()),
+            "kratos.example.toml drifted from KratosConfig::default(); regenerate it with `kratos config init`"
+        );
+    }
+
+    #[test]
+    fn credential_store_fills_only_missing_names() {
+        let mut base = Secrets::default();
+        base.insert_for_test("GEMINI_API_KEY", "from-env");
+        let names = vec!["GEMINI_API_KEY".to_string(), "KRATOS_API_KEY".to_string(), "EMPTY".to_string(), String::new()];
+        let secrets = base.with_credential_store(&names, |name| match name {
+            "GEMINI_API_KEY" => Some("from-vault".into()),
+            "KRATOS_API_KEY" => Some("  vault-key \n".into()),
+            "EMPTY" => Some("   ".into()),
+            _ => None,
+        });
+        assert_eq!(secrets.get("GEMINI_API_KEY"), Some("from-env"));
+        assert_eq!(secrets.get("KRATOS_API_KEY"), Some("vault-key"));
+        assert!(!secrets.has("EMPTY"));
+    }
+
+    #[test]
+    fn secret_names_cover_env_and_vault_names() {
+        let names = KratosConfig::default().secret_names();
+        for expected in
+            ["KRATOS_API_KEY", "Kratos:api-key", "GEMINI_API_KEY", "Kratos:gemini-api-key", "OPENAI_API_KEY", "BRAVE_SEARCH_API_KEY"]
+        {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}");
+        }
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn orb_settings_validate_and_parse_colours() {
+        assert_eq!(parse_hex_color("#FF0000"), Some([1.0, 0.0, 0.0]));
+        assert!(parse_hex_color(&KratosConfig::default().orb.color).is_some());
+        assert_eq!(parse_hex_color("00ff00"), Some([0.0, 1.0, 0.0]));
+        assert!(parse_hex_color("#12345").is_none() && parse_hex_color("#GG0000").is_none());
+        let mut cfg = KratosConfig::default();
+        cfg.validate().unwrap();
+        cfg.orb.color = "red".into();
+        assert!(cfg.validate().is_err());
+        let mut cfg = KratosConfig::default();
+        cfg.orb.particles = 100;
+        assert!(cfg.validate().is_err());
     }
 }

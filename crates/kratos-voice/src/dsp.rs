@@ -145,26 +145,10 @@ impl VoiceEnhancer {
     pub fn new(sample_rate: u32, preset: VoicePreset) -> Self {
         let sr = sample_rate.max(8_000) as f32;
         let (hp, lp, presence) = match preset {
-            VoicePreset::Executive => (
-                Biquad::high_pass(sr, 85.0),
-                Biquad::low_pass(sr, 7_600.0),
-                Biquad::peaking(sr, 3_000.0, 2.5, 0.9),
-            ),
-            VoicePreset::Tactical => (
-                Biquad::high_pass(sr, 110.0),
-                Biquad::low_pass(sr, 8_000.0),
-                Biquad::peaking(sr, 2_400.0, 4.0, 1.1),
-            ),
-            VoicePreset::Warm => (
-                Biquad::high_pass(sr, 75.0),
-                Biquad::low_pass(sr, 5_200.0),
-                Biquad::peaking(sr, 180.0, 1.5, 0.8),
-            ),
-            VoicePreset::Bypass => (
-                Biquad::high_pass(sr, 10.0),
-                Biquad::low_pass(sr, sr * 0.49),
-                Biquad::peaking(sr, 1_000.0, 0.0, 1.0),
-            ),
+            VoicePreset::Executive => (Biquad::high_pass(sr, 85.0), Biquad::low_pass(sr, 7_600.0), Biquad::peaking(sr, 3_000.0, 2.5, 0.9)),
+            VoicePreset::Tactical => (Biquad::high_pass(sr, 110.0), Biquad::low_pass(sr, 8_000.0), Biquad::peaking(sr, 2_400.0, 4.0, 1.1)),
+            VoicePreset::Warm => (Biquad::high_pass(sr, 75.0), Biquad::low_pass(sr, 5_200.0), Biquad::peaking(sr, 180.0, 1.5, 0.8)),
+            VoicePreset::Bypass => (Biquad::high_pass(sr, 10.0), Biquad::low_pass(sr, sr * 0.49), Biquad::peaking(sr, 1_000.0, 0.0, 1.0)),
         };
         Self { preset, high_pass: hp, low_pass: lp, presence, agc_gain: 1.0, agc_target_rms: 0.09 }
     }
@@ -191,6 +175,271 @@ impl VoiceEnhancer {
         }
         for s in samples.iter_mut() {
             *s = soft_clip(*s * self.agc_gain);
+        }
+    }
+}
+
+/// The spatial J.A.R.V.I.S. treatment for synthesized speech: tonal shaping,
+/// a short early-reflection "room", a slow chorus shimmer, a touch of
+/// harmonic sheen and a soft compressor. `amount` (0..1) scales the wet paths.
+#[derive(Debug, Clone)]
+pub struct JarvisFx {
+    sr: f32,
+    amount: f32,
+    high_pass: Biquad,
+    presence: Biquad,
+    warmth: Biquad,
+    air: Biquad,
+    delay: Vec<f32>,
+    write: usize,
+    lfo: f32,
+    env: f32,
+}
+
+impl JarvisFx {
+    pub fn new(sample_rate: u32, amount: f32) -> Self {
+        let sr = sample_rate.max(8_000) as f32;
+        Self {
+            sr,
+            amount: amount.clamp(0.0, 1.0),
+            high_pass: Biquad::high_pass(sr, 95.0),
+            presence: Biquad::peaking(sr, 3_200.0, 3.0, 0.9),
+            warmth: Biquad::peaking(sr, 190.0, 1.8, 0.7),
+            air: Biquad::low_pass(sr, (sr * 0.45).min(11_000.0)),
+            delay: vec![0.0; (sr * 0.06) as usize + 2],
+            write: 0,
+            lfo: 0.0,
+            env: 0.0,
+        }
+    }
+
+    /// The treatment voiced for one of the HUD's voice-matrix presets:
+    /// `executive` is the reference sound, `tactical` trades warmth for bite and
+    /// a drier room, `warm` rounds off the top end for long sessions and
+    /// `bypass` turns the effect off entirely.
+    pub fn with_preset(sample_rate: u32, amount: f32, preset: VoicePreset) -> Self {
+        let mut fx = Self::new(sample_rate, amount);
+        let sr = fx.sr;
+        match preset {
+            VoicePreset::Executive => {}
+            VoicePreset::Tactical => {
+                fx.high_pass = Biquad::high_pass(sr, 125.0);
+                fx.presence = Biquad::peaking(sr, 2_600.0, 4.5, 1.1);
+                fx.warmth = Biquad::peaking(sr, 190.0, -1.0, 0.7);
+                fx.amount = (fx.amount * 0.75).clamp(0.0, 1.0);
+            }
+            VoicePreset::Warm => {
+                fx.presence = Biquad::peaking(sr, 3_000.0, 1.0, 0.9);
+                fx.warmth = Biquad::peaking(sr, 165.0, 3.0, 0.7);
+                fx.air = Biquad::low_pass(sr, (sr * 0.45).min(6_800.0));
+            }
+            VoicePreset::Bypass => fx.amount = 0.0,
+        }
+        fx
+    }
+
+    /// Effective wet amount (0 means the effect is a passthrough).
+    pub fn amount(&self) -> f32 {
+        self.amount
+    }
+
+    /// Samples of reverberant tail the effect keeps ringing after its input
+    /// stops; feed this many zeros at the end of an utterance to flush it.
+    pub fn tail_samples(&self) -> usize {
+        if self.amount <= 0.0 {
+            0
+        } else {
+            self.delay.len()
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.delay.iter_mut().for_each(|x| *x = 0.0);
+        self.high_pass.reset();
+        self.presence.reset();
+        self.warmth.reset();
+        self.air.reset();
+        self.env = 0.0;
+    }
+
+    #[inline]
+    fn tap(&self, delay_samples: f32) -> f32 {
+        let len = self.delay.len();
+        let pos = (self.write as f32 - delay_samples).rem_euclid(len as f32);
+        let i = pos.floor() as usize % len;
+        let j = (i + 1) % len;
+        let frac = pos - pos.floor();
+        self.delay[i] * (1.0 - frac) + self.delay[j] * frac
+    }
+
+    pub fn process(&mut self, samples: &mut [f32]) {
+        if self.amount <= 0.0 {
+            return;
+        }
+        let a = self.amount;
+        let ms = self.sr / 1000.0;
+        let lfo_step = std::f32::consts::TAU * 0.33 / self.sr;
+        for s in samples.iter_mut() {
+            let dry = self.air.process(self.warmth.process(self.presence.process(self.high_pass.process(*s))));
+            let len = self.delay.len();
+            self.delay[self.write] = dry;
+            // Early reflections: a small, hard-walled control room.
+            let room = self.tap(11.0 * ms) * 0.22 + self.tap(17.0 * ms) * 0.15 + self.tap(23.0 * ms) * 0.10 + self.tap(37.0 * ms) * 0.06;
+            // Chorus: a slowly modulated 8 ms delay for the synthetic shimmer.
+            self.lfo = (self.lfo + lfo_step) % std::f32::consts::TAU;
+            let chorus = self.tap((8.0 + 2.5 * self.lfo.sin()) * ms);
+            // Harmonic sheen: gentle saturation of the dry signal.
+            let sheen = (dry * 2.2).tanh() * 0.45 - dry * 0.45;
+            let mut y = dry + a * (room * 0.9 + chorus * 0.22 + sheen * 0.35);
+            // Soft compressor (~3:1 above -18 dBFS).
+            let level = y.abs();
+            self.env += (level - self.env) * if level > self.env { 0.02 } else { 0.0015 };
+            let threshold = 0.125;
+            if self.env > threshold {
+                let over = self.env / threshold;
+                y *= over.powf(-0.66) * 1.15;
+            }
+            *s = soft_clip(y);
+            self.write = (self.write + 1) % len;
+        }
+    }
+}
+
+/// Split text into sentences for low-latency incremental synthesis.
+pub fn sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        cur.push(ch);
+        let end = matches!(ch, '.' | '!' | '?' | ';' | '\n') && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        if end && cur.trim().len() > 1 {
+            out.push(cur.trim().to_string());
+            cur.clear();
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Break text longer than `max_chars` at word boundaries. A single word that
+/// is longer than the limit stays whole.
+pub fn wrap_words(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if !cur.is_empty() && char_len(&cur) + 1 + char_len(word) > max_chars {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Group text into synthesis chunks. The first chunk is the first sentence
+/// (merged with the next ones only while it is shorter than a dozen
+/// characters, capped at `first_max`) so the first word is heard quickly;
+/// later sentences are merged up to `max_chars` to keep the request count low.
+pub fn speech_chunks(text: &str, first_max: usize, max_chars: usize) -> Vec<String> {
+    const MIN_FIRST: usize = 12;
+    let max_chars = max_chars.max(16);
+    let first_max = first_max.clamp(16, max_chars);
+    // Pieces never exceed the first-chunk cap; merging below joins them back
+    // up to `max_chars` for every later chunk.
+    let mut pieces = Vec::new();
+    for sentence in sentences(text) {
+        pieces.extend(wrap_words(&sentence, first_max));
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for piece in pieces {
+        let limit = if out.is_empty() { first_max } else { max_chars };
+        if !cur.is_empty() && char_len(&cur) + 1 + char_len(&piece) > limit {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(&piece);
+        if out.is_empty() && char_len(&cur) >= MIN_FIRST {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Trim leading and trailing near-silence (below `threshold_db` dBFS) while
+/// keeping `keep_ms` of padding on both sides so word edges are not clipped.
+/// Returns an empty slice when nothing rises above the threshold.
+pub fn trim_silence(samples: &[f32], rate: u32, threshold_db: f32, keep_ms: u32) -> &[f32] {
+    let threshold = 10f32.powf(threshold_db / 20.0);
+    let Some(first) = samples.iter().position(|s| s.abs() > threshold) else {
+        return &[];
+    };
+    let last = samples.iter().rposition(|s| s.abs() > threshold).unwrap_or(first);
+    let pad = (u64::from(rate) * u64::from(keep_ms) / 1000) as usize;
+    let start = first.saturating_sub(pad);
+    let end = last.saturating_add(1).saturating_add(pad).min(samples.len());
+    &samples[start..end]
+}
+
+/// Anti-aliased sample-rate conversion for microphone audio: when reducing the
+/// rate, two cascaded Butterworth low-pass sections at 45 % of the target rate
+/// run before the interpolating resampler so sibilants above the new Nyquist
+/// frequency do not fold back into the speech band.
+#[derive(Debug, Clone)]
+pub struct Downsampler {
+    from: u32,
+    to: u32,
+    filters: Option<[Biquad; 2]>,
+    resampler: LinearResampler,
+}
+
+impl Downsampler {
+    pub fn new(from_rate: u32, to_rate: u32) -> Self {
+        let from = from_rate.max(1);
+        let to = to_rate.max(1);
+        let filters = (from > to).then(|| {
+            let cutoff = to as f32 * 0.45;
+            [Biquad::low_pass(from as f32, cutoff), Biquad::low_pass(from as f32, cutoff)]
+        });
+        Self { from, to, filters, resampler: LinearResampler::new(from, to) }
+    }
+
+    pub fn from_rate(&self) -> u32 {
+        self.from
+    }
+
+    pub fn to_rate(&self) -> u32 {
+        self.to
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if self.from == self.to {
+            return input.to_vec();
+        }
+        match self.filters.as_mut() {
+            Some([a, b]) => {
+                let filtered: Vec<f32> = input.iter().map(|&s| b.process(a.process(s))).collect();
+                self.resampler.process(&filtered)
+            }
+            None => self.resampler.process(input),
         }
     }
 }
@@ -241,7 +490,39 @@ pub enum VadEvent {
     SpeechEnd,
 }
 
-/// Energy-based voice activity detector with an adaptive noise floor.
+/// Zero-crossing rate of a frame (crossings per sample, 0..1).
+pub fn zero_crossing_rate(samples: &[f32]) -> f32 {
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let crossings = samples.windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count();
+    crossings as f32 / (samples.len() - 1) as f32
+}
+
+/// High-frequency energy ratio `Σ(Δx)² / Σx²`: about 2 for white / fan noise,
+/// well under 1 for voiced speech, whose energy sits below ~1 kHz. A cheap
+/// stand-in for spectral flatness that needs no FFT.
+pub fn hf_ratio(samples: &[f32]) -> f32 {
+    let energy: f32 = samples.iter().map(|x| x * x).sum();
+    if energy <= f32::EPSILON {
+        return 0.0;
+    }
+    let diff: f32 = samples.windows(2).map(|w| (w[1] - w[0]) * (w[1] - w[0])).sum();
+    diff / energy
+}
+
+/// Whether a loud frame looks like a voice rather than broadband noise (fans,
+/// keyboard hiss, wind) or a DC/mains rumble: zero crossings in the speech band
+/// and energy concentrated low.
+pub fn speech_like(samples: &[f32]) -> bool {
+    let zcr = zero_crossing_rate(samples);
+    (0.008..=0.42).contains(&zcr) && hf_ratio(samples) < 1.1
+}
+
+/// Voice activity detector with an adaptive noise floor and a spectral gate:
+/// a frame opens the gate only when it is louder than the floor by a margin
+/// *and* [`speech_like`]; once open, energy alone keeps it open (fricatives),
+/// and a hangover closes it after the speech stops.
 #[derive(Debug, Clone)]
 pub struct VoiceActivityDetector {
     /// dB above the raw frame level that counts as speech when the noise floor is unknown.
@@ -252,6 +533,8 @@ pub struct VoiceActivityDetector {
     pub hangover_frames: u32,
     /// Number of loud frames needed to open the gate (debounce clicks).
     pub onset_frames: u32,
+    /// Require [`speech_like`] frames to open (on by default).
+    pub spectral_gate: bool,
     noise_floor_db: f32,
     loud_run: u32,
     quiet_run: u32,
@@ -272,6 +555,7 @@ impl VoiceActivityDetector {
             floor_margin_db: 9.0,
             hangover_frames: 18,
             onset_frames: 2,
+            spectral_gate: true,
             noise_floor_db: -60.0,
             loud_run: 0,
             quiet_run: 0,
@@ -295,7 +579,7 @@ impl VoiceActivityDetector {
         self.noise_floor_db = self.noise_floor_db.clamp(-90.0, -25.0);
 
         let threshold = self.start_db.max(self.noise_floor_db + self.floor_margin_db);
-        let loud = level > threshold;
+        let loud = level > threshold && (self.active || !self.spectral_gate || speech_like(samples));
 
         match (self.active, loud) {
             (false, true) => {
@@ -491,11 +775,7 @@ pub fn normalize_transcript(text: &str) -> String {
 /// speech-to-text spellings such as "cratos".
 pub fn extract_wake_command(transcript: &str, wake_words: &[String]) -> Option<String> {
     let norm = normalize_transcript(transcript);
-    let mut words: Vec<String> = wake_words
-        .iter()
-        .map(|w| normalize_transcript(w))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let mut words: Vec<String> = wake_words.iter().map(|w| normalize_transcript(w)).filter(|w| !w.is_empty()).collect();
     // Common speech-to-text spellings of the assistant name.
     for alias in ["kratos", "cratos"] {
         if !words.iter().any(|w| w == alias) {
@@ -518,9 +798,7 @@ mod tests {
 
     fn sine(freq: f32, rate: u32, seconds: f32, amp: f32) -> Vec<f32> {
         let n = (rate as f32 * seconds) as usize;
-        (0..n)
-            .map(|i| (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * amp)
-            .collect()
+        (0..n).map(|i| (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin() * amp).collect()
     }
 
     #[test]
@@ -603,6 +881,71 @@ mod tests {
         assert!(!vad.is_active());
     }
 
+    fn white_noise(n: usize, amp: f32, seed: &mut u32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 17;
+                *seed ^= *seed << 5;
+                (*seed as f32 / u32::MAX as f32 * 2.0 - 1.0) * amp
+            })
+            .collect()
+    }
+
+    /// A speech-like burst: a 140 Hz voiced buzz with formant-ish harmonics.
+    fn voiced(n: usize, amp: f32, phase: &mut f32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                *phase += std::f32::consts::TAU * 140.0 / 16_000.0;
+                let p = *phase;
+                amp * (0.6 * p.sin() + 0.3 * (3.0 * p).sin() + 0.15 * (5.0 * p).sin() + 0.08 * (11.0 * p).sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spectral_features_separate_voice_from_noise() {
+        let mut seed = 0x1234_5678;
+        let noise = white_noise(320, 0.2, &mut seed);
+        let mut phase = 0.0;
+        let voice = voiced(320, 0.3, &mut phase);
+        assert!(hf_ratio(&noise) > 1.5, "white noise hf {}", hf_ratio(&noise));
+        assert!(hf_ratio(&voice) < 0.5, "voiced hf {}", hf_ratio(&voice));
+        assert!(speech_like(&voice));
+        assert!(!speech_like(&noise));
+        assert!(!speech_like(&vec![0.3f32; 320]), "DC is not speech");
+        assert!(zero_crossing_rate(&noise) > 0.3);
+    }
+
+    #[test]
+    fn vad_ignores_fan_noise_but_catches_speech_bursts() {
+        let mut vad = VoiceActivityDetector::new();
+        let mut seed = 0xBEEF_u32;
+        // a fan starts suddenly, much louder than the quiet room the floor learned
+        for _ in 0..20 {
+            let _ = vad.push(&white_noise(320, 0.001, &mut seed));
+        }
+        for _ in 0..200 {
+            assert_ne!(vad.push(&white_noise(320, 0.15, &mut seed)), VadEvent::SpeechStart, "fan noise opened the gate");
+        }
+        // speech over the fan opens it, the hangover closes it after the burst
+        let mut phase = 0.0;
+        let mut opened = false;
+        for _ in 0..15 {
+            let mut frame = voiced(320, 0.5, &mut phase);
+            for (f, n) in frame.iter_mut().zip(white_noise(320, 0.05, &mut seed)) {
+                *f += n;
+            }
+            opened |= vad.push(&frame) == VadEvent::SpeechStart;
+        }
+        assert!(opened, "speech burst did not open the gate");
+        let mut closed = false;
+        for _ in 0..60 {
+            closed |= vad.push(&white_noise(320, 0.02, &mut seed)) == VadEvent::SpeechEnd;
+        }
+        assert!(closed, "gate stayed open after the speech ended");
+    }
+
     #[test]
     fn vad_adapts_floor_to_constant_noise() {
         let mut vad = VoiceActivityDetector::new();
@@ -652,6 +995,121 @@ mod tests {
         assert_eq!(extract_wake_command("Kratos, open the terminal.", &wake).as_deref(), Some("open the terminal"));
         assert_eq!(extract_wake_command("hey cratos what's the weather", &wake).as_deref(), Some("what s the weather"));
         assert_eq!(extract_wake_command("nothing here", &wake), None);
+    }
+
+    #[test]
+    fn jarvis_fx_is_bounded_and_adds_a_tail() {
+        let mut fx = JarvisFx::new(24_000, 0.8);
+        let mut buf = vec![0.0f32; 4_800];
+        for s in buf.iter_mut().take(240) {
+            *s = 0.8;
+        }
+        fx.process(&mut buf);
+        assert!(peak(&buf) <= 1.0 + 1e-4);
+        // Reflections keep energy after the impulse ends.
+        assert!(rms(&buf[300..1_200]) > 1e-3, "no reflection tail");
+        let mut off = JarvisFx::new(24_000, 0.0);
+        let mut same = vec![0.3f32; 16];
+        off.process(&mut same);
+        assert_eq!(same, vec![0.3f32; 16]);
+    }
+
+    #[test]
+    fn sentences_split_for_streaming_speech() {
+        assert_eq!(sentences("Systems online. All green! Ready?"), vec!["Systems online.", "All green!", "Ready?"]);
+        assert_eq!(sentences("Version 1.5 is live"), vec!["Version 1.5 is live"]);
+        assert!(sentences("   ").is_empty());
+    }
+
+    #[test]
+    fn jarvis_presets_shape_the_effect() {
+        let impulse = |fx: &mut JarvisFx| {
+            let mut buf = vec![0.0f32; 4_800];
+            buf[0] = 0.9;
+            fx.process(&mut buf);
+            buf
+        };
+        let mut bypass = JarvisFx::with_preset(24_000, 0.7, VoicePreset::Bypass);
+        assert_eq!(bypass.amount(), 0.0);
+        assert_eq!(bypass.tail_samples(), 0);
+        let mut raw = vec![0.25f32; 32];
+        bypass.process(&mut raw);
+        assert_eq!(raw, vec![0.25f32; 32]);
+
+        let mut exec = JarvisFx::with_preset(24_000, 0.7, VoicePreset::Executive);
+        let mut tactical = JarvisFx::with_preset(24_000, 0.7, VoicePreset::Tactical);
+        let mut warm = JarvisFx::with_preset(24_000, 0.7, VoicePreset::Warm);
+        assert!(tactical.amount() < exec.amount(), "tactical runs a drier room");
+        assert!(exec.tail_samples() > 24_000 / 100, "the room rings for tens of milliseconds");
+        let e = impulse(&mut exec);
+        let t = impulse(&mut tactical);
+        let w = impulse(&mut warm);
+        for buf in [&e, &t, &w] {
+            assert!(peak(buf) <= 1.0 + 1e-4);
+            assert!(rms(&buf[200..1_200]) > 1e-4, "every voiced preset keeps a reflection tail");
+        }
+        assert_ne!(e, t);
+        assert_ne!(e, w);
+    }
+
+    #[test]
+    fn wrap_and_chunk_text_for_synthesis() {
+        assert_eq!(wrap_words("alpha beta gamma delta", 11), vec!["alpha beta", "gamma delta"]);
+        assert_eq!(wrap_words("supercalifragilistic word", 5), vec!["supercalifragilistic", "word"]);
+        assert!(wrap_words("   ", 10).is_empty());
+
+        assert_eq!(speech_chunks("Systems online. All green! Ready?", 160, 400), vec!["Systems online.", "All green! Ready?"]);
+        // A tiny opener is merged so the first request is still a real phrase.
+        assert_eq!(
+            speech_chunks("Hi. Good evening, sir. Your schedule is clear.", 160, 400),
+            vec!["Hi. Good evening, sir.", "Your schedule is clear."]
+        );
+        // Long sentences are wrapped and later chunks respect the cap.
+        let long = "word ".repeat(120);
+        let chunks = speech_chunks(&long, 60, 100);
+        assert!(chunks.len() >= 6);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 100), "{chunks:?}");
+        assert!(chunks[0].chars().count() <= 60);
+        assert!(speech_chunks("", 160, 400).is_empty());
+    }
+
+    #[test]
+    fn trim_silence_keeps_padding() {
+        let rate = 16_000;
+        let mut buf = vec![0.0f32; 16_000];
+        for s in buf.iter_mut().skip(8_000).take(1_600) {
+            *s = 0.3;
+        }
+        let trimmed = trim_silence(&buf, rate, -50.0, 50);
+        // 1 600 loud samples + 2 x 800 samples of padding.
+        assert_eq!(trimmed.len(), 3_200);
+        assert_eq!(trimmed[0], 0.0);
+        assert!(trim_silence(&[0.0; 512], rate, -50.0, 50).is_empty());
+        let edge = [0.5f32, 0.0, 0.0];
+        assert_eq!(trim_silence(&edge, rate, -50.0, 0), &[0.5]);
+    }
+
+    #[test]
+    fn downsampler_rejects_aliases_and_keeps_speech() {
+        let mut keep = Downsampler::new(48_000, 16_000);
+        assert_eq!((keep.from_rate(), keep.to_rate()), (48_000, 16_000));
+        let speech = keep.process(&sine(1_000.0, 48_000, 0.2, 0.5));
+        assert!((speech.len() as i64 - 3_200).abs() <= 2, "len={}", speech.len());
+        assert!(rms(&speech[400..]) > 0.3, "1 kHz must pass, rms={}", rms(&speech[400..]));
+
+        let mut alias = Downsampler::new(48_000, 16_000);
+        let folded = alias.process(&sine(12_000.0, 48_000, 0.2, 0.5));
+        assert!(rms(&folded[400..]) < 0.06, "12 kHz must not fold into the band, rms={}", rms(&folded[400..]));
+
+        // The plain resampler would have aliased that tone at full strength.
+        let mut naive = LinearResampler::new(48_000, 16_000);
+        let raw = naive.process(&sine(12_000.0, 48_000, 0.2, 0.5));
+        assert!(rms(&raw[400..]) > 0.15);
+
+        let mut same = Downsampler::new(16_000, 16_000);
+        assert_eq!(same.process(&[0.1, 0.2]), vec![0.1, 0.2]);
+        let mut up = Downsampler::new(16_000, 48_000);
+        assert!((up.process(&vec![0.0; 160]).len() as i64 - 480).abs() <= 2);
     }
 
     #[test]

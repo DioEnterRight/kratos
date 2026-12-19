@@ -1,0 +1,1730 @@
+//! Language brains: OpenAI-compatible chat completions (Ollama, LM Studio,
+//! OpenAI, DeepSeek, OpenRouter, Groq), Google Gemini, and the offline intent
+//! brain. All speak the same tool-calling interface so the agent loop does not
+//! care which one answers. A [`FallbackBrain`] chains them: a local model
+//! first, a cloud model if a key is present, the offline engine last.
+//!
+//! Wire formats follow the providers' references:
+//! - OpenAI Chat Completions: `tools[].function{name,description,parameters}`,
+//!   assistant `tool_calls[{id,type:"function",function{name,arguments}}]`
+//!   where `arguments` is a JSON *string*, `role:"tool"` replies carrying
+//!   `tool_call_id`, `image_url` parts with base64 data URLs, and
+//!   `max_completion_tokens` for OpenAI itself (`max_tokens` is deprecated
+//!   there and rejected by reasoning models; other servers still expect it).
+//! - Gemini `generateContent`: `systemInstruction`, `contents[{role:user|model,
+//!   parts}]`, `functionCall{name,args,id?}` / `functionResponse{name,response,
+//!   id?}` parts, `inlineData{mimeType,data}`, the OpenAPI `Schema` subset for
+//!   function parameters, and `thoughtSignature`s echoed in the exact part they
+//!   arrived on (mandatory for function calls on Gemini 3).
+
+use crate::intent::{self, Intent, IntentContext};
+use base64::Engine as _;
+use kratos_core::config::{BrainConfig, KratosConfig};
+use kratos_core::{KratosError, Result, Secrets};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    #[default]
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// One chat message. `raw` carries a provider-native copy (Gemini model turns
+/// with thought signatures) that must be echoed back verbatim.
+#[derive(Debug, Clone, Default)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    pub images: Vec<Vec<u8>>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub raw: Option<Value>,
+}
+
+impl ChatMessage {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self { role: Role::System, content: text.into(), ..Default::default() }
+    }
+    pub fn user(text: impl Into<String>) -> Self {
+        Self { role: Role::User, content: text.into(), ..Default::default() }
+    }
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self { role: Role::Assistant, content: text.into(), ..Default::default() }
+    }
+    pub fn tool(call: &ToolCall, content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_call_id: Some(call.id.clone()),
+            tool_name: Some(call.name.clone()),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema (OpenAI dialect). Gemini gets a converted copy.
+    pub parameters: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct BrainReply {
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub provider: String,
+    pub raw: Option<Value>,
+    pub latency_ms: f32,
+}
+
+pub trait Brain: Send + Sync {
+    /// "ollama · llama3.2", "gemini · gemini-flash-latest", "offline".
+    fn label(&self) -> String;
+    fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply>;
+    /// True when the backend accepts images.
+    fn vision(&self) -> bool {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+/// Prefix of tool-call ids KRATOS invents when a backend sends none (Ollama,
+/// llama.cpp, the offline engine, reflexes). Gemini only accepts ids it
+/// generated itself, so these are never echoed to it.
+pub const SYNTHETIC_ID_PREFIX: &str = "kratos_call_";
+
+/// Signature Gemini accepts on function calls it did not generate (a call
+/// made by another brain earlier in the same turn, or a replayed reflex).
+/// Documented escape hatch for Gemini 3's strict thought-signature validation.
+pub const GEMINI_DUMMY_SIGNATURE: &str = "skip_thought_signature_validator";
+
+static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A process-unique synthetic tool-call id.
+pub fn synthetic_call_id() -> String {
+    format!("{SYNTHETIC_ID_PREFIX}{}", NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// True for ids KRATOS made up (and the legacy reflex id).
+pub fn is_synthetic_id(id: &str) -> bool {
+    id.is_empty() || id.starts_with(SYNTHETIC_ID_PREFIX) || id == "reflex"
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// MIME type of an encoded image, sniffed from its magic bytes.
+pub fn image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+/// Loopback endpoints (a local Ollama / LM Studio) never go through a proxy:
+/// a corporate `HTTP(S)_PROXY` cannot reach the user's own machine.
+fn is_loopback(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase()))
+        .is_some_and(|h| h == "localhost" || h == "::1" || h == "0.0.0.0" || h.starts_with("127.") || h.ends_with(".localhost"))
+}
+
+fn http(timeout: Duration, connect: Duration, loopback: bool) -> Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(connect)
+        .user_agent(concat!("Kratos/", env!("CARGO_PKG_VERSION")));
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| KratosError::Backend(format!("http client: {e}")))
+}
+
+/// Temperatures are stored as `f32`; send their short decimal form (0.35, not
+/// 0.3499999940395355).
+fn tidy_temperature(t: f32) -> Value {
+    let shortest: f64 = t.to_string().parse().unwrap_or(f64::from(t));
+    json!(shortest)
+}
+
+/// Is this error worth trying the next brain for (network, timeout, 5xx,
+/// auth or quota) rather than a final answer?
+fn retriable(err: &KratosError) -> bool {
+    matches!(err, KratosError::Backend(_) | KratosError::NotConfigured(_))
+}
+
+/// How long the fallback chain should skip a brain after `err`.
+fn cooldown_for(err: &KratosError, default: Duration) -> Duration {
+    let text = err.to_string();
+    let lower = text.to_lowercase();
+    if lower.contains("http 401")
+        || lower.contains("http 403")
+        || lower.contains("api_key_invalid")
+        || lower.contains("api key not valid")
+        || lower.contains("invalid api key")
+        || lower.contains("incorrect api key")
+    {
+        // A bad key does not fix itself; do not hammer the provider.
+        return Duration::from_secs(600);
+    }
+    if let Some(pos) = lower.find("retry after ") {
+        let digits: String = lower[pos + "retry after ".len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(secs) = digits.parse::<u64>() {
+            return Duration::from_secs(secs.clamp(5, 600));
+        }
+    }
+    default
+}
+
+/// Retry delay advertised by a 429/503: `retry-after-ms`, `retry-after`
+/// (seconds) or Gemini's `google.rpc.RetryInfo.retryDelay` ("17s", "1.5s").
+fn retry_after(headers: &reqwest::header::HeaderMap, body: &str) -> Option<Duration> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim).map(str::to_string);
+    if let Some(ms) = header("retry-after-ms").and_then(|v| v.parse::<f64>().ok()) {
+        return Some(Duration::from_secs_f64((ms / 1000.0).max(0.0)));
+    }
+    if let Some(secs) = header("retry-after").and_then(|v| v.parse::<f64>().ok()) {
+        return Some(Duration::from_secs_f64(secs.max(0.0)));
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    let details = value.pointer("/error/details")?.as_array()?;
+    details.iter().find_map(|d| {
+        let delay = d.get("retryDelay")?.as_str()?;
+        let secs: f64 = delay.trim_end_matches('s').parse().ok()?;
+        Some(Duration::from_secs_f64(secs.max(0.0)))
+    })
+}
+
+/// Short human error for a failed HTTP exchange, including the retry hint
+/// the fallback chain uses for its cool-down.
+fn http_error(label: &str, status: u16, delay: Option<Duration>, body: &str) -> KratosError {
+    let message = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| v.get("error").and_then(Value::as_str).map(str::to_string))
+        })
+        .unwrap_or_else(|| body.to_string());
+    let snippet = crate::host::truncate(message.trim(), 300);
+    match (status, delay) {
+        (429, Some(d)) => {
+            KratosError::Backend(format!("{label} is rate limited (HTTP 429); retry after {}s: {snippet}", d.as_secs().max(1)))
+        }
+        (429, None) => KratosError::Backend(format!("{label} is rate limited (HTTP 429): {snippet}")),
+        (_, Some(d)) => KratosError::Backend(format!("{label} returned HTTP {status}; retry after {}s: {snippet}", d.as_secs().max(1))),
+        _ => KratosError::Backend(format!("{label} returned HTTP {status}: {snippet}")),
+    }
+}
+
+/// Longest delay a request is retried in-line instead of falling back.
+const INLINE_RETRY_LIMIT: Duration = Duration::from_secs(3);
+
+/// Decode tool-call arguments from any backend: a JSON object, a JSON string
+/// (OpenAI), a double-encoded string, an empty string, fenced JSON or JSON
+/// followed by junk. Unparseable text is kept under `"raw"` together with
+/// `"_malformed": true` so the agent can ask the model to try again.
+pub fn parse_arguments(raw: &Value) -> Value {
+    match raw {
+        Value::Null => json!({}),
+        Value::String(s) => parse_argument_text(s, 0),
+        other => other.clone(),
+    }
+}
+
+fn parse_argument_text(s: &str, depth: u8) -> Value {
+    let t = s.trim();
+    if t.is_empty() {
+        return json!({});
+    }
+    match serde_json::from_str::<Value>(t) {
+        Ok(Value::String(inner)) if depth == 0 => return parse_argument_text(&inner, 1),
+        Ok(Value::Null) => return json!({}),
+        Ok(v) => return v,
+        Err(_) => {}
+    }
+    let unfenced = strip_fences(t);
+    if unfenced != t {
+        if let Ok(v) = serde_json::from_str::<Value>(unfenced) {
+            return v;
+        }
+    }
+    if let (Some(start), Some(end)) = (t.find('{'), t.rfind('}')) {
+        if start < end {
+            if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&t[start..=end]) {
+                return v;
+            }
+        }
+    }
+    json!({ "raw": s, "_malformed": true })
+}
+
+/// Remove a surrounding Markdown code fence (```json … ```).
+fn strip_fences(text: &str) -> &str {
+    let t = text.trim();
+    let Some(rest) = t.strip_prefix("```") else { return t };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    rest.trim_end().strip_suffix("```").unwrap_or(rest).trim()
+}
+
+/// Drop `<think>…</think>` reasoning that some local models (Qwen3,
+/// DeepSeek-R1) print in `content`; an unterminated block means the answer
+/// never started.
+pub fn strip_think(text: &str) -> String {
+    let mut out = text.to_string();
+    // Templates that omit the opening tag leave a lone closing tag.
+    if !out.contains("<think>") {
+        if let Some(pos) = out.rfind("</think>") {
+            out = out[pos + "</think>".len()..].to_string();
+        }
+    }
+    while let Some(start) = out.find("<think>") {
+        match out[start..].find("</think>") {
+            Some(rel) => {
+                let end = start + rel + "</think>".len();
+                out.replace_range(start..end, "");
+            }
+            None => {
+                out.truncate(start);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Gemini wants an object for `args`/`response`.
+fn as_object(value: &Value, key: &str) -> Value {
+    match value {
+        Value::Object(_) => value.clone(),
+        Value::Null => json!({}),
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert(key.to_string(), other.clone());
+            Value::Object(map)
+        }
+    }
+}
+
+/// A tool call some local models print instead of using `tool_calls`
+/// (llama.cpp / LM Studio without a tool template, Hermes and Qwen
+/// `<tool_call>` tags, or a bare JSON object). Only names of offered tools
+/// are accepted, so ordinary JSON in an answer is left alone.
+fn extract_inline_tool_calls(text: &str, tools: &[ToolSpec]) -> (String, Vec<ToolCall>) {
+    if tools.is_empty() || text.trim().is_empty() {
+        return (text.to_string(), Vec::new());
+    }
+    let known = |name: &str| tools.iter().any(|t| t.name == name);
+    let to_call = |v: &Value| -> Option<ToolCall> {
+        let name = v.get("name").and_then(Value::as_str)?;
+        if !known(name) {
+            return None;
+        }
+        let args = v.get("arguments").or_else(|| v.get("parameters")).or_else(|| v.get("args")).cloned().unwrap_or(Value::Null);
+        Some(ToolCall { id: synthetic_call_id(), name: name.to_string(), arguments: parse_arguments(&args) })
+    };
+    let mut calls = Vec::new();
+    let mut rest = text.to_string();
+    while let Some(start) = rest.find("<tool_call>") {
+        let Some(rel) = rest[start..].find("</tool_call>") else { break };
+        let end = start + rel + "</tool_call>".len();
+        let inner = rest[start + "<tool_call>".len()..start + rel].trim().to_string();
+        if let Some(call) = serde_json::from_str::<Value>(strip_fences(&inner)).ok().as_ref().and_then(to_call) {
+            calls.push(call);
+        }
+        rest.replace_range(start..end, "");
+    }
+    if !calls.is_empty() {
+        return (rest.trim().to_string(), calls);
+    }
+    match serde_json::from_str::<Value>(strip_fences(text)) {
+        Ok(v @ Value::Object(_)) => match to_call(&v) {
+            Some(call) => (String::new(), vec![call]),
+            None => (text.to_string(), Vec::new()),
+        },
+        Ok(Value::Array(items)) => {
+            let parsed: Vec<ToolCall> = items.iter().filter_map(to_call).collect();
+            if !parsed.is_empty() && parsed.len() == items.len() {
+                (String::new(), parsed)
+            } else {
+                (text.to_string(), Vec::new())
+            }
+        }
+        _ => (text.to_string(), Vec::new()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI-compatible
+// ---------------------------------------------------------------------------
+
+pub struct OpenAiCompatible {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    api_key: Option<String>,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    timeout: Duration,
+    connect_timeout: Duration,
+    client: OnceLock<reqwest::blocking::Client>,
+    /// Set once the server answered "this model does not support tools".
+    no_tools: AtomicBool,
+    /// Set once the server rejected a non-default temperature.
+    no_temperature: AtomicBool,
+}
+
+/// Request knobs adjusted when a server rejects a parameter.
+#[derive(Clone, Copy)]
+struct OaiParams {
+    tools: bool,
+    temperature: bool,
+    max_field: &'static str,
+}
+
+impl OpenAiCompatible {
+    pub fn new(provider: &str, base_url: &str, model: &str, api_key: Option<String>, cfg: &BrainConfig) -> Self {
+        let local = is_loopback(base_url);
+        Self {
+            provider: provider.to_string(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            model: model.to_string(),
+            api_key: api_key.filter(|k| !k.trim().is_empty()),
+            temperature: cfg.temperature,
+            max_tokens: cfg.max_tokens,
+            timeout: Duration::from_secs(cfg.request_timeout_secs.max(5)),
+            // A local server that is not running refuses instantly; keep the
+            // connect budget small so the fallback chain stays snappy.
+            connect_timeout: if local { Duration::from_millis(1200) } else { Duration::from_secs(8) },
+            client: OnceLock::new(),
+            no_tools: AtomicBool::new(false),
+            no_temperature: AtomicBool::new(false),
+        }
+    }
+
+    fn client(&self) -> Result<&reqwest::blocking::Client> {
+        if let Some(c) = self.client.get() {
+            return Ok(c);
+        }
+        let built = http(self.timeout, self.connect_timeout, is_loopback(&self.base_url))?;
+        Ok(self.client.get_or_init(|| built))
+    }
+
+    fn encode_messages(messages: &[ChatMessage]) -> Vec<Value> {
+        messages
+            .iter()
+            .map(|m| match m.role {
+                Role::System => json!({ "role": "system", "content": m.content }),
+                Role::User if !m.images.is_empty() => {
+                    let mut parts = Vec::new();
+                    if !m.content.trim().is_empty() {
+                        parts.push(json!({ "type": "text", "text": m.content }));
+                    }
+                    for img in &m.images {
+                        parts.push(
+                            json!({ "type": "image_url", "image_url": { "url": format!("data:{};base64,{}", image_mime(img), b64(img)) } }),
+                        );
+                    }
+                    json!({ "role": "user", "content": parts })
+                }
+                Role::User => json!({ "role": "user", "content": m.content }),
+                Role::Assistant if !m.tool_calls.is_empty() => json!({
+                    "role": "assistant",
+                    "content": if m.content.is_empty() { Value::Null } else { Value::String(m.content.clone()) },
+                    "tool_calls": m.tool_calls.iter().map(|c| json!({
+                        "id": c.id, "type": "function",
+                        "function": { "name": c.name, "arguments": c.arguments.to_string() }
+                    })).collect::<Vec<_>>()
+                }),
+                Role::Assistant => json!({ "role": "assistant", "content": m.content }),
+                Role::Tool => json!({ "role": "tool", "tool_call_id": m.tool_call_id.clone().unwrap_or_default(), "content": m.content }),
+            })
+            .collect()
+    }
+
+    /// The same conversation for a model without tool support: earlier tool
+    /// calls and results become plain text so the server accepts them.
+    fn encode_messages_flat(messages: &[ChatMessage]) -> Vec<Value> {
+        let flat: Vec<ChatMessage> = messages
+            .iter()
+            .map(|m| match m.role {
+                Role::Assistant if !m.tool_calls.is_empty() => {
+                    let calls: Vec<String> = m.tool_calls.iter().map(|c| format!("{} {}", c.name, c.arguments)).collect();
+                    let content = format!("{} [used tools: {}]", m.content, calls.join("; ")).trim().to_string();
+                    ChatMessage::assistant(content)
+                }
+                Role::Tool => {
+                    ChatMessage::user(format!("Tool result ({}): {}", m.tool_name.clone().unwrap_or_else(|| "tool".into()), m.content))
+                }
+                _ => m.clone(),
+            })
+            .collect();
+        Self::encode_messages(&flat)
+    }
+
+    fn body(&self, messages: &[ChatMessage], tools: &[ToolSpec], p: OaiParams) -> Value {
+        let send_tools = p.tools && !tools.is_empty();
+        let encoded = if send_tools { Self::encode_messages(messages) } else { Self::encode_messages_flat(messages) };
+        let mut body = json!({ "model": self.model, "messages": encoded, "stream": false });
+        if p.temperature {
+            body["temperature"] = tidy_temperature(self.temperature);
+        }
+        if !p.max_field.is_empty() {
+            body[p.max_field] = json!(self.max_tokens);
+        }
+        if send_tools {
+            // `tool_choice` is left out: "auto" is the documented default
+            // whenever tools are present, and Ollama does not accept it.
+            body["tools"] = Value::Array(
+                tools.iter().map(|t| json!({ "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters } })).collect(),
+            );
+        }
+        body
+    }
+
+    fn post(&self, body: &Value) -> Result<(u16, reqwest::header::HeaderMap, String)> {
+        let mut req = self.client()?.post(format!("{}/chat/completions", self.base_url)).json(body);
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().map_err(|e| {
+            let hint = if self.provider == "ollama" && is_loopback(&self.base_url) { " (is Ollama running? `ollama serve`)" } else { "" };
+            KratosError::Backend(format!("{} unreachable at {}{hint}: {e}", self.provider, self.base_url))
+        })?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let text = resp.text().unwrap_or_default();
+        Ok((status, headers, text))
+    }
+
+    /// POST with in-line recovery: unsupported parameters are dropped or
+    /// renamed, a model without tool support is retried bare (and
+    /// remembered), and a short advertised rate-limit delay is waited out.
+    /// Returns the parsed response and whether tools were sent.
+    fn request(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<(Value, bool)> {
+        let mut p = OaiParams {
+            tools: !tools.is_empty() && !self.no_tools.load(Ordering::Relaxed),
+            temperature: !self.no_temperature.load(Ordering::Relaxed),
+            max_field: if self.provider == "openai" { "max_completion_tokens" } else { "max_tokens" },
+        };
+        let mut tried_max: Vec<&'static str> = Vec::new();
+        let mut waited = false;
+        for _ in 0..6 {
+            let (status, headers, text) = self.post(&self.body(messages, tools, p))?;
+            if (200..300).contains(&status) {
+                let value: Value =
+                    serde_json::from_str(&text).map_err(|e| KratosError::Backend(format!("{} sent invalid JSON: {e}", self.provider)))?;
+                return Ok((value, p.tools && !tools.is_empty()));
+            }
+            let lower = text.to_lowercase();
+            if status == 400 || status == 422 {
+                let unsupported = lower.contains("unsupported")
+                    || lower.contains("not support")
+                    || lower.contains("does not support")
+                    || lower.contains("not allowed")
+                    || lower.contains("unrecognized")
+                    || lower.contains("unknown");
+                if p.temperature && lower.contains("temperature") {
+                    p.temperature = false;
+                    self.no_temperature.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                if !p.max_field.is_empty() && lower.contains(p.max_field) && unsupported {
+                    tried_max.push(p.max_field);
+                    p.max_field = match p.max_field {
+                        "max_tokens" if !tried_max.contains(&"max_completion_tokens") => "max_completion_tokens",
+                        "max_completion_tokens" if !tried_max.contains(&"max_tokens") => "max_tokens",
+                        _ => "",
+                    };
+                    continue;
+                }
+                let tools_unsupported = !lower.contains("tool_call_id")
+                    && lower.contains("support")
+                    && (lower.contains("tools")
+                        || lower.contains("tool use")
+                        || lower.contains("tool calling")
+                        || lower.contains("function calling"));
+                if p.tools && tools_unsupported {
+                    p.tools = false;
+                    self.no_tools.store(true, Ordering::Relaxed);
+                    continue;
+                }
+            }
+            let delay = retry_after(&headers, &text);
+            if matches!(status, 429 | 500 | 502 | 503 | 504) && !waited {
+                match delay {
+                    Some(d) if d <= INLINE_RETRY_LIMIT => {
+                        std::thread::sleep(d);
+                        waited = true;
+                        continue;
+                    }
+                    None if status != 429 => {
+                        std::thread::sleep(Duration::from_millis(400));
+                        waited = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            return Err(http_error(&self.provider, status, delay, &text));
+        }
+        Err(KratosError::Backend(format!("{} kept rejecting the request", self.provider)))
+    }
+}
+
+/// `content` as a string, whether the server sent a string or an array of
+/// `{type:"text", text}` parts.
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(""),
+        _ => String::new(),
+    }
+}
+
+impl Brain for OpenAiCompatible {
+    fn label(&self) -> String {
+        format!("{} · {}", self.provider, self.model)
+    }
+
+    fn vision(&self) -> bool {
+        let m = self.model.to_lowercase();
+        let cloud_multimodal =
+            !is_loopback(&self.base_url) && ["gpt-4", "gpt-5", "o3", "o4", "vision", "llama-4", "pixtral"].iter().any(|k| m.contains(k));
+        cloud_multimodal
+            || ["vision", "llava", "vl", "gemma3", "minicpm-v", "moondream", "llama4", "mistral-small3"].iter().any(|k| m.contains(k))
+    }
+
+    fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
+        let started = Instant::now();
+        let (value, tools_sent) = self.request(messages, tools)?;
+        if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
+            let message = err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
+            return Err(KratosError::Backend(format!("{} error: {}", self.provider, crate::host::truncate(&message, 300))));
+        }
+        let choice = value.pointer("/choices/0").cloned().unwrap_or(Value::Null);
+        if choice.is_null() {
+            return Err(KratosError::Backend(format!("{} returned no choices", self.provider)));
+        }
+        let msg = choice.get("message").cloned().unwrap_or(Value::Null);
+        let finish = choice.get("finish_reason").and_then(Value::as_str).unwrap_or("");
+        let mut text = strip_think(&content_text(msg.get("content")));
+        let mut tool_calls: Vec<ToolCall> = msg
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map(|calls| {
+                calls
+                    .iter()
+                    .filter_map(|c| {
+                        let name =
+                            c.pointer("/function/name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty())?.to_string();
+                        let id = c
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(synthetic_call_id);
+                        Some(ToolCall { id, name, arguments: parse_arguments(c.pointer("/function/arguments").unwrap_or(&Value::Null)) })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if tool_calls.is_empty() && tools_sent {
+            let (rest, inline) = extract_inline_tool_calls(&text, tools);
+            if !inline.is_empty() {
+                text = rest;
+                tool_calls = inline;
+            }
+        }
+        if text.is_empty() && tool_calls.is_empty() {
+            if let Some(refusal) = msg.get("refusal").and_then(Value::as_str).filter(|r| !r.trim().is_empty()) {
+                text = refusal.trim().to_string();
+            } else if finish == "content_filter" {
+                text = "Blocked by provider filter.".into();
+            } else if finish == "length" {
+                return Err(KratosError::Backend(format!("{} ran out of tokens before answering (finish_reason length)", self.provider)));
+            } else {
+                return Err(KratosError::Backend(format!("{} returned an empty reply", self.provider)));
+            }
+        }
+        Ok(BrainReply { text, tool_calls, provider: self.label(), raw: None, latency_ms: started.elapsed().as_secs_f32() * 1000.0 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini (REST generateContent)
+// ---------------------------------------------------------------------------
+
+pub const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+pub struct GeminiRest {
+    pub model: String,
+    api_key: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    timeout: Duration,
+    base_url: String,
+    client: OnceLock<reqwest::blocking::Client>,
+    /// Cleared once the API rejected `thinkingConfig` for this model.
+    thinking_ok: AtomicBool,
+}
+
+/// `Schema` fields the Gemini API accepts (OpenAPI 3.0 subset). Anything else
+/// (`additionalProperties`, `$schema`, `const`, `oneOf`, `examples`, …) is a
+/// 400 "Unknown name" error, so conversion works from an allow-list.
+const GEMINI_SCHEMA_FIELDS: &[&str] = &[
+    "type",
+    "format",
+    "title",
+    "description",
+    "nullable",
+    "enum",
+    "items",
+    "maxItems",
+    "minItems",
+    "properties",
+    "required",
+    "minProperties",
+    "maxProperties",
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "example",
+    "anyOf",
+    "propertyOrdering",
+];
+
+/// Convert an OpenAI-dialect JSON schema into the OpenAPI subset Gemini
+/// accepts: free-form objects (no properties) become JSON-encoded strings,
+/// `type` arrays become `nullable`, `const` becomes a one-value `enum`,
+/// `oneOf` becomes `anyOf`, `examples` becomes `example`, non-string enums
+/// move into the description and unknown keywords are dropped.
+pub fn gemini_schema(schema: &Value) -> Value {
+    let Some(obj) = schema.as_object() else { return schema.clone() };
+    let mut obj = obj.clone();
+    // `"type": ["string", "null"]` → `"type": "string", "nullable": true`.
+    if let Some(Value::Array(types)) = obj.get("type").cloned() {
+        let names: Vec<&str> = types.iter().filter_map(Value::as_str).collect();
+        let primary = names.iter().find(|t| **t != "null").copied().unwrap_or("string");
+        obj.insert("type".into(), json!(primary));
+        if names.contains(&"null") {
+            obj.insert("nullable".into(), json!(true));
+        }
+    }
+    if let Some(c) = obj.remove("const") {
+        obj.entry("enum").or_insert_with(|| json!([c]));
+    }
+    if let Some(one) = obj.remove("oneOf") {
+        obj.entry("anyOf").or_insert(one);
+    }
+    if let Some(Value::Array(examples)) = obj.remove("examples") {
+        if let Some(first) = examples.into_iter().next() {
+            obj.entry("example").or_insert(first);
+        }
+    }
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    let props = obj.get("properties").and_then(Value::as_object);
+    if ty == "object" && props.is_none_or(|p| p.is_empty()) {
+        let desc = obj.get("description").and_then(Value::as_str).unwrap_or("");
+        return json!({ "type": "string", "description": format!("{desc} (JSON-encoded object)").trim().to_string() });
+    }
+    let mut out = serde_json::Map::new();
+    for (k, v) in &obj {
+        if !GEMINI_SCHEMA_FIELDS.contains(&k.as_str()) {
+            continue;
+        }
+        match k.as_str() {
+            "properties" => {
+                let converted: serde_json::Map<String, Value> =
+                    v.as_object().map(|m| m.iter().map(|(pk, pv)| (pk.clone(), gemini_schema(pv))).collect()).unwrap_or_default();
+                out.insert(k.clone(), Value::Object(converted));
+            }
+            "items" => {
+                out.insert(k.clone(), gemini_schema(v));
+            }
+            "anyOf" => {
+                let variants: Vec<Value> = v.as_array().map(|a| a.iter().map(gemini_schema).collect()).unwrap_or_default();
+                out.insert(k.clone(), Value::Array(variants));
+            }
+            "enum" => {
+                let values = v.as_array().cloned().unwrap_or_default();
+                if ty.is_empty() || ty == "string" {
+                    let strings: Vec<Value> =
+                        values.iter().map(|e| e.as_str().map(|s| json!(s)).unwrap_or_else(|| json!(e.to_string()))).collect();
+                    out.insert(k.clone(), Value::Array(strings));
+                } else if !values.is_empty() {
+                    // Gemini only takes string enums; keep the hint in prose.
+                    let listed: Vec<String> = values.iter().map(|e| e.to_string()).collect();
+                    let desc = obj.get("description").and_then(Value::as_str).unwrap_or("");
+                    out.insert("description".into(), json!(format!("{desc} (one of {})", listed.join(", ")).trim().to_string()));
+                }
+            }
+            "description" if out.contains_key("description") => {}
+            "format" => {
+                let ok = matches!(
+                    (ty.as_str(), v.as_str().unwrap_or("")),
+                    ("string", "enum" | "date-time") | ("integer", "int32" | "int64") | ("number", "float" | "double")
+                );
+                if ok {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    // `required` may only name properties that survived.
+    if let (Some(Value::Array(required)), Some(Value::Object(properties))) = (out.get("required").cloned(), out.get("properties").cloned())
+    {
+        let kept: Vec<Value> = required.into_iter().filter(|r| r.as_str().is_some_and(|name| properties.contains_key(name))).collect();
+        if kept.is_empty() {
+            out.remove("required");
+        } else {
+            out.insert("required".into(), Value::Array(kept));
+        }
+    }
+    Value::Object(out)
+}
+
+impl GeminiRest {
+    pub fn new(model: &str, api_key: String, cfg: &BrainConfig) -> Self {
+        let model = model.trim_start_matches("models/").to_string();
+        Self {
+            model,
+            api_key,
+            temperature: cfg.temperature,
+            max_tokens: cfg.max_tokens,
+            timeout: Duration::from_secs(cfg.request_timeout_secs.max(5)),
+            base_url: GEMINI_API_BASE.to_string(),
+            client: OnceLock::new(),
+            thinking_ok: AtomicBool::new(true),
+        }
+    }
+
+    /// Point at another `…/v1beta` endpoint (a regional proxy, a test server).
+    pub fn with_base_url(mut self, base_url: &str) -> Self {
+        self.base_url = base_url.trim_end_matches('/').to_string();
+        self
+    }
+
+    fn client(&self) -> Result<&reqwest::blocking::Client> {
+        if let Some(c) = self.client.get() {
+            return Ok(c);
+        }
+        let built = http(self.timeout, Duration::from_secs(8), is_loopback(&self.base_url))?;
+        Ok(self.client.get_or_init(|| built))
+    }
+
+    /// Gemini 3+ (and the `-latest` aliases that point at it): keep the
+    /// default temperature (Google warns that lower values cause looping) and
+    /// ask for a low thinking level so spoken replies stay fast.
+    fn modern(&self) -> bool {
+        let m = self.model.to_lowercase();
+        m.contains("gemini-3") || m.contains("gemini-4") || m.ends_with("-latest")
+    }
+
+    /// Output budget: thinking tokens count against `maxOutputTokens`, so a
+    /// small budget can be spent entirely on reasoning.
+    fn output_budget(&self) -> u32 {
+        self.max_tokens.max(256).saturating_mul(4).clamp(2048, 32_768)
+    }
+
+    fn encode(messages: &[ChatMessage]) -> (Option<Value>, Vec<Value>) {
+        let system: Vec<&str> =
+            messages.iter().filter(|m| m.role == Role::System).map(|m| m.content.trim()).filter(|s| !s.is_empty()).collect();
+        let system = (!system.is_empty()).then(|| json!({ "parts": [{ "text": system.join("\n\n") }] }));
+        let mut contents: Vec<Value> = Vec::new();
+        for m in messages.iter().filter(|m| m.role != Role::System) {
+            let (role, parts): (&str, Vec<Value>) = match m.role {
+                Role::User => {
+                    let mut parts = Vec::new();
+                    // Gemini rejects empty text parts.
+                    if !m.content.trim().is_empty() {
+                        parts.push(json!({ "text": m.content }));
+                    }
+                    for img in &m.images {
+                        parts.push(json!({ "inlineData": { "mimeType": image_mime(img), "data": b64(img) } }));
+                    }
+                    ("user", parts)
+                }
+                Role::Assistant => {
+                    let raw_parts =
+                        m.raw.as_ref().and_then(|r| r.get("parts")).and_then(Value::as_array).filter(|p| !p.is_empty()).cloned();
+                    match raw_parts {
+                        // Echo the model's own turn verbatim: thought
+                        // signatures must come back in the exact part.
+                        Some(parts) => ("model", parts),
+                        None => {
+                            let mut parts = Vec::new();
+                            if !m.content.trim().is_empty() {
+                                parts.push(json!({ "text": m.content }));
+                            }
+                            for (i, c) in m.tool_calls.iter().enumerate() {
+                                let mut call = json!({ "name": c.name, "args": as_object(&c.arguments, "value") });
+                                if !is_synthetic_id(&c.id) {
+                                    call["id"] = json!(c.id);
+                                }
+                                let mut part = json!({ "functionCall": call });
+                                if i == 0 {
+                                    part["thoughtSignature"] = json!(GEMINI_DUMMY_SIGNATURE);
+                                }
+                                parts.push(part);
+                            }
+                            ("model", parts)
+                        }
+                    }
+                }
+                Role::Tool => {
+                    let response = serde_json::from_str::<Value>(&m.content)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({ "result": m.content }));
+                    let mut fr = json!({ "name": m.tool_name.clone().unwrap_or_else(|| "capability".into()), "response": response });
+                    if let Some(id) = m.tool_call_id.as_deref().filter(|id| !is_synthetic_id(id)) {
+                        fr["id"] = json!(id);
+                    }
+                    ("user", vec![json!({ "functionResponse": fr })])
+                }
+                Role::System => continue,
+            };
+            if parts.is_empty() {
+                continue;
+            }
+            // Keep roles alternating: merge into the previous turn of the same role.
+            if let Some(last) = contents.last_mut() {
+                if last["role"] == role {
+                    if let Some(existing) = last["parts"].as_array_mut() {
+                        existing.extend(parts);
+                        continue;
+                    }
+                }
+            }
+            contents.push(json!({ "role": role, "parts": parts }));
+        }
+        (system, contents)
+    }
+
+    /// Give every model turn's first function call a signature (used after
+    /// the API reports a missing one).
+    fn sign_all(contents: &mut [Value]) {
+        for content in contents.iter_mut().filter(|c| c["role"] == "model") {
+            if let Some(parts) = content["parts"].as_array_mut() {
+                if let Some(first) = parts.iter_mut().find(|p| p.get("functionCall").is_some()) {
+                    if first.get("thoughtSignature").is_none() {
+                        first["thoughtSignature"] = json!(GEMINI_DUMMY_SIGNATURE);
+                    }
+                }
+            }
+        }
+    }
+
+    fn body(&self, system: &Option<Value>, contents: &[Value], tools: &[ToolSpec], max_output: u32, thinking: bool) -> Value {
+        let mut generation = json!({ "maxOutputTokens": max_output });
+        if self.modern() {
+            if thinking {
+                generation["thinkingConfig"] = json!({ "thinkingLevel": "low" });
+            }
+        } else {
+            generation["temperature"] = tidy_temperature(self.temperature);
+        }
+        let mut body = json!({ "contents": contents, "generationConfig": generation });
+        if let Some(sys) = system {
+            body["systemInstruction"] = sys.clone();
+        }
+        if !tools.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": tools.iter().map(|t| json!({
+                "name": t.name, "description": t.description, "parameters": gemini_schema(&t.parameters)
+            })).collect::<Vec<_>>() }]);
+            body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "AUTO" } });
+        }
+        body
+    }
+
+    fn post(&self, body: &Value) -> Result<(u16, reqwest::header::HeaderMap, String)> {
+        let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
+        let resp = self
+            .client()?
+            .post(url)
+            .header("x-goog-api-key", &self.api_key)
+            .json(body)
+            .send()
+            .map_err(|e| KratosError::Backend(format!("Gemini unreachable: {e}")))?;
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let text = resp.text().unwrap_or_default();
+        Ok((status, headers, text))
+    }
+
+    fn blocked(&self, reason: &str, started: Instant) -> BrainReply {
+        BrainReply {
+            text: format!("Blocked by Gemini safety filter ({}).", reason.to_lowercase().replace('_', " ")),
+            tool_calls: Vec::new(),
+            provider: self.label(),
+            raw: None,
+            latency_ms: started.elapsed().as_secs_f32() * 1000.0,
+        }
+    }
+}
+
+impl Brain for GeminiRest {
+    fn label(&self) -> String {
+        format!("gemini · {}", self.model)
+    }
+
+    fn vision(&self) -> bool {
+        true
+    }
+
+    fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
+        let started = Instant::now();
+        let (system, mut contents) = Self::encode(messages);
+        if contents.is_empty() {
+            return Err(KratosError::Backend("Gemini: nothing to send (no user content)".into()));
+        }
+        let mut max_output = self.output_budget();
+        let mut thinking = self.thinking_ok.load(Ordering::Relaxed);
+        let (mut waited, mut retried_content, mut signed) = (false, false, false);
+        for _ in 0..6 {
+            let body = self.body(&system, &contents, tools, max_output, thinking);
+            let (status, headers, text) = self.post(&body)?;
+            if !(200..300).contains(&status) {
+                let lower = text.to_lowercase();
+                if status == 400 && thinking && self.modern() && lower.contains("thinking") {
+                    thinking = false;
+                    self.thinking_ok.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                if status == 400 && !signed && lower.contains("thought") && lower.contains("signature") {
+                    Self::sign_all(&mut contents);
+                    signed = true;
+                    continue;
+                }
+                let delay = retry_after(&headers, &text);
+                if matches!(status, 429 | 500 | 503 | 504) && !waited {
+                    match delay {
+                        Some(d) if d <= INLINE_RETRY_LIMIT => {
+                            std::thread::sleep(d);
+                            waited = true;
+                            continue;
+                        }
+                        None if status != 429 => {
+                            std::thread::sleep(Duration::from_millis(500));
+                            waited = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(http_error("Gemini", status, delay, &text));
+            }
+            let value: Value = serde_json::from_str(&text).map_err(|e| KratosError::Backend(format!("Gemini sent invalid JSON: {e}")))?;
+            let candidate = value.pointer("/candidates/0").cloned().unwrap_or(Value::Null);
+            if candidate.is_null() {
+                if let Some(reason) = value.pointer("/promptFeedback/blockReason").and_then(Value::as_str) {
+                    return Ok(self.blocked(reason, started));
+                }
+                return Err(KratosError::Backend("Gemini returned no candidates".into()));
+            }
+            let finish = candidate.get("finishReason").and_then(Value::as_str).unwrap_or("").to_string();
+            let content = candidate.get("content").cloned().unwrap_or(Value::Null);
+            let parts = content.get("parts").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut reply_text = String::new();
+            let mut calls = Vec::new();
+            for part in &parts {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    reply_text.push_str(t);
+                }
+                if let Some(fc) = part.get("functionCall") {
+                    let name = fc.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    calls.push(ToolCall {
+                        id: fc
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(synthetic_call_id),
+                        name,
+                        arguments: parse_arguments(fc.get("args").unwrap_or(&Value::Null)),
+                    });
+                }
+            }
+            if reply_text.trim().is_empty() && calls.is_empty() {
+                match finish.as_str() {
+                    "MAX_TOKENS" if !retried_content => {
+                        // Reasoning ate the budget: more room, less thinking.
+                        max_output = max_output.saturating_mul(4).min(65_536);
+                        thinking = false;
+                        retried_content = true;
+                        continue;
+                    }
+                    "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "MALFORMED_RESPONSE" | "OTHER" | "" if !retried_content => {
+                        retried_content = true;
+                        continue;
+                    }
+                    "MISSING_THOUGHT_SIGNATURE" if !signed => {
+                        Self::sign_all(&mut contents);
+                        signed = true;
+                        continue;
+                    }
+                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" => {
+                        return Ok(self.blocked(&finish, started))
+                    }
+                    other => {
+                        let reason = if other.is_empty() { "empty candidate" } else { other };
+                        return Err(KratosError::Backend(format!("Gemini returned no content ({reason})")));
+                    }
+                }
+            }
+            let raw = (!content.is_null()).then(|| {
+                let mut c = content.clone();
+                c["role"] = json!("model");
+                c
+            });
+            return Ok(BrainReply {
+                text: reply_text.trim().to_string(),
+                tool_calls: calls,
+                provider: self.label(),
+                raw,
+                latency_ms: started.elapsed().as_secs_f32() * 1000.0,
+            });
+        }
+        Err(KratosError::Backend("Gemini kept failing after retries".into()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline intent brain
+// ---------------------------------------------------------------------------
+
+pub struct OfflineBrain {
+    pub ctx: IntentContext,
+}
+
+impl OfflineBrain {
+    pub fn new(ctx: IntentContext) -> Self {
+        Self { ctx }
+    }
+
+    /// Compose a spoken reply from tool results.
+    fn summarize_results(&self, results: &[&ChatMessage]) -> String {
+        let mut lines = Vec::new();
+        for m in results {
+            let v: Value = serde_json::from_str(&m.content).unwrap_or(Value::Null);
+            let summary =
+                v.get("summary").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| crate::host::truncate(&m.content, 240));
+            if !summary.trim().is_empty() {
+                lines.push(summary);
+            }
+        }
+        if lines.is_empty() {
+            return format!("Done, {}.", self.ctx.address);
+        }
+        lines.join(" ")
+    }
+}
+
+impl Brain for OfflineBrain {
+    fn label(&self) -> String {
+        "offline · intent engine".into()
+    }
+
+    fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        let started = Instant::now();
+        // Trailing tool results => summarise them as the final answer.
+        let trailing: Vec<&ChatMessage> = messages.iter().rev().take_while(|m| m.role == Role::Tool).collect();
+        if !trailing.is_empty() {
+            let mut ordered = trailing;
+            ordered.reverse();
+            return Ok(BrainReply {
+                text: self.summarize_results(&ordered),
+                tool_calls: Vec::new(),
+                provider: self.label(),
+                raw: None,
+                latency_ms: 0.0,
+            });
+        }
+        let last = messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.as_str()).unwrap_or("");
+        let (text, tool_calls) = match intent::parse(last, &self.ctx) {
+            Intent::Capability { id, args } => (
+                String::new(),
+                vec![ToolCall { id: synthetic_call_id(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) }],
+            ),
+            Intent::Reply(text) => (text, Vec::new()),
+            Intent::Halt => (format!("Hard stop engaged, {}.", self.ctx.address), Vec::new()),
+            Intent::Resume => (format!("Controls released, {}.", self.ctx.address), Vec::new()),
+            Intent::None => ("No brain. Add key in Settings. Try \"open spotify\" or \"system status\".".to_string(), Vec::new()),
+        };
+        Ok(BrainReply { text, tool_calls, provider: self.label(), raw: None, latency_ms: started.elapsed().as_secs_f32() * 1000.0 })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fallback chain
+// ---------------------------------------------------------------------------
+
+/// Tries each brain in order; a backend that fails with a transport error is
+/// skipped for a cool-down so a stopped Ollama does not slow every turn. A
+/// rejected API key cools down for ten minutes, a rate limit for the delay
+/// the provider asked for.
+pub struct FallbackBrain {
+    /// Swapped whole by [`FallbackBrain::replace_chain`] (settings hot reload).
+    chain: RwLock<Arc<Vec<Arc<dyn Brain>>>>,
+    down_until: Mutex<Vec<Option<Instant>>>,
+    last_used: Mutex<String>,
+    cooldown: Duration,
+}
+
+impl FallbackBrain {
+    pub fn new(chain: Vec<Arc<dyn Brain>>) -> Self {
+        let n = chain.len();
+        Self {
+            chain: RwLock::new(Arc::new(chain)),
+            down_until: Mutex::new(vec![None; n]),
+            last_used: Mutex::new(String::new()),
+            cooldown: Duration::from_secs(45),
+        }
+    }
+
+    /// Override the default 45 s cool-down after a transport failure.
+    pub fn with_cooldown(mut self, cooldown: Duration) -> Self {
+        self.cooldown = cooldown;
+        self
+    }
+
+    /// The chain in force (a cheap snapshot; a concurrent reload does not change it).
+    fn chain(&self) -> Arc<Vec<Arc<dyn Brain>>> {
+        self.chain.read().map(|c| c.clone()).unwrap_or_else(|p| p.into_inner().clone())
+    }
+
+    /// Adopt `other`'s chain (settings hot reload): cool-downs and the last-used
+    /// label reset; turns already running finish on the chain they started with.
+    pub fn replace_chain(&self, other: &FallbackBrain) {
+        let next = other.chain();
+        let n = next.len();
+        if let Ok(mut chain) = self.chain.write() {
+            *chain = next;
+        }
+        if let Ok(mut down) = self.down_until.lock() {
+            *down = vec![None; n];
+        }
+        if let Ok(mut last) = self.last_used.lock() {
+            last.clear();
+        }
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        self.chain().iter().map(|b| b.label()).collect()
+    }
+
+    /// The brain that answered most recently.
+    pub fn last_used(&self) -> String {
+        self.last_used.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// `(label, seconds until it is tried again)` for every brain; 0 = ready.
+    pub fn cooldowns(&self) -> Vec<(String, u64)> {
+        let down = self.down_until.lock().map(|d| d.clone()).unwrap_or_default();
+        let now = Instant::now();
+        self.chain()
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let left = down.get(i).copied().flatten().map(|t| t.saturating_duration_since(now)).unwrap_or_default();
+                (b.label(), left.as_secs() + u64::from(left.subsec_nanos() > 0))
+            })
+            .collect()
+    }
+
+    /// True when a real language model (not just the offline engine) is in
+    /// the chain and not cooling down.
+    pub fn has_language_model(&self) -> bool {
+        let down = self.down_until.lock().map(|d| d.clone()).unwrap_or_default();
+        let now = Instant::now();
+        self.chain()
+            .iter()
+            .enumerate()
+            .any(|(i, b)| !b.label().starts_with("offline") && down.get(i).copied().flatten().is_none_or(|t| now >= t))
+    }
+
+    /// First brain that is not cooling down and accepts images.
+    pub fn vision_brain(&self) -> Option<Arc<dyn Brain>> {
+        let chain = self.chain();
+        let down = self.down_until.lock().ok()?;
+        chain
+            .iter()
+            .enumerate()
+            .find(|(i, b)| b.vision() && down.get(*i).copied().flatten().is_none_or(|t| Instant::now() >= t))
+            .map(|(_, b)| b.clone())
+    }
+}
+
+impl Brain for FallbackBrain {
+    fn label(&self) -> String {
+        let last = self.last_used();
+        if last.is_empty() {
+            self.chain().first().map(|b| b.label()).unwrap_or_else(|| "none".into())
+        } else {
+            last
+        }
+    }
+
+    fn vision(&self) -> bool {
+        self.vision_brain().is_some()
+    }
+
+    fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
+        let mut errors = Vec::new();
+        let chain = self.chain();
+        for (i, brain) in chain.iter().enumerate() {
+            let skip = self.down_until.lock().map(|d| d.get(i).copied().flatten().is_some_and(|t| Instant::now() < t)).unwrap_or(false);
+            if skip && i + 1 < chain.len() {
+                continue;
+            }
+            match brain.chat(messages, tools) {
+                Ok(reply) => {
+                    if let Ok(mut d) = self.down_until.lock() {
+                        if let Some(slot) = d.get_mut(i) {
+                            *slot = None;
+                        }
+                    }
+                    if let Ok(mut last) = self.last_used.lock() {
+                        *last = reply.provider.clone();
+                    }
+                    return Ok(reply);
+                }
+                Err(err) if retriable(&err) && i + 1 < chain.len() => {
+                    tracing::warn!(brain = %brain.label(), error = %err, "brain failed; falling back");
+                    let pause = cooldown_for(&err, self.cooldown);
+                    if let Ok(mut d) = self.down_until.lock() {
+                        if let Some(slot) = d.get_mut(i) {
+                            *slot = Some(Instant::now() + pause);
+                        }
+                    }
+                    errors.push(format!("{}: {err}", brain.label()));
+                }
+                Err(err) => {
+                    if errors.is_empty() {
+                        return Err(err);
+                    }
+                    errors.push(format!("{}: {err}", brain.label()));
+                    return Err(KratosError::Backend(format!("every brain failed: {}", errors.join(" | "))));
+                }
+            }
+        }
+        Err(KratosError::Backend(format!("every brain failed: {}", errors.join(" | "))))
+    }
+}
+
+/// Resolve the configured provider into a brain chain ending in the offline
+/// intent engine, so KRATOS always answers.
+pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> {
+    let b = &cfg.brain;
+    let ctx = IntentContext {
+        assistant: cfg.general.assistant_name.to_uppercase(),
+        address: cfg.address(),
+        workspaces: cfg.workspaces.keys().cloned().collect(),
+    };
+    let key = secrets.get(&b.api_key_env).map(str::to_string);
+    let gemini_key = secrets
+        .get(&cfg.voice.gemini_key_env)
+        .or_else(|| secrets.get("GEMINI_API_KEY"))
+        .or_else(|| secrets.get("GOOGLE_API_KEY"))
+        .map(str::to_string);
+    let openai_key = key.clone().or_else(|| secrets.get("OPENAI_API_KEY").map(str::to_string));
+    let default_local = b.base_url.contains("127.0.0.1:11434") || b.base_url.contains("localhost:11434");
+    let default_model = b.model == "llama3.2";
+    let pick_model = |fallback: &str| if default_model { fallback.to_string() } else { b.model.clone() };
+    let pick_url = |cloud: &str| if default_local { cloud.to_string() } else { b.base_url.clone() };
+
+    let mut chain: Vec<Arc<dyn Brain>> = Vec::new();
+    let push_provider = |provider: &str, chain: &mut Vec<Arc<dyn Brain>>| match provider {
+        "offline" => {}
+        "ollama" | "lmstudio" => chain.push(Arc::new(OpenAiCompatible::new(provider, &b.base_url, &b.model, key.clone(), b))),
+        "openai" => {
+            if let Some(k) = openai_key.clone() {
+                chain.push(Arc::new(OpenAiCompatible::new(
+                    "openai",
+                    &pick_url("https://api.openai.com/v1"),
+                    &pick_model("gpt-4o-mini"),
+                    Some(k),
+                    b,
+                )));
+            }
+        }
+        "deepseek" => {
+            if let Some(k) = key.clone() {
+                chain.push(Arc::new(OpenAiCompatible::new(
+                    "deepseek",
+                    &pick_url("https://api.deepseek.com/v1"),
+                    &pick_model("deepseek-chat"),
+                    Some(k),
+                    b,
+                )));
+            }
+        }
+        "openrouter" => {
+            if let Some(k) = key.clone() {
+                chain.push(Arc::new(OpenAiCompatible::new(
+                    "openrouter",
+                    &pick_url("https://openrouter.ai/api/v1"),
+                    &pick_model("openai/gpt-4o-mini"),
+                    Some(k),
+                    b,
+                )));
+            }
+        }
+        "groq" => {
+            if let Some(k) = key.clone() {
+                chain.push(Arc::new(OpenAiCompatible::new(
+                    "groq",
+                    &pick_url("https://api.groq.com/openai/v1"),
+                    &pick_model("llama-3.3-70b-versatile"),
+                    Some(k),
+                    b,
+                )));
+            }
+        }
+        "gemini" | "gemini_live" => {
+            if let Some(k) = gemini_key.clone() {
+                chain.push(Arc::new(GeminiRest::new(&pick_model("gemini-flash-latest"), k, b)));
+            }
+        }
+        _ => {
+            // auto: local first, then Gemini, then OpenAI.
+            chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, &b.model, None, b)));
+            if let Some(k) = gemini_key.clone() {
+                chain.push(Arc::new(GeminiRest::new("gemini-flash-latest", k, b)));
+            }
+            if let Some(k) = secrets.get("OPENAI_API_KEY") {
+                chain.push(Arc::new(OpenAiCompatible::new("openai", "https://api.openai.com/v1", "gpt-4o-mini", Some(k.to_string()), b)));
+            }
+        }
+    };
+    push_provider(&b.provider.to_ascii_lowercase(), &mut chain);
+    let fallback = b.fallback_provider.to_ascii_lowercase();
+    if !fallback.is_empty() && fallback != b.provider.to_ascii_lowercase() && fallback != "auto" {
+        if matches!(fallback.as_str(), "ollama" | "lmstudio") {
+            chain.push(Arc::new(OpenAiCompatible::new(&fallback, &b.fallback_base_url, &b.fallback_model, None, b)));
+        } else {
+            push_provider(&fallback, &mut chain);
+        }
+    }
+    // Remove duplicates by label (auto + fallback ollama).
+    let mut seen = std::collections::BTreeSet::new();
+    chain.retain(|brain| seen.insert(brain.label()));
+    chain.push(Arc::new(OfflineBrain::new(ctx)));
+    Arc::new(FallbackBrain::new(chain))
+}
+
+/// Ask a vision-capable brain about an image.
+pub fn describe_image(brain: &dyn Brain, png: Vec<u8>, prompt: &str) -> Result<String> {
+    let prompt = if prompt.trim().is_empty() { "What is on this screen?" } else { prompt };
+    let messages = vec![
+        ChatMessage::system("You are the visual cortex of a desktop assistant. Describe what matters in the image concisely and concretely: apps, text, people, errors, anything actionable. Two to five sentences, plain prose, no markdown."),
+        ChatMessage { role: Role::User, content: prompt.to_string(), images: vec![png], ..Default::default() },
+    ];
+    Ok(brain.chat(&messages, &[])?.text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10];
+
+    #[test]
+    fn openai_messages_encode_tools_images_and_results() {
+        let call = ToolCall { id: "c1".into(), name: "capability".into(), arguments: json!({"id": "system_monitor"}) };
+        let msgs = vec![
+            ChatMessage::system("sys"),
+            ChatMessage { role: Role::User, content: "look".into(), images: vec![PNG.to_vec(), JPEG.to_vec()], ..Default::default() },
+            ChatMessage { role: Role::Assistant, tool_calls: vec![call.clone()], ..Default::default() },
+            ChatMessage::tool(&call, "{\"ok\":true}"),
+        ];
+        let enc = OpenAiCompatible::encode_messages(&msgs);
+        assert_eq!(enc[0]["role"], "system");
+        assert_eq!(enc[1]["content"][1]["type"], "image_url");
+        assert!(enc[1]["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(enc[1]["content"][2]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+        assert_eq!(enc[2]["tool_calls"][0]["function"]["name"], "capability");
+        assert_eq!(enc[2]["tool_calls"][0]["function"]["arguments"], "{\"id\":\"system_monitor\"}", "arguments travel as a JSON string");
+        assert!(enc[2]["content"].is_null());
+        assert_eq!(enc[3]["tool_call_id"], "c1");
+    }
+
+    #[test]
+    fn flat_encoding_turns_tool_traffic_into_text() {
+        let call = ToolCall { id: "c1".into(), name: "capability".into(), arguments: json!({"id": "system_monitor"}) };
+        let msgs = vec![
+            ChatMessage::user("status"),
+            ChatMessage { role: Role::Assistant, tool_calls: vec![call.clone()], ..Default::default() },
+            ChatMessage::tool(&call, "{\"ok\":true}"),
+        ];
+        let enc = OpenAiCompatible::encode_messages_flat(&msgs);
+        assert!(enc.iter().all(|m| m.get("tool_calls").is_none() && m["role"] != "tool"));
+        assert!(enc[1]["content"].as_str().unwrap().contains("used tools"));
+        assert!(enc[2]["content"].as_str().unwrap().starts_with("Tool result (capability)"));
+    }
+
+    #[test]
+    fn gemini_encoding_merges_tool_results_and_echoes_raw_turns() {
+        let a = ToolCall { id: "fc-a".into(), name: "capability".into(), arguments: json!({}) };
+        let b = ToolCall { id: "fc-b".into(), name: "capability".into(), arguments: json!({}) };
+        let raw = json!({"role": "model", "parts": [{"functionCall": {"name": "capability", "args": {}, "id": "fc-a"}, "thoughtSignature": "sig"}, {"functionCall": {"name": "capability", "args": {}, "id": "fc-b"}}]});
+        let msgs = vec![
+            ChatMessage::system("persona"),
+            ChatMessage::user("do two things"),
+            ChatMessage { role: Role::Assistant, tool_calls: vec![a.clone(), b.clone()], raw: Some(raw.clone()), ..Default::default() },
+            ChatMessage::tool(&a, "{\"ok\":true,\"summary\":\"one\"}"),
+            ChatMessage::tool(&b, "plain text result"),
+        ];
+        let (sys, contents) = GeminiRest::encode(&msgs);
+        assert_eq!(sys.unwrap()["parts"][0]["text"], "persona");
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1], raw, "model turns with thought signatures are echoed verbatim");
+        let parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["functionResponse"]["id"], "fc-a");
+        assert_eq!(parts[1]["functionResponse"]["response"]["result"], "plain text result");
+    }
+
+    #[test]
+    fn gemini_encoding_signs_foreign_calls_and_skips_empty_text() {
+        let call = ToolCall { id: synthetic_call_id(), name: "capability".into(), arguments: json!({"id": "system_monitor"}) };
+        let msgs = vec![
+            ChatMessage::user("first"),
+            ChatMessage::user(""),
+            ChatMessage { role: Role::User, content: String::new(), images: vec![JPEG.to_vec()], ..Default::default() },
+            ChatMessage { role: Role::Assistant, tool_calls: vec![call.clone(), call.clone()], ..Default::default() },
+            ChatMessage::tool(&call, "{\"ok\":true}"),
+            ChatMessage::assistant(""),
+        ];
+        let (_, contents) = GeminiRest::encode(&msgs);
+        assert_eq!(contents.len(), 3, "{contents:#?}");
+        let user = contents[0]["parts"].as_array().unwrap();
+        assert_eq!(user.len(), 2, "consecutive user turns merge; empty text is dropped");
+        assert_eq!(user[1]["inlineData"]["mimeType"], "image/jpeg");
+        let model = contents[1]["parts"].as_array().unwrap();
+        assert_eq!(model[0]["thoughtSignature"], GEMINI_DUMMY_SIGNATURE);
+        assert!(model[1].get("thoughtSignature").is_none(), "only the first parallel call carries a signature");
+        assert!(model[0]["functionCall"].get("id").is_none(), "synthetic ids are never sent to Gemini");
+        assert!(contents[2]["parts"][0]["functionResponse"].get("id").is_none());
+    }
+
+    #[test]
+    fn gemini_schema_turns_free_objects_into_strings() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "enum": ["a", "b"]},
+                "args": {"type": "object", "description": "Arguments", "additionalProperties": true}
+            },
+            "required": ["id"],
+            "additionalProperties": false
+        });
+        let g = gemini_schema(&schema);
+        assert!(g.get("additionalProperties").is_none());
+        assert_eq!(g["properties"]["args"]["type"], "string");
+        assert_eq!(g["properties"]["id"]["enum"][1], "b");
+    }
+
+    #[test]
+    fn gemini_schema_normalizes_unsupported_keywords() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "mode": {"const": "fast", "type": "string"},
+                "level": {"type": "integer", "enum": [1, 2, 3], "description": "Level"},
+                "note": {"type": ["string", "null"], "examples": ["hi"], "format": "uri"},
+                "choice": {"oneOf": [{"type": "string"}, {"type": "number"}]},
+                "when": {"type": "string", "format": "date-time", "minLength": 1}
+            },
+            "required": ["mode", "ghost"]
+        });
+        let g = gemini_schema(&schema);
+        assert!(g.get("$schema").is_none());
+        assert_eq!(g["properties"]["mode"]["enum"], json!(["fast"]));
+        assert!(g["properties"]["level"].get("enum").is_none());
+        assert!(g["properties"]["level"]["description"].as_str().unwrap().contains("one of 1, 2, 3"));
+        assert_eq!(g["properties"]["note"]["type"], "string");
+        assert_eq!(g["properties"]["note"]["nullable"], true);
+        assert_eq!(g["properties"]["note"]["example"], "hi");
+        assert!(g["properties"]["note"].get("format").is_none(), "unsupported formats are dropped");
+        assert_eq!(g["properties"]["choice"]["anyOf"][1]["type"], "number");
+        assert_eq!(g["properties"]["when"]["format"], "date-time");
+        assert_eq!(g["properties"]["when"]["minLength"], 1);
+        assert_eq!(g["required"], json!(["mode"]), "required only names surviving properties");
+    }
+
+    #[test]
+    fn arguments_parse_from_every_backend_shape() {
+        assert_eq!(parse_arguments(&json!("{\"a\":1}")), json!({"a": 1}));
+        assert_eq!(parse_arguments(&json!({"a": 1})), json!({"a": 1}));
+        assert_eq!(parse_arguments(&json!("")), json!({}));
+        assert_eq!(parse_arguments(&Value::Null), json!({}));
+        assert_eq!(parse_arguments(&json!("\"{\\\"a\\\":2}\"")), json!({"a": 2}), "double-encoded");
+        assert_eq!(parse_arguments(&json!("```json\n{\"a\":3}\n```")), json!({"a": 3}));
+        assert_eq!(parse_arguments(&json!("{\"a\":4} trailing words")), json!({"a": 4}));
+        let bad = parse_arguments(&json!("{not json"));
+        assert_eq!(bad["_malformed"], true);
+        assert_eq!(bad["raw"], "{not json");
+    }
+
+    #[test]
+    fn think_blocks_are_removed() {
+        assert_eq!(strip_think("<think>plan</think>\nHello, sir."), "Hello, sir.");
+        assert_eq!(strip_think("reasoning only</think>Answer."), "Answer.");
+        assert_eq!(strip_think("<think>never finished"), "");
+        assert_eq!(strip_think("Plain answer."), "Plain answer.");
+    }
+
+    #[test]
+    fn inline_tool_calls_are_recognised_only_for_offered_tools() {
+        let tools = vec![ToolSpec { name: "capability".into(), description: String::new(), parameters: json!({}) }];
+        let (rest, calls) = extract_inline_tool_calls(
+            "On it. <tool_call>{\"name\": \"capability\", \"arguments\": {\"id\": \"system_monitor\"}}</tool_call>",
+            &tools,
+        );
+        assert_eq!(rest, "On it.");
+        assert_eq!(calls[0].arguments["id"], "system_monitor");
+        assert!(is_synthetic_id(&calls[0].id));
+        let (_, fenced) = extract_inline_tool_calls("```json\n{\"name\":\"capability\",\"parameters\":{\"id\":\"weather\"}}\n```", &tools);
+        assert_eq!(fenced[0].arguments["id"], "weather");
+        let (kept, none) = extract_inline_tool_calls("{\"name\": \"Dexter\", \"age\": 30}", &tools);
+        assert!(none.is_empty());
+        assert!(kept.contains("Dexter"));
+    }
+
+    #[test]
+    fn retry_hints_and_cooldowns_are_parsed() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "1500".parse().unwrap());
+        assert_eq!(retry_after(&headers, ""), Some(Duration::from_millis(1500)));
+        let body = r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"17s"}]}}"#;
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new(), body), Some(Duration::from_secs(17)));
+        let err = http_error("Gemini", 429, Some(Duration::from_secs(17)), body);
+        assert_eq!(cooldown_for(&err, Duration::from_secs(45)), Duration::from_secs(17));
+        let auth = http_error("openai", 401, None, r#"{"error":{"message":"Incorrect API key provided"}}"#);
+        assert_eq!(cooldown_for(&auth, Duration::from_secs(45)), Duration::from_secs(600));
+        assert!(auth.to_string().contains("Incorrect API key provided"));
+        let net = KratosError::Backend("ollama unreachable".into());
+        assert_eq!(cooldown_for(&net, Duration::from_secs(45)), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn loopback_detection() {
+        assert!(is_loopback("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback("http://localhost:1234/v1"));
+        assert!(is_loopback("http://[::1]:8080"));
+        assert!(!is_loopback("https://api.openai.com/v1"));
+        assert!(!is_loopback("http://192.168.1.20:11434/v1"));
+    }
+
+    #[test]
+    fn image_mime_is_sniffed() {
+        assert_eq!(image_mime(PNG), "image/png");
+        assert_eq!(image_mime(JPEG), "image/jpeg");
+        assert_eq!(image_mime(b"GIF89a"), "image/gif");
+        assert_eq!(image_mime(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
+    }
+
+    #[test]
+    fn offline_brain_turns_commands_into_tool_calls_and_summaries() {
+        let brain = OfflineBrain::new(IntentContext::default());
+        let reply = brain.chat(&[ChatMessage::user("open spotify")], &[]).unwrap();
+        assert_eq!(reply.tool_calls.len(), 1);
+        assert_eq!(reply.tool_calls[0].arguments["id"], "open_app");
+        assert!(is_synthetic_id(&reply.tool_calls[0].id));
+        let call = reply.tool_calls[0].clone();
+        let follow = brain
+            .chat(
+                &[
+                    ChatMessage::user("open spotify"),
+                    ChatMessage { role: Role::Assistant, tool_calls: vec![call.clone()], ..Default::default() },
+                    ChatMessage::tool(&call, "{\"ok\":true,\"summary\":\"Spotify is up.\"}"),
+                ],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(follow.text, "Spotify is up.");
+        assert!(follow.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn fallback_skips_unreachable_local_model() {
+        let cfg = BrainConfig { base_url: "http://127.0.0.1:9/v1".into(), ..BrainConfig::default() };
+        let chain: Vec<Arc<dyn Brain>> = vec![
+            Arc::new(OpenAiCompatible::new("ollama", &cfg.base_url, "llama3.2", None, &cfg)),
+            Arc::new(OfflineBrain::new(IntentContext::default())),
+        ];
+        let brain = FallbackBrain::new(chain);
+        assert!(brain.has_language_model());
+        let reply = brain.chat(&[ChatMessage::user("hello")], &[]).unwrap();
+        assert!(reply.provider.starts_with("offline"));
+        assert!(brain.last_used().starts_with("offline"));
+        assert!(!brain.has_language_model(), "the only model is cooling down");
+        assert!(brain.cooldowns()[0].1 > 0);
+    }
+
+    #[test]
+    fn build_brain_always_ends_offline_and_respects_keys() {
+        let cfg = KratosConfig::default();
+        let brain = build_brain(&cfg, &Secrets::default());
+        let labels = brain.labels();
+        assert!(labels.first().unwrap().starts_with("ollama"));
+        assert!(labels.last().unwrap().starts_with("offline"));
+        let mut secrets = Secrets::default();
+        secrets.insert_for_test("GEMINI_API_KEY", "k");
+        let labels = build_brain(&cfg, &secrets).labels();
+        assert!(labels.iter().any(|l| l.starts_with("gemini")));
+        let mut google = Secrets::default();
+        google.insert_for_test("GOOGLE_API_KEY", "k");
+        assert!(build_brain(&cfg, &google).labels().iter().any(|l| l.starts_with("gemini")));
+        let mut offline = KratosConfig::default();
+        offline.brain.provider = "offline".into();
+        offline.brain.fallback_provider = String::new();
+        assert_eq!(build_brain(&offline, &Secrets::default()).labels().len(), 1);
+    }
+}

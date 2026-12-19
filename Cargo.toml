@@ -7,15 +7,16 @@ members = [
     "crates/kratos-actions",
     "crates/kratos-mcp",
     "crates/kratos-app",
+    "crates/kratos-console",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.3"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 authors = ["Kratos contributors"]
-repository = "https://github.com/example/kratos"
+repository = "https://github.com/DioEnterRight/kratos"
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -37,6 +38,7 @@ thiserror = "2.0"
 tokio = { version = "1.47", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util", "fs", "net", "signal"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 toml = "0.8"
+toml_edit = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url = "2.5"
@@ -47,7 +49,9 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 tempfile = "3"
 wgpu = { version = "30.0.2", default-features = false, features = ["wgsl", "dx12", "metal", "vulkan", "gles", "std"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland"] }
-glyphon = "0.12.0"
+fontdue = "0.9.5"
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+wat = "1.264.0"
 
 [profile.release]
 opt-level = "z"

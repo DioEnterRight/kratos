@@ -1,0 +1,1363 @@
+//! [`OrbOverlay`]: the orb's own window — frameless, fully transparent, always
+//! on top, out of the taskbar and Alt+Tab, never stealing focus while it is
+//! just an orb, with a round hit region so clicks beside it fall through.
+//!
+//! Interaction: drag to move (magnetic corner snap, kept on screen, saved to
+//! orb.json). Click or right-click → the window grows around the orb (the orb
+//! stays put on screen) and the Liquid Glass panel squeezes out of it; click
+//! the orb again, click outside, press Esc or switch away and the panel melts
+//! back into the orb and the window shrinks. Double-click or middle-click →
+//! [`OrbAction::Listen`]. Hover makes the particles lean toward the cursor, a
+//! press squeezes the orb and flashes its rim, dragging leaves an ember trail.
+
+use super::gesture::{Gesture, GestureConfig, GestureEvent};
+use super::paint::{Painter, PanelContent};
+use super::panel::{self, CaptionGeom, MenuShape, PanelAnim, PanelItem, PanelLayout, WindowShape, PETALS};
+use super::render::OrbExtras;
+use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
+use super::store::{self, Corner, OrbStore};
+use super::{OrbAction, OrbInput, OrbPanelInfo, OrbSettings};
+use crate::hud::cursor::{cursor_image, working_cursor_image, CursorKind};
+use anyhow::{anyhow, Context};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{CustomCursor, Window, WindowId, WindowLevel};
+
+/// Window class of the overlay (distinct from the HUD's, so single-instance
+/// activation never finds the orb).
+#[cfg(target_os = "windows")]
+pub const ORB_WINDOW_CLASS: &str = "KratosOrb";
+/// Entrance animation length.
+const APPEAR_SECS: f32 = 0.9;
+/// Corner snap animation length.
+const SNAP_SECS: f32 = 0.24;
+/// Debounce before a moved position is written to orb.json.
+const SAVE_DELAY: Duration = Duration::from_millis(350);
+/// Focus losses right after opening are the activation hand-over, not "away".
+const FOCUS_GRACE: Duration = Duration::from_millis(250);
+
+/// The GPU the orb draws with: the HUD's device, or — when the HUD's surfaces
+/// cannot compose alpha (the default opaque HUD on DX12/Vulkan) — a private
+/// DX12 device presenting through DirectComposition, so the orb and its glass
+/// float over the desktop instead of sitting on a dark box.
+struct OrbGpu {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// Keeps a private instance alive for the surface's lifetime.
+    _instance: Option<wgpu::Instance>,
+}
+
+struct Snap {
+    from: [i32; 2],
+    to: [i32; 2],
+    t: f32,
+}
+
+/// Pre-built in-window cursors for one colour.
+struct CursorSet {
+    color: [f32; 3],
+    hand: CustomCursor,
+    arrow: CustomCursor,
+    working: CustomCursor,
+}
+
+/// Which in-window cursor the orb shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorRole {
+    /// Clickable orb, pill or swatch.
+    Hand,
+    /// Plain glass.
+    Arrow,
+    /// KRATOS is thinking / executing.
+    Working,
+}
+
+pub struct OrbOverlay {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    gpu: OrbGpu,
+    /// The last frame's drive (geometry changes re-render with it at once).
+    last_input: OrbInput,
+    /// Screen origin of the window as last placed (physical px).
+    origin: [i32; 2],
+    /// The window has keyboard focus.
+    focused: bool,
+    /// The window that was active before the panel took focus (given back on close).
+    prev_foreground: Option<isize>,
+    /// The region last handed to Windows.
+    applied_shape: Option<WindowShape>,
+    config: wgpu::SurfaceConfiguration,
+    stage: OrbStage,
+    settings: OrbSettings,
+    store: OrbStore,
+    corner: Corner,
+    color: [f32; 3],
+    swatches: Vec<[f32; 3]>,
+    visible: bool,
+    occluded: bool,
+    scale: f64,
+    /// Collapsed window side (physical px).
+    side: u32,
+    gesture: Gesture,
+    cursor: Option<[f32; 2]>,
+    hover_target: f32,
+    hover: f32,
+    lean: [f32; 2],
+    press: f32,
+    appear: f32,
+    drag_grab: Option<[i32; 2]>,
+    trail: [f32; 2],
+    last_move: Option<([i32; 2], Instant)>,
+    snap: Option<Snap>,
+    queued: VecDeque<OrbAction>,
+    save_due: Option<Instant>,
+    started: Instant,
+    last_frame: Option<Instant>,
+    cursors: Vec<CursorSet>,
+    cursor_shown: Option<(usize, CursorRole)>,
+    busy: bool,
+    theme_applied: bool,
+    // the glass panel
+    layout: Option<PanelLayout>,
+    anim: PanelAnim,
+    hover_item: Option<PanelItem>,
+    pressed_item: Option<PanelItem>,
+    painter: Painter,
+    painted: Option<(PanelContent, [f32; 3])>,
+    info: OrbPanelInfo,
+    opened_at: Option<Instant>,
+    /// The colour arc is wanted out, and its 0..1 progress.
+    colour_open: bool,
+    colour_p: f32,
+    /// Hover lift per petal (0..1, eased).
+    hover_amt: [f32; PETALS],
+    /// Quit is being held since; the Quit action was already sent for this hold.
+    quit_hold: Option<Instant>,
+    quit_fired: bool,
+    /// Caption under the orb: its text and when it last changed.
+    caption: Option<(String, Instant)>,
+    /// The last caption text produced (so an expired one does not come back).
+    caption_seen: String,
+    /// Window geometry while the caption shows.
+    cap_geom: Option<CaptionGeom>,
+    /// A size change reported by the window system, applied on the next frame.
+    resized: bool,
+}
+
+/// Win32 handle of a winit window (`None` elsewhere).
+fn native_handle(window: &Window) -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+/// Monitor rectangles `[l, t, r, b]` in physical px.
+fn monitor_rects(event_loop: &ActiveEventLoop) -> Vec<[i32; 4]> {
+    event_loop
+        .available_monitors()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            [p.x, p.y, p.x + s.width as i32, p.y + s.height as i32]
+        })
+        .collect()
+}
+
+fn side_for(size: u32, scale: f64) -> u32 {
+    ((f64::from(size) * scale).round() as u32).max(32)
+}
+
+fn sane_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+/// Small (title bar, Alt+Tab) and big (taskbar, Task Manager) window icons
+/// from the executable's icon group 1 at the monitor `scale`, so Windows picks
+/// the matching hand-tuned frame instead of shrinking the 256 px one. Each
+/// failure is logged; a missing icon never stops a window from opening.
+#[cfg(target_os = "windows")]
+pub fn window_icons(scale: f64) -> (Option<winit::window::Icon>, Option<winit::window::Icon>) {
+    use winit::platform::windows::IconExtWindows;
+    let scale = sane_scale(scale).clamp(1.0, 4.0);
+    let load = |logical: f64, what: &str| {
+        let px = (logical * scale).round() as u32;
+        match winit::window::Icon::from_resource(1, Some(PhysicalSize::new(px, px))) {
+            Ok(icon) => Some(icon),
+            Err(err) => {
+                tracing::warn!("embedded {what} icon ({px} px) unavailable: {err}");
+                None
+            }
+        }
+    };
+    (load(16.0, "small window"), load(32.0, "taskbar"))
+}
+
+/// `Some(mode)` when `adapter` can present to `surface`.
+fn surface_mode(surface: &wgpu::Surface<'_>, adapter: &wgpu::Adapter) -> Option<OutputMode> {
+    adapter.is_surface_supported(surface).then(|| OutputMode::choose(&surface.get_capabilities(adapter).alpha_modes).1)
+}
+
+/// A private DX12 device whose swapchain is a DirectComposition visual (the
+/// only DX12 path with per-pixel alpha). `None` when that is unavailable.
+#[cfg(target_os = "windows")]
+fn composition_gpu(window: &Arc<Window>) -> Option<(wgpu::Surface<'static>, wgpu::Adapter, OrbGpu)> {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    desc.backends = wgpu::Backends::DX12;
+    desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    let instance = wgpu::Instance::new(desc);
+    let surface = match instance.create_surface(window.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::info!("orb: no DirectComposition surface ({err}); using the opaque orb");
+            return None;
+        }
+    };
+    let options = wgpu::RequestAdapterOptions {
+        // the orb is small: the integrated GPU (which drives the screen on hybrid laptops) is plenty
+        power_preference: wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower),
+        force_fallback_adapter: false,
+        compatible_surface: Some(&surface),
+        apply_limit_buckets: false,
+    };
+    let adapter = match pollster::block_on(instance.request_adapter(&options)) {
+        Ok(a) => a,
+        Err(err) => {
+            tracing::info!("orb: no DX12 adapter for DirectComposition ({err}); using the opaque orb");
+            return None;
+        }
+    };
+    if surface_mode(&surface, &adapter).is_none_or(|m| m == OutputMode::Opaque) {
+        tracing::info!("orb: DirectComposition offers no alpha here; using the opaque orb");
+        return None;
+    }
+    match crate::hud::gpu::request_device(&adapter) {
+        Ok((device, queue)) => {
+            tracing::info!(adapter = %crate::hud::gpu::adapter_label(&adapter), "orb: transparent DirectComposition swapchain");
+            Some((surface, adapter, OrbGpu { device, queue, _instance: Some(instance) }))
+        }
+        Err(err) => {
+            tracing::info!("orb: could not open a DX12 device for the orb ({err:#}); using the opaque orb");
+            None
+        }
+    }
+}
+
+impl OrbOverlay {
+    pub fn new(
+        event_loop: &ActiveEventLoop,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        settings: OrbSettings,
+    ) -> anyhow::Result<Self> {
+        let store = OrbStore::load(&settings.data_dir);
+        let corner = Corner::parse(&settings.corner);
+        let color = store.resolve_color(settings.color);
+        let primary = event_loop.primary_monitor();
+        let mut scale = primary.as_ref().map(|m| m.scale_factor()).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+        let mut side = side_for(settings.size, scale);
+        let work = crate::platform::primary_work_area()
+            .or_else(|| {
+                primary.as_ref().map(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    [p.x, p.y, p.x + s.width as i32, p.y + s.height as i32]
+                })
+            })
+            .unwrap_or([0, 0, 1920, 1080]);
+        let margin = (store::CORNER_MARGIN * scale).round() as i32;
+        let monitors = monitor_rects(event_loop);
+        let position = store
+            .resolve_position(corner)
+            .filter(|p| store::position_visible(*p, (side, side), &monitors))
+            .unwrap_or_else(|| store::corner_position(work, (side, side), corner, margin));
+
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title("KRATOS")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_visible(false)
+            .with_active(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_inner_size(PhysicalSize::new(side, side))
+            .with_position(PhysicalPosition::new(position[0], position[1]));
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs =
+                attrs.with_skip_taskbar(true).with_class_name(ORB_WINDOW_CLASS).with_drag_and_drop(false).with_undecorated_shadow(false);
+            // out of the taskbar and Alt+Tab, but Task Manager and window lists still show the emblem
+            let (small, big) = window_icons(scale);
+            attrs = attrs.with_window_icon(small).with_taskbar_icon(big);
+        }
+        let window = Arc::new(event_loop.create_window(attrs).context("cannot open the orb window")?);
+        // the orb may start on a monitor whose DPI differs from the primary's
+        let actual = sane_scale(window.scale_factor());
+        if (actual - scale).abs() > 1e-3 {
+            scale = actual;
+            side = side_for(settings.size, scale);
+            let _ = window.request_inner_size(PhysicalSize::new(side, side));
+        }
+        let shared = instance.create_surface(window.clone()).context("cannot create a GPU surface for the orb")?;
+        let shared_mode = surface_mode(&shared, adapter);
+        #[allow(unused_mut)]
+        let mut chosen: Option<(wgpu::Surface<'static>, wgpu::Adapter, OrbGpu)> = None;
+        #[cfg(target_os = "windows")]
+        if shared_mode != Some(OutputMode::Premultiplied) && shared_mode != Some(OutputMode::Straight) {
+            if std::env::var_os("KRATOS_ORB_OPAQUE").is_some() {
+                tracing::info!("orb: KRATOS_ORB_OPAQUE is set; using the opaque orb");
+            } else {
+                chosen = composition_gpu(&window);
+            }
+        }
+        let (surface, adapter, gpu) = match chosen {
+            Some((surface, adapter, gpu)) => {
+                drop(shared);
+                (surface, adapter, gpu)
+            }
+            None => {
+                if shared_mode.is_none() {
+                    return Err(anyhow!("the HUD's GPU adapter cannot present to the orb window"));
+                }
+                (shared, adapter.clone(), OrbGpu { device: device.clone(), queue: queue.clone(), _instance: None })
+            }
+        };
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb))
+            .or_else(|| {
+                caps.formats.iter().copied().find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            })
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| anyhow!("the GPU cannot present to the orb window"))?;
+        let (alpha_mode, mode) = OutputMode::choose(&caps.alpha_modes);
+        if mode == OutputMode::Opaque {
+            tracing::info!("orb: the surface has no alpha compositing; using the round opaque orb");
+        }
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
+        let size = PhysicalSize::new(side, side);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        surface.configure(&gpu.device, &config);
+        let stage = OrbStage::new(&gpu.device, format, mode, settings.particles, (config.width, config.height));
+        let origin = window.outer_position().map(|p| [p.x, p.y]).unwrap_or(position);
+
+        let swatches = panel::swatches_for(settings.color);
+        let cursors = swatches
+            .iter()
+            .chain(std::iter::once(&color))
+            .filter_map(|c| {
+                let make = |img: crate::hud::cursor::CursorImage| {
+                    CustomCursor::from_rgba(img.rgba, img.width, img.height, img.hotspot.0, img.hotspot.1)
+                        .ok()
+                        .map(|s| event_loop.create_custom_cursor(s))
+                };
+                let s = scale as f32;
+                Some(CursorSet {
+                    color: *c,
+                    hand: make(cursor_image(CursorKind::Hand, *c, s))?,
+                    arrow: make(cursor_image(CursorKind::Arrow, *c, s))?,
+                    working: make(working_cursor_image(*c, s))?,
+                })
+            })
+            .collect();
+
+        let mut overlay = Self {
+            window,
+            surface,
+            gpu,
+            last_input: OrbInput::default(),
+            origin,
+            focused: false,
+            prev_foreground: None,
+            applied_shape: None,
+            config,
+            stage,
+            gesture: Gesture::new(GestureConfig::for_scale(scale as f32, crate::platform::double_click_ms())),
+            settings,
+            store,
+            corner,
+            color,
+            swatches,
+            visible: false,
+            occluded: false,
+            scale,
+            side,
+            cursor: None,
+            hover_target: 0.0,
+            hover: 0.0,
+            lean: [0.0; 2],
+            press: 0.0,
+            appear: 0.0,
+            drag_grab: None,
+            trail: [0.0; 2],
+            last_move: None,
+            snap: None,
+            queued: VecDeque::new(),
+            save_due: None,
+            started: Instant::now(),
+            last_frame: None,
+            cursors,
+            cursor_shown: None,
+            busy: false,
+            theme_applied: false,
+            layout: None,
+            anim: PanelAnim::default(),
+            hover_item: None,
+            pressed_item: None,
+            painter: Painter::new(),
+            painted: None,
+            info: OrbPanelInfo::default(),
+            opened_at: None,
+            colour_open: false,
+            colour_p: 0.0,
+            hover_amt: [0.0; PETALS],
+            quit_hold: None,
+            quit_fired: false,
+            caption: None,
+            caption_seen: String::new(),
+            cap_geom: None,
+            resized: false,
+        };
+        overlay.apply_native_style();
+        if overlay.settings.system_cursor {
+            overlay.theme_applied = crate::platform::apply_system_cursor_theme(overlay.color, scale as f32);
+        }
+        // Prime the swapchain on Windows so the first show never flashes
+        // undefined content (DXGI accepts presents to a hidden window).
+        #[cfg(target_os = "windows")]
+        overlay.draw();
+        if overlay.settings.show == "always" {
+            overlay.set_visible(true);
+        }
+        Ok(overlay)
+    }
+
+    pub fn window_id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    /// Shows or hides the orb (`orb.show = "never"` keeps it hidden).
+    pub fn set_visible(&mut self, visible: bool) {
+        let visible = visible && self.settings.show != "never";
+        if visible == self.visible {
+            return;
+        }
+        self.visible = visible;
+        if !visible {
+            // fold the panel away at once: a hidden orb always comes back collapsed
+            self.collapse_now();
+            self.gesture.cancel();
+            self.drag_grab = None;
+            self.snap = None;
+            self.hover_target = 0.0;
+            self.cursor = None;
+        }
+        self.window.set_visible(visible);
+        if visible {
+            self.appear = 0.0;
+            self.last_frame = None;
+            self.apply_native_style();
+            self.window.request_redraw();
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Current orb colour (sRGB 0..1).
+    pub fn color(&self) -> [f32; 3] {
+        self.color
+    }
+
+    /// Re-tints the orb (and its cursors) without persisting, e.g. when the
+    /// HUD theme drives the colour.
+    pub fn set_color(&mut self, color: [f32; 3]) {
+        self.color = color;
+        self.cursor_shown = None;
+        if self.settings.system_cursor {
+            self.theme_applied = crate::platform::apply_system_cursor_theme(color, self.scale as f32) || self.theme_applied;
+        }
+    }
+
+    /// Live caption / status for the glass panel (repainted only on change).
+    pub fn set_panel_info(&mut self, info: OrbPanelInfo) {
+        let listening = super::render::mode_weights(&self.last_input)[OrbInput::LISTENING] > 0.5;
+        let text = info
+            .user
+            .as_deref()
+            .filter(|_| listening)
+            .map(panel::live_tail)
+            .filter(|t| !t.is_empty())
+            .or_else(|| info.caption.as_deref().map(panel::caveman_summary).filter(|t| !t.is_empty()));
+        if let Some(text) = text {
+            if text != self.caption_seen {
+                self.caption_seen = text.clone();
+                self.caption = Some((text, Instant::now()));
+            }
+        }
+        self.info = info;
+    }
+
+    /// The glass panel is out (opening, open or closing).
+    pub fn panel_open(&self) -> bool {
+        self.layout.is_some()
+    }
+
+    fn secs(&self, now: Instant) -> f64 {
+        now.duration_since(self.started).as_secs_f64()
+    }
+
+    /// Orb centre in window px.
+    fn center(&self) -> [f32; 2] {
+        match (&self.layout, &self.cap_geom) {
+            (Some(l), _) => l.orb,
+            (None, Some(g)) => g.orb,
+            (None, None) => [self.config.width as f32 * 0.5, self.config.height as f32 * 0.5],
+        }
+    }
+
+    /// The menu as drawn this frame.
+    fn menu_shape(&self) -> MenuShape {
+        let mut shape = MenuShape::at(self.anim.progress, self.colour_p);
+        shape.hover = self.hover_amt;
+        shape
+    }
+
+    fn glow_radius(&self) -> f32 {
+        self.side as f32 * 0.5
+    }
+
+    fn orb_radius(&self) -> f32 {
+        self.side as f32 * ORB_FRACTION
+    }
+
+    /// The window region for the current geometry and, on an opaque surface,
+    /// the current frame of the liquid timeline.
+    fn shape(&self) -> WindowShape {
+        match (&self.layout, &self.cap_geom) {
+            (Some(l), _) if self.stage.mode() == OutputMode::Opaque => l.opaque_region(&self.menu_shape()),
+            (Some(l), _) => l.region(),
+            (None, Some(g)) => g.region(self.side),
+            (None, None) => WindowShape::orb(self.config.width, self.config.height),
+        }
+    }
+
+    /// Hands the region to Windows when it changed (`force`: always).
+    fn apply_region(&mut self, force: bool) {
+        let shape = self.shape();
+        if !force && self.applied_shape.as_ref() == Some(&shape) {
+            return;
+        }
+        if let Some(hwnd) = native_handle(&self.window) {
+            if crate::platform::set_window_region(hwnd, &shape.ellipses, &shape.round_rects, &shape.polygons) {
+                self.applied_shape = Some(shape);
+            } else {
+                self.applied_shape = None;
+                tracing::debug!("orb: SetWindowRgn refused {shape:?}");
+            }
+        }
+    }
+
+    fn apply_native_style(&mut self) {
+        if let Some(hwnd) = native_handle(&self.window) {
+            crate::platform::make_overlay_window_passive(hwnd);
+        }
+        self.apply_region(true);
+    }
+
+    /// Rebuilds the swapchain and the stage targets for `config`'s size.
+    fn reconfigure(&mut self) {
+        self.resized = false;
+        self.surface.configure(&self.gpu.device, &self.config);
+        self.stage.resize(&self.gpu.device, self.config.width, self.config.height);
+    }
+
+    /// Moves and resizes the window in one step (screen px). The swapchain is
+    /// rebuilt and a frame rendered at the new size *before* the move and
+    /// presented right after it, with the matching region, so Windows never
+    /// composes the previous frame stretched over the new rectangle (the
+    /// flash of a giant smeared orb when the panel opened). Pointer and
+    /// gesture positions follow the window origin.
+    fn set_window_rect(&mut self, rect: [i32; 4]) {
+        let (w, h) = ((rect[2] - rect[0]).max(1) as u32, (rect[3] - rect[1]).max(1) as u32);
+        let to = [rect[0], rect[1]];
+        let d = panel::window_shift(self.origin, to);
+        if d != [0.0, 0.0] {
+            if let Some(c) = self.cursor.as_mut() {
+                *c = [c[0] + d[0], c[1] + d[1]];
+            }
+            self.gesture.translate(d);
+        }
+        let sized = (w, h) != (self.config.width, self.config.height);
+        self.config.width = w;
+        self.config.height = h;
+        let mut pending = None;
+        if sized {
+            self.reconfigure();
+            if self.visible && !self.occluded {
+                pending = self.render_frame();
+            }
+        }
+        self.apply_region(false);
+        let done = native_handle(&self.window).is_some_and(|hwnd| crate::platform::set_window_rect(hwnd, rect));
+        if !done {
+            self.window.set_outer_position(PhysicalPosition::new(rect[0], rect[1]));
+            let _ = self.window.request_inner_size(PhysicalSize::new(w, h));
+        }
+        self.origin = to;
+        if let Some(texture) = pending {
+            self.window.pre_present_notify();
+            self.gpu.queue.present(texture);
+        }
+    }
+
+    /// Moves the window without resizing it (drag, snap).
+    fn move_window(&mut self, pos: [i32; 2]) {
+        if pos == self.origin {
+            return;
+        }
+        let (w, h) = (self.config.width as i32, self.config.height as i32);
+        let done = native_handle(&self.window)
+            .is_some_and(|hwnd| crate::platform::set_window_rect(hwnd, [pos[0], pos[1], pos[0] + w, pos[1] + h]));
+        if !done {
+            self.window.set_outer_position(PhysicalPosition::new(pos[0], pos[1]));
+        }
+        self.origin = pos;
+    }
+
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        if (size.width, size.height) != (self.config.width, self.config.height) {
+            self.config.width = size.width;
+            self.config.height = size.height;
+            self.resized = true;
+            self.apply_region(false);
+        }
+    }
+
+    /// Screen origin of the collapsed orb window.
+    fn collapsed_origin(&self) -> [i32; 2] {
+        match (&self.layout, &self.cap_geom) {
+            (Some(l), _) => l.collapsed_origin,
+            (None, Some(g)) => g.square,
+            (None, None) => self.origin,
+        }
+    }
+
+    fn work_area_at_window(&self) -> [i32; 4] {
+        let pos = self.collapsed_origin();
+        let half = self.side as i32 / 2;
+        crate::platform::work_area_at(pos[0] + half, pos[1] + half)
+            .or_else(|| {
+                self.window.current_monitor().map(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    [p.x, p.y, p.x + s.width as i32, p.y + s.height as i32]
+                })
+            })
+            .unwrap_or([pos[0] - 4096, pos[1] - 4096, pos[0] + 4096, pos[1] + 4096])
+    }
+
+    fn queue_action(&mut self, action: OrbAction) {
+        self.queued.push_back(action);
+    }
+
+    fn apply_pick(&mut self, color: [f32; 3]) {
+        self.set_color(color);
+        self.store.remember_color(color, self.settings.color);
+        if let Err(err) = self.store.save(&self.settings.data_dir) {
+            tracing::warn!("could not save orb.json: {err}");
+        }
+        self.queue_action(OrbAction::ColorChanged(color));
+    }
+
+    fn selected_swatch(&self) -> Option<usize> {
+        self.swatches.iter().position(|s| s.iter().zip(self.color).all(|(a, b)| (a - b).abs() < 0.01))
+    }
+
+    // ----- the glass panel -------------------------------------------------
+
+    fn open_panel(&mut self) {
+        if self.drag_grab.is_some() || self.snap.is_some() {
+            return;
+        }
+        if self.layout.is_none() {
+            let origin = self.collapsed_origin();
+            let work = self.work_area_at_window();
+            let layout = PanelLayout::compute(work, origin, self.side, self.scale as f32, self.swatches.len());
+            let rect = layout.window;
+            self.layout = Some(layout);
+            self.cap_geom = None;
+            self.anim.open = true;
+            self.colour_open = false;
+            self.colour_p = 0.0;
+            self.hover_amt = [0.0; PETALS];
+            self.quit_hold = None;
+            self.quit_fired = false;
+            self.set_window_rect(rect);
+        }
+        self.anim.open = true;
+        // the orb contracts as the menu blooms out of it
+        self.press = 1.0;
+        self.opened_at = Some(Instant::now());
+        // take keyboard focus so Esc and "click elsewhere" fold the panel back
+        match native_handle(&self.window) {
+            Some(hwnd) => {
+                let active = crate::platform::foreground_window();
+                if active != Some(hwnd) && self.prev_foreground.is_none() {
+                    self.prev_foreground = active;
+                }
+                crate::platform::set_overlay_focusable(hwnd, true);
+                // a plain SetForegroundWindow: the click just made us the input owner
+                if !crate::platform::bring_to_front(hwnd) {
+                    tracing::debug!("orb: Windows kept the focus elsewhere; outside clicks are polled instead");
+                }
+            }
+            None => self.window.focus_window(),
+        }
+    }
+
+    fn close_panel(&mut self) {
+        if self.layout.is_some() {
+            self.anim.open = false;
+            self.pressed_item = None;
+            self.quit_hold = None;
+        }
+    }
+
+    fn toggle_panel(&mut self) {
+        if self.layout.is_some() && self.anim.open {
+            self.close_panel();
+        } else {
+            self.open_panel();
+        }
+    }
+
+    /// Restores the collapsed orb window (after the close animation, or at once).
+    fn collapse_now(&mut self) {
+        let Some(layout) = self.layout.take() else { return };
+        self.anim = PanelAnim::default();
+        self.hover_item = None;
+        self.pressed_item = None;
+        self.opened_at = None;
+        let o = layout.collapsed_origin;
+        let side = self.side as i32;
+        self.set_window_rect([o[0], o[1], o[0] + side, o[1] + side]);
+        let previous = self.prev_foreground.take();
+        if let Some(hwnd) = native_handle(&self.window) {
+            crate::platform::set_overlay_focusable(hwnd, false);
+            crate::platform::make_overlay_window_passive(hwnd);
+            // still holding the focus (closed by Esc, the orb or a pill): give it
+            // back to the app the user was in instead of keeping a passive orb active
+            if crate::platform::foreground_window() == Some(hwnd) {
+                if let Some(prev) = previous {
+                    if !crate::platform::bring_to_front(prev) {
+                        tracing::debug!("orb: the previous window could not take the focus back");
+                    }
+                }
+            }
+        }
+    }
+
+    fn activate(&mut self, item: PanelItem) {
+        match item {
+            PanelItem::Listen => {
+                self.close_panel();
+                self.queue_action(OrbAction::Listen);
+            }
+            PanelItem::OpenHud => {
+                self.close_panel();
+                self.queue_action(OrbAction::OpenHud);
+            }
+            PanelItem::Hide => {
+                self.close_panel();
+                self.queue_action(OrbAction::Hide);
+            }
+            PanelItem::Settings => {
+                self.close_panel();
+                self.queue_action(OrbAction::OpenSettings);
+            }
+            PanelItem::Colour => self.colour_open = !self.colour_open,
+            // Quit fires from the hold timer in frame(), never on a plain click
+            PanelItem::Quit => {}
+            PanelItem::Swatch(i) => {
+                if let Some(color) = self.swatches.get(i).copied() {
+                    self.apply_pick(color);
+                }
+            }
+        }
+    }
+
+    // ----- gestures ---------------------------------------------------------
+
+    fn handle_gesture(&mut self, event: GestureEvent) {
+        match event {
+            GestureEvent::Click => self.toggle_panel(),
+            GestureEvent::DoubleClick => {
+                self.close_panel();
+                self.queue_action(OrbAction::Listen);
+            }
+            GestureEvent::DragStart { grab } => {
+                if self.layout.is_some() {
+                    // the orb is anchored while its panel is out
+                    self.gesture.cancel();
+                    return;
+                }
+                self.snap = None;
+                let mut grab = grab;
+                if let Some(g) = self.cap_geom.take() {
+                    // drop the caption: the drag moves the bare orb square
+                    let d = panel::window_shift(self.origin, g.square);
+                    grab = [grab[0] + d[0], grab[1] + d[1]];
+                    let side = self.side as i32;
+                    self.set_window_rect([g.square[0], g.square[1], g.square[0] + side, g.square[1] + side]);
+                }
+                if crate::platform::cursor_screen_position().is_some() {
+                    self.drag_grab = Some([grab[0].round() as i32, grab[1].round() as i32]);
+                } else if let Err(err) = self.window.drag_window() {
+                    tracing::debug!("orb drag unavailable: {err}");
+                }
+            }
+            GestureEvent::DragEnd => {
+                self.drag_grab = None;
+                self.settle();
+            }
+        }
+    }
+
+    /// After a drag: snap into a nearby corner, or at least back on screen.
+    fn settle(&mut self) {
+        let from = self.origin;
+        let side = self.side;
+        let work = self.work_area_at_window();
+        let margin = (store::CORNER_MARGIN * self.scale).round() as i32;
+        let reach = (store::SNAP_DISTANCE * self.scale).round() as i32;
+        let to = store::snap_target(work, from, (side, side), margin, reach).unwrap_or_else(|| store::clamp_into(work, from, (side, side)));
+        if to != from {
+            self.snap = Some(Snap { from, to, t: 0.0 });
+        } else {
+            self.remember_position(from);
+        }
+    }
+
+    fn remember_position(&mut self, pos: [i32; 2]) {
+        self.store.remember_position(pos, self.corner);
+        self.save_due = Some(Instant::now() + SAVE_DELAY);
+    }
+
+    /// Feeds one event of the orb window; returns what the user asked for.
+    pub fn window_event(&mut self, event: &WindowEvent) -> Option<OrbAction> {
+        let now = Instant::now();
+        let t = self.secs(now);
+        match event {
+            WindowEvent::Resized(size) => self.resize(*size),
+            WindowEvent::ScaleFactorChanged { scale_factor, inner_size_writer } => {
+                self.collapse_now();
+                self.cap_geom = None;
+                let old = self.scale;
+                self.scale = sane_scale(*scale_factor);
+                let ratio = (self.scale / old) as f32;
+                self.side = side_for(self.settings.size, self.scale);
+                // answer through the writer: winit applies its suggestion after this
+                // event, which would undo a plain request_inner_size
+                let mut writer = inner_size_writer.clone();
+                if let Err(err) = writer.request_inner_size(PhysicalSize::new(self.side, self.side)) {
+                    tracing::debug!("orb: DPI resize refused: {err}");
+                }
+                if let Some(g) = self.drag_grab.as_mut() {
+                    *g = g.map(|v| (v as f32 * ratio).round() as i32);
+                }
+                if let Some(c) = self.cursor.as_mut() {
+                    *c = c.map(|v| v * ratio);
+                }
+                self.gesture.rescale(ratio);
+                self.gesture.config = GestureConfig::for_scale(self.scale as f32, crate::platform::double_click_ms());
+                self.painted = None;
+            }
+            WindowEvent::Moved(pos) => {
+                let p = [pos.x, pos.y];
+                self.origin = p;
+                if self.layout.is_none() && self.cap_geom.is_none() {
+                    if let Some((last, at)) = self.last_move {
+                        let dt = now.duration_since(at).as_secs_f32();
+                        if dt > 1e-3 {
+                            let r = self.orb_radius().max(1.0);
+                            let v = [(p[0] - last[0]) as f32 / dt / r, (p[1] - last[1]) as f32 / dt / r];
+                            self.trail = [self.trail[0] * 0.6 + v[0] * 0.4, self.trail[1] * 0.6 + v[1] * 0.4];
+                        }
+                    }
+                    self.last_move = Some((p, now));
+                    // our own drag and snap moves are saved once they settle; window-manager
+                    // drags (non-Windows) never report their end, so save as they go
+                    if self.drag_grab.is_none() && self.snap.is_none() {
+                        self.remember_position(p);
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let pos = [position.x as f32, position.y as f32];
+                self.cursor = Some(pos);
+                self.hover_target = 1.0;
+                let colour = self.colour_open && self.colour_p > 0.5;
+                self.hover_item = self.layout.as_ref().filter(|_| self.anim.open).and_then(|l| l.hit(pos, colour));
+                if self.quit_hold.is_some() && self.hover_item != Some(PanelItem::Quit) {
+                    // slid off Quit: the hold is cancelled
+                    self.quit_hold = None;
+                }
+                if let Some(grab) = self.drag_grab {
+                    if let Some(screen) = crate::platform::cursor_screen_position() {
+                        self.move_window([screen[0] - grab[0], screen[1] - grab[1]]);
+                    }
+                } else if let Some(ev) = self.gesture.moved(pos) {
+                    self.handle_gesture(ev);
+                }
+            }
+            WindowEvent::CursorEntered { .. } => self.hover_target = 1.0,
+            WindowEvent::CursorLeft { .. } => {
+                self.hover_target = 0.0;
+                self.cursor = None;
+                self.hover_item = None;
+            }
+            WindowEvent::MouseInput { state, button, .. } => self.mouse_input(*state, *button, t),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) {
+                    self.close_panel();
+                }
+            }
+            WindowEvent::Focused(true) => self.focused = true,
+            WindowEvent::Focused(false) => {
+                self.focused = false;
+                if self.drag_grab.is_some() {
+                    self.drag_grab = None;
+                    self.gesture.cancel();
+                    self.settle();
+                }
+                let settled = self.opened_at.is_none_or(|at| now.duration_since(at) > FOCUS_GRACE);
+                if self.layout.is_some() && settled {
+                    self.close_panel();
+                }
+            }
+            WindowEvent::CloseRequested => self.queue_action(OrbAction::Hide),
+            WindowEvent::Occluded(occluded) => self.occluded = *occluded,
+            _ => {}
+        }
+        // Animation is driven by the host calling `frame()`; a redraw is only
+        // requested to hand over further queued actions (never a busy loop).
+        let action = self.queued.pop_front();
+        if !self.queued.is_empty() {
+            self.window.request_redraw();
+        }
+        action
+    }
+
+    fn mouse_input(&mut self, state: ElementState, button: MouseButton, t: f64) {
+        let pos = self.cursor.unwrap_or_else(|| self.center());
+        let on_orb = match &self.layout {
+            Some(l) => l.on_orb(pos),
+            None => true,
+        };
+        match (button, state) {
+            (MouseButton::Right, ElementState::Pressed) => {
+                self.gesture.cancel();
+                self.drag_grab = None;
+                if on_orb || !self.layout.as_ref().is_some_and(|l| l.in_menu(pos)) {
+                    self.toggle_panel();
+                }
+            }
+            (MouseButton::Left, ElementState::Pressed) => {
+                let colour = self.colour_open && self.colour_p > 0.5;
+                let hit = self.layout.as_ref().filter(|_| self.anim.open).and_then(|l| l.hit(pos, colour));
+                if let Some(item) = hit {
+                    self.pressed_item = Some(item);
+                    if item == PanelItem::Quit {
+                        self.quit_hold = Some(Instant::now());
+                        self.quit_fired = false;
+                    }
+                } else if on_orb {
+                    self.press = 1.0;
+                    self.gesture.press(pos, t);
+                } else if !self.layout.as_ref().is_some_and(|l| l.in_menu(pos)) {
+                    // anything outside the fan counts as "outside"
+                    self.close_panel();
+                }
+            }
+            (MouseButton::Left, ElementState::Released) => {
+                if let Some(pressed) = self.pressed_item.take() {
+                    self.quit_hold = None;
+                    let hit = self.layout.as_ref().and_then(|l| l.hit(pos, self.colour_open));
+                    if hit == Some(pressed) {
+                        self.activate(pressed);
+                    }
+                } else if let Some(ev) = self.gesture.release(t) {
+                    self.handle_gesture(ev);
+                }
+            }
+            (MouseButton::Middle, ElementState::Pressed) => {
+                self.close_panel();
+                self.queue_action(OrbAction::Listen);
+            }
+            _ => {}
+        }
+    }
+
+    /// Animates and draws one frame (no-op while hidden).
+    ///
+    /// The orb draws with its own [`OrbGpu`] handles (the HUD's device, or its
+    /// private DirectComposition one); `device` / `queue` are the HUD's and
+    /// are not needed here.
+    pub fn frame(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, input: &OrbInput) -> anyhow::Result<()> {
+        if !self.visible {
+            return Ok(());
+        }
+        self.last_input = *input;
+        let now = Instant::now();
+        let dt = self.last_frame.map(|l| now.duration_since(l).as_secs_f32()).unwrap_or(1.0 / 60.0).clamp(0.0, 0.1);
+        self.last_frame = Some(now);
+        if !self.queued.is_empty() {
+            // handed over by window_event(RedrawRequested)
+            self.window.request_redraw();
+        }
+        let w = super::render::mode_weights(input);
+        self.busy = w[OrbInput::THINKING] + w[OrbInput::EXECUTING] > 0.5;
+        self.animate(dt, now);
+        if self.layout.is_some() {
+            self.anim.advance(if input.reduced_motion { dt * 4.0 } else { dt });
+            if self.anim.is_closed() {
+                self.collapse_now();
+            } else {
+                self.animate_menu(dt, now);
+                // the opaque fallback's region follows the petals
+                self.apply_region(false);
+                self.poll_outside_click(now);
+            }
+        }
+        self.update_caption(now);
+        if self.save_due.is_some_and(|due| now >= due) {
+            self.save_due = None;
+            if let Err(err) = self.store.save(&self.settings.data_dir) {
+                tracing::warn!("could not save orb.json: {err}");
+            }
+        }
+        if self.resized || self.config.width != self.stage.size().0 || self.config.height != self.stage.size().1 {
+            self.reconfigure();
+        }
+        self.update_cursor_icon();
+        if self.occluded {
+            return Ok(());
+        }
+        self.draw();
+        Ok(())
+    }
+
+    /// Fallback for "click elsewhere" when Windows refused to give the panel
+    /// the focus (so no focus-loss event will come): any button pressed
+    /// outside the orb and the glass folds the panel back.
+    fn poll_outside_click(&mut self, now: Instant) {
+        let settled = self.opened_at.is_some_and(|at| now.duration_since(at) > FOCUS_GRACE);
+        if self.focused || !self.anim.open || !settled || !crate::platform::mouse_button_down() {
+            return;
+        }
+        let (Some(layout), Some(screen)) = (&self.layout, crate::platform::cursor_screen_position()) else { return };
+        let local = [(screen[0] - self.origin[0]) as f32, (screen[1] - self.origin[1]) as f32];
+        if !layout.on_orb(local) && !layout.in_menu(local) {
+            self.close_panel();
+        }
+    }
+
+    /// Colour arc, hover lifts and the Quit hold.
+    fn animate_menu(&mut self, dt: f32, now: Instant) {
+        let rate = dt / panel::SWATCH_SECS;
+        self.colour_p = if self.colour_open { self.colour_p + rate } else { self.colour_p - rate }.clamp(0.0, 1.0);
+        let k = 1.0 - (-dt * 14.0).exp();
+        for (i, h) in self.hover_amt.iter_mut().enumerate() {
+            let target = if self.hover_item == Some(PanelItem::PETALS[i]) { 1.0 } else { 0.0 };
+            *h += (target - *h) * k;
+        }
+        if self.quit_hold.is_some_and(|at| now.duration_since(at).as_secs_f32() >= panel::QUIT_HOLD_SECS) && !self.quit_fired {
+            self.quit_fired = true;
+            self.queue_action(OrbAction::Quit);
+            self.window.request_redraw();
+        }
+    }
+
+    fn quit_hold_progress(&self) -> f32 {
+        self.quit_hold.map(|at| (at.elapsed().as_secs_f32() / panel::QUIT_HOLD_SECS).min(1.0)).unwrap_or(0.0)
+    }
+
+    /// Grows the collapsed window for the caption, re-fits it when its text
+    /// changes and shrinks it back once the caption has faded out.
+    fn update_caption(&mut self, now: Instant) {
+        if self
+            .caption
+            .as_ref()
+            .is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > panel::CAPTION_SECS + panel::CAPTION_FADE_OUT)
+        {
+            self.caption = None;
+        }
+        let want = self.layout.is_none() && self.drag_grab.is_none() && self.snap.is_none() && self.caption.is_some();
+        if want {
+            let Some((text, _)) = &self.caption else { return };
+            let square = self.collapsed_origin();
+            let half = self.side as i32 / 2;
+            let work = crate::platform::work_area_at(square[0] + half, square[1] + half).unwrap_or_else(|| self.work_area_at_window());
+            let width = self.painter.caption_width(text, self.scale as f32);
+            let geom = CaptionGeom::compute(work, square, self.side, self.scale as f32, width);
+            if self.cap_geom != Some(geom) {
+                self.cap_geom = Some(geom);
+                self.set_window_rect(geom.window);
+            }
+        } else if let Some(g) = self.cap_geom.take() {
+            if self.layout.is_none() {
+                let side = self.side as i32;
+                self.set_window_rect([g.square[0], g.square[1], g.square[0] + side, g.square[1] + side]);
+            }
+        }
+    }
+
+    fn repaint_content(&mut self) {
+        if self.layout.is_none() && self.cap_geom.is_none() {
+            return;
+        }
+        let (device, queue) = (&self.gpu.device, &self.gpu.queue);
+        let caption = match (&self.cap_geom, &self.caption) {
+            (Some(g), Some((text, _))) if self.layout.is_none() => Some((text.clone(), g.pill)),
+            _ => None,
+        };
+        let content = PanelContent {
+            mode: self.layout.as_ref().map(|_| panel::mode_word(&self.last_input)),
+            clock: if self.layout.is_some() { chrono::Local::now().format("%H:%M").to_string() } else { String::new() },
+            layout: self.layout.clone(),
+            caption,
+            scale: self.scale as f32,
+            size: (self.config.width, self.config.height),
+        };
+        if self.painted.as_ref().is_some_and(|(c, col)| *c == content && *col == self.color) {
+            return;
+        }
+        let canvas = self.painter.paint(&content, self.color);
+        self.stage.set_content(device, queue, &canvas);
+        self.painted = Some((content, self.color));
+    }
+
+    fn animate(&mut self, dt: f32, now: Instant) {
+        let approach = |v: &mut f32, target: f32, rate: f32| *v += (target - *v) * (1.0 - (-dt * rate).exp());
+        approach(&mut self.hover, self.hover_target, 7.0);
+        let lean_target = match self.cursor {
+            Some(c) => {
+                let ctr = self.center();
+                let rho = self.glow_radius().max(1.0);
+                let v = [(c[0] - ctr[0]) / rho, (c[1] - ctr[1]) / rho];
+                let l = (v[0] * v[0] + v[1] * v[1]).sqrt();
+                if l > 1.0 {
+                    [v[0] / l, v[1] / l]
+                } else {
+                    v
+                }
+            }
+            None => [0.0, 0.0],
+        };
+        approach(&mut self.lean[0], lean_target[0], 9.0);
+        approach(&mut self.lean[1], lean_target[1], 9.0);
+        self.press *= (-dt * 5.5).exp();
+        self.appear = (self.appear + dt / APPEAR_SECS).min(1.0);
+        if self.last_move.is_none_or(|(_, at)| now.duration_since(at) > Duration::from_millis(60)) {
+            self.trail = self.trail.map(|v| v * (-dt * 7.0).exp());
+        }
+        if let Some(snap) = self.snap.as_mut() {
+            snap.t = (snap.t + dt / SNAP_SECS).min(1.0);
+            let k = ease_out_cubic(snap.t);
+            let x = snap.from[0] as f32 + (snap.to[0] - snap.from[0]) as f32 * k;
+            let y = snap.from[1] as f32 + (snap.to[1] - snap.from[1]) as f32 * k;
+            let (pos, done, to) = ([x.round() as i32, y.round() as i32], snap.t >= 1.0, snap.to);
+            self.move_window(pos);
+            if done {
+                self.snap = None;
+                self.remember_position(to);
+            }
+        }
+    }
+
+    fn update_cursor_icon(&mut self) {
+        let index = self
+            .cursors
+            .iter()
+            .enumerate()
+            .min_by(|a, b| {
+                let da: f32 = a.1.color.iter().zip(self.color).map(|(x, y)| (x - y).abs()).sum();
+                let db: f32 = b.1.color.iter().zip(self.color).map(|(x, y)| (x - y).abs()).sum();
+                da.total_cmp(&db)
+            })
+            .map(|(i, _)| i);
+        let Some(index) = index else { return };
+        let on_orb = match (&self.layout, self.cursor) {
+            (Some(l), Some(c)) => l.on_orb(c),
+            _ => true,
+        };
+        let role = if self.hover_item.is_some() {
+            CursorRole::Hand
+        } else if !on_orb {
+            CursorRole::Arrow
+        } else if self.busy {
+            CursorRole::Working
+        } else {
+            CursorRole::Hand
+        };
+        if self.cursor_shown == Some((index, role)) {
+            return;
+        }
+        let set = &self.cursors[index];
+        self.window.set_cursor(match role {
+            CursorRole::Hand => set.hand.clone(),
+            CursorRole::Arrow => set.arrow.clone(),
+            CursorRole::Working => set.working.clone(),
+        });
+        self.cursor_shown = Some((index, role));
+    }
+
+    /// Renders and presents one frame.
+    fn draw(&mut self) {
+        if let Some(texture) = self.render_frame() {
+            self.window.pre_present_notify();
+            self.gpu.queue.present(texture);
+        }
+    }
+
+    /// Renders one frame into the next swapchain image without presenting it.
+    fn render_frame(&mut self) -> Option<wgpu::SurfaceTexture> {
+        self.repaint_content();
+        let texture = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation => {
+                self.surface.configure(&self.gpu.device, &self.config);
+                self.window.request_redraw();
+                return None;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return None,
+        };
+        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let rho = self.glow_radius();
+        let orb_r = self.orb_radius();
+        self.stage.renderer.set_extras(overlay_extras(self.lean, self.hover, self.press, self.trail, self.appear, rho / orb_r.max(1.0)));
+        let selected = self.selected_swatch();
+        let shape = self.menu_shape();
+        let hold = self.quit_hold_progress();
+        let panel = self.layout.as_ref().map(|layout| PanelView {
+            layout,
+            shape,
+            progress: self.anim.progress,
+            colour: self.colour_p,
+            hover: self.hover_item,
+            pressed: self.pressed_item,
+            swatches: &self.swatches,
+            selected,
+            hold,
+        });
+        let caption = match (&self.cap_geom, &self.caption) {
+            (Some(g), Some((_, at))) if self.layout.is_none() => Some((g.pill, panel::caption_alpha(at.elapsed().as_secs_f32()))),
+            _ => None,
+        };
+        let input = self.last_input;
+        let frame = StageFrame {
+            center: self.center(),
+            orb_radius: orb_r,
+            window_radius: rho,
+            color: self.color,
+            input: &input,
+            panel,
+            caption,
+            press: self.press,
+        };
+        self.stage.render(&self.gpu.device, &self.gpu.queue, &view, &frame);
+        Some(texture)
+    }
+}
+
+/// The overlay's orb look: no dark backing, no rings around it, a whisper of flare.
+pub fn overlay_extras(lean: [f32; 2], hover: f32, press: f32, trail: [f32; 2], appear: f32, extent: f32) -> OrbExtras {
+    OrbExtras { lean, hover, press, trail, appear, backing: 0.0, extent: extent.max(1.05), ornaments: 0.0, flare: 0.3 }
+}
+
+impl Drop for OrbOverlay {
+    fn drop(&mut self) {
+        if self.save_due.take().is_some() {
+            if let Err(err) = self.store.save(&self.settings.data_dir) {
+                tracing::warn!("could not save orb.json: {err}");
+            }
+        }
+        if self.theme_applied {
+            crate::platform::restore_system_cursors();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_overlay_orb_has_no_backing_and_no_ornaments() {
+        let e = overlay_extras([0.1, 0.0], 0.5, 0.0, [0.0; 2], 1.0, 60.0 / 36.0);
+        assert_eq!(e.backing, 0.0, "fully transparent background");
+        assert_eq!(e.ornaments, 0.0, "nothing drawn around the orb");
+        assert!(e.flare < 0.5);
+        assert!((e.extent - 60.0 / 36.0).abs() < 1e-6);
+        assert_eq!(overlay_extras([0.0; 2], 0.0, 0.0, [0.0; 2], 1.0, 0.2).extent, 1.05);
+    }
+
+    #[test]
+    fn the_default_window_is_desktop_pet_sized() {
+        assert_eq!(side_for(super::super::DEFAULT_SIZE, 1.0), 120);
+        assert_eq!(side_for(120, 1.25), 150);
+        // the sphere plus its sparks fill ≈ 88 px of the 120 px window
+        let visual = 120.0 * ORB_FRACTION * 2.0 * 1.22;
+        assert!((80.0..96.0).contains(&visual), "{visual}");
+        assert_eq!(side_for(4, 1.0), 32);
+    }
+}
