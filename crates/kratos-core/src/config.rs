@@ -125,7 +125,7 @@ impl Default for BrainConfig {
             temperature: 0.35,
             max_tokens: 1024,
             request_timeout_secs: 90,
-            max_tool_rounds: 16,
+            max_tool_rounds: 40,
             history_turns: 12,
             persona_notes: String::new(),
         }
@@ -957,8 +957,8 @@ impl KratosConfig {
         if self.prometheus.fuel == 0 || self.prometheus.max_memory_mb == 0 {
             return Err(crate::KratosError::Config("[prometheus] fuel and max_memory_mb must be positive".into()));
         }
-        if self.brain.max_tool_rounds == 0 || self.brain.max_tool_rounds > 24 {
-            return Err(crate::KratosError::Config("brain.max_tool_rounds must be 1..=24".into()));
+        if self.brain.max_tool_rounds == 0 || self.brain.max_tool_rounds > 64 {
+            return Err(crate::KratosError::Config("brain.max_tool_rounds must be 1..=64".into()));
         }
         Ok(())
     }

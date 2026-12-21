@@ -1578,13 +1578,8 @@ async fn live_link_main(
     let mut running: HashMap<String, String> = HashMap::new();
     // The user's words in the current turn (input transcription).
     let mut turn_user = String::new();
-    // keepalive: a ping every 15 s keeps an idle session (and the NAT on the way) open
-    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    keepalive.tick().await;
     loop {
         tokio::select! {
-            _ = keepalive.tick() => sink.ping().await?,
             msg = rx.recv() => match msg {
                 None | Some(LinkIn::Close) => {
                     sink.close().await;
@@ -1877,6 +1872,11 @@ struct Worker {
     live_nudges: u8,
     /// The request a dropped session was working on: the next session picks it up.
     live_resume: Option<(String, Instant)>,
+    /// Resumes sent since the last turn that finished normally (a link that keeps
+    /// dropping on the same request is not fed it forever).
+    live_resumes: u8,
+    /// When the last Live tool call finished (a reply right after one is a result, not a promise).
+    last_tool_at: Option<Instant>,
     /// Typed directives the host is answering (no session could take them).
     typed_inflight: usize,
     // live spectra
@@ -1950,6 +1950,8 @@ impl Worker {
             pending_typed: VecDeque::new(),
             live_nudges: 0,
             live_resume: None,
+            live_resumes: 0,
+            last_tool_at: None,
             typed_inflight: 0,
             spectra: Spectra::new(now),
             last_mode: Some(AssistantMode::Idle),
@@ -3163,7 +3165,8 @@ impl Worker {
                 self.reconnect.reset();
                 self.reconnect_at = None;
                 if let Some((asked, at)) = self.live_resume.take() {
-                    if at.elapsed() < Duration::from_secs(120) {
+                    if at.elapsed() < Duration::from_secs(120) && self.live_resumes < 2 {
+                        self.live_resumes += 1;
                         tracing::info!("voice link back: resuming the interrupted request");
                         self.live_send(LinkIn::Text(format!(
                             "The voice link dropped while you were doing this request. Carry on from where you were and finish it now, without asking again: {asked}"
@@ -3245,6 +3248,7 @@ impl Worker {
             }
             LiveOut::ToolFinished { name, ok } => {
                 self.turn.tools_running = self.turn.tools_running.saturating_sub(1);
+                self.last_tool_at = Some(Instant::now());
                 self.voice_event(if ok { format!("{name} done") } else { format!("{name} failed") });
                 if self.turn.tools_running == 0 && ok {
                     self.turn.awaiting_reply = true;
@@ -3308,8 +3312,17 @@ impl Worker {
             self.host.on_live_turn(&user, &reply);
         }
         // "On it" with no tool call is a promise, not a result: push the model to act (twice at most)
-        let nudge = !cut && !self.turn.tool_used && self.live_nudges < 2 && kratos_core::announce::promises_action(&reply);
+        let tool_just_ran = self.last_tool_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        let nudge = !cut
+            && !self.turn.tool_used
+            && !tool_just_ran
+            && self.turn.tools_running == 0
+            && self.live_nudges < 2
+            && kratos_core::announce::promises_action(&reply);
         self.live_nudges = if nudge { self.live_nudges + 1 } else { 0 };
+        if !cut {
+            self.live_resumes = 0;
+        }
         self.turn = LiveTurn::default();
         if nudge {
             self.live_send(LinkIn::Text(kratos_core::announce::NUDGE.into()));
@@ -3373,20 +3386,21 @@ impl Worker {
                 let delay = self.reconnect.next_delay().min(Duration::from_millis(400));
                 self.reconnect_at = Some(Instant::now() + delay);
             }
-            Some(err) if one_turn && !was_ready => {
+            Some(err) if one_turn && !was_ready && self.reconnect.failures() >= 3 => {
                 self.report_error("Voice link failed", err);
                 self.stop_listening_now("voice link offline");
                 self.bus.caption(Speaker::Kratos, LINK_OFFLINE, false);
                 self.enqueue_speech(LINK_OFFLINE.into());
             }
-            Some(err) if self.reconnect.failures() >= MAX_RECONNECTS => {
-                self.report_error("Voice link lost", err);
-                self.stop_listening_now("voice link offline");
-            }
             Some(err) => {
-                let delay = self.reconnect.next_delay();
+                // never give up on the link while the mic is open: back off, capped at 10 s
+                let delay = self.reconnect.next_delay().min(Duration::from_secs(10));
                 self.reconnect_at = Some(Instant::now() + delay);
-                self.report_error("Voice link dropped", format!("{err}; reconnecting in {} s", delay.as_secs()));
+                if self.reconnect.failures() == MAX_RECONNECTS {
+                    self.report_error("Voice link unstable", format!("{err}; still reconnecting every {} s", delay.as_secs()));
+                } else {
+                    tracing::warn!("voice link dropped ({err}); reconnecting in {} s", delay.as_secs());
+                }
             }
             None => self.reconnect_at = Some(Instant::now()),
         }

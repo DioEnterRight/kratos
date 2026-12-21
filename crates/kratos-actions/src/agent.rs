@@ -1240,7 +1240,13 @@ How you work:\n\
         let mut stalls = 0u32;
         // announce-only replies ("on it", "I'll open YouTube") get pushed to act, twice at most
         let mut nudges = 0u32;
-        for _ in 0..rounds {
+        // past the configured budget the loop goes on while every round still does
+        // something new (a long task is not cut off mid-way), up to a hard ceiling
+        let mut progressing = true;
+        for round in 0..rounds.max(64) {
+            if round >= rounds && !progressing {
+                break;
+            }
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
@@ -1305,6 +1311,7 @@ How you work:\n\
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
+            progressing = fresh > 0;
             if fresh == 0 {
                 stalls += 1;
                 if stalls >= 2 {
