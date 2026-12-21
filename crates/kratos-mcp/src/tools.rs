@@ -191,7 +191,8 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "cursor": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 },
                     "active_window": { "type": ["object", "null"] },
                     "monitors": { "type": "array", "items": { "type": "object" } },
-                    "captured_ms": { "type": "number" }
+                    "captured_ms": { "type": "number" },
+                    "origin": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "Virtual-desktop position of the frame's top-left pixel" }
                 },
                 "required": ["revision", "monitor_index", "width", "height", "cursor"]
             })),

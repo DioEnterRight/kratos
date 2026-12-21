@@ -281,6 +281,10 @@ pub struct Observation {
     pub active_window: Option<WindowInfo>,
     pub monitors: Vec<Rect>,
     pub captured_ms: f32,
+    /// Virtual-desktop position of the frame's top-left pixel (the captured
+    /// display's real origin, so frame pixels map back to desktop pixels).
+    #[serde(default)]
+    pub origin: (i32, i32),
     /// PNG bytes. The MCP layer base64-encodes this; the HUD sends it to the model.
     #[serde(skip)]
     pub png: Vec<u8>,

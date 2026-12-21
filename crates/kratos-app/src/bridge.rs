@@ -223,8 +223,9 @@ impl DesktopBridge for RuntimeBridge {
     }
 
     fn observe(&self, monitor: usize) -> Result<Observation> {
-        self.hooks().capture_screen().map(|mut obs| {
-            obs.monitor_index = monitor;
+        // The requested display itself, with its real origin and scale; a
+        // missing display is an error, never a relabelled primary frame.
+        self.hooks().capture_monitor(monitor).map(|mut obs| {
             obs.revision = self.revision();
             obs
         })
@@ -562,6 +563,11 @@ mod tests {
         let obs = b.observe(2).unwrap();
         assert_eq!(obs.monitor_index, 2);
         assert_eq!((obs.width, obs.height), (64, 32));
+        assert_eq!(obs.origin, (128, 0), "the real origin of display 2, not the primary's");
+        assert!((obs.scale_factor - 1.5).abs() < f64::EPSILON, "display 2's own DPI scale");
+        assert_eq!(b.observe(0).unwrap().origin, (0, 0));
+        let missing = b.observe(5).expect_err("a missing display is an error");
+        assert!(missing.to_string().contains("no display #5"), "{missing}");
     }
 
     #[test]

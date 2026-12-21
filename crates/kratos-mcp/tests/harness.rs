@@ -61,6 +61,7 @@ impl DesktopBridge for Mock {
             active_window: None,
             monitors: Vec::new(),
             captured_ms: 4.2,
+            origin: (0, 0),
             png: vec![0x89, b'P', b'N', b'G'],
         })
     }
