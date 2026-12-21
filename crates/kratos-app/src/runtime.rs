@@ -2220,6 +2220,7 @@ mod tests {
             voice_lock: None,
             patience_ms: Some(1200),
             instructions: Some("Call me Boss.\nAlways answer in Hindi.".into()),
+            effects: None,
         };
         rt.apply_settings(update).unwrap();
         assert!(hooks.calls().iter().any(|c| c == "sys:secret_store"));

@@ -27,6 +27,7 @@ mod input;
 mod instructions;
 mod learned;
 mod memory;
+mod moments;
 pub mod orb;
 mod routines;
 mod settings;
@@ -289,6 +290,8 @@ struct App {
     /// A wake event arrived; the sequence starts on the next loop turn.
     wake_pending: bool,
     last_wake: Option<Instant>,
+    /// Moment effects (listening glow, done burst, error flash, …): no windows until one plays.
+    moments: moments::MomentsOverlay,
 }
 
 impl App {
@@ -346,6 +349,7 @@ impl App {
             wakefx: None,
             wake_pending: false,
             last_wake: None,
+            moments: moments::MomentsOverlay::new(),
         }
     }
 
@@ -475,6 +479,7 @@ impl App {
     fn drain_events(&mut self) -> bool {
         let mut any = false;
         while let Ok(event) = self.events.try_recv() {
+            self.moments.observe(&event);
             if let KratosEvent::AgentPointer { seq, x, y, kind, label } = event {
                 match self.ghost.as_mut() {
                     Some(g) => g.push(&ghost::PointerEvent { seq, at: [x, y], kind, label }),
@@ -965,6 +970,29 @@ impl App {
         }
     }
 
+    /// Moment effects: mirror the HUD state, paint what changed.
+    fn tick_moments(&mut self, event_loop: &ActiveEventLoop, now: Instant) -> Option<Instant> {
+        if self.moments.wants_monitors() {
+            self.moments.set_monitors(ghost_monitors(event_loop));
+        }
+        self.moments.set_autopilot_indicator(self.state.autopilot && !self.state.halted());
+        let snap = &self.state.settings.snapshot;
+        let mode = self.state.mode;
+        let inputs = moments::Inputs {
+            live: moments::Live {
+                mode,
+                listening: self.state.voice_active || mode == AssistantMode::Listening,
+                halted: self.state.halted(),
+            },
+            level: self.bus.levels.input(),
+            orb: self.orb.as_ref().filter(|o| o.is_visible()).map(|o| o.screen_target()),
+            toggles: snap.effects,
+            reduce_motion: snap.wake.reduce_motion || !self.state.motion,
+            accent: self.orb_color,
+        };
+        self.moments.tick(now, &inputs)
+    }
+
     fn request_redraw(&self) {
         if let Some(gfx) = &self.gfx {
             gfx.window.request_redraw();
@@ -1259,6 +1287,9 @@ impl ApplicationHandler<UserEvent> for App {
                 next = next.min(due);
             }
         }
+        if let Some(due) = self.tick_moments(event_loop, now) {
+            next = next.min(due);
+        }
         if !hud_drawing && !self.orb.as_ref().is_some_and(OrbOverlay::is_visible) {
             // nothing visible: keep draining events and mirroring the gate cheaply
             self.state.tick(self.now(), &AudioFrame::SILENT);
@@ -1272,6 +1303,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.ghost = None;
         self.marks = None;
         self.wakefx = None;
+        self.moments.hide_all();
         self.send(HudCommand::Quit);
         self.bus.set_waker(Arc::new(|| {}));
     }

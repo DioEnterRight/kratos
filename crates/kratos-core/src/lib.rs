@@ -11,6 +11,7 @@ pub mod events;
 pub mod fence;
 pub mod latency;
 pub mod memview;
+pub mod moments;
 pub mod persona;
 pub mod proactive;
 pub mod safety;

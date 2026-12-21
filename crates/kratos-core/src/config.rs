@@ -501,6 +501,18 @@ pub struct HudConfig {
     pub wake_animation: bool,
     /// Calmer wake sequence (a short fade). Windows' "Show animations" off implies it.
     pub reduce_motion: bool,
+    /// Moment effects master switch (see [`crate::moments`]); each effect also has its own key.
+    pub effects: bool,
+    pub effect_listening: bool,
+    pub effect_thinking: bool,
+    pub effect_executing: bool,
+    pub effect_done: bool,
+    pub effect_error: bool,
+    pub effect_approval: bool,
+    pub effect_drawing: bool,
+    pub effect_halt: bool,
+    pub effect_autopilot: bool,
+    pub effect_watching: bool,
 }
 
 impl Default for HudConfig {
@@ -519,6 +531,17 @@ impl Default for HudConfig {
             agent_cursor: true,
             wake_animation: true,
             reduce_motion: false,
+            effects: true,
+            effect_listening: true,
+            effect_thinking: true,
+            effect_executing: true,
+            effect_done: true,
+            effect_error: true,
+            effect_approval: true,
+            effect_drawing: true,
+            effect_halt: true,
+            effect_autopilot: true,
+            effect_watching: true,
         }
     }
 }

@@ -380,6 +380,29 @@ agent_cursor = true
 wake_animation = true
 # A calm, short fade instead (also used when Windows "Animation effects" is off).
 reduce_motion = false
+# Moment effects: small, short-lived cues around the orb and the screen edges
+# (click-through, hidden from capture, nothing runs while idle). Master switch:
+effects = true
+# Thin edge glow nearest the orb while listening, pulsing with your voice.
+effect_listening = true
+# Shimmer ring around the orb while thinking.
+effect_thinking = true
+# A brief energy line from the orb to where KRATOS clicks or types.
+effect_executing = true
+# Ring burst and a small check chip when a task finishes.
+effect_done = true
+# Red screen-edge flash (~250 ms) on an error.
+effect_error = true
+# Amber pulse ring and a corner glow while a confirmation waits for you.
+effect_approval = true
+# Ink sweep from the orb toward the first show-then-do mark.
+effect_drawing = true
+# Red border snap and a dimmed orb on hard stop (every other effect stays off while halted).
+effect_halt = true
+# Small corner badge while autopilot runs.
+effect_autopilot = true
+# Slow breathing dot on the orb while a long task runs.
+effect_watching = true
 
 # The particle orb overlay: an always-on-top orb of GPU particles that takes over
 # from the HUD while you work in other apps. Click it to open the HUD, right-click

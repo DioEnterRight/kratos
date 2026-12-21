@@ -165,6 +165,9 @@ pub struct SettingsSnapshot {
     /// Self-learn lessons in the current memory store, newest first (empty when memory is off).
     #[serde(default)]
     pub learnings: Vec<LearningView>,
+    /// `[hud].effects` and the per-effect `[hud].effect_*` switches.
+    #[serde(default)]
+    pub effects: crate::moments::MomentToggles,
 }
 
 fn default_patience() -> u32 {
@@ -214,6 +217,7 @@ impl SettingsSnapshot {
             patience_ms: cfg.voice.patience_ms,
             instructions: cfg.owner_instructions(),
             learnings: Vec::new(),
+            effects: crate::moments::MomentToggles::from_hud(&cfg.hud),
         }
     }
 
@@ -247,6 +251,8 @@ pub struct SettingsUpdate {
     /// `[persona].instructions` (`None` = leave kratos.toml as it is). Writing it
     /// also drops the legacy `[brain].persona_notes`, whose text the sheet showed.
     pub instructions: Option<String>,
+    /// Moment effect switches (`None` = leave kratos.toml as it is).
+    pub effects: Option<crate::moments::MomentToggles>,
 }
 
 /// The SETTINGS panel's voice lock switches.
@@ -483,6 +489,11 @@ pub fn apply_to_toml(existing: Option<&str>, update: &SettingsUpdate) -> Result<
     if let Some(ms) = update.patience_ms {
         set("voice", "patience_ms", value(i64::from(ms)))?;
     }
+    if let Some(fx) = &update.effects {
+        for (key, on) in fx.toml_pairs() {
+            set("hud", key, value(on))?;
+        }
+    }
     if let Some(lock) = &update.voice_lock {
         set("voice", "voice_lock", value(lock.enabled))?;
         set("voice", "voice_lock_sensitivity", value(lock.sensitivity.as_str()))?;
@@ -559,6 +570,7 @@ impl SettingsUpdate {
             voice_lock: None,
             patience_ms: None,
             instructions: None,
+            effects: None,
         }
     }
 }
@@ -615,6 +627,7 @@ mod tests {
             voice_lock: Some(Box::new(VoiceLockUpdate { enabled: true, sensitivity: " Strict ".into(), push_to_talk: true })),
             patience_ms: Some(1200),
             instructions: None,
+            effects: None,
         }
     }
 
@@ -657,6 +670,37 @@ mod tests {
         let huge = format!("[persona]\ninstructions = \"{}\"\n", "z".repeat(MAX_INSTRUCTIONS_CHARS + 50));
         assert_eq!(KratosConfig::from_toml(&huge).unwrap().owner_instructions().chars().count(), MAX_INSTRUCTIONS_CHARS);
         assert!(set_instructions_in_toml(Some("[voice\nbroken"), "x").is_err());
+    }
+
+    #[test]
+    fn moment_effect_switches_round_trip_through_kratos_toml() {
+        use crate::moments::{MomentKind, MomentToggles};
+        let mut fx = MomentToggles::default();
+        fx.set(MomentKind::Listening, false);
+        fx.set(MomentKind::Error, false);
+        let mut u = update();
+        u.effects = Some(fx);
+        validate_update(&mut u).unwrap();
+        let text = apply_to_toml(Some("[hud]\nagent_cursor = true # mine\n"), &u).unwrap();
+        assert!(text.contains("# mine"));
+        let cfg = KratosConfig::from_toml(&text).unwrap();
+        let snap = SettingsSnapshot::from_config(&cfg, |_| false, "", "", true, "");
+        assert_eq!(snap.effects, fx);
+        fx.enabled = false;
+        u.effects = Some(fx);
+        let off = apply_to_toml(Some(&text), &u).unwrap();
+        let cfg = KratosConfig::from_toml(&off).unwrap();
+        assert!(!cfg.hud.effects && !cfg.hud.effect_listening && cfg.hud.effect_done);
+        // untouched when the panel sends nothing
+        u.effects = None;
+        let kept = apply_to_toml(Some(&off), &u).unwrap();
+        assert!(!KratosConfig::from_toml(&kept).unwrap().hud.effects);
+        // an old snapshot without the field reads as all on
+        let json = serde_json::to_value(&snap).unwrap();
+        let mut obj = json.as_object().unwrap().clone();
+        obj.remove("effects");
+        let back: SettingsSnapshot = serde_json::from_value(serde_json::Value::Object(obj)).unwrap();
+        assert_eq!(back.effects, MomentToggles::default());
     }
 
     #[test]
