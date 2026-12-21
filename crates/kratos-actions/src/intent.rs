@@ -487,6 +487,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     if let Some(memory) = crate::memory_pipeline::command_intent(&t) {
         return memory;
     }
+    // ---- UI connectors: "learn <app>" files the confirmation card, never explores by itself ----
+    if let Some(args) = crate::uiconn::connector_intent(&t) {
+        return cap("desktop_control", args);
+    }
     // ---- routines, alerts and system controls (fast local path) -------------
     if let Some(intent) = crate::routines::nl::intent_for(&t).or_else(|| crate::sysctl::parse(&t)) {
         return intent;

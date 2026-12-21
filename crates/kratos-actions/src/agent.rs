@@ -108,7 +108,7 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "app_action".into(),
-            description: "Run a pre-built action from KRATOS's app pack — the fast way to drive apps without reading the screen: launch apps (incl. Store apps), web deep links with parameters (search YouTube/Amazon/Flipkart/GitHub/Wikipedia/Google, maps directions, translate, gmail compose...), keyboard shortcuts sent to the right app window (browser tabs, YouTube player, VS Code, Office, Explorer, Windows snap/desktops/emoji/clipboard...), every Windows Settings page, known folders and Control Panel items. Omit `app` for a shortcut shared by several apps (new_tab, close_tab, copy, save) to use the app in front. Prefer this over desktop_action.".into(),
+            description: "Run a pre-built action from KRATOS's app pack — the fast way to drive apps without reading the screen: launch apps (incl. Store apps), web deep links with parameters (search YouTube/Amazon/Flipkart/GitHub/Wikipedia/Google, maps directions, translate, gmail compose...), keyboard shortcuts sent to the right app window (browser tabs, YouTube player, VS Code, Office, Explorer, Windows snap/desktops/emoji/clipboard...), every Windows Settings page, known folders and Control Panel items. Omit `app` for a shortcut shared by several apps (new_tab, close_tab, copy, save) to use the app in front. Apps the user taught KRATOS (\"learn <app>\") work here too through their learned UI connector: app_list_actions {app} shows their actions. Prefer this over desktop_action.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

@@ -328,7 +328,7 @@ impl ConnectorsPanel {
             }
             ConnectorsHit::Remove(i) => {
                 let item = self.snapshot.items.get(usize::from(i))?;
-                if !matches!(item.kind.as_str(), "stdio" | "http") || self.busy {
+                if !matches!(item.kind.as_str(), "stdio" | "http" | "ui") || self.busy {
                     return None;
                 }
                 self.busy = true;
@@ -395,6 +395,39 @@ mod tests {
         assert_eq!(p.click(ConnectorsHit::Remove(4)), None, "catalog rows cannot be removed");
         assert_eq!(p.click(ConnectorsHit::Remove(3)), Some(HudCommand::Connector(ConnectorRequest::Remove("fs".into()))));
         assert_eq!(p.click(ConnectorsHit::Row(99)), None);
+    }
+
+    #[test]
+    fn learned_app_rows_toggle_and_remove_by_their_ui_id() {
+        let mut p = ConnectorsPanel::default();
+        let row = |id: &str, state: ConnState| ConnectorStatus {
+            id: format!("ui:{id}"),
+            name: id.into(),
+            kind: "ui".into(),
+            state,
+            detail: "6 views · 14 actions".into(),
+            ..Default::default()
+        };
+        p.apply_snapshot(ConnectorsSnapshot {
+            items: vec![row("notes", ConnState::Connected), row("paint", ConnState::Disabled)],
+            ..Default::default()
+        });
+        assert_eq!(
+            p.click(ConnectorsHit::Row(0)),
+            Some(HudCommand::Connector(ConnectorRequest::Disconnect("ui:notes".into()))),
+            "on -> turn off"
+        );
+        p.apply_snapshot(ConnectorsSnapshot {
+            items: vec![row("notes", ConnState::Connected), row("paint", ConnState::Disabled)],
+            ..Default::default()
+        });
+        assert_eq!(
+            p.click(ConnectorsHit::Row(1)),
+            Some(HudCommand::Connector(ConnectorRequest::Connect("ui:paint".into()))),
+            "off -> turn on"
+        );
+        p.apply_snapshot(ConnectorsSnapshot { items: vec![row("notes", ConnState::Connected)], ..Default::default() });
+        assert_eq!(p.click(ConnectorsHit::Remove(0)), Some(HudCommand::Connector(ConnectorRequest::Remove("ui:notes".into()))));
     }
 
     #[test]

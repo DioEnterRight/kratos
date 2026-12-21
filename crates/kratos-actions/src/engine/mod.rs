@@ -23,6 +23,7 @@ mod knowledge;
 mod pointer;
 mod security;
 mod uia;
+pub(crate) mod uiconn;
 mod web;
 
 use crate::apps::AppEntry;

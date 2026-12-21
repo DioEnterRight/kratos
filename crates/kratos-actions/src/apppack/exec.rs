@@ -301,6 +301,10 @@ pub fn app_action(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
     let mut params = params_of(a);
     let browser = params.remove("browser");
     let explicit = app_name.is_some();
+    // apps the pack does not cover (or covers without this action) may have a learned UI connector
+    if let Some(out) = crate::engine::uiconn::try_learned(e, a, confirmed, app_name.as_deref(), &action_name) {
+        return out;
+    }
     let candidates: Vec<&AppProfile> = match &app_name {
         Some(n) => vec![p.app(n).ok_or_else(|| {
             KratosError::Denied(format!(

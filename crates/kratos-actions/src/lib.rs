@@ -26,6 +26,7 @@ pub mod sysctl;
 pub mod telemetry;
 pub mod timeparse;
 pub mod uia;
+pub mod uiconn;
 pub mod verify;
 
 pub use agent::{Agent, AgentReply, Source};
