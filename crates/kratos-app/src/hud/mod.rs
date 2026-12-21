@@ -1266,7 +1266,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         if self.orb.as_ref().is_some_and(OrbOverlay::is_visible) {
-            let interval = frame_interval(true, true, self.state.motion, max_fps, max_fps);
+            // full rate while the orb or KRATOS is doing something; idle breathing at idle_fps
+            let full = self.state.animating() || self.state.voice_active || self.orb.as_ref().is_some_and(OrbOverlay::wants_full_rate);
+            let interval = frame_interval(full, false, true, max_fps, self.config.hud.idle_fps);
             let due = self.last_orb_frame.map(|t| t + interval).unwrap_or(now);
             if due <= now {
                 self.render_orb(hud_drawing);

@@ -797,6 +797,26 @@ impl OrbOverlay {
         self.press = 1.0;
     }
 
+    /// Something on the orb moves faster than its idle breathing: the pointer
+    /// over it, a press or drag, the petal menu, a pending approval, a caption,
+    /// queued frames or springs still settling. Otherwise the HUD paces the orb
+    /// at `[hud].idle_fps` instead of the full refresh rate (GPU and power).
+    pub fn wants_full_rate(&self) -> bool {
+        const EPS: f32 = 0.01;
+        self.busy
+            || self.hover_target > 0.0
+            || self.hover > EPS
+            || self.press > EPS
+            || self.appear < 1.0 - EPS
+            || self.drag_grab.is_some()
+            || self.layout.is_some()
+            || self.confirm.showing()
+            || self.caption.is_some()
+            || !self.queued.is_empty()
+            || self.lean.iter().chain(self.trail.iter()).any(|v| v.abs() > EPS)
+            || self.hover_amt.iter().any(|v| *v > EPS)
+    }
+
     /// Orb centre in window px.
     fn center(&self) -> [f32; 2] {
         match (&self.layout, &self.cap_geom) {

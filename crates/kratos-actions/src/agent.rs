@@ -627,7 +627,7 @@ How you work:\n\
             prompt.push('\n');
         }
         prompt.push_str("Capability manual (id — summary. ops: operations {args}):\n");
-        prompt.push_str(&crate::registry::manual());
+        prompt.push_str(crate::registry::manual());
         prompt.push('\n');
         prompt.push_str(&crate::selfknow::about(cfg, mind.mode()));
         prompt.push_str(&crate::selflearn::rule(mind.mode()));

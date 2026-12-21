@@ -136,12 +136,16 @@ pub fn ids() -> Vec<&'static str> {
 }
 
 /// One line per capability: `id — summary. ops: usage`.
-pub fn manual() -> String {
-    let mut out = String::new();
-    for c in CAPABILITIES {
-        out.push_str(&format!("- {} — {} ops: {}\n", c.id, c.summary, c.usage));
-    }
-    out
+pub fn manual() -> &'static str {
+    // The registry is static: build the manual once, not on every turn.
+    static MANUAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MANUAL.get_or_init(|| {
+        let mut out = String::new();
+        for c in CAPABILITIES {
+            out.push_str(&format!("- {} — {} ops: {}\n", c.id, c.summary, c.usage));
+        }
+        out
+    })
 }
 
 fn js_str(s: &str) -> String {
