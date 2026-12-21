@@ -233,72 +233,71 @@ impl CapabilityEngine {
     /// Handle a CONNECTORS sheet request and return the new snapshot.
     pub fn connector_request(&self, req: ConnectorRequest) -> ConnectorsSnapshot {
         let hub = self.connectors.clone();
-        let result: Result<String> =
-            match req {
-                ConnectorRequest::Refresh => {
-                    hub.refresh_builtins();
-                    Ok(String::new())
+        let result: Result<String> = match req {
+            ConnectorRequest::Refresh => {
+                hub.refresh_builtins();
+                Ok(String::new())
+            }
+            ConnectorRequest::Connect(id) => self.connect_or_enable(&id),
+            ConnectorRequest::SignIn(id) => hub.sign_in(&id).map_err(KratosError::from),
+            ConnectorRequest::Disconnect(id) => self.disconnect_connector(&id),
+            ConnectorRequest::SetCustomEnabled { name, enabled } => hub
+                .set_custom_enabled(&name, enabled)
+                .map_err(KratosError::from)
+                .map(|s| if enabled { format!("{name} is on: {} tools.", s.endpoints.len()) } else { format!("{name} is off.") }),
+            // A custom API connector: spec, capture log and vault sign-in go.
+            ConnectorRequest::Remove(id) if hub.custom_spec(&id).is_some() => {
+                hub.remove_custom(&id).map(|()| format!("{id} removed, with its stored sign-in.")).map_err(KratosError::from)
+            }
+            ConnectorRequest::Remove(id) => {
+                hub.disconnect(&id);
+                if hub.has_token(&id) {
+                    let _ = hub.sign_out(&id);
                 }
-                ConnectorRequest::Connect(id) => self.connect_or_enable(&id),
-                ConnectorRequest::SignIn(id) => hub.sign_in(&id).map_err(KratosError::from),
-                ConnectorRequest::Disconnect(id) => self.disconnect_connector(&id),
-                ConnectorRequest::SetCustomEnabled { name, enabled } => hub
-                    .set_custom_enabled(&name, enabled)
-                    .map_err(KratosError::from)
-                    .map(|s| if enabled { format!("{name} is on: {} tools.", s.endpoints.len()) } else { format!("{name} is off.") }),
-                // A custom API connector: spec, capture log and vault sign-in go.
-                ConnectorRequest::Remove(id) if hub.custom_spec(&id).is_some() => {
-                    hub.remove_custom(&id).map(|()| format!("{id} removed, with its stored sign-in.")).map_err(KratosError::from)
+                self.edit_connectors(|text| cc::remove_from_toml(text, &id)).and_then(|removed| {
+                    if removed {
+                        Ok(format!("{id} removed."))
+                    } else {
+                        Err(KratosError::Denied(format!("no connector named `{id}`")))
+                    }
+                })
+            }
+            ConnectorRequest::AddCustom { name, target } => cc::custom_from_input(&name, &target).and_then(|cfg| {
+                let name = cfg.name.clone();
+                if kratos_connectors::catalog::find(&name).is_some_and(|e| e.kind == kratos_connectors::catalog::CatalogKind::Builtin) {
+                    return Err(KratosError::Denied(format!("`{name}` is a built-in connector name")));
                 }
-                ConnectorRequest::Remove(id) => {
-                    hub.disconnect(&id);
-                    if hub.has_token(&id) {
-                        let _ = hub.sign_out(&id);
-                    }
-                    self.edit_connectors(|text| cc::remove_from_toml(text, &id)).and_then(|removed| {
-                        if removed {
-                            Ok(format!("{id} removed."))
-                        } else {
-                            Err(KratosError::Denied(format!("no connector named `{id}`")))
-                        }
-                    })
+                self.edit_connectors(|text| cc::upsert_in_toml(text, &cfg).map(Some))?;
+                match hub.connect(&name) {
+                    Ok(n) => Ok(format!("{name} added: {n} tools.")),
+                    Err(ConnError::Unauthorized { .. }) => hub.sign_in(&name).map_err(KratosError::from),
+                    Err(e) => Err(KratosError::Backend(format!("{name} added, but connecting failed: {e}"))),
                 }
-                ConnectorRequest::AddCustom { name, target } => cc::custom_from_input(&name, &target).and_then(|cfg| {
-                    let name = cfg.name.clone();
-                    if kratos_connectors::catalog::find(&name).is_some_and(|e| e.kind == kratos_connectors::catalog::CatalogKind::Builtin) {
-                        return Err(KratosError::Denied(format!("`{name}` is a built-in connector name")));
+            }),
+            ConnectorRequest::SaveCredentials(list) => {
+                let mut saved = 0;
+                let mut failure = None;
+                for (name, value) in list {
+                    if !CREDENTIAL_NAMES.contains(&name.as_str()) {
+                        failure = Some(KratosError::Denied(format!("`{name}` is not a connector credential")));
+                        continue;
                     }
-                    self.edit_connectors(|text| cc::upsert_in_toml(text, &cfg).map(Some))?;
-                    match hub.connect(&name) {
-                        Ok(n) => Ok(format!("{name} added: {n} tools.")),
-                        Err(ConnError::Unauthorized { .. }) => hub.sign_in(&name).map_err(KratosError::from),
-                        Err(e) => Err(KratosError::Backend(format!("{name} added, but connecting failed: {e}"))),
+                    let v = value.expose().trim();
+                    if v.is_empty() {
+                        continue;
                     }
-                }),
-                ConnectorRequest::SaveCredentials(list) => {
-                    let mut saved = 0;
-                    let mut failure = None;
-                    for (name, value) in list {
-                        if !CREDENTIAL_NAMES.contains(&name.as_str()) {
-                            failure = Some(KratosError::Denied(format!("`{name}` is not a connector credential")));
-                            continue;
-                        }
-                        let v = value.expose().trim();
-                        if v.is_empty() {
-                            continue;
-                        }
-                        match hub.host().store_secret(&name, v) {
-                            Ok(()) => saved += 1,
-                            Err(e) => failure = Some(e.into()),
-                        }
-                    }
-                    hub.refresh_builtins();
-                    match failure {
-                        Some(e) => Err(e),
-                        None => Ok(format!("{saved} credential{} saved to the vault ✓", if saved == 1 { "" } else { "s" })),
+                    match hub.host().store_secret(&name, v) {
+                        Ok(()) => saved += 1,
+                        Err(e) => failure = Some(e.into()),
                     }
                 }
-            };
+                hub.refresh_builtins();
+                match failure {
+                    Some(e) => Err(e),
+                    None => Ok(format!("{saved} credential{} saved to the vault ✓", if saved == 1 { "" } else { "s" })),
+                }
+            }
+        };
         match result {
             Ok(m) if m.is_empty() => {}
             Ok(m) => hub.set_message(m, true),
