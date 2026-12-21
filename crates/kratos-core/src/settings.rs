@@ -10,7 +10,7 @@
 //!   layout (it edits the document in place).
 //! * Validation and masking helpers, all pure and unit-tested.
 
-use crate::config::{parse_hex_color, KratosConfig};
+use crate::config::{clean_instructions, parse_hex_color, KratosConfig, MAX_INSTRUCTIONS_CHARS};
 use serde::{Deserialize, Serialize};
 
 /// Gemini Live prebuilt voices offered by the panel (the API accepts others too).
@@ -89,6 +89,32 @@ pub struct KeyStatus {
     pub set: bool,
 }
 
+/// One self-learn lesson as the LEARNED sheet shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LearningView {
+    pub id: i64,
+    /// The app or person.
+    pub subject: String,
+    pub lesson: String,
+    /// `ui` | `model` | `user`.
+    pub source: String,
+    pub uses: u32,
+    pub updated_at: i64,
+}
+
+/// What the LEARNED sheet asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LearnRequest {
+    /// Replace one lesson's text.
+    Edit {
+        id: i64,
+        lesson: String,
+    },
+    Delete(i64),
+    /// Forget every lesson.
+    Clear,
+}
+
 /// Everything the SETTINGS panel shows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsSnapshot {
@@ -132,6 +158,13 @@ pub struct SettingsSnapshot {
     /// `[voice].patience_ms`: the pause that ends a spoken sentence.
     #[serde(default = "default_patience")]
     pub patience_ms: u32,
+    /// The owner instructions in force (`[persona].instructions`, merged with the
+    /// legacy `[brain].persona_notes`); not a secret.
+    #[serde(default)]
+    pub instructions: String,
+    /// Self-learn lessons in the current memory store, newest first (empty when memory is off).
+    #[serde(default)]
+    pub learnings: Vec<LearningView>,
 }
 
 fn default_patience() -> u32 {
@@ -179,6 +212,8 @@ impl SettingsSnapshot {
             voiceprint: false,
             wake: crate::wakeprefs::WakePrefs::from_config(cfg),
             patience_ms: cfg.voice.patience_ms,
+            instructions: cfg.owner_instructions(),
+            learnings: Vec::new(),
         }
     }
 
@@ -209,6 +244,9 @@ pub struct SettingsUpdate {
     pub voice_lock: Option<Box<VoiceLockUpdate>>,
     /// `[voice].patience_ms` (`None` = leave kratos.toml as it is).
     pub patience_ms: Option<u32>,
+    /// `[persona].instructions` (`None` = leave kratos.toml as it is). Writing it
+    /// also drops the legacy `[brain].persona_notes`, whose text the sheet showed.
+    pub instructions: Option<String>,
 }
 
 /// The SETTINGS panel's voice lock switches.
@@ -330,6 +368,9 @@ pub fn validate_update(update: &mut SettingsUpdate) -> Result<(), String> {
             return Err(format!("patience must be {PATIENCE_MIN_MS}..{PATIENCE_MAX_MS} ms, not {ms}"));
         }
     }
+    if let Some(text) = update.instructions.as_mut() {
+        *text = validate_instructions(text)?;
+    }
     if let Some(lock) = update.voice_lock.as_mut() {
         lock.sensitivity = lock.sensitivity.trim().to_ascii_lowercase();
         if !crate::voicelock::SENSITIVITIES.contains(&lock.sensitivity.as_str()) {
@@ -337,6 +378,16 @@ pub fn validate_update(update: &mut SettingsUpdate) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Owner instructions checked and normalized ([`crate::config::clean_instructions`]):
+/// refused above [`MAX_INSTRUCTIONS_CHARS`] characters rather than cut silently.
+pub fn validate_instructions(raw: &str) -> Result<String, String> {
+    let chars = raw.trim().chars().count();
+    if chars > MAX_INSTRUCTIONS_CHARS {
+        return Err(format!("instructions are {chars} characters; the limit is {MAX_INSTRUCTIONS_CHARS}"));
+    }
+    Ok(clean_instructions(raw))
 }
 
 /// Modifier names accepted in a hotkey.
@@ -437,9 +488,40 @@ pub fn apply_to_toml(existing: Option<&str>, update: &SettingsUpdate) -> Result<
         set("voice", "voice_lock_sensitivity", value(lock.sensitivity.as_str()))?;
         set("voice", "voice_lock_ptt", value(lock.push_to_talk))?;
     }
+    if let Some(text) = &update.instructions {
+        write_instructions(&mut doc, text)?;
+    }
     let text = doc.to_string();
     KratosConfig::from_toml(&text).map_err(|e| format!("the new settings do not validate: {e}"))?;
     Ok(text)
+}
+
+/// `[persona].instructions = text`, and the legacy `[brain].persona_notes` removed
+/// (its text was merged into what the owner just saw and saved).
+fn write_instructions(doc: &mut toml_edit::DocumentMut, text: &str) -> Result<(), String> {
+    use toml_edit::value;
+    let persona = doc.entry("persona").or_insert(toml_edit::table());
+    let persona = persona.as_table_like_mut().ok_or_else(|| "[persona] in kratos.toml is not a table".to_string())?;
+    persona.insert("instructions", value(text));
+    if let Some(brain) = doc.get_mut("brain").and_then(|b| b.as_table_like_mut()) {
+        brain.remove("persona_notes");
+    }
+    Ok(())
+}
+
+/// Save only the owner instructions (the INSTRUCTIONS sheet): `text` is
+/// validated and written to `[persona].instructions`, everything else kept.
+pub fn set_instructions_in_toml(existing: Option<&str>, text: &str) -> Result<String, String> {
+    use toml_edit::DocumentMut;
+    let clean = validate_instructions(text)?;
+    let mut doc: DocumentMut = match existing {
+        Some(text) => text.parse().map_err(|e| format!("kratos.toml does not parse: {e}"))?,
+        None => DocumentMut::new(),
+    };
+    write_instructions(&mut doc, &clean)?;
+    let out = doc.to_string();
+    KratosConfig::from_toml(&out).map_err(|e| format!("the new settings do not validate: {e}"))?;
+    Ok(out)
 }
 
 /// Switch `[voice].voice_lock` in a kratos.toml document (enrollment finished
@@ -478,7 +560,49 @@ mod tests {
             agent_cursor: false,
             voice_lock: Some(Box::new(VoiceLockUpdate { enabled: true, sensitivity: " Strict ".into(), push_to_talk: true })),
             patience_ms: Some(1200),
+            instructions: None,
         }
+    }
+
+    #[test]
+    fn instructions_round_trip_migrate_and_cap() {
+        let legacy = "[brain]\npersona_notes = \"Call me boss\"\n";
+        let cfg = KratosConfig::from_toml(legacy).unwrap();
+        assert_eq!(cfg.owner_instructions(), "Call me boss", "the legacy key is still read");
+        assert_eq!(SettingsSnapshot::from_config(&cfg, |_| false, "", "", true, "").instructions, "Call me boss");
+        let merged =
+            KratosConfig::from_toml("[persona]\ninstructions = \"Be terse\"\n[brain]\npersona_notes = \"Call me boss\"\n").unwrap();
+        assert_eq!(merged.owner_instructions(), "Be terse\nCall me boss");
+        let same =
+            KratosConfig::from_toml("[persona]\ninstructions = \"Call me boss\"\n[brain]\npersona_notes = \"Call me boss\"\n").unwrap();
+        assert_eq!(same.owner_instructions(), "Call me boss", "no duplication when both say the same");
+        // saving moves the text to [persona].instructions and drops the old key
+        let out = set_instructions_in_toml(Some(legacy), "  Call me boss\r\nAnswer in Hindi \u{7}  ").unwrap();
+        let cfg = KratosConfig::from_toml(&out).unwrap();
+        assert_eq!(cfg.persona.instructions, "Call me boss\nAnswer in Hindi");
+        assert!(cfg.brain.persona_notes.is_empty() && !out.contains("persona_notes"), "{out}");
+        assert_eq!(cfg.owner_instructions(), "Call me boss\nAnswer in Hindi");
+        // through the settings update path too
+        let mut u = update();
+        u.instructions = Some("Always greet me".into());
+        validate_update(&mut u).unwrap();
+        let out = apply_to_toml(Some(legacy), &u).unwrap();
+        assert_eq!(KratosConfig::from_toml(&out).unwrap().owner_instructions(), "Always greet me");
+        let mut keep = update();
+        validate_update(&mut keep).unwrap();
+        let kept = apply_to_toml(Some(&out), &keep).unwrap();
+        assert_eq!(KratosConfig::from_toml(&kept).unwrap().persona.instructions, "Always greet me", "None leaves it alone");
+        // 4000 characters fit, one more is refused
+        let max = "x".repeat(MAX_INSTRUCTIONS_CHARS);
+        assert_eq!(validate_instructions(&max).unwrap().chars().count(), MAX_INSTRUCTIONS_CHARS);
+        assert!(validate_instructions(&format!("{max}y")).is_err());
+        let mut long = update();
+        long.instructions = Some("y".repeat(MAX_INSTRUCTIONS_CHARS + 1));
+        assert!(validate_update(&mut long).is_err());
+        // a hand-edited oversize value is cut at use, never refused at boot
+        let huge = format!("[persona]\ninstructions = \"{}\"\n", "z".repeat(MAX_INSTRUCTIONS_CHARS + 50));
+        assert_eq!(KratosConfig::from_toml(&huge).unwrap().owner_instructions().chars().count(), MAX_INSTRUCTIONS_CHARS);
+        assert!(set_instructions_in_toml(Some("[voice\nbroken"), "x").is_err());
     }
 
     #[test]

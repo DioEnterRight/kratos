@@ -1476,6 +1476,8 @@ impl HudState {
             self.push_effect(Effect::Command(command));
         }
         self.settings.routines.appear.step(dt, motion);
+        self.settings.instructions.appear.step(dt, motion);
+        self.settings.learned.appear.step(dt, motion);
         for (i, spring) in self.hover_springs.iter_mut().enumerate() {
             let hovered = self.hover.is_some_and(|h| h.slot() == i);
             let pressed = self.pressed.is_some_and(|h| h.slot() == i);
@@ -1613,6 +1615,8 @@ impl HudState {
             || self.settings.wake.animating()
             || self.settings.memory.animating()
             || self.settings.routines.animating()
+            || self.settings.instructions.animating()
+            || self.settings.learned.animating()
             || !self.spectrum_mix.settled()
             || self.level > 0.002
             || self.cadence > 0.002

@@ -57,6 +57,58 @@ pub fn view(router: &MemoryRouter, query: &str, message: String, ok: bool, open:
     }
 }
 
+/// The self-learn lessons for the LEARNED sheet (newest first, at most [`VIEW_LIMIT`]).
+pub fn learning_views(router: &MemoryRouter) -> Vec<kratos_core::settings::LearningView> {
+    router
+        .learn_list()
+        .unwrap_or_default()
+        .into_iter()
+        .take(VIEW_LIMIT)
+        .map(|l| kratos_core::settings::LearningView {
+            id: l.id,
+            subject: l.subject,
+            lesson: l.lesson,
+            source: l.source,
+            uses: l.uses,
+            updated_at: l.updated_at,
+        })
+        .collect()
+}
+
+/// One LEARNED-sheet request (runs on a worker thread): edit, delete or clear lessons,
+/// then refresh the sheet. Edits pass through the same redaction as a saved lesson.
+pub fn learn_request(rt: &Arc<KratosRuntime>, req: kratos_core::settings::LearnRequest) {
+    use kratos_core::settings::LearnRequest;
+    let router = &rt.engine.mind;
+    let outcome: Result<String, String> = match req {
+        LearnRequest::Edit { id, lesson } => {
+            let lesson = kratos_actions::selflearn::sanitize(&lesson, kratos_memory::LESSON_MAX);
+            if lesson.is_empty() {
+                Err("a lesson cannot be empty; delete it instead".into())
+            } else {
+                match router.learn_edit(id, None, &lesson) {
+                    Ok(true) => Ok("Lesson updated.".into()),
+                    Ok(false) => Err("that lesson is gone (or memory is off)".into()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        }
+        LearnRequest::Delete(id) => match router.learn_delete(id) {
+            Ok(true) => Ok("Lesson deleted.".into()),
+            Ok(false) => Err("that lesson is already gone".into()),
+            Err(e) => Err(e.to_string()),
+        },
+        LearnRequest::Clear => {
+            router.learn_clear().map(|n| format!("Cleared {n} lesson{}.", if n == 1 { "" } else { "s" })).map_err(|e| e.to_string())
+        }
+    };
+    match outcome {
+        Ok(msg) => rt.bus.toast(ToastLevel::Info, msg),
+        Err(e) => rt.bus.toast(ToastLevel::Warning, format!("Learned notes: {e}")),
+    }
+    rt.publish_settings(false);
+}
+
 /// Send the sheet a fresh view (`open` brings it up).
 pub fn publish(rt: &KratosRuntime, message: String, ok: bool, open: bool) {
     let v = view(&rt.engine.mind, &current_query(), message, ok, open);
@@ -170,8 +222,13 @@ pub fn on_live_turn(agent: &Agent, user: &str, reply: &str) {
             tracing::warn!("could not log the live {role} turn: {e}");
         }
     }
+    // a turn that used verified UI steps leaves a navigation lesson (same rule as a typed turn)
+    agent.finish_learning(&user, &reply);
     if !user.is_empty() && kratos_actions::memory_pipeline::command_intent(&user).is_none() {
-        agent.memory.capture(&user, &reply, false);
+        // the same capture rule as a typed turn (rules, the broad personal-statement
+        // gate and the model pass), whichever route heard it
+        let legacy = agent.live_config().memory.auto_capture && kratos_actions::agent::should_auto_capture(&user);
+        agent.memory.capture(&user, &reply, legacy);
     }
 }
 

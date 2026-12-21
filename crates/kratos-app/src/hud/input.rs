@@ -230,6 +230,42 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
                 return true;
             }
         }
+        // the LEARNED sheet is modal: typing edits the chosen lesson, Enter saves, Delete removes, Esc leaves
+        if state.settings.learned.open {
+            if matches!(key, Key::Named(NamedKey::F11)) || (ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"))) {
+                // fullscreen and quit still work
+            } else {
+                if ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+                    if state.settings.learned.selected.is_some() {
+                        state.settings.learned.focus = true;
+                        state.push_effect(Effect::Paste);
+                    }
+                    return true;
+                }
+                if !repeat || !matches!(key, Key::Named(NamedKey::Escape)) {
+                    let action = state.settings.learned.key(key, text, ctrl && !alt);
+                    panel_action(state, action);
+                }
+                return true;
+            }
+        }
+        // the INSTRUCTIONS sheet is modal: typing edits, Enter adds a line, Ctrl+Enter saves, Esc leaves
+        if state.settings.instructions.open {
+            if matches!(key, Key::Named(NamedKey::F11)) || (ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"))) {
+                // fullscreen and quit still work
+            } else {
+                if ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+                    state.settings.instructions.focus = true;
+                    state.push_effect(Effect::Paste);
+                    return true;
+                }
+                if !repeat || !matches!(key, Key::Named(NamedKey::Escape)) {
+                    let action = state.settings.instructions.key(key, text, ctrl && !alt);
+                    panel_action(state, action);
+                }
+                return true;
+            }
+        }
         // the voice lock enrollment sheet is modal: Enter/Space record or stop, Esc cancels
         if state.settings.enroll.open {
             let action = match key {
@@ -375,6 +411,17 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
                         state.open_settings();
                         let action = state.settings.memory.show();
                         panel_action(state, action);
+                        return true;
+                    }
+                    if super::learned::opens_learned(&directive) {
+                        state.open_settings();
+                        state.settings.learned.show();
+                        return true;
+                    }
+                    if super::instructions::opens_instructions(&directive) {
+                        // "instructions" opens the owner-instructions sheet; it never goes to the brain
+                        state.open_settings();
+                        state.settings.instructions.show();
                         return true;
                     }
                     if opens_settings(&directive) {

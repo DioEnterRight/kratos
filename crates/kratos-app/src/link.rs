@@ -56,6 +56,10 @@ pub enum HudCommand {
     WakeReset,
     /// The memory sheet: open, search, switch mode, pin, delete, forget everything.
     Memory(kratos_core::memview::MemoryRequest),
+    /// Settings › LEARNED: edit, delete or clear self-learn lessons.
+    Learn(kratos_core::settings::LearnRequest),
+    /// Settings › INSTRUCTIONS: save the owner instructions (`[persona].instructions`).
+    SaveInstructions(String),
     /// Settings › ROUTINES & ALERTS.
     Routines(kratos_core::proactive::RoutinesCommand),
     /// The HUD window is closing.

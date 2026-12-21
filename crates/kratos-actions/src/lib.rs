@@ -21,6 +21,8 @@ pub mod prewarm;
 pub mod prometheus;
 pub mod registry;
 pub mod routines;
+pub mod selfknow;
+pub mod selflearn;
 pub mod sentinel;
 pub mod sysctl;
 pub mod telemetry;

@@ -36,6 +36,10 @@ use std::rc::Rc;
 mod connectors_view;
 #[path = "detail.rs"]
 mod detail;
+#[path = "instructions_view.rs"]
+mod instructions_view;
+#[path = "learned_view.rs"]
+mod learned_view;
 #[path = "memory_view.rs"]
 mod memory_view;
 #[path = "routines_view.rs"]
@@ -2206,6 +2210,8 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
     voicelock_view::glass(c, glass);
     connectors_view::glass(c, glass);
     memory_view::glass(c, glass);
+    instructions_view::glass(c, glass);
+    learned_view::glass(c, glass);
     detail::overlay_details(c, p, ink);
     window_controls(c, p, out, glass);
     clock_arc(c, p, ink, clock);
@@ -2227,6 +2233,8 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
     voicelock_view::draw(c, p, ink, out);
     connectors_view::draw(c, p, ink, out);
     memory_view::draw(c, p, ink, out);
+    instructions_view::draw(c, p, ink, out);
+    learned_view::draw(c, p, ink, out);
     toasts(c, p, ink, out);
     shockwave(c, p);
     embers(c, p);
