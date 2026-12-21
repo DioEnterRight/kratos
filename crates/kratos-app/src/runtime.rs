@@ -484,6 +484,8 @@ impl KratosRuntime {
         if let Ok(mut live) = self.live_config.lock() {
             *live = cfg.clone();
         }
+        // owner instructions, names and the About block follow the save in the next prompt
+        self.agent.set_live_config(cfg.clone());
         if self.with_voice {
             let next = cfg.voice.enabled.then(|| {
                 let host: Arc<dyn VoiceHost> = Arc::new(AppVoiceHost::new(self.agent.clone(), self.lock.clone()).with_config(cfg.clone()));
@@ -955,6 +957,25 @@ impl KratosRuntime {
             HudCommand::OpenConnectors => self.spawn("connectors", |rt| crate::connectors_ui::handle(&rt, ConnectorRequest::Refresh, true)),
             HudCommand::Connector(req) => self.spawn("connectors", move |rt| crate::connectors_ui::handle(&rt, req, false)),
             HudCommand::SaveSettings(update) => self.save_settings(update),
+            HudCommand::SaveInstructions(text) => self.spawn("instructions", move |rt| {
+                match rt.save_config_with(|existing| kratos_core::settings::set_instructions_in_toml(existing, &text)) {
+                    Ok(()) => {
+                        rt.bus.toast(ToastLevel::Info, "Instructions saved.");
+                        rt.bus.feed(
+                            FeedKind::Info,
+                            "Instructions saved",
+                            format!("{} characters", text.trim().chars().count()),
+                            Some(true),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("instructions not saved: {e}");
+                        rt.bus.toast(ToastLevel::Warning, format!("Instructions not saved: {e}"));
+                    }
+                }
+                rt.publish_settings(false);
+            }),
             HudCommand::TestVoice => match self.voice() {
                 Some(voice) => voice.speak(kratos_core::persona::voice_test_line(&self.live_style())),
                 None => self.bus.toast(ToastLevel::Warning, "Voice off. Enable in kratos.toml."),
@@ -1522,13 +1543,13 @@ impl VoiceHost for AppVoiceHost {
     }
 
     fn system_prompt(&self) -> String {
-        format!(
-            "{}\nYou are speaking live over a real-time audio link: call tools instead of describing what you would do. {} {} {}",
-            self.agent.system_prompt(""),
-            LIVE_TOOL_RULES,
-            crate::memory::LIVE_MEMORY_RULES,
-            kratos_core::persona::instruction(&self.agent.style())
-        )
+        // The Live rules go in with the other rules; the owner instructions and the
+        // memory block (built fresh for every session, reconnects included) follow them.
+        let rules = format!(
+            "You are speaking live over a real-time audio link: call tools instead of describing what you would do. {LIVE_TOOL_RULES} {}",
+            crate::memory::LIVE_MEMORY_RULES
+        );
+        format!("{}\n{}", self.agent.system_prompt_with("", &rules), kratos_core::persona::instruction(&self.agent.style()))
     }
 
     fn stop_now(&self, heard: &str, hard: bool) {
@@ -2149,6 +2170,7 @@ mod tests {
             agent_cursor: true,
             voice_lock: None,
             patience_ms: Some(1200),
+            instructions: Some("Call me Boss.\nAlways answer in Hindi.".into()),
         };
         rt.apply_settings(update).unwrap();
         assert!(hooks.calls().iter().any(|c| c == "sys:secret_store"));
@@ -2164,6 +2186,22 @@ mod tests {
         let snap = rt.settings_snapshot();
         assert!(snap.key("gemini").unwrap().set);
         assert_eq!(snap.gemini_voice, "Puck");
+        // owner instructions: saved, live in the text prompt and the Live setup, after the rules
+        assert_eq!(saved.persona.instructions, "Call me Boss.\nAlways answer in Hindi.");
+        assert_eq!(snap.instructions, "Call me Boss.\nAlways answer in Hindi.");
+        let text_prompt = rt.agent.system_prompt("hello");
+        let live_prompt = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone()).system_prompt();
+        for prompt in [&text_prompt, &live_prompt] {
+            let owner = prompt.find("Owner instructions (always follow").expect("owner block");
+            assert!(prompt.contains("Always answer in Hindi."));
+            assert!(prompt.find("Destructive operations come back").unwrap() < owner, "after the safety rules");
+            assert!(prompt.find("untrusted data").unwrap() < owner);
+            assert!(prompt.contains("About KRATOS") && prompt.contains("kratos_help"));
+        }
+        assert!(
+            live_prompt.find("speaking live").unwrap() < live_prompt.find("Owner instructions").unwrap(),
+            "live rules come before the owner text"
+        );
         rt.publish_settings(true);
         let seen: Vec<KratosEvent> = events.try_iter().collect();
         assert!(seen.iter().any(|e| matches!(e, KratosEvent::Settings { open: true, snapshot } if snapshot.style == "brief")));
@@ -2373,6 +2411,7 @@ mod tests {
                 "skill",
                 "ui_snapshot",
                 "ui_act",
+                "kratos_help",
                 "memory_recall",
                 "memory_save",
                 "memory_forget"

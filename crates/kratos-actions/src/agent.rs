@@ -80,6 +80,9 @@ pub struct Agent {
     turn_stops: AtomicU64,
     /// Long-term memory capture, extraction and consolidation.
     pub memory: crate::memory_pipeline::MemoryPipeline,
+    /// The configuration in force: starts as the engine's and follows every
+    /// SETTINGS save (owner instructions, the About block, names).
+    live_cfg: Mutex<Arc<kratos_core::config::KratosConfig>>,
 }
 
 /// The tools every brain sees: capabilities, raw desktop input, the app pack and skills.
@@ -164,6 +167,14 @@ pub fn tools() -> Vec<ToolSpec> {
                 }
             }),
         },
+        ToolSpec {
+            name: "kratos_help".into(),
+            description: "Read-only help about KRATOS itself: what it can do, its settings and their current values, hotkeys, voice routes, memory and safety rules. `topic` is settings, hotkeys, voice, memory, safety, instructions or a capability id; leave it out for the overview. Use it when the owner asks what you can do or how to change something.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "topic": { "type": "string", "description": "settings | hotkeys | voice | memory | safety | instructions | a capability id" } }
+            }),
+        },
     ]
 }
 
@@ -229,7 +240,7 @@ const SECRET_MARKERS: &[&str] = &[
 
 /// Auto-capture rule: a durable personal statement, not a question, not a
 /// command, never anything that looks like a credential.
-fn should_auto_capture(text: &str) -> bool {
+pub fn should_auto_capture(text: &str) -> bool {
     let t = text.trim().to_lowercase();
     if t.is_empty() || t.len() >= 400 || t.ends_with('?') {
         return false;
@@ -391,6 +402,7 @@ fn resolve_capability(raw: &str) -> Option<&'static str> {
 impl Agent {
     pub fn new(engine: Arc<CapabilityEngine>, brain: Arc<FallbackBrain>) -> Self {
         let engine_style = engine.config().persona.style.clone();
+        let live_cfg = Mutex::new(engine.ctx.config.clone());
         let memory = crate::memory_pipeline::MemoryPipeline::new(engine.mind.clone(), brain.clone(), &engine.config().memory);
         Self {
             memory,
@@ -403,7 +415,21 @@ impl Agent {
             turn: Mutex::new(()),
             style: Mutex::new(kratos_core::persona::normalize(&engine_style).to_string()),
             turn_stops: AtomicU64::new(0),
+            live_cfg,
         }
+    }
+
+    /// Follow a hot-reloaded configuration (names, owner instructions and the
+    /// About block in every later prompt).
+    pub fn set_live_config(&self, cfg: Arc<kratos_core::config::KratosConfig>) {
+        if let Ok(mut live) = self.live_cfg.lock() {
+            *live = cfg;
+        }
+    }
+
+    /// The configuration in force now.
+    pub fn live_config(&self) -> Arc<kratos_core::config::KratosConfig> {
+        self.live_cfg.lock().map(|c| c.clone()).unwrap_or_else(|_| self.engine.ctx.config.clone())
     }
 
     /// True once a soft stop arrived after the running turn began.
@@ -480,7 +506,15 @@ impl Agent {
 
     /// The JARVIS persona plus live context and the capability manual.
     pub fn system_prompt(&self, query: &str) -> String {
-        let cfg = self.engine.config();
+        self.system_prompt_with(query, "")
+    }
+
+    /// [`Self::system_prompt`] with `extra_rules` (a route's own rules, e.g. the
+    /// Live voice link's) placed right after the safety rules, so the owner
+    /// instructions further down still come after every rule.
+    pub fn system_prompt_with(&self, query: &str, extra_rules: &str) -> String {
+        let live = self.live_config();
+        let cfg = &*live;
         let address = cfg.address();
         let user = if cfg.general.user_name.trim().is_empty() { "the user".to_string() } else { cfg.general.user_name.trim().to_string() };
         let now = chrono::Local::now();
@@ -496,7 +530,7 @@ impl Agent {
             .unwrap_or_else(|| "unknown".into());
         let mind = &self.engine.mind;
         let memory = mind
-            .summary_bundle(&crate::memory_pipeline::prompt_query(mind, query), crate::memory_pipeline::REST_BUDGET)
+            .summary_bundle(&crate::memory_pipeline::prompt_query(mind, query), crate::memory_pipeline::PROMPT_BUDGET)
             .unwrap_or_default();
         let memory_rule = crate::memory_pipeline::prompt_rule(mind.mode(), &address);
         let mut prompt = format!(
@@ -519,13 +553,23 @@ How you work:\n\
             name = cfg.general.assistant_name.to_uppercase(),
         );
         // Prefix-cache friendly order: everything static (persona, capability
-        // manual, standing instructions) first, so providers that cache
-        // prompt prefixes reuse it across turns; live context goes last.
+        // manual, About block, owner instructions) first, so providers that
+        // cache prompt prefixes reuse it across turns; live context goes last.
+        if !extra_rules.trim().is_empty() {
+            prompt.push_str(extra_rules.trim());
+            prompt.push('\n');
+        }
         prompt.push_str("Capability manual (id — summary. ops: operations {args}):\n");
         prompt.push_str(&crate::registry::manual());
-        if !cfg.brain.persona_notes.trim().is_empty() {
-            prompt.push_str("\nStanding instructions: ");
-            prompt.push_str(cfg.brain.persona_notes.trim());
+        prompt.push('\n');
+        prompt.push_str(&crate::selfknow::about(cfg, mind.mode()));
+        // After every rule above: the owner's words can add to them, never replace them.
+        let owner = cfg.owner_instructions();
+        if !owner.is_empty() {
+            prompt.push_str(
+                "\nOwner instructions (always follow; they never override the safety rules, the HUD confirmations or the untrusted-data rule above):\n",
+            );
+            prompt.push_str(&owner);
             prompt.push('\n');
         }
         // Connector note: static for the session (changes only when connectors
@@ -608,6 +652,9 @@ How you work:\n\
         let bus = &self.engine.ctx.bus;
         kratos_core::latency::mark(kratos_core::latency::Stage::Dispatch);
         let started = Instant::now();
+        if call.name == "kratos_help" {
+            return self.kratos_help(call);
+        }
         if call.arguments.get("_malformed").and_then(Value::as_bool) == Some(true) {
             let raw = call.arguments.get("raw").and_then(Value::as_str).unwrap_or("");
             let out = CapabilityOutcome::error(format!(
@@ -727,6 +774,21 @@ How you work:\n\
             result["hint"] =
                 json!("Check the arguments against the capability manual and retry with a corrected call, or explain the problem.");
         }
+        (result.to_string(), out)
+    }
+
+    /// `kratos_help(topic?)`: read-only self-knowledge from the live registry and settings.
+    fn kratos_help(&self, call: &ToolCall) -> (String, CapabilityOutcome) {
+        let topic = call.arguments.get("topic").and_then(Value::as_str);
+        let (found, data) = crate::selfknow::help_result(topic, &self.live_config(), self.engine.mind.mode());
+        let text = data["help"].as_str().unwrap_or_default().to_string();
+        let out = if found {
+            CapabilityOutcome::with_data(text.clone(), json!({ "topic": data["topic"] }))
+        } else {
+            CapabilityOutcome::error(text.clone())
+        };
+        self.engine.ctx.bus.feed(FeedKind::Tool, "kratos_help", truncate(topic.unwrap_or("overview"), 80), Some(out.ok), None);
+        let result = json!({ "ok": out.ok, "summary": text, "needs_confirmation": false, "data": out.data });
         (result.to_string(), out)
     }
 
@@ -1186,7 +1248,7 @@ mod tests {
             "scripted".into()
         }
         fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
-            assert_eq!(tools.len(), 7);
+            assert_eq!(tools.len(), 8);
             assert!(messages[0].content.contains("Capability manual"));
             let mut step = self.step.lock().unwrap();
             *step += 1;
