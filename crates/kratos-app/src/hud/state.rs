@@ -1324,6 +1324,33 @@ impl HudState {
         }
     }
 
+    /// Approve the pending confirmation from a completed physical hold on the
+    /// overlay orb. Only the card with exactly this `id`, still actionable and
+    /// armed, is authorized (same `HudCommand::Confirm` as the card's own hold).
+    pub fn authorize_confirm(&mut self, id: &str) -> bool {
+        let now = self.now;
+        let Some(card) = self.confirm.as_mut() else { return false };
+        if card.view.id != id || !card.armed(now) {
+            return false;
+        }
+        card.hold = 1.0;
+        card.hold_mouse = false;
+        card.hold_key = false;
+        card.sent = true;
+        card.ended_at = now;
+        self.note_activity();
+        self.push_effect(Effect::Command(HudCommand::Confirm(id.to_string())));
+        true
+    }
+
+    /// Deny the pending confirmation with exactly this `id` (orb right-click / flick).
+    pub fn deny_confirm(&mut self, id: &str) -> bool {
+        if !self.confirm.as_ref().is_some_and(|c| c.view.id == id) {
+            return false;
+        }
+        self.cancel_confirm()
+    }
+
     /// Cancel the pending confirmation (ABORT / Esc).
     pub fn cancel_confirm(&mut self) -> bool {
         let id = match self.confirm.as_ref() {
@@ -1942,6 +1969,35 @@ mod tests {
         assert!(!s.cancel_confirm(), "already closing");
         run(&mut s, 1.5);
         assert!(s.confirm.is_none());
+    }
+
+    #[test]
+    fn the_orb_authorizes_only_the_exact_armed_pending_id() {
+        let mut s = state();
+        s.apply(pending("c3"));
+        assert!(!s.authorize_confirm("c3"), "not armed yet: a hold before ARM_SECS does nothing");
+        run(&mut s, ARM_SECS + 0.1);
+        assert!(!s.authorize_confirm("c2"), "another id is never approved");
+        assert!(!s.deny_confirm("c2"), "nor denied");
+        assert!(s.take_effects().is_empty());
+        assert!(s.authorize_confirm("c3"));
+        assert_eq!(s.take_effects(), vec![Effect::Command(HudCommand::Confirm("c3".into()))]);
+        assert!(!s.confirm_pending(), "the card shows AUTHORIZED, nothing is pending");
+        assert!(!s.authorize_confirm("c3"), "exactly once");
+        assert!(!s.deny_confirm("c3"), "an authorized card cannot be denied");
+        run(&mut s, 2.0);
+        assert!(s.take_effects().is_empty(), "the card's own hold does not send a second confirm");
+        assert!(s.confirm.is_none());
+        assert!(!s.authorize_confirm("c3"), "a withdrawn card cannot be approved");
+    }
+
+    #[test]
+    fn the_orb_denies_the_exact_pending_id() {
+        let mut s = state();
+        s.apply(pending("c4"));
+        assert!(s.deny_confirm("c4"));
+        assert_eq!(s.take_effects(), vec![Effect::Command(HudCommand::Cancel(Some("c4".into())))]);
+        assert!(!s.authorize_confirm("c4"), "a denied card cannot be approved");
     }
 
     #[test]
