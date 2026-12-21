@@ -1,84 +1,273 @@
-# Kratos configuration — every key with its default value.
-# Secrets are never stored here; set them in the environment or a sibling .env file.
+# KRATOS configuration — every key at its default value (KRATOS v0.2.0).
+#
+# Location: %APPDATA%\Kratos\kratos.toml (see `kratos config path`); override with
+# `--config <FILE>` or the KRATOS_CONFIG environment variable.
+# `kratos config init` writes this same set of defaults; a missing file means "all defaults".
+#
+# SECRETS NEVER GO IN THIS FILE. Keys ending in `_env` hold the *name* of a secret.
+# KRATOS resolves each name from the process environment, then a `.env` file next to
+# kratos.toml (KEY=value lines), then the per-user DPAPI store (`kratos secret set NAME`).
+#
+# Optional keys that are unset by default (add them only when you need them):
+#   [general] workspace_dir = "D:/Projects"      # default: %USERPROFILE%\Kratos
+#   [voice]   input_device = "Microphone Array"  # substring of a capture device name (`kratos voice devices`)
+#   [voice]   output_device = "Headphones"       # substring of a playback device name
+#   [memory]  db_path = "cerebro.db"             # default: %APPDATA%\Kratos\cerebro.db (relative = next to kratos.toml)
+#   [prometheus] plugin_dir = "plugins"          # default: %APPDATA%\Kratos\plugins
+#   [gesture] model_path = "gestures.onnx"       # reserved for a future gesture model
+#   [browser] searx_url = "http://127.0.0.1:8888" # your SearXNG instance; preferred for web_search when set
+#   [weather] latitude = 12.97                   # with longitude: skips place lookup
+#   [weather] longitude = 77.59
 
+# ---------------------------------------------------------------------------
+# General identity and behaviour
+# ---------------------------------------------------------------------------
 [general]
+# Name shown in the HUD and used in replies.
 assistant_name = "Kratos"
+# Leading word stripped from commands, so "Kratos, open Spotify" works like "open Spotify".
+# Also the phrase the on-device wake word spotter is enrolled with (voice_mode = "wake_word").
 wake_word = "kratos"
+# Global wake hotkey: summons the HUD and starts listening. Examples: "Alt+Space",
+# "Ctrl+Shift+K", "Win+J", "Ctrl+Alt+F12". Invalid values fall back to Alt+Space.
 hotkey = "Alt+Space"
+# Start with Windows: true registers HKCU\...\Run "KRATOS" = "<exe>" --startup (no admin),
+# kept current when the HUD starts; Settings › Wake & startup switches it on and off,
+# `kratos startup enable|disable` too. A launch at sign-in starts quietly (orb only).
 startup = false
+# At sign-in (--startup): after ~8 s idle play the wake sequence and speak a short
+# morning briefing: time, weather, today, and yesterday's work from KRATOS's own memory,
+# activity log and recent files.
+startup_briefing = true
+# "Remember my activity": once a minute KRATOS notes the foreground app and window title
+# in Cerebro (this PC only, kept 7 days). Never uploaded; summarized into the briefing
+# prompt only when a briefing runs. false stops recording and deletes the log.
+activity_log = true
+# Spoken/recognised language as a BCP-47 tag (e.g. "en-IN", "hi-IN"), or "auto".
+# Passed to Gemini Live as the language code when not "auto".
 language = "auto"
-theme = "ion"
+# HUD palette: orb (default: follows [orb].color, so the orb, HUD and cursor share one
+# colour) | ion (Stark cyan) | crimson | gold | mono. Halted always pulses in alert colours.
+theme = "orb"
+# false = reduced motion: springs snap, the reactor stops idling; telemetry still updates.
 animations = true
-max_fps = 60
+# Frame-rate cap while the HUD is animating (1..=240). Idle rate: [hud].idle_fps.
+max_fps = 144
+# How KRATOS addresses you ("sir", "ma'am", a name). Empty falls back to user_name.
+honorific = "sir"
+# Your name for briefings. Empty keeps it formal.
+user_name = ""
+# Show the boot briefing (time, weather, reminders, vitals) when the HUD opens.
+greet_on_start = true
+# Speak the boot briefing aloud (skipped for `kratos run --minimized`).
+speak_on_start = true
 
+# ---------------------------------------------------------------------------
+# Brain: the language-model chain. KRATOS always ends the chain with the offline
+# intent engine, so common commands work with no model at all.
+# ---------------------------------------------------------------------------
 [brain]
+# auto | ollama | lmstudio | openai | deepseek | openrouter | groq | gemini | gemini_live | offline
+# auto = local OpenAI-compatible endpoint (base_url) → Gemini (if a Gemini key exists)
+#        → OpenAI (if OPENAI_API_KEY exists) → offline.
 provider = "auto"
+# Model for the primary provider. Left at "llama3.2", cloud providers use their own
+# default (gpt-4o-mini, deepseek-chat, openai/gpt-4o-mini, llama-3.3-70b-versatile, gemini-flash-latest).
 model = "llama3.2"
+# OpenAI-compatible base URL for local providers (Ollama: :11434/v1, LM Studio: :1234/v1).
+# Left at the Ollama default, cloud providers use their official endpoints.
 base_url = "http://127.0.0.1:11434/v1"
+# Name of the secret holding the API key for openai / deepseek / openrouter / groq.
 api_key_env = "KRATOS_API_KEY"
+# Reserved alternate secret name for the brain key.
 api_key_credential = "Kratos:api-key"
+# Second provider appended to the chain (same values as `provider`; empty = none).
 fallback_provider = "ollama"
+# Model and base URL used when the fallback is a local provider.
 fallback_model = "llama3.2"
 fallback_base_url = "http://127.0.0.1:11434/v1"
-temperature = 0.3499999940395355
+# Sampling temperature (0 = deterministic).
+temperature = 0.35
+# Maximum tokens per model reply.
 max_tokens = 1024
+# HTTP timeout for one model request, in seconds.
 request_timeout_secs = 90
+# Tool-call rounds allowed per directive before KRATOS reports back (1..=24).
+max_tool_rounds = 6
+# Conversation turns kept in the prompt (older turns stay in Cerebro).
+history_turns = 12
+# Extra standing instructions appended to the system prompt.
+persona_notes = ""
 
+# ---------------------------------------------------------------------------
+# Voice: Gemini Live realtime route or local Whisper route, plus speech synthesis.
+# `kratos voice route` shows which route your keys and settings select.
+# ---------------------------------------------------------------------------
 [voice]
+# Master switch for microphone capture and spoken replies.
 enabled = true
+# gemini_live | whisper | openai_stt | windows_speech | auto
+# Without a Gemini key or a reachable Whisper server, KRATOS listens with the built-in
+# Windows speech recognizer (windows_speech) automatically.
 stt_provider = "gemini_live"
+# gemini_live | windows_sapi | openai_tts | auto
+# (Gemini TTS when a Gemini key exists, OpenAI TTS for openai_tts, SAPI as the fallback.)
 tts_provider = "gemini_live"
+# Optional self-hosted Whisper-compatible speech-to-text server (e.g. whisper.cpp). Not needed:
+# Gemini Live (with a Gemini key) or Windows speech cover voice input without it.
 whisper_url = "http://127.0.0.1:8080/v1/audio/transcriptions"
+# Model name sent to whisper_url.
 whisper_model = "whisper-1"
+# Name of the secret sent as the Whisper bearer token (optional for local servers).
 whisper_api_key_env = "WHISPER_API_KEY"
+# Name of the secret for the OpenAI-compatible speech endpoint (tts_url).
 tts_api_key_env = "OPENAI_API_KEY"
+# Model for tts_provider = "openai_tts".
 tts_model = "gpt-4o-mini-tts"
+# Voice DSP preset: executive | tactical | warm | bypass.
 dsp_preset = "executive"
+# Capture / playback sample rates in Hz (Gemini Live streams 16 kHz in, 24 kHz out).
 input_sample_rate = 16000
 output_sample_rate = 24000
+# Let you interrupt KRATOS mid-sentence by speaking.
 barge_in = true
-gemini_model = "models/gemini-2.5-flash-native-audio-preview-09-2025"
+# Gemini Live model. If the session refuses it, KRATOS tries the other native-audio models.
+gemini_model = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+# Gemini Live websocket endpoint.
 gemini_endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+# Name of the secret holding the Gemini API key (voice, Gemini brain, Gemini TTS, vision).
 gemini_key_env = "GEMINI_API_KEY"
+# Reserved alternate secret name for the Gemini key.
 gemini_key_credential = "Kratos:gemini-api-key"
-edge_tts_voice = "en-US-GuyNeural"
+# Gemini Live prebuilt voice: Charon, Puck, Kore, Fenrir, Orus, Aoede, ...
+gemini_voice = "Charon"
+# push_to_talk = Alt+Space / mic button opens one turn; continuous (or auto) = stays open
+# until toggled off; wake_word = an on-device spotter listens for [general].wake_word and
+# nothing is sent to Gemini or any speech service until it hears it (enroll the wake word
+# in Settings › Wake & startup; free, offline, pure Rust).
+voice_mode = "push_to_talk"
+# Speak replies to typed directives aloud (the HUD's VOICE chip; voice turns are always spoken).
+speak_replies = true
+# Windows OneCore voice for local speech (no Gemini key): substring of an installed voice
+# name, e.g. "Guy", "Aria", "Natural". Empty = best installed voice (natural/neural first).
+onecore_voice = ""
+# OneCore speaking rate (0.5..=3.0) and pitch (0.0..=2.0, lower = deeper).
+tts_rate = 1.05
+tts_pitch = 0.9
+# Hold-to-talk keys while voice_mode = "push_to_talk": hold to speak, release to send.
+ptt_hotkey = "Ctrl+Space"
+# OpenAI-compatible speech endpoint for tts_provider = "openai_tts".
+tts_url = "https://api.openai.com/v1/audio/speech"
+# Voice name sent to tts_url.
+tts_voice = "onyx"
+# Substring of an installed Windows (SAPI) voice name, e.g. "David" or "Zira". Empty = system default.
+sapi_voice = ""
+# Spatial J.A.R.V.I.S. treatment (reflections, chorus, presence, compression) on synthesized speech.
+jarvis_fx = true
+# Strength of that treatment, 0.0..=1.0.
+fx_amount = 0.55
+# Voice lock: only the enrolled owner's voice is sent on. Verified on this PC in pure
+# Rust before any audio leaves it (free, offline). Enroll from Settings › Voice.
+voice_lock = false
+# strict | normal | relaxed
+voice_lock_sensitivity = "normal"
+# Also verify the speaker in push-to-talk (off: holding the key is proof enough).
+voice_lock_ptt = false
+# Wake word spotter: strict (fewer false wakes) | normal | relaxed (wakes more easily).
+# With the voice lock on, a wake also needs the owner's voice.
+wake_sensitivity = "normal"
 
+# ---------------------------------------------------------------------------
+# Safety: hardware-gated brakes and local confirmations.
+# ---------------------------------------------------------------------------
 [safety]
+# Physical mouse movement (pixels) tolerated during a run before KRATOS pauses it.
 deadband_px = 24.0
+# Two Esc presses inside this window (ms) latch the hard stop.
 double_esc_ms = 420
+# Seconds a hold-to-confirm card stays valid before it expires.
 confirm_ttl_secs = 30
+# Require local press-and-hold confirmation for destructive capability operations.
+# Keep this true.
 confirm_destructive = true
+# Pause an autonomous run when you physically move the mouse past deadband_px or type.
+# The double-Esc kill switch stays on regardless.
 pause_on_physical_input = true
+# Hide the HUD window from screenshots, recordings and KRATOS's own screen capture.
 excluded_from_capture = true
 
+# ---------------------------------------------------------------------------
+# Cerebro memory (SQLite + FTS5 + vectors), stored in %APPDATA%\Kratos\cerebro.db.
+# ---------------------------------------------------------------------------
 [memory]
+# Upper bound on stored memories; beyond it the lowest-importance, least recently used
+# entries are pruned (on boot and with `cerebro_memory prune`).
 max_entries = 25000
+# Embedding width (Cerebro's hashed n-gram embedding is 384-dimensional).
 vector_dim = 384
+# Store personal statements ("my name is ...", "I prefer ...", "mera naam ...") as memories automatically.
 auto_capture = true
+# long_term  = learn and keep facts, preferences and the conversation log on disk (cerebro.db)
+# short_term = remember this session only, in RAM; nothing is written to disk, gone on exit
+# off        = store and recall nothing
+# Reminders, macros, clipboard history and timers stay on disk in every mode.
+mode = "long_term"
+# Let the language model (when one is configured) pull facts out of conversations and reconcile them
+# with what is already known; the built-in English + Hinglish patterns are the offline path.
+extract_with_model = true
+# Once a day: summarise yesterday into an episode memory, merge duplicates, fade unused notes.
+consolidate_daily = true
 
+# ---------------------------------------------------------------------------
+# Smart home (Home Assistant) for `iot_overlord` and workspace scenes.
+# ---------------------------------------------------------------------------
 [iot]
+# Allow Home Assistant calls (still needs a token to do anything).
 enabled = true
+# Base URL of your Home Assistant instance.
 home_assistant_url = "http://homeassistant.local:8123"
+# Name of the secret holding a Home Assistant long-lived access token.
 token_env = "HOME_ASSISTANT_TOKEN"
+# Fallback secret name looked up when token_env is empty.
 token_credential = "Kratos:home-assistant"
 
+# Scene aliases: KRATOS name = Home Assistant entity id.
 [iot.presets]
 amber_focus = "scene.kratos_amber_focus"
 coding = "scene.kratos_coding_cyan"
 crimson_alert = "scene.kratos_crimson_alert"
 stealth_blackout = "scene.kratos_stealth_blackout"
 
+# ---------------------------------------------------------------------------
+# Alerts and remote relay (Telegram bot, WhatsApp bridge). All off until filled in.
+# You choose the secret names; put the values in the environment, .env or DPAPI store.
+# ---------------------------------------------------------------------------
 [alerts]
+# Name of the secret holding the Telegram bot token.
 telegram_bot_token_env = ""
+# Name of the secret holding your default Telegram chat id.
 telegram_chat_id_env = ""
+# Fallback secret name for the bot token.
 telegram_bot_token_credential = ""
+# Base URL of a WhatsApp Web bridge that accepts {to, text} payloads.
 whatsapp_bridge_url = ""
+# Name of the secret holding the bridge API key.
 whatsapp_api_key_env = ""
+# Telegram numeric user ids or @usernames allowed to command KRATOS remotely.
 allowed_telegram_users = []
+# Long-poll the bot for remote commands (`omni_telepathy`). Remote commands cannot
+# confirm destructive actions or release a hard stop.
+relay_enabled = false
 
+# ---------------------------------------------------------------------------
+# Chronos: foreground-app awareness, focus streaks and overdrive.
+# ---------------------------------------------------------------------------
 [chronos]
+# Watch the foreground window (local only; nothing leaves the PC).
 enabled = true
+# Foreground-window poll interval in ms.
 poll_ms = 2500
+# Process names that trigger overdrive suggestions (high-performance plan).
 overdrive_apps = [
     "blender.exe",
     "afterfx.exe",
@@ -88,35 +277,246 @@ overdrive_apps = [
     "unity.exe",
     "unrealeditor.exe",
 ]
+# Trim KRATOS's own working set when overdrive engages, returning RAM to the foreground app.
 trim_working_set = false
+# Switch to the high-performance power plan during overdrive.
 switch_power_plan = true
+# Seconds after the last overdrive app leaves the foreground before overdrive is released (min 30).
 idle_release_secs = 900
+# Interval for the background watchdog scan, in seconds.
 watcher_interval_secs = 300
 
+# ---------------------------------------------------------------------------
+# Prometheus: fuel-metered WebAssembly plugins (wasmi interpreter).
+# ---------------------------------------------------------------------------
 [prometheus]
-enabled = false
+# Allow plugin runs; the bundled examples are written to the plugin folder on first use.
+enabled = true
+# Fuel (instruction budget) per plugin call; exhaustion aborts the call.
 fuel = 50000000
+# Linear-memory cap per plugin instance, in MB.
 max_memory_mb = 64
-allow_network = false
 
+# ---------------------------------------------------------------------------
+# Camera features. The camera is opened only for a scan and released after it.
+# ---------------------------------------------------------------------------
 [gesture]
+# Allow camera gesture scans (`gesture_control scan`).
 enabled = false
+# Camera index (0 = first camera).
 camera_index = 0
+# Delay between analysed frames, in ms.
 frame_interval_ms = 66
+# Volume change per gesture, in percent.
 volume_step = 6
 
 [sentry]
+# Allow the camera motion sentry (`sentry_protocol arm`).
 enabled = false
+# Camera index (0 = first camera).
 camera_index = 0
-motion_threshold = 0.07999999821186066
+# Fraction of changed pixels (0..1) that counts as motion.
+motion_threshold = 0.08
+# Seconds between consecutive motion alerts.
 cooldown_secs = 45
+# Send a Telegram alert with a snapshot when motion is detected.
 alert_on_motion = false
 
+# ---------------------------------------------------------------------------
+# Web and browser automation.
+# ---------------------------------------------------------------------------
 [browser]
+# DevTools endpoint of a Chromium browser started with --remote-debugging-port=9222
+# (`web_autopilot launch` starts one with a private profile).
 cdp_url = "http://127.0.0.1:9222"
+# Keyless search fallback.
 default_search_url = "https://html.duckduckgo.com/html/?q="
+# Name of the secret holding a Brave Search API key (optional).
 search_api_key_env = "BRAVE_SEARCH_API_KEY"
+# Start page for `youtube_video`.
 youtube_home = "https://www.youtube.com"
 
 [weather]
+# City for Open-Meteo geocoding, or "auto" for an approximate location from your IP (ip-api.com).
 place = "auto"
+
+# ---------------------------------------------------------------------------
+# HUD window.
+# ---------------------------------------------------------------------------
+[hud]
+# Keep the HUD above other windows.
+always_on_top = false
+# Initial window size in logical pixels (minimum 960 x 600).
+width = 1600
+height = 900
+# Show the frame rate in the status chrome.
+show_fps = true
+# Frame rate while nothing animates (1..=240); [general].max_fps applies while animating.
+idle_fps = 30
+# Frameless, per-pixel transparent HUD that floats over the desktop. When the GPU
+# cannot compose alpha (some drivers/backends), KRATOS falls back to an opaque
+# deep-space backdrop automatically.
+transparent = false
+# Windows 11 system backdrop behind the transparent HUD: acrylic | mica | tabbed | none.
+backdrop = "acrylic"
+# Layers drift with the cursor for depth. Ignored when general.animations = false.
+parallax = true
+# Start in the sealed "SYSTEM LOCKED" vault state; the first wake (Alt+Space, a click on
+# the core or orb, any directive, or saying "unlock") plays the unlock sequence.
+lock_on_start = true
+# Re-seal the HUD after this many idle seconds (0 = never).
+relock_after_secs = 0
+# Ghost cursor: whenever KRATOS clicks, moves, drags, scrolls or types for you, a
+# glowing KRATOS pointer glides to the spot first and a small label says the step
+# ("click Search", "type 'chrome'"). Click-through, never steals focus, hidden from
+# screen capture.
+agent_cursor = true
+# Wake sequence: on wake word, startup and summon, energy sweeps in from the screen edges
+# and collapses into the orb (click-through, never steals focus, hidden from capture).
+wake_animation = true
+# A calm, short fade instead (also used when Windows "Animation effects" is off).
+reduce_motion = false
+
+# The particle orb overlay: an always-on-top orb of GPU particles that takes over
+# from the HUD while you work in other apps. Click it to open the HUD, right-click
+# for colours / listen / hide / quit, drag it anywhere (the position is remembered).
+[orb]
+enabled = true
+# auto = shown while the HUD is not the foreground window | always | never.
+show = "auto"
+# Orb colour as #RRGGBB (the right-click menu changes it live and remembers it).
+color = "#FF3B1F"
+# Orb window side in logical pixels (64..=512).
+size = 120
+# Particles in the orb (500..=60000); the GPU animates them, the CPU does not.
+particles = 12000
+# Starting corner of the primary display: bottom-right | bottom-left | top-right | top-left.
+corner = "bottom-right"
+# Apply the matching KRATOS cursor theme system-wide while KRATOS runs (your cursors are
+# restored when it exits; `kratos cursor restore` restores them manually).
+system_cursor = true
+
+# ---------------------------------------------------------------------------
+# Workspace matrix presets: "coding mode", `workspace_matrix apply {name}`.
+#   apps     - app names, Start Menu shortcuts or paths to launch
+#   urls     - pages to open in the default browser
+#   folders  - folders to open in Explorer
+#   volume   - master volume percent (optional)
+#   scene    - [iot.presets] key or raw Home Assistant entity id (optional)
+#   performance_power - switch to the high-performance plan (optional)
+#   tile     - arrange the opened windows across displays afterwards
+#   announce - what KRATOS says when the preset is applied
+# Add your own with a new [workspaces.<name>] table.
+# ---------------------------------------------------------------------------
+[workspaces.coding]
+apps = [
+    "code",
+    "wt",
+]
+urls = ["https://github.com"]
+folders = []
+volume = 25
+scene = "coding"
+performance_power = true
+tile = true
+announce = "Coding matrix engaged. Editor, terminal and repositories are up."
+
+[workspaces.content]
+apps = ["obs64"]
+urls = ["https://studio.youtube.com"]
+folders = []
+volume = 45
+performance_power = true
+tile = true
+announce = "Content setup is live. Studio and capture are ready."
+
+[workspaces.focus]
+apps = []
+urls = []
+folders = []
+volume = 10
+scene = "amber_focus"
+tile = false
+announce = "Focus mode. I'll keep distractions to a minimum."
+
+[workspaces.gaming]
+apps = ["steam"]
+urls = []
+folders = []
+volume = 60
+scene = "stealth_blackout"
+performance_power = true
+tile = false
+announce = "Gaming mode. Overdrive power plan is active."
+
+# ---------------------------------------------------------------------------
+# Persona: how much KRATOS says.
+# ---------------------------------------------------------------------------
+[persona]
+# caveman = 12 words or fewer, facts first | brief = two short sentences | normal.
+# Spoken replies are always capped at two sentences; the HUD shows the full text.
+style = "caveman"
+
+# ---------------------------------------------------------------------------
+# Connectors: external MCP servers (Settings › CONNECTORS adds these for you).
+# Google, GitHub and Spotify are built in and need no entry here.
+# ---------------------------------------------------------------------------
+# [[connectors]]
+# name = "notion"                  # tools appear as notion__<tool>
+# kind = "http"                    # "http" (Streamable HTTP, OAuth sign-in) or "stdio"
+# url = "https://mcp.notion.com/mcp"
+# enabled = true
+#
+# [[connectors]]
+# name = "fs"
+# kind = "stdio"
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\me\\Documents"]
+# env_secret_names = []            # vault names passed to the server as environment variables
+
+# ---------------------------------------------------------------------------
+# Proactive alerts: battery, disk, temperature, network, headset battery,
+# meetings, finished tasks and the judgment heartbeat. Short caveman alerts are
+# spoken and toasted, rate limited and de-duplicated. Quiet hours and
+# do-not-disturb (also "KRATOS, do not disturb") keep them silent toasts.
+# ---------------------------------------------------------------------------
+[proactive]
+enabled = true
+speak = true
+# Local HH:MM-HH:MM when alerts only toast (wraps midnight). "" = none.
+quiet_hours = "23:00-07:00"
+dnd = false
+max_alerts_per_10min = 4
+battery_low = 20
+battery_critical = 10
+disk_free_percent = 10
+cpu_temp_c = 90.0
+gpu_temp_c = 85.0
+headset_battery = 15
+meeting_lead_minutes = 10
+process_min_secs = 60
+# One cheap model call over a state digest every N minutes (0 = off). It stays
+# silent unless something needs you. Rubric: %APPDATA%\Kratos\HEARTBEAT.md.
+heartbeat_minutes = 30
+alert_battery = true
+alert_disk = true
+alert_thermal = true
+alert_network = true
+alert_headset = true
+alert_meeting = true
+alert_process = true
+alert_heartbeat = true
+alert_routine = true
+
+# ---------------------------------------------------------------------------
+# Routines: "every morning at 9 open GitHub", "when I plug in my headphones
+# play lofi", "when battery below 20% tell me". Stored in cerebro.db in every
+# memory mode. Destructive steps still ask for the local hold-to-confirm.
+# ---------------------------------------------------------------------------
+[routines]
+enabled = true
+default_cooldown_secs = 60
+max_runs_per_minute = 6
+max_chain_depth = 2
+missed_grace_minutes = 120
+idle_minutes = 5

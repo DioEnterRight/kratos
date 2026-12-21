@@ -1,0 +1,278 @@
+# Windows system tools (MMC snap-ins, control panel applets and classic utilities).
+# Each one is an app with a single `open` action that runs the documented program name.
+
+[[app]]
+id = "services"
+name = "Services"
+aliases = ["services", "windows services"]
+kind = "system"
+launch = ["services.msc"]
+actions = []
+
+[[app]]
+id = "device_manager"
+name = "Device Manager"
+aliases = ["device manager", "devices manager"]
+kind = "system"
+launch = ["devmgmt.msc"]
+actions = []
+
+[[app]]
+id = "disk_management"
+name = "Disk Management"
+aliases = ["disk management", "partition manager"]
+kind = "system"
+launch = ["diskmgmt.msc"]
+actions = []
+
+[[app]]
+id = "computer_management"
+name = "Computer Management"
+aliases = ["computer management"]
+kind = "system"
+launch = ["compmgmt.msc"]
+actions = []
+
+[[app]]
+id = "event_viewer"
+name = "Event Viewer"
+aliases = ["event viewer", "event logs"]
+kind = "system"
+launch = ["eventvwr.msc"]
+actions = []
+
+[[app]]
+id = "task_scheduler"
+name = "Task Scheduler"
+aliases = ["task scheduler"]
+kind = "system"
+launch = ["taskschd.msc"]
+actions = []
+
+[[app]]
+id = "group_policy"
+name = "Local Group Policy Editor"
+aliases = ["group policy", "group policy editor", "gpedit"]
+kind = "system"
+launch = ["gpedit.msc"]
+actions = []
+
+[[app]]
+id = "performance_monitor"
+name = "Performance Monitor"
+aliases = ["performance monitor", "perfmon"]
+kind = "system"
+launch = ["perfmon.msc"]
+actions = []
+
+[[app]]
+id = "resource_monitor"
+name = "Resource Monitor"
+aliases = ["resource monitor", "resmon"]
+kind = "system"
+launch = ["resmon"]
+actions = []
+
+[[app]]
+id = "system_information"
+name = "System Information"
+aliases = ["system information", "msinfo", "msinfo32"]
+kind = "system"
+launch = ["msinfo32"]
+actions = []
+
+[[app]]
+id = "system_configuration"
+name = "System Configuration"
+aliases = ["system configuration", "msconfig"]
+kind = "system"
+launch = ["msconfig"]
+actions = []
+
+[[app]]
+id = "registry_editor"
+name = "Registry Editor"
+aliases = ["registry editor", "regedit", "registry"]
+kind = "system"
+launch = ["regedit"]
+actions = []
+
+[[app]]
+id = "directx_diagnostic"
+name = "DirectX Diagnostic Tool"
+aliases = ["dxdiag", "directx diagnostic"]
+kind = "system"
+launch = ["dxdiag"]
+actions = []
+
+[[app]]
+id = "remote_desktop"
+name = "Remote Desktop Connection"
+aliases = ["remote desktop", "remote desktop connection", "mstsc"]
+kind = "system"
+launch = ["mstsc"]
+actions = []
+
+[[app]]
+id = "disk_cleanup"
+name = "Disk Cleanup"
+aliases = ["disk cleanup", "cleanmgr"]
+kind = "system"
+launch = ["cleanmgr"]
+actions = []
+
+[[app]]
+id = "defragment"
+name = "Defragment and Optimize Drives"
+aliases = ["defragment", "defrag", "optimize drives"]
+kind = "system"
+launch = ["dfrgui"]
+actions = []
+
+[[app]]
+id = "windows_features"
+name = "Windows Features"
+aliases = ["windows features", "turn windows features on or off", "optional features dialog"]
+kind = "system"
+launch = ["optionalfeatures"]
+actions = []
+
+[[app]]
+id = "character_map"
+name = "Character Map"
+aliases = ["character map", "charmap"]
+kind = "system"
+launch = ["charmap"]
+actions = []
+
+[[app]]
+id = "on_screen_keyboard"
+name = "On-Screen Keyboard"
+aliases = ["on screen keyboard", "osk"]
+kind = "system"
+launch = ["osk"]
+actions = []
+
+[[app]]
+id = "magnifier"
+name = "Magnifier"
+aliases = ["magnifier app"]
+kind = "system"
+launch = ["magnify"]
+actions = []
+
+[[app]]
+id = "narrator"
+name = "Narrator"
+aliases = ["narrator app"]
+kind = "system"
+launch = ["narrator"]
+actions = []
+
+[[app]]
+id = "memory_diagnostic"
+name = "Windows Memory Diagnostic"
+aliases = ["memory diagnostic", "ram test"]
+kind = "system"
+launch = ["mdsched"]
+actions = []
+
+[[app]]
+id = "certificate_manager"
+name = "Certificate Manager"
+aliases = ["certificate manager", "certificates"]
+kind = "system"
+launch = ["certmgr.msc"]
+actions = []
+
+[[app]]
+id = "local_users"
+name = "Local Users and Groups"
+aliases = ["local users and groups", "lusrmgr"]
+kind = "system"
+launch = ["lusrmgr.msc"]
+actions = []
+
+[[app]]
+id = "firewall_advanced"
+name = "Windows Defender Firewall with Advanced Security"
+aliases = ["advanced firewall", "firewall advanced security"]
+kind = "system"
+launch = ["wf.msc"]
+actions = []
+
+[[app]]
+id = "odbc"
+name = "ODBC Data Sources"
+aliases = ["odbc", "odbc data sources"]
+kind = "system"
+launch = ["odbcad32"]
+actions = []
+
+[[app]]
+id = "windows_version"
+name = "About Windows (winver)"
+aliases = ["winver", "windows version", "about windows"]
+kind = "system"
+launch = ["winver"]
+actions = []
+
+[[app]]
+id = "print_management"
+name = "Print Management"
+aliases = ["print management"]
+kind = "system"
+launch = ["printmanagement.msc"]
+actions = []
+
+[[app]]
+id = "shared_folders"
+name = "Shared Folders"
+aliases = ["shared folders"]
+kind = "system"
+launch = ["fsmgmt.msc"]
+actions = []
+
+[[app]]
+id = "component_services"
+name = "Component Services"
+aliases = ["component services", "dcomcnfg"]
+kind = "system"
+launch = ["dcomcnfg"]
+actions = []
+
+[[app]]
+id = "system_properties"
+name = "System Properties"
+aliases = ["system properties", "advanced system settings", "sysdm"]
+kind = "system"
+launch = ["control.exe"]
+launch_args = ["sysdm.cpl"]
+actions = []
+
+[[app]]
+id = "network_connections"
+name = "Network Connections"
+aliases = ["network connections", "network adapters", "ncpa"]
+kind = "system"
+launch = ["control.exe"]
+launch_args = ["ncpa.cpl"]
+actions = []
+
+[[app]]
+id = "sound_control_panel"
+name = "Sound control panel"
+aliases = ["sound control panel", "playback devices", "recording devices", "mmsys"]
+kind = "system"
+launch = ["control.exe"]
+launch_args = ["mmsys.cpl"]
+actions = []
+
+[[app]]
+id = "environment_variables"
+name = "Environment Variables"
+aliases = ["environment variables", "env vars", "path variable"]
+kind = "system"
+launch = ["rundll32.exe"]
+launch_args = ["sysdm.cpl,EditEnvironmentVariables"]
+actions = []

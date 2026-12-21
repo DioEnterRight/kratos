@@ -1,232 +1,486 @@
 /* ==========================================================================
-   KRATOS · hud-extension.js — peripheral HUD instruments
-   Adds freestanding radar-style gauges and a signal-bus ticker around the
-   existing panels. Runs after app.js; only inserts new kx- elements and
-   updates their own text. No network, no dependencies.
+   KRATOS · hud-extension.js — overlays
+   Destructive-action confirmation card (press-and-hold, TTL, trusted input
+   only), toasts, the 52-capability matrix, the shortcuts sheet and the
+   Bézier pointer motor behind the holographic ghost cursor. Talks to app.js
+   only through window.KRATOS (bus events + small APIs).
    ========================================================================== */
 
 (() => {
   'use strict';
 
-  const shell = document.getElementById('appShell');
-  const leftRail = document.querySelector('.rail-left');
-  const rightRail = document.querySelector('.rail-right');
-  if (!shell || !leftRail || !rightRail) return;
+  const K = window.KRATOS;
+  if (!K) return;
+  const { bus, loop, motion, util, state } = K;
+  const { $, clamp, esc, iconHtml } = util;
 
-  const RING_C = 2 * Math.PI * 41; // circumference for r=41 in a 100x100 viewBox
-  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  const jitter = (v, amt, lo, hi) => clamp(v + (Math.random() - 0.5) * amt, lo, hi);
+  // After the next paint (so CSS transitions run), with a timer fallback for throttled tabs.
+  const nextFrame = (fn) => {
+    let ran = false;
+    const run = () => {
+      if (!ran) {
+        ran = true;
+        fn();
+      }
+    };
+    requestAnimationFrame(() => requestAnimationFrame(run));
+    setTimeout(run, 120);
+  };
 
-  /* ───────────────────────── shared builders ───────────────────────── */
+  /* ───────────────────────── modal helpers (open/close with transitions, focus) ───────────────────────── */
 
-  function dial({ id, label, sub, value, unit }) {
-    const wrap = document.createElement('div');
-    wrap.className = 'kx-gauge';
-    wrap.innerHTML = `
-      <div class="kx-gauge-ring">
-        <svg viewBox="0 0 100 100" aria-hidden="true">
-          <circle class="kx-gauge-track" cx="50" cy="50" r="41"></circle>
-          <circle class="kx-gauge-ticks" cx="50" cy="50" r="47" pathLength="100"></circle>
-          <circle class="kx-gauge-fill" id="${id}Fill" cx="50" cy="50" r="41" stroke-dasharray="${(RING_C * 0.82).toFixed(1)} ${RING_C.toFixed(1)}" transform="rotate(-90 50 50)"></circle>
-          <circle class="kx-gauge-orbit" cx="50" cy="50" r="33"></circle>
-        </svg>
-        <div class="kx-gauge-center">
-          <strong id="${id}Value">${value}<small>${unit}</small></strong>
-          <span>${sub}</span>
-        </div>
-      </div>
-      <span class="kx-gauge-label">${label}</span>
-    `;
-    return wrap;
-  }
+  const FOCUSABLE = 'button:not([disabled]):not([hidden]), input:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
 
-  function meterRow(label, segments, value, live = '') {
-    const row = document.createElement('div');
-    row.className = 'kx-meter-row';
-    const name = document.createElement('span');
-    name.textContent = label;
-    const bar = document.createElement('span');
-    bar.className = 'kx-seg-meter';
-    bar.setAttribute('aria-hidden', 'true');
-    for (let i = 0; i < segments; i += 1) bar.appendChild(document.createElement('i'));
-    const read = document.createElement('b');
-    read.textContent = value;
-    if (live) read.dataset.live = live;
-    row.append(name, bar, read);
-    return row;
-  }
-
-  function paintMeter(row, level) {
-    const bars = row.querySelectorAll('.kx-seg-meter i');
-    bars.forEach((bar, i) => {
-      const threshold = (i + 1) / bars.length;
-      bar.classList.toggle('is-on', level >= threshold - 0.04);
+  function makeSheet(sheet, scrim, onOpen) {
+    let lastFocus = null;
+    let closeTimer = 0;
+    const api = {
+      open: false,
+      show() {
+        if (api.open) return;
+        api.open = true;
+        clearTimeout(closeTimer);
+        lastFocus = document.activeElement;
+        sheet.hidden = false;
+        if (scrim) scrim.hidden = false;
+        nextFrame(() => {
+          sheet.classList.add('is-open');
+          if (scrim) scrim.classList.add('is-open');
+        });
+        if (onOpen) onOpen();
+      },
+      hide() {
+        if (!api.open) return;
+        api.open = false;
+        sheet.classList.remove('is-open');
+        if (scrim) scrim.classList.remove('is-open');
+        closeTimer = setTimeout(() => {
+          sheet.hidden = true;
+          if (scrim) scrim.hidden = true;
+        }, motion.reduced ? 0 : 420);
+        if (lastFocus && typeof lastFocus.focus === 'function' && document.contains(lastFocus)) lastFocus.focus({ preventScroll: true });
+      },
+    };
+    sheet.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab' || !api.open) return;
+      const items = [...sheet.querySelectorAll(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
     });
+    if (scrim) scrim.addEventListener('click', () => api.hide());
+    return api;
   }
 
-  /* ───────────────────────── left: power + uplink ───────────────────────── */
+  /* ───────────────────────── toasts ───────────────────────── */
 
-  const power = dial({ id: 'kxPower', label: 'POWER CELL · NOMINAL', sub: 'CAPACITY', value: '98', unit: '%' });
-  const uplink = document.createElement('div');
-  uplink.className = 'kx-uplink';
-  const uplinkTitle = document.createElement('span');
-  uplinkTitle.className = 'kx-mini-title';
-  uplinkTitle.innerHTML = '<i></i>UPLINK / COMMS';
-  uplink.appendChild(uplinkTitle);
-  const uplinkRows = [
-    meterRow('LAN', 8, '6 NODES', 'lan'),
-    meterRow('TLS', 8, 'SEALED', 'tls'),
-    meterRow('MCP', 8, 'READY', 'mcp'),
-  ];
-  uplinkRows.forEach((row) => uplink.appendChild(row));
+  const stack = $('toastStack');
+  const TOAST_ICON = { info: 'i-info', success: 'i-check', warning: 'i-alert', critical: 'i-alert' };
+  const TOAST_LABEL = { info: 'NOTICE', success: 'DONE', warning: 'WARNING', critical: 'CRITICAL' };
 
-  const leftExtras = document.createElement('div');
-  leftExtras.className = 'kx-row kx-row-left';
-  leftExtras.append(power, uplink);
-  const leftAnchor = leftRail.querySelector('.memory-panel');
-  if (leftAnchor) leftAnchor.insertAdjacentElement('afterend', leftExtras);
-  else leftRail.appendChild(leftExtras);
+  function dismiss(el) {
+    if (el.classList.contains('is-leaving')) return;
+    el.classList.add('is-leaving');
+    setTimeout(() => el.remove(), motion.reduced ? 0 : 340);
+  }
 
-  /* ───────────────────────── right: atmosphere + subsystems ───────────────────────── */
-
-  const atmos = dial({ id: 'kxAtmos', label: 'ATMOSPHERE · SIMULATED', sub: 'MOSTLY CLEAR', value: '30', unit: '°' });
-  const matrix = document.createElement('div');
-  matrix.className = 'kx-matrix';
-  const matrixTitle = document.createElement('span');
-  matrixTitle.className = 'kx-mini-title';
-  matrixTitle.innerHTML = '<i></i>SUBSYSTEM MATRIX';
-  matrix.appendChild(matrixTitle);
-  const SUBSYSTEMS = [
-    ['MOTOR', 0.86, 'OK'],
-    ['VISION', 0.72, 'OK'],
-    ['VOICE DSP', 0.64, 'READY'],
-    ['CEREBRO', 0.9, 'OK'],
-    ['SENTRY', 0.58, 'HOLD'],
-    ['SWARM', 0.44, 'READY'],
-  ];
-  const matrixRows = SUBSYSTEMS.map(([name, level, state]) => {
-    const row = meterRow(name, 6, state);
-    paintMeter(row, level);
-    matrix.appendChild(row);
-    return row;
+  bus.on('toast', ({ text, level = 'info', title }) => {
+    const el = document.createElement('div');
+    el.className = 'toast is-new';
+    el.dataset.level = level;
+    el.setAttribute('role', level === 'critical' ? 'alert' : 'status');
+    el.innerHTML = `<span class="toast-icon">${iconHtml(TOAST_ICON[level] || 'i-info')}</span>`
+      + `<div class="toast-copy"><small>${esc(title || TOAST_LABEL[level] || 'NOTICE')}</small><p>${esc(text)}</p></div>`
+      + `<button class="toast-x" type="button" aria-label="Dismiss notification">${iconHtml('i-close', 'icon icon-sm')}</button>`
+      + '<i class="toast-life" aria-hidden="true"></i>';
+    stack.prepend(el);
+    util.enter(el);
+    const toasts = stack.querySelectorAll('.toast:not(.is-leaving)');
+    for (let i = 4; i < toasts.length; i += 1) dismiss(toasts[i]);
+    el.querySelector('.toast-x').addEventListener('click', () => dismiss(el));
+    const life = el.querySelector('.toast-life');
+    const duration = level === 'critical' ? 7000 : 4600;
+    if (typeof life.animate === 'function') {
+      const anim = life.animate([{ transform: 'scaleX(1)' }, { transform: 'scaleX(0)' }], { duration, easing: 'linear', fill: 'forwards' });
+      anim.onfinish = () => dismiss(el);
+      el.addEventListener('pointerenter', () => anim.pause());
+      el.addEventListener('pointerleave', () => anim.play());
+      el.addEventListener('focusin', () => anim.pause());
+      el.addEventListener('focusout', () => anim.play());
+    } else {
+      setTimeout(() => dismiss(el), duration);
+    }
   });
 
-  const rightRow = document.createElement('div');
-  rightRow.className = 'kx-row kx-row-right';
-  rightRow.append(atmos, matrix);
-  const rightAnchor = rightRail.querySelector('.telemetry-panel');
-  if (rightAnchor) rightAnchor.insertAdjacentElement('afterend', rightRow);
-  else rightRail.appendChild(rightRow);
+  /* ───────────────────────── confirmation card ───────────────────────── */
 
-  /* ───────────────────────── right: disk partition ───────────────────────── */
+  const card = $('confirmCard');
+  const holdBtn = $('confirmHold');
+  const holdLabel = $('confirmHoldLabel');
+  const ttlText = $('confirmTtl');
+  const ttlBar = $('confirmTtlBar');
+  const confirm = { pending: null, opened: 0, hold: 0, holding: null, armed: false, stopTtl: null, stopHold: null, lastFocus: null, closeTimer: 0 };
+  const HOLD_SECS = 1.0;
 
-  const disk = document.createElement('div');
-  disk.className = 'kx-disk';
-  disk.innerHTML = `
-    <div class="kx-disk-head">
-      <span class="kx-mini-title"><i></i>LOCAL VOLUME · NVME 0</span>
-      <span class="kx-disk-cap">512 GB</span>
-    </div>
-    <div class="kx-disk-bar" aria-hidden="true">
-      <i class="kx-disk-system" style="--w: 21%"></i>
-      <i class="kx-disk-vault" style="--w: 37%"></i>
-      <i class="kx-disk-free" style="--w: 42%"></i>
-    </div>
-    <div class="kx-disk-legend">
-      <span><i class="kx-disk-system"></i>SYSTEM <b>108</b></span>
-      <span><i class="kx-disk-vault"></i>VAULT <b>188</b></span>
-      <span><i class="kx-disk-free"></i>FREE <b id="kxDiskFree">216</b></span>
-    </div>
-  `;
-  rightRow.insertAdjacentElement('afterend', disk);
+  function setHold(v) {
+    confirm.hold = v;
+    holdBtn.style.setProperty('--hold', (clamp(v, 0, 1) * 100).toFixed(2));
+  }
 
-  /* ───────────────────────── signal bus ticker ───────────────────────── */
+  function resetHold() {
+    confirm.holding = null;
+    holdBtn.classList.remove('is-holding');
+    if (confirm.stopHold) {
+      confirm.stopHold();
+      confirm.stopHold = null;
+    }
+    if (!confirm.armed) {
+      // Spring back instead of snapping so a released hold reads as "not yet".
+      const from = confirm.hold;
+      const started = performance.now();
+      const stop = loop.add(() => {
+        const t = clamp((performance.now() - started) / 260, 0, 1);
+        setHold(from * (1 - t) * (1 - t));
+        if (t >= 1) stop();
+      }, { name: 'hold-release' });
+    }
+  }
 
-  const TICKS = [
-    'CAPTURE · 5.74 MS P50',
-    'MOTOR · 12 MS STEP',
-    'MEMORY · 14,208 FRAGMENTS',
-    'UPLINK · SEALED',
-    'MCP · STDIO READY',
-    'PLAN 07 · LOCAL',
-    'HUD · EXCLUDED FROM CAPTURE',
-    'VOICE DSP · EXECUTIVE',
-    'SAFETY · HARD BRAKE ARMED',
-    'DOCK · 6 NODES',
-  ];
-  const ticker = document.createElement('div');
-  ticker.className = 'kx-ticker';
-  ticker.setAttribute('aria-hidden', 'true');
-  const track = document.createElement('div');
-  track.className = 'kx-ticker-track';
-  for (let group = 0; group < 2; group += 1) {
-    const span = document.createElement('div');
-    span.className = 'kx-ticker-group';
-    TICKS.forEach((text, i) => {
-      const item = document.createElement('span');
-      item.className = 'kx-tick';
-      item.textContent = text;
-      if (i === TICKS.indexOf('DOCK · 6 NODES')) {
-        item.classList.add('kx-tick-live');
-        if (group === 0) item.id = 'kxTickDock';
+  function decide(approved, reason) {
+    if (!confirm.pending) return;
+    const id = confirm.pending.id;
+    bus.emit({ event: 'confirm:decision', id, approved, reason });
+  }
+
+  function startHold(source, e) {
+    if (!confirm.pending || confirm.armed || confirm.holding) return;
+    if (e && !e.isTrusted) return; // synthetic input can never confirm
+    if (state.halted) return;
+    confirm.holding = source;
+    holdBtn.classList.add('is-holding');
+    holdLabel.textContent = 'HOLDING…';
+    confirm.stopHold = loop.add((dt) => {
+      setHold(confirm.hold + dt / HOLD_SECS);
+      if (confirm.hold >= 1) {
+        confirm.armed = true;
+        holdBtn.classList.remove('is-holding');
+        holdBtn.classList.add('is-armed');
+        holdLabel.textContent = 'CONFIRMED';
+        confirm.stopHold();
+        confirm.stopHold = null;
+        confirm.holding = null;
+        setTimeout(() => decide(true, 'confirmed locally · press-and-hold 1.0 s'), 240);
       }
-      span.appendChild(item);
+    }, { name: 'hold' });
+  }
+
+  function endHold(source) {
+    if (confirm.holding && (!source || confirm.holding === source)) {
+      if (!confirm.armed) holdLabel.textContent = 'HOLD TO CONFIRM';
+      resetHold();
+    }
+  }
+
+  function openConfirm(pending) {
+    clearTimeout(confirm.closeTimer);
+    confirm.pending = pending;
+    confirm.opened = performance.now();
+    confirm.armed = false;
+    holdBtn.classList.remove('is-armed', 'is-holding');
+    card.classList.remove('is-expiring');
+    holdLabel.textContent = 'HOLD TO CONFIRM';
+    setHold(0);
+    $('confirmId').textContent = `ticket ${pending.id} · ${pending.capability}`;
+    $('confirmSummary').textContent = pending.summary;
+    $('confirmReason').textContent = pending.reason;
+    if (!confirm.lastFocus || !card.contains(document.activeElement)) confirm.lastFocus = document.activeElement;
+    card.hidden = false;
+    nextFrame(() => card.classList.add('is-open'));
+    holdBtn.focus({ preventScroll: true });
+    if (confirm.stopTtl) confirm.stopTtl();
+    const ttl = pending.ttl_secs || 30;
+    confirm.stopTtl = loop.add(() => {
+      const left = Math.max(0, ttl - (performance.now() - confirm.opened) / 1000);
+      ttlText.textContent = `${Math.ceil(left)}s`;
+      ttlBar.style.transform = `scaleX(${(left / ttl).toFixed(4)})`;
+      if (left <= 5 && !card.classList.contains('is-expiring')) card.classList.add('is-expiring');
+      if (left <= 0 && !confirm.armed) decide(false, 'expired');
+    }, { name: 'confirm-ttl', fps: 20 });
+  }
+
+  function closeConfirm() {
+    if (!confirm.pending && card.hidden) return;
+    const hadFocus = card.contains(document.activeElement);
+    confirm.pending = null;
+    endHold();
+    if (confirm.stopTtl) {
+      confirm.stopTtl();
+      confirm.stopTtl = null;
+    }
+    card.classList.remove('is-open', 'is-expiring');
+    confirm.closeTimer = setTimeout(() => {
+      card.hidden = true;
+      holdBtn.classList.remove('is-armed');
+      setHold(0);
+    }, motion.reduced ? 0 : 360);
+    if (hadFocus) {
+      const back = confirm.lastFocus && document.contains(confirm.lastFocus) && !card.contains(confirm.lastFocus) ? confirm.lastFocus : $('cmdInput');
+      back.focus({ preventScroll: true });
+    }
+    confirm.lastFocus = null;
+  }
+
+  bus.on('confirm', (e) => (e.pending ? openConfirm(e.pending) : closeConfirm()));
+
+  holdBtn.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    holdBtn.setPointerCapture?.(e.pointerId);
+    startHold('pointer', e);
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) holdBtn.addEventListener(type, () => endHold('pointer'));
+  holdBtn.addEventListener('click', (e) => e.preventDefault());
+  holdBtn.addEventListener('contextmenu', (e) => e.preventDefault());
+  holdBtn.addEventListener('keydown', (e) => {
+    if ((e.key === ' ' || e.key === 'Enter') && !e.repeat && !e.ctrlKey) {
+      e.preventDefault();
+      startHold('key', e);
+    }
+  });
+  holdBtn.addEventListener('keyup', (e) => {
+    if (e.key === ' ' || e.key === 'Enter') endHold('key');
+  });
+  document.addEventListener('keydown', (e) => {
+    if (confirm.pending && e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.repeat) {
+      e.preventDefault();
+      startHold('ctrl', e);
+    }
+  });
+  document.addEventListener('keyup', (e) => {
+    if (e.key === 'Enter' || e.key === 'Control' || e.key === 'Meta') endHold('ctrl');
+  });
+  window.addEventListener('blur', () => endHold());
+  $('confirmCancel').addEventListener('click', () => decide(false, 'cancelled locally'));
+
+  /* ───────────────────────── capability matrix ───────────────────────── */
+
+  const CAPS = K.capabilities || [];
+  const capSheet = $('capSheet');
+  const capSearch = $('capSearch');
+  const capResults = $('capResults');
+  const TRY = {
+    self_evolution: 'rot13 hello stark', chronos_predictive: 'coding mode', cerebro_memory: 'remember the demo is on friday',
+    iot_overlord: 'focus mode', voice_matrix: 'brief me', screen_processor: 'read my screen', desktop_control: 'tile my windows',
+    file_controller: 'delete old-notes.txt', open_app: 'open spotify', process_manager: 'kill process chrome', system_monitor: 'system status',
+    system_command: 'run command ipconfig /flushdns', power_controls: 'lock', audio_matrix: 'volume 35', media_controller: 'next track',
+    weather_report: 'weather', web_search: 'search the web for wgpu liquid glass', browser_control: 'open chrome', workspace_matrix: 'coding mode',
+    quick_timer: 'set a timer for 25 seconds', reminder: 'remind me in 2 minutes to stretch', proactive: 'brief me', network_auditor: 'system status',
+    airspace_sentinel: 'scan wifi networks', purge_protocol: 'empty the recycle bin', computer_settings: 'open display settings',
+  };
+  const filters = { setup: 'All', group: 'All', query: '' };
+  const SETUPS = ['All', 'Local', 'Needs setup', 'Hardware'];
+  const GROUPS = ['All', ...new Set(CAPS.map((c) => c.group))];
+  const indexOf = new Map(CAPS.map((c, i) => [c.id, i + 1]));
+
+  function chipRow(host, values, key, counts) {
+    host.innerHTML = values.map((v) => `<button type="button" class="filter-chip" data-key="${key}" data-value="${esc(v)}" aria-pressed="${filters[key] === v}">${esc(v)} <b>${counts(v)}</b></button>`).join('');
+  }
+
+  function renderFilters() {
+    chipRow($('capSetupFilters'), SETUPS, 'setup', (v) => (v === 'All' ? CAPS.length : CAPS.filter((c) => c.setup === v).length));
+    chipRow($('capGroupFilters'), GROUPS, 'group', (v) => (v === 'All' ? CAPS.length : CAPS.filter((c) => c.group === v).length));
+  }
+
+  function highlight(text, re) {
+    const safe = esc(text);
+    return re ? safe.replace(re, '<mark>$&</mark>') : safe;
+  }
+
+  function opsHtml(usage, re) {
+    return usage.split(' | ').map((op) => {
+      const trimmed = op.trim();
+      const sp = trimmed.search(/[\s{]/);
+      const name = sp > 0 ? trimmed.slice(0, sp) : trimmed;
+      const rest = sp > 0 ? trimmed.slice(sp) : '';
+      return `<span class="cap-op"><b>${highlight(name, re)}</b>${highlight(rest, re)}</span>`;
+    }).join('');
+  }
+
+  function renderCaps() {
+    const q = filters.query.trim().toLowerCase();
+    const re = q ? new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi') : null;
+    const list = CAPS.filter((c) => (filters.setup === 'All' || c.setup === filters.setup)
+      && (filters.group === 'All' || c.group === filters.group)
+      && (!q || `${c.id} ${c.name} ${c.summary} ${c.usage} ${c.group}`.toLowerCase().includes(q)));
+    $('capResultCount').textContent = `${list.length} of ${CAPS.length}`;
+    if (!list.length) {
+      capResults.innerHTML = `<p class="cap-empty">No capability matches “${esc(filters.query)}”. Try an op name such as <b>recall</b> or <b>scene</b>.</p>`;
+      return;
+    }
+    const groups = new Map();
+    list.forEach((c) => {
+      if (!groups.has(c.group)) groups.set(c.group, []);
+      groups.get(c.group).push(c);
     });
-    track.appendChild(span);
-  }
-  ticker.appendChild(track);
-  const footer = document.querySelector('.app-footer');
-  if (footer) footer.insertAdjacentElement('beforebegin', ticker);
-  else shell.appendChild(ticker);
-
-  /* ───────────────────────── live simulation ───────────────────────── */
-
-  const powerFill = document.getElementById('kxPowerFill');
-  const powerValue = document.getElementById('kxPowerValue');
-  const atmosFill = document.getElementById('kxAtmosFill');
-  const atmosSub = document.querySelector('#kxAtmosValue')?.parentElement?.querySelector('span');
-  const diskFree = document.getElementById('kxDiskFree');
-  const tickDock = document.getElementById('kxTickDock');
-
-  function paintDial(fill, fraction) {
-    if (!fill) return;
-    const f = clamp(fraction, 0, 1);
-    fill.setAttribute('stroke-dasharray', `${(RING_C * f).toFixed(1)} ${RING_C.toFixed(1)}`);
+    let html = '';
+    for (const [group, caps] of groups) {
+      html += `<section class="cap-group"><h3>${esc(group)} <span>${caps.length}</span></h3><div class="cap-grid">`;
+      for (const c of caps) {
+        const phrase = TRY[c.id] || `use ${c.name.toLowerCase()}`;
+        html += `<article class="cap-card" data-id="${esc(c.id)}">`
+          + `<div class="cap-card-head"><span class="cap-index">${String(indexOf.get(c.id)).padStart(2, '0')}</span><strong class="cap-name">${highlight(c.name, re)}</strong><code class="cap-id">${highlight(c.id, re)}</code><span class="setup-badge" data-setup="${esc(c.setup)}">${esc(c.setup)}</span></div>`
+          + `<p>${highlight(c.summary, re)}</p>`
+          + `<div class="cap-ops" aria-label="Accepted ops">${opsHtml(c.usage, re)}</div>`
+          + `<div class="cap-foot"><button type="button" class="cap-try" data-try="${esc(phrase)}" aria-label="Try ${esc(c.name)}: ${esc(phrase)}">TRY <span class="cap-try-phrase">${esc(phrase)}</span></button></div>`
+          + '</article>';
+      }
+      html += '</div></section>';
+    }
+    capResults.innerHTML = html;
   }
 
-  let powerLevel = 98;
-  let atmosTemp = 30;
-  let diskFreeGb = 216;
+  const caps = makeSheet(capSheet, $('capScrim'), () => {
+    renderFilters();
+    renderCaps();
+    setTimeout(() => capSearch.focus({ preventScroll: true }), motion.reduced ? 0 : 120);
+  });
 
-  function paintLevels() {
-    paintDial(powerFill, powerLevel / 100);
-    paintDial(atmosFill, atmosTemp / 45);
-    const rows = uplink.querySelectorAll('.kx-meter-row');
-    const levels = [6 / 8, 8 / 8, 6.5 / 8];
-    rows.forEach((row, i) => paintMeter(row, jitter(levels[i], 0.35, 0.25, 1)));
-    matrixRows.forEach((row, i) => {
-      const [name, base, state] = SUBSYSTEMS[i];
-      const level = jitter(base, 0.3, 0.2, 1);
-      paintMeter(row, level);
-      row.querySelector('b').textContent = level < 0.4 ? 'HOLD' : state;
-    });
-  }
+  capSearch.addEventListener('input', () => {
+    filters.query = capSearch.value;
+    renderCaps();
+  });
+  capSheet.addEventListener('click', (e) => {
+    const chip = e.target.closest('.filter-chip');
+    if (chip) {
+      filters[chip.dataset.key] = chip.dataset.value;
+      renderFilters();
+      renderCaps();
+      return;
+    }
+    const tryBtn = e.target.closest('.cap-try');
+    if (tryBtn) {
+      const input = $('cmdInput');
+      caps.hide();
+      input.value = tryBtn.dataset.try;
+      input.dispatchEvent(new Event('input'));
+      setTimeout(() => {
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(input.value.length, input.value.length);
+      }, motion.reduced ? 0 : 60);
+    }
+  });
+  $('capsBtn').addEventListener('click', () => caps.show());
+  $('capClose').addEventListener('click', () => caps.hide());
+  $('capsCount').textContent = String(CAPS.length);
+  $('capTotal').textContent = String(CAPS.length);
+  $('capResultCount').textContent = `${CAPS.length} of ${CAPS.length}`;
 
-  function simulate() {
-    powerLevel = jitter(powerLevel, 1.8, 96, 100);
-    atmosTemp = jitter(atmosTemp, 1.4, 28.4, 32.6);
-    diskFreeGb = jitter(diskFreeGb, 0.4, 215, 217);
-    if (powerValue) powerValue.innerHTML = `${Math.round(powerLevel)}<small>%</small>`;
-    const atmosValue = document.getElementById('kxAtmosValue');
-    if (atmosValue) atmosValue.innerHTML = `${Math.round(atmosTemp)}<small>°</small>`;
-    if (atmosSub) atmosSub.textContent = atmosTemp > 31 ? 'PARTLY CLEAR' : 'MOSTLY CLEAR';
-    if (diskFree) diskFree.textContent = diskFreeGb.toFixed(0);
-    if (tickDock) tickDock.textContent = `DOCK · ${5 + Math.round(Math.random())} NODES`;
-    paintLevels();
-  }
+  /* ───────────────────────── shortcuts sheet ───────────────────────── */
 
-  paintLevels();
-  window.setInterval(() => {
-    if (!document.hidden) simulate();
-  }, 2400);
+  const help = makeSheet($('helpOverlay'), null, () => setTimeout(() => $('helpClose').focus({ preventScroll: true }), 60));
+  $('helpBtn').addEventListener('click', () => help.show());
+  $('helpClose').addEventListener('click', () => help.hide());
+
+  /* ───────────────────────── Bézier pointer motor (ghost cursor) ───────────────────────── */
+
+  const cursor = $('ghostCursor');
+  const motor = (() => {
+    const pos = { x: window.innerWidth * 0.5, y: window.innerHeight * 0.62 };
+    let current = null;
+    let hideTimer = 0;
+    const api = {
+      active: false,
+      cancel() {
+        if (current) current.finish(true);
+        api.active = false;
+        cursor.classList.remove('is-active');
+      },
+      moveTo(x, y, { click = false } = {}) {
+        if (current) current.finish(true);
+        clearTimeout(hideTimer);
+        api.active = true;
+        cursor.classList.add('is-active');
+        const from = { ...pos };
+        const dist = Math.hypot(x - from.x, y - from.y);
+        const duration = motion.reduced ? 1 : clamp(dist * 0.55, 220, 640);
+        // Perpendicular control points give the arc a human, non-linear path.
+        const nx = -(y - from.y) / (dist || 1);
+        const ny = (x - from.x) / (dist || 1);
+        const bend = (Math.random() - 0.5) * dist * 0.5;
+        const c1 = { x: from.x + (x - from.x) * 0.3 + nx * bend, y: from.y + (y - from.y) * 0.3 + ny * bend };
+        const c2 = { x: from.x + (x - from.x) * 0.75 + nx * bend * 0.4, y: from.y + (y - from.y) * 0.75 + ny * bend * 0.4 };
+        const started = performance.now();
+        return new Promise((resolve) => {
+          const job = {
+            finish(cancelled) {
+              if (job.done) return;
+              job.done = true;
+              stop();
+              current = null;
+              if (!cancelled && click) {
+                const ripple = document.createElement('span');
+                ripple.className = 'ghost-ripple';
+                ripple.style.left = `${pos.x}px`;
+                ripple.style.top = `${pos.y}px`;
+                document.body.appendChild(ripple);
+                setTimeout(() => ripple.remove(), 800);
+              }
+              hideTimer = setTimeout(() => {
+                api.active = false;
+                cursor.classList.remove('is-active');
+              }, cancelled ? 0 : 900);
+              resolve(!cancelled);
+            },
+          };
+          const stop = loop.add(() => {
+            const t = clamp((performance.now() - started) / duration, 0, 1);
+            const e = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
+            const u = 1 - e;
+            pos.x = u * u * u * from.x + 3 * u * u * e * c1.x + 3 * u * e * e * c2.x + e * e * e * x;
+            pos.y = u * u * u * from.y + 3 * u * u * e * c1.y + 3 * u * e * e * c2.y + e * e * e * y;
+            cursor.style.transform = `translate3d(${(pos.x - 5).toFixed(1)}px, ${(pos.y - 3).toFixed(1)}px, 0)`;
+            if (t >= 1) job.finish(false);
+          }, { name: 'motor' });
+          current = job;
+        });
+      },
+    };
+    return api;
+  })();
+  K.motor = motor;
+
+  /* ───────────────────────── overlay API for app.js ───────────────────────── */
+
+  K.overlays = {
+    openCapabilities: () => caps.show(),
+    openHelp: () => help.show(),
+    isOpen: () => caps.open || help.open,
+    handleEscape() {
+      if (help.open) {
+        help.hide();
+        return true;
+      }
+      if (caps.open) {
+        if (capSearch.value && document.activeElement === capSearch) {
+          capSearch.value = '';
+          filters.query = '';
+          renderCaps();
+        } else {
+          caps.hide();
+        }
+        return true;
+      }
+      if (confirm.pending) {
+        decide(false, 'cancelled locally');
+        return true;
+      }
+      return false;
+    },
+  };
 })();

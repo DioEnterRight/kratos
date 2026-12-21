@@ -1,0 +1,19 @@
+name = "shutdown routine"
+aliases = ["end of day", "good night routine", "shutdown mode"]
+description = "Stops media, shows the desktop and shuts the PC down"
+confirm = true
+
+[[step]]
+cap = "media_controller"
+args = { op = "stop" }
+
+[[step]]
+app = "windows"
+action = "show_desktop"
+
+[[step]]
+wait_ms = 400
+
+[[step]]
+cap = "power_controls"
+args = { op = "shutdown" }

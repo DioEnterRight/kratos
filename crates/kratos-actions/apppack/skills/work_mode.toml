@@ -1,0 +1,19 @@
+name = "work mode"
+aliases = ["work setup", "kaam mode", "start work"]
+description = "VS Code, GitHub and the Spotify web player"
+
+[[step]]
+app = "vscode"
+action = "open"
+
+[[step]]
+app = "github"
+action = "open"
+
+[[step]]
+app = "spotify_web"
+action = "open"
+
+[[step]]
+wait_window = "vscode"
+timeout_ms = 10000

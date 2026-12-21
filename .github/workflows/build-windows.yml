@@ -1,11 +1,20 @@
 name: Build Windows exe
 
-# Builds kratos.exe on a real Windows runner (MSVC, same toolchain as the
-# one-click script) and attaches it to the run as a downloadable artifact.
-# Pushing a tag like v0.1.0 also publishes the exe as a GitHub Release asset.
+# Builds the two Windows binaries on a real Windows runner with the MSVC toolchain pinned in
+# rust-toolchain.toml (Rust 1.97.0):
 #
-# No secrets are needed. The build does not require API keys; Kratos reads
-# those at run time on your own PC.
+#   kratos.exe  the program, GUI subsystem: a double-click never shows a console window.
+#   kratos.com  the console launcher (crate kratos-console): shells resolve `kratos` to it because
+#               PATHEXT lists .COM before .EXE; it runs kratos.exe with the same arguments and
+#               console, waits, and passes the exit code on.
+#
+# Lints and tests the whole workspace, smoke-tests the CLI through kratos.com (exit codes, MCP stdio
+# through both binaries, the HUD hand-off), verifies the embedded icon/version/manifest resources and
+# PE subsystems, renders an offscreen HUD snapshot on the WARP adapter and uploads everything as the
+# `kratos-windows-x64` artifact. Pushing a `v*` tag also publishes kratos.exe, kratos.com and
+# SHA256SUMS as GitHub Release assets.
+#
+# No secrets are needed: Kratos reads API keys at run time on your own PC.
 
 on:
   push:
@@ -15,84 +24,408 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # only used by the release step on tag pushes
+  contents: read
 
 concurrency:
   group: build-windows-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a tag build half-way through publishing a release.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
 
 jobs:
   windows-exe:
-    name: kratos.exe (Windows x64, MSVC)
+    name: kratos.exe + kratos.com (Windows x64, MSVC)
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
 
-      - name: Install Rust 1.89 with the MSVC target
+      - name: Install Rust 1.97.0 (MSVC) with clippy and rustfmt
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.89.0"
+          toolchain: "1.97.0"
           targets: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 
-      - name: Cache cargo
+      - name: Cache cargo registry and build output
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: ". -> target"
+          cache-on-failure: true
 
-      - name: Build the release exe
-        run: cargo build --release -p kratos-app --locked
-
-      - name: Smoke-test the exe
-        shell: pwsh
+      - name: Toolchain versions
         run: |
-          $exe = "target\release\kratos.exe"
-          if (-not (Test-Path $exe)) { throw "kratos.exe was not produced" }
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "kratos --version failed" }
-          $caps = (& $exe capabilities --json) | ConvertFrom-Json
-          if ($caps.Count -ne 51) { throw "expected 51 capabilities, got $($caps.Count)" }
-          Write-Host "capabilities: $($caps.Count)"
+          rustc -Vv
+          if ($LASTEXITCODE -ne 0) { throw "rustc is not usable" }
+          cargo -V
+          cargo clippy -V
 
-      - name: Report size and checksum
-        shell: pwsh
+      # The tree is rustfmt-clean (rustfmt.toml at the root); keep it that way.
+      - name: rustfmt
+        run: cargo fmt --all --check
+
+      - name: Clippy (all targets, warnings are errors)
         run: |
-          $exe = "target\release\kratos.exe"
-          $size = [math]::Round((Get-Item $exe).Length / 1MB, 2)
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
-          $note = if ($size -gt 22) { " (over the 22 MB budget)" } else { "" }
-          Write-Host "kratos.exe: $size MB$note"
-          Write-Host "sha256: $hash"
-          @(
-            "### kratos.exe (Windows x64, MSVC)"
-            ""
-            "- Size: **$size MB**$note"
-            "- SHA-256: ``$hash``"
-            "- Download it from the **Artifacts** section of this run."
-          ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          # '--' is quoted so PowerShell passes it through to cargo verbatim.
+          cargo clippy --workspace --all-targets --locked '--' -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "clippy reported problems (exit $LASTEXITCODE)" }
 
-      # Informational only: the exe is already built at this point, and a
-      # missing API key or audio device is expected on a bare runner.
-      - name: Run kratos doctor (informational)
-        shell: pwsh
+      - name: Tests
+        run: |
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed (exit $LASTEXITCODE)" }
+
+      # build.rs (icon / version / manifest / COFF resource writers, shared by both binaries) carries
+      # its own unit tests; cargo never compiles build scripts in test mode.
+      - name: build.rs resource-writer tests
+        run: |
+          New-Item -ItemType Directory -Force -Path target | Out-Null
+          rustc --edition 2021 --test -D warnings crates/kratos-app/build.rs -o target/build-rs-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw "compiling the build.rs tests failed (exit $LASTEXITCODE)" }
+          & .\target\build-rs-tests.exe
+          if ($LASTEXITCODE -ne 0) { throw "build.rs tests failed (exit $LASTEXITCODE)" }
+
+      - name: Build the release binaries
+        run: |
+          cargo build --release -p kratos-app -p kratos-console --locked
+          if ($LASTEXITCODE -ne 0) { throw "release build failed (exit $LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\kratos.exe dist\kratos.exe -Force
+          # The launcher ships as kratos.com next to kratos.exe (PATHEXT: .COM before .EXE).
+          Copy-Item target\release\kratos-console.exe dist\kratos.com -Force
+
+      - name: Smoke-test the CLI through kratos.com
+        env:
+          KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
+        run: |
+          try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }  # kratos prints UTF-8
+          # MSVC-style quoting for every program, whatever its extension (the JSON below has quotes).
+          $PSNativeCommandArgumentPassing = 'Standard'
+          $com = (Resolve-Path 'dist\kratos.com').Path
+          $exe = (Resolve-Path 'dist\kratos.exe').Path
+
+          $versionOut = & $com --version
+          if ($LASTEXITCODE -ne 0) { throw "kratos.com --version failed (exit $LASTEXITCODE)" }
+          Write-Host "version: $versionOut"
+          $direct = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or "$direct" -ne "$versionOut") { throw "kratos.exe --version (direct, captured) printed '$direct' (exit $LASTEXITCODE)" }
+
+          # Exit codes must reach the shell unchanged through the launcher.
+          & $com definitely-not-a-command 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 2) { throw "a usage error should exit 2 through kratos.com, got $LASTEXITCODE" }
+          $gate = '{"op":"run","command":"echo kratos-ci"}'
+          & $com invoke system_command --args $gate | Out-Null
+          if ($LASTEXITCODE -ne 3) { throw "an unconfirmed destructive action should exit 3 through kratos.com, got $LASTEXITCODE" }
+          Write-Host "exit codes: usage error 2, not confirmed 3 (passed through kratos.com)"
+
+          $capsRaw = & $com capabilities --json
+          if ($LASTEXITCODE -ne 0) { throw "kratos capabilities --json failed (exit $LASTEXITCODE)" }
+          $caps = ($capsRaw -join "`n") | ConvertFrom-Json
+          $count = @($caps).Count
+          if ($count -ne 52) { throw "expected 52 capabilities, got $count" }
+          Write-Host "capabilities: $count"
+
+          & $com cursor restore
+          if ($LASTEXITCODE -ne 0) { throw "kratos cursor restore failed (exit $LASTEXITCODE)" }
+
+          $benchRaw = & $com bench --json --entries 200
+          if ($LASTEXITCODE -ne 0) { throw "kratos bench failed (exit $LASTEXITCODE)" }
+          $benchText = $benchRaw -join "`n"
+          $bench = $benchText | ConvertFrom-Json
+          $benchText | Set-Content -Path dist\bench-report.json -Encoding utf8
+          $search = $bench.memory.search
+          Write-Host "bench: Cerebro search p50 $($search.p50_ms) ms, p95 $($search.p95_ms) ms over $($bench.memory.entries) entries; telemetry p50 $($bench.telemetry.p50_ms) ms"
+
+          "KRATOS_VERSION_LINE=$versionOut" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "KRATOS_CAPABILITIES=$count" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          exit 0
+
+      - name: MCP stdio through kratos.com and kratos.exe
+        env:
+          KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
+        run: |
+          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+          $session = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}'
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+            '{"jsonrpc":"2.0","id":3,"method":"ping"}'
+          )
+          foreach ($name in 'kratos.com', 'kratos.exe') {
+            $bin = (Resolve-Path "dist\$name").Path
+            $lines = @($session | & $bin mcp 2>$null | Where-Object { $_.Trim() })
+            if ($LASTEXITCODE -ne 0) { throw "$name mcp exited $LASTEXITCODE" }
+            $replies = @{}
+            foreach ($line in $lines) {
+              $msg = $line | ConvertFrom-Json
+              if ($msg.jsonrpc -ne '2.0') { throw "$name mcp wrote a non-JSON-RPC line: $line" }
+              if ($null -ne $msg.id) { $replies[[int]$msg.id] = $msg }
+            }
+            foreach ($id in 1, 2, 3) {
+              if (-not $replies.ContainsKey($id) -or $null -eq $replies[$id].result) { throw "$name mcp: no result for id $id" }
+            }
+            $tools = @($replies[2].result.tools).Count
+            Write-Host "$name mcp: protocol $($replies[1].result.protocolVersion), $tools tools, ping ok"
+          }
+          $config = (& dist\kratos.com mcp --print-config) -join "`n" | ConvertFrom-Json
+          $command = $config.mcpServers.kratos.command
+          if (-not $command.EndsWith('kratos.exe')) { throw "mcp --print-config should point MCP clients at kratos.exe, got $command" }
+          Write-Host "mcp --print-config: $command"
+          exit 0
+
+      - name: HUD hand-off (kratos.com returns while the HUD runs)
+        timeout-minutes: 3
+        env:
+          KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
+        run: |
+          $com = (Resolve-Path 'dist\kratos.com').Path
+          $clock = [System.Diagnostics.Stopwatch]::StartNew()
+          & $com run --minimized
+          $code = $LASTEXITCODE
+          $clock.Stop()
+          # The HUD may or may not come up on a runner desktop; either way it must not outlive the step.
+          Get-Process kratos -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          & $com cursor restore | Out-Null
+          if ($code -ne 0) { throw "kratos.com run should hand off to the HUD and exit 0, got $code" }
+          if ($clock.Elapsed.TotalSeconds -gt 60) { throw "kratos.com waited $($clock.Elapsed.TotalSeconds) s instead of handing off" }
+          Write-Host ("kratos.com handed off to the HUD after {0:N1} s" -f $clock.Elapsed.TotalSeconds)
+          exit 0
+
+      - name: Verify PE subsystems, embedded icon, version info and manifest
+        run: |
+          $metaRaw = cargo metadata --no-deps --format-version 1 --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed (exit $LASTEXITCODE)" }
+          $expected = (($metaRaw -join "`n") | ConvertFrom-Json).packages |
+            Where-Object { $_.name -eq 'kratos-app' } | Select-Object -ExpandProperty version -First 1
+
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.ComponentModel;
+          using System.Runtime.InteropServices;
+
+          public static class KratosResources
+          {
+              [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+              private static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern uint SizeofResource(IntPtr module, IntPtr resource);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+              [DllImport("kernel32.dll")]
+              private static extern IntPtr LockResource(IntPtr data);
+              [DllImport("kernel32.dll")]
+              private static extern bool FreeLibrary(IntPtr module);
+
+              public static byte[] Read(string path, int type, int id)
+              {
+                  // LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE: map without running anything.
+                  IntPtr module = LoadLibraryExW(path, IntPtr.Zero, 0x2 | 0x20);
+                  if (module == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                  try
+                  {
+                      IntPtr resource = FindResourceW(module, new IntPtr(id), new IntPtr(type));
+                      if (resource == IntPtr.Zero) return null;
+                      uint size = SizeofResource(module, resource);
+                      IntPtr data = LockResource(LoadResource(module, resource));
+                      byte[] bytes = new byte[size];
+                      Marshal.Copy(data, bytes, 0, (int)size);
+                      return bytes;
+                  }
+                  finally
+                  {
+                      FreeLibrary(module);
+                  }
+              }
+          }
+          '@
+
+          # 2 = Windows GUI (no console on double-click), 3 = Windows CUI (shells wait for it).
+          $binaries = @(
+            @{ Name = 'kratos.exe'; Subsystem = 2; Description = 'KRATOS' }
+            @{ Name = 'kratos.com'; Subsystem = 3; Description = 'KRATOS console launcher' }
+          )
+          foreach ($binary in $binaries) {
+            $file = (Resolve-Path "dist\$($binary.Name)").Path
+
+            $bytes = [System.IO.File]::ReadAllBytes($file)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 0x5C)
+            if ($subsystem -ne $binary.Subsystem) { throw "$($binary.Name): PE subsystem $subsystem, expected $($binary.Subsystem)" }
+
+            $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+            if ($info.ProductName -ne 'KRATOS') { throw "$($binary.Name): ProductName is '$($info.ProductName)', expected 'KRATOS'" }
+            if ($info.ProductVersion -ne $expected) { throw "$($binary.Name): ProductVersion '$($info.ProductVersion)' != Cargo version '$expected'" }
+            if ($info.OriginalFilename -ne $binary.Name) { throw "$($binary.Name): OriginalFilename is '$($info.OriginalFilename)'" }
+            if ($info.FileDescription -ne $binary.Description) { throw "$($binary.Name): FileDescription is '$($info.FileDescription)'" }
+
+            $manifestBytes = [KratosResources]::Read($file, 24, 1)
+            if ($null -eq $manifestBytes) { throw "$($binary.Name): RT_MANIFEST #1 is missing" }
+            $manifestText = [System.Text.Encoding]::UTF8.GetString($manifestBytes)
+            $manifest = [xml]$manifestText
+            $setting = {
+              param([string]$name)
+              $node = $manifest.SelectSingleNode("//*[local-name()='$name']")
+              if ($null -eq $node) { return $null }
+              return $node.InnerText.Trim()
+            }
+            $checks = [ordered]@{
+              dpiAwareness   = 'PerMonitorV2, PerMonitor'
+              dpiAware       = 'true/pm'
+              longPathAware  = 'true'
+              activeCodePage = 'UTF-8'
+            }
+            foreach ($name in $checks.Keys) {
+              $value = & $setting $name
+              if ($value -ne $checks[$name]) { throw "$($binary.Name): manifest $name is '$value', expected '$($checks[$name])'" }
+            }
+            if ($manifestText -match 'consoleAllocationPolicy') { throw "$($binary.Name): the manifest must not set consoleAllocationPolicy" }
+            $level = $manifest.SelectSingleNode("//*[local-name()='requestedExecutionLevel']").GetAttribute('level')
+            if ($level -ne 'asInvoker') { throw "$($binary.Name): requestedExecutionLevel is '$level'" }
+
+            $group = [KratosResources]::Read($file, 14, 1)
+            if ($null -eq $group) { throw "$($binary.Name): RT_GROUP_ICON #1 is missing" }
+            $frames = [BitConverter]::ToUInt16($group, 4)
+            if ($frames -lt 1) { throw "$($binary.Name): the app icon has no frames" }
+
+            Write-Host ("{0}: subsystem {1}, {2} {3} ({4}), manifest {5} bytes, icon {6} frames" -f $binary.Name, $subsystem,
+              $info.ProductName, $info.ProductVersion, $info.FileDescription, $manifestBytes.Length, $frames)
+          }
+          exit 0
+
+      # Informational: a bare runner has no microphone, no API keys and no
+      # local LLM, so some checks are expected to warn.
+      - name: kratos doctor (informational)
         continue-on-error: true
+        timeout-minutes: 5
+        env:
+          KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
         run: |
-          & .\target\release\kratos.exe doctor --json | Tee-Object -FilePath doctor-report.json | Out-Null
+          try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }  # kratos prints UTF-8
+          $raw = & .\dist\kratos.com doctor --json
+          $code = $LASTEXITCODE
+          $text = $raw -join "`n"
+          $text | Set-Content -Path dist\doctor-report.json -Encoding utf8
+          try {
+            $doctor = $text | ConvertFrom-Json
+            Write-Host ("healthy: {0}  config: {1}" -f $doctor.ok, $doctor.config_path)
+            foreach ($c in $doctor.checks) { Write-Host ("  [{0,-4}] {1,-22} {2}" -f "$($c.level)".ToUpper(), $c.label, $c.detail) }
+          } catch {
+            Write-Host "::warning::doctor output was not JSON: $text"
+          }
+          if ($code -ne 0) { Write-Host "::warning::kratos doctor exited with $code (expected on a bare CI runner)" }
+          exit 0
 
-      - name: Upload kratos.exe as an artifact
+      - name: kratos ask (informational)
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
+        run: |
+          try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }  # kratos prints UTF-8
+          $raw = & .\dist\kratos.com ask "what time is it" --json
+          $code = $LASTEXITCODE
+          Write-Host ($raw -join "`n")
+          if ($code -ne 0) { Write-Host "::warning::kratos ask exited with $code" }
+          exit 0
+
+      - name: Offscreen HUD snapshot (WARP)
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
+        run: |
+          & .\dist\kratos.com snapshot --out dist\hud.png --width 1600 --height 900 --mode executing
+          $code = $LASTEXITCODE
+          if ($code -eq 0 -and (Test-Path dist\hud.png)) {
+            Write-Host ("hud.png: {0:N0} bytes" -f (Get-Item dist\hud.png).Length)
+          } else {
+            Write-Host "::warning::kratos snapshot did not produce dist\hud.png (exit $code)"
+          }
+          exit 0
+
+      - name: Sizes, checksums and summary
+        run: |
+          $lines = foreach ($name in 'kratos.exe', 'kratos.com') {
+            $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          # sha256sum format with LF endings, so `sha256sum --check SHA256SUMS` works anywhere.
+          [System.IO.File]::WriteAllText("$PWD\dist\SHA256SUMS", (($lines -join "`n") + "`n"))
+          $exeMb = [math]::Round((Get-Item dist\kratos.exe).Length / 1048576, 2)
+          $comKb = [math]::Round((Get-Item dist\kratos.com).Length / 1024, 1)
+          $note = if ($exeMb -gt 22) { ' (over the 22 MB budget)' } else { '' }
+          Write-Host "kratos.exe: $exeMb MB$note"
+          Write-Host "kratos.com: $comKb KB"
+          Get-Content dist\SHA256SUMS | ForEach-Object { Write-Host "sha256 $_" }
+          $snapshot = if (Test-Path dist\hud.png) { 'attached as `hud.png`' } else { 'not produced (see the snapshot step)' }
+          $sums = (Get-Content dist\SHA256SUMS | ForEach-Object { "  - ``$_``" })
+          @(
+            '### kratos.exe + kratos.com (Windows x64, MSVC)'
+            ''
+            "- Version: **$env:KRATOS_VERSION_LINE**"
+            "- kratos.exe (GUI subsystem): **$exeMb MB**$note"
+            "- kratos.com (console launcher): **$comKb KB**"
+            '- SHA-256:'
+            $sums
+            "- Capabilities: $env:KRATOS_CAPABILITIES"
+            "- HUD snapshot: $snapshot"
+            '- Keep both files in one folder: double-click kratos.exe for the HUD; type `kratos …` in a terminal (runs kratos.com).'
+            '- Download them from the **Artifacts** section of this run (`kratos-windows-x64`).'
+          ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          exit 0
+
+      - name: Upload the kratos-windows-x64 artifact
         uses: actions/upload-artifact@v4
         with:
           name: kratos-windows-x64
-          path: target/release/kratos.exe
+          path: |
+            dist/kratos.exe
+            dist/kratos.com
+            dist/SHA256SUMS
+            dist/hud.png
+            dist/doctor-report.json
+            dist/bench-report.json
           if-no-files-found: error
           retention-days: 90
 
-      - name: Attach kratos.exe to a GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
+  release:
+    name: Publish the GitHub Release (v* tags)
+    needs: windows-exe
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the built binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: kratos-windows-x64
+          path: dist
+
+      - name: Verify the checksums
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+
+      - name: Attach kratos.exe, kratos.com and SHA256SUMS to the release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/kratos.exe
+          files: |
+            dist/kratos.exe
+            dist/kratos.com
+            dist/SHA256SUMS
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true

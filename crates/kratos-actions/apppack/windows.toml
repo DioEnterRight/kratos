@@ -1,0 +1,477 @@
+# Windows 11 shell chords and built-in apps. Shell chords are `global`: they
+# act on whatever is in front, so no window has to be focused first.
+
+[[app]]
+id = "windows"
+name = "Windows"
+aliases = ["windows", "windows shell", "desktop", "taskbar"]
+kind = "system"
+global = true
+actions = [
+  { id = "show_desktop", label = "Show the desktop", keys = "win+d", say = ["show desktop", "go to desktop", "minimize everything", "desktop dikhao"] },
+  { id = "file_explorer", label = "Open File Explorer", keys = "win+e" },
+  { id = "settings", label = "Open Windows Settings", keys = "win+i" },
+  { id = "clipboard_panel", label = "Open the Windows clipboard history panel", keys = "win+v", say = ["windows clipboard", "paste from clipboard history"] },
+  { id = "emoji", label = "Open the emoji panel", keys = "win+period", say = ["emoji panel", "emoji picker", "emojis"] },
+  { id = "snap_left", label = "Snap window left", keys = "win+left", say = ["snap left", "snap the window left", "window left"] },
+  { id = "snap_right", label = "Snap window right", keys = "win+right", say = ["snap right", "snap the window right", "window right"] },
+  { id = "maximize_window", label = "Maximize the window", keys = "win+up", say = ["maximize this window", "maximize window"] },
+  { id = "minimize_window", label = "Minimize or restore down the window", keys = "win+down", say = ["minimize this window", "minimize window"] },
+  { id = "stretch_vertical", label = "Stretch window to the top and bottom", keys = "win+shift+up" },
+  { id = "move_monitor_left", label = "Move window to the left monitor", keys = "win+shift+left", say = ["move window to the left screen"] },
+  { id = "move_monitor_right", label = "Move window to the right monitor", keys = "win+shift+right", say = ["move window to the right screen", "move to other monitor"] },
+  { id = "snap_layouts", label = "Open snap layouts", keys = "win+z" },
+  { id = "minimize_all", label = "Minimize all windows", keys = "win+m" },
+  { id = "restore_all", label = "Restore minimized windows", keys = "win+shift+m" },
+  { id = "minimize_others", label = "Minimize all but the active window", keys = "win+home" },
+  { id = "task_view", label = "Open Task View", keys = "win+tab", say = ["task view", "show all windows"] },
+  { id = "new_desktop", label = "New virtual desktop", keys = "win+ctrl+d", say = ["new desktop", "add a desktop", "naya desktop"] },
+  { id = "next_desktop", label = "Switch to the next virtual desktop", keys = "win+ctrl+right", say = ["next desktop", "desktop right"] },
+  { id = "prev_desktop", label = "Switch to the previous virtual desktop", keys = "win+ctrl+left", say = ["previous desktop", "desktop left"] },
+  { id = "close_desktop", label = "Close the current virtual desktop", keys = "win+ctrl+f4", say = ["close this desktop"] },
+  { id = "task_manager", label = "Open Task Manager", keys = "ctrl+shift+esc", say = ["task manager kholo"] },
+  { id = "snip", label = "Snip part of the screen", keys = "win+shift+s", say = ["snip", "snipping", "screen snip", "snip the screen", "screen clip"] },
+  { id = "print_screen", label = "Print Screen key", keys = "printscreen" },
+  { id = "screenshot_to_file", label = "Save a full screenshot to Pictures", keys = "win+printscreen", say = ["save a screenshot to pictures"] },
+  { id = "voice_typing", label = "Start voice typing", keys = "win+h", say = ["voice typing", "dictation", "dictate"] },
+  { id = "quick_settings", label = "Open quick settings", keys = "win+a", say = ["quick settings", "action center"] },
+  { id = "notifications", label = "Open notifications and calendar", keys = "win+n", say = ["notification center", "show notifications", "open notifications"] },
+  { id = "run_dialog", label = "Open the Run dialog", keys = "win+r", say = ["run dialog", "run box"] },
+  { id = "game_bar", label = "Open Xbox Game Bar", keys = "win+g", say = ["game bar"] },
+  { id = "record_clip", label = "Record the last 30 seconds (Game Bar)", keys = "win+alt+g" },
+  { id = "start_recording", label = "Start or stop Game Bar recording", keys = "win+alt+r", say = ["record my screen", "screen recording"] },
+  { id = "quick_link", label = "Open the Quick Link menu", keys = "win+x" },
+  { id = "search", label = "Open Windows search", keys = "win+s", say = ["windows search", "start search"] },
+  { id = "start_menu", label = "Open the Start menu", keys = "win", say = ["start menu", "open start"] },
+  { id = "project", label = "Choose a presentation display mode", keys = "win+p", say = ["project screen", "second screen mode", "duplicate display"] },
+  { id = "cast", label = "Cast to a wireless display", keys = "win+k", say = ["cast my screen", "cast screen"] },
+  { id = "accessibility", label = "Open accessibility quick settings", keys = "win+u" },
+  { id = "narrator", label = "Turn Narrator on or off", keys = "win+ctrl+enter" },
+  { id = "magnifier_on", label = "Turn on Magnifier and zoom in", keys = "win+plus", say = ["magnifier", "zoom the screen"] },
+  { id = "magnifier_out", label = "Zoom out with Magnifier", keys = "win+minus" },
+  { id = "magnifier_off", label = "Close Magnifier", keys = "win+esc" },
+  { id = "on_screen_keyboard", label = "Open the on-screen keyboard", keys = "win+ctrl+o" },
+  { id = "color_filters", label = "Toggle color filters", keys = "win+ctrl+c" },
+  { id = "widgets", label = "Open widgets", keys = "win+w" },
+  { id = "focus_tray", label = "Focus the notification area", keys = "win+b" },
+  { id = "cycle_taskbar", label = "Cycle through taskbar apps", keys = "win+t" },
+  { id = "taskbar_1", label = "Open taskbar app 1", keys = "win+1" },
+  { id = "taskbar_2", label = "Open taskbar app 2", keys = "win+2" },
+  { id = "taskbar_3", label = "Open taskbar app 3", keys = "win+3" },
+  { id = "taskbar_4", label = "Open taskbar app 4", keys = "win+4" },
+  { id = "taskbar_5", label = "Open taskbar app 5", keys = "win+5" },
+  { id = "taskbar_6", label = "Open taskbar app 6", keys = "win+6" },
+  { id = "taskbar_7", label = "Open taskbar app 7", keys = "win+7" },
+  { id = "taskbar_8", label = "Open taskbar app 8", keys = "win+8" },
+  { id = "taskbar_9", label = "Open taskbar app 9", keys = "win+9" },
+  { id = "peek_desktop", label = "Peek at the desktop", keys = "win+comma" },
+  { id = "switch_app", label = "Switch between open apps", keys = "alt+tab", say = ["switch window", "switch app", "alt tab"] },
+  { id = "switch_input", label = "Switch keyboard input language", keys = "win+space", say = ["switch keyboard language", "change input language"] },
+  { id = "feedback_hub", label = "Open Feedback Hub", keys = "win+f" },
+  { id = "system_about", label = "Open System About", keys = "win+pause" },
+  { id = "sound_output", label = "Choose the sound output device", keys = "win+ctrl+v", say = ["sound output", "change speaker", "audio output device"] },
+  { id = "show_date_time", label = "Show the date and time on the taskbar", keys = "win+alt+d" },
+  { id = "toggle_hdr", label = "Toggle HDR", keys = "win+alt+b" },
+  { id = "mute_call_mic", label = "Mute the microphone in a supported call", keys = "win+alt+k" },
+  { id = "restart_graphics", label = "Restart the graphics driver", keys = "win+ctrl+shift+b", say = ["restart graphics driver", "fix black screen"] },
+  { id = "copy", label = "Copy", keys = "ctrl+c", say = ["copy this", "copy karo"] },
+  { id = "cut", label = "Cut", keys = "ctrl+x", say = ["cut this"] },
+  { id = "paste", label = "Paste", keys = "ctrl+v", say = ["paste this", "paste karo"] },
+  { id = "paste_plain", label = "Paste as plain text", keys = "ctrl+shift+v", say = ["paste plain text", "paste without formatting"] },
+  { id = "undo", label = "Undo", keys = "ctrl+z", say = ["undo that", "undo karo"] },
+  { id = "redo", label = "Redo", keys = "ctrl+y", say = ["redo that"] },
+  { id = "select_all", label = "Select all", keys = "ctrl+a", say = ["select everything", "sab select karo"] },
+  { id = "save", label = "Save", keys = "ctrl+s", say = ["save this", "save karo", "save the file"] },
+  { id = "enter", label = "Press Enter", keys = "enter", say = ["press enter", "hit enter", "enter dabao"] },
+  { id = "escape", label = "Press Escape", keys = "esc", say = ["press escape", "hit escape"] },
+  { id = "tab_key", label = "Press Tab", keys = "tab", say = ["press tab"] },
+  { id = "context_menu", label = "Open the context menu", keys = "shift+f10", say = ["right click menu", "context menu"] },
+]
+
+[[app]]
+id = "explorer"
+name = "File Explorer"
+aliases = ["file explorer", "explorer", "files", "my files", "file manager"]
+kind = "desktop"
+launch = ["explorer"]
+exe = ["explorer.exe"]
+title = ["File Explorer", "Home", "This PC", "Downloads", "Documents", "Desktop", "Pictures", "Music", "Videos", "Gallery"]
+actions = [
+  { id = "new_folder", label = "New folder", keys = "ctrl+shift+n", say = ["create a new folder", "make a folder", "naya folder"] },
+  { id = "new_window", label = "New window", keys = "ctrl+n" },
+  { id = "new_tab", label = "New tab", keys = "ctrl+t" },
+  { id = "close_tab", label = "Close tab", keys = "ctrl+w" },
+  { id = "next_tab", label = "Next tab", keys = "ctrl+tab" },
+  { id = "prev_tab", label = "Previous tab", keys = "ctrl+shift+tab" },
+  { id = "rename", label = "Rename the selected item", keys = "f2", say = ["rename this", "rename file"] },
+  { id = "properties", label = "Show properties", keys = "alt+enter", say = ["file properties"] },
+  { id = "address_bar", label = "Focus the address bar", keys = "alt+d" },
+  { id = "search", label = "Search this folder", keys = "ctrl+e", say = ["search files here"] },
+  { id = "up", label = "Up one folder", keys = "alt+up", say = ["parent folder", "go up a folder"] },
+  { id = "back", label = "Go back", keys = "alt+left" },
+  { id = "forward", label = "Go forward", keys = "alt+right" },
+  { id = "refresh", label = "Refresh", keys = "f5" },
+  { id = "preview_pane", label = "Toggle the preview pane", keys = "alt+p" },
+  { id = "details_pane", label = "Toggle the details pane", keys = "alt+shift+p" },
+  { id = "view_extra_large", label = "Extra large icons view", keys = "ctrl+shift+1" },
+  { id = "view_large", label = "Large icons view", keys = "ctrl+shift+2" },
+  { id = "view_medium", label = "Medium icons view", keys = "ctrl+shift+3" },
+  { id = "view_small", label = "Small icons view", keys = "ctrl+shift+4" },
+  { id = "view_list", label = "List view", keys = "ctrl+shift+5" },
+  { id = "view_details", label = "Details view", keys = "ctrl+shift+6", say = ["details view"] },
+  { id = "view_tiles", label = "Tiles view", keys = "ctrl+shift+7" },
+  { id = "view_content", label = "Content view", keys = "ctrl+shift+8" },
+  { id = "expand_nav", label = "Show the current folder in the navigation pane", keys = "ctrl+shift+e" },
+  { id = "select_all", label = "Select all", keys = "ctrl+a" },
+  { id = "copy", label = "Copy", keys = "ctrl+c" },
+  { id = "cut", label = "Cut", keys = "ctrl+x" },
+  { id = "paste", label = "Paste", keys = "ctrl+v" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+  { id = "delete", label = "Move the selection to the Recycle Bin", keys = "delete", confirm = "Deletes the selected files (they go to the Recycle Bin)." },
+  { id = "delete_permanently", label = "Delete the selection permanently", keys = "shift+delete", confirm = "Permanently deletes the selected files; they skip the Recycle Bin." },
+]
+
+[[app]]
+id = "notepad"
+name = "Notepad"
+aliases = ["notepad", "note pad"]
+kind = "desktop"
+launch = ["notepad"]
+aumid = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"
+exe = ["notepad.exe"]
+actions = [
+  { id = "new_tab", label = "New tab", keys = "ctrl+n" },
+  { id = "new_window", label = "New window", keys = "ctrl+shift+n" },
+  { id = "open_file", label = "Open a file", keys = "ctrl+o" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "save_as", label = "Save as", keys = "ctrl+shift+s" },
+  { id = "save_all", label = "Save all tabs", keys = "ctrl+alt+s" },
+  { id = "print", label = "Print", keys = "ctrl+p" },
+  { id = "close_tab", label = "Close tab", keys = "ctrl+w" },
+  { id = "find", label = "Find", keys = "ctrl+f" },
+  { id = "replace", label = "Replace", keys = "ctrl+h" },
+  { id = "find_next", label = "Find next", keys = "f3" },
+  { id = "find_prev", label = "Find previous", keys = "shift+f3" },
+  { id = "go_to_line", label = "Go to line", keys = "ctrl+g" },
+  { id = "time_date", label = "Insert the time and date", keys = "f5", say = ["insert date", "insert time"] },
+  { id = "select_all", label = "Select all", keys = "ctrl+a" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+  { id = "redo", label = "Redo", keys = "ctrl+y" },
+  { id = "zoom_in", label = "Zoom in", keys = "ctrl+plus" },
+  { id = "zoom_out", label = "Zoom out", keys = "ctrl+minus" },
+  { id = "zoom_reset", label = "Reset zoom", keys = "ctrl+0" },
+  { id = "next_tab", label = "Next tab", keys = "ctrl+tab" },
+  { id = "prev_tab", label = "Previous tab", keys = "ctrl+shift+tab" },
+]
+
+[[app]]
+id = "paint"
+name = "Paint"
+aliases = ["paint", "ms paint", "mspaint"]
+kind = "desktop"
+launch = ["mspaint"]
+aumid = "Microsoft.Paint_8wekyb3d8bbwe!App"
+exe = ["mspaint.exe"]
+actions = [
+  { id = "new_file", label = "New canvas", keys = "ctrl+n" },
+  { id = "open_file", label = "Open a picture", keys = "ctrl+o" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "save_as", label = "Save as", keys = "f12" },
+  { id = "print", label = "Print", keys = "ctrl+p" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+  { id = "redo", label = "Redo", keys = "ctrl+y" },
+  { id = "select_all", label = "Select all", keys = "ctrl+a" },
+  { id = "copy", label = "Copy", keys = "ctrl+c" },
+  { id = "paste", label = "Paste", keys = "ctrl+v" },
+  { id = "image_properties", label = "Image properties", keys = "ctrl+e" },
+  { id = "resize", label = "Resize and skew", keys = "ctrl+w" },
+  { id = "rulers", label = "Show or hide rulers", keys = "ctrl+r" },
+  { id = "gridlines", label = "Show or hide gridlines", keys = "ctrl+g" },
+  { id = "zoom_in", label = "Zoom in", keys = "ctrl+pageup" },
+  { id = "zoom_out", label = "Zoom out", keys = "ctrl+pagedown" },
+  { id = "fullscreen", label = "Full screen view", keys = "f11" },
+  { id = "crop", label = "Crop to the selection", keys = "ctrl+shift+x" },
+]
+
+[[app]]
+id = "calculator"
+name = "Calculator"
+aliases = ["calculator", "calc", "calculator app"]
+kind = "desktop"
+launch = ["calc"]
+aumid = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+exe = ["CalculatorApp.exe", "ApplicationFrameHost.exe"]
+title = ["Calculator"]
+actions = [
+  { id = "calculate", label = "Calculate an expression", text = "{expr}=", say = ["calculate"] },
+  { id = "standard", label = "Standard mode", keys = "alt+1" },
+  { id = "scientific", label = "Scientific mode", keys = "alt+2", say = ["scientific calculator"] },
+  { id = "graphing", label = "Graphing mode", keys = "alt+3" },
+  { id = "programmer", label = "Programmer mode", keys = "alt+4", say = ["programmer calculator"] },
+  { id = "date_calculation", label = "Date calculation mode", keys = "alt+5" },
+  { id = "clear", label = "Clear", keys = "esc", say = ["clear the calculator"] },
+  { id = "clear_entry", label = "Clear entry", keys = "delete" },
+  { id = "memory_store", label = "Memory store", keys = "ctrl+m" },
+  { id = "memory_recall", label = "Memory recall", keys = "ctrl+r" },
+  { id = "memory_clear", label = "Memory clear", keys = "ctrl+l" },
+  { id = "memory_add", label = "Memory add", keys = "ctrl+p" },
+  { id = "memory_subtract", label = "Memory subtract", keys = "ctrl+q" },
+  { id = "negate", label = "Negate", keys = "f9" },
+  { id = "reciprocal", label = "Reciprocal", keys = "r" },
+  { id = "history", label = "Show or hide history", keys = "ctrl+h" },
+  { id = "copy_result", label = "Copy the result", keys = "ctrl+c" },
+]
+
+[[app]]
+id = "terminal"
+name = "Windows Terminal"
+aliases = ["terminal", "windows terminal", "wt"]
+kind = "desktop"
+launch = ["wt"]
+aumid = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+exe = ["WindowsTerminal.exe"]
+actions = [
+  { id = "new_tab", label = "New tab", keys = "ctrl+shift+t" },
+  { id = "new_window", label = "New window", keys = "ctrl+shift+n" },
+  { id = "close_pane", label = "Close pane", keys = "ctrl+shift+w" },
+  { id = "duplicate_pane", label = "Split by duplicating the pane", keys = "alt+shift+d", say = ["split terminal", "split pane"] },
+  { id = "split_right", label = "Split pane to the right", keys = "alt+shift+plus" },
+  { id = "split_down", label = "Split pane down", keys = "alt+shift+minus" },
+  { id = "next_tab", label = "Next tab", keys = "ctrl+tab" },
+  { id = "prev_tab", label = "Previous tab", keys = "ctrl+shift+tab" },
+  { id = "tab_1", label = "Switch to tab 1", keys = "ctrl+alt+1" },
+  { id = "tab_2", label = "Switch to tab 2", keys = "ctrl+alt+2" },
+  { id = "tab_3", label = "Switch to tab 3", keys = "ctrl+alt+3" },
+  { id = "tab_4", label = "Switch to tab 4", keys = "ctrl+alt+4" },
+  { id = "tab_5", label = "Switch to tab 5", keys = "ctrl+alt+5" },
+  { id = "find", label = "Find", keys = "ctrl+shift+f" },
+  { id = "settings", label = "Open settings", keys = "ctrl+comma" },
+  { id = "command_palette", label = "Open the command palette", keys = "ctrl+shift+p" },
+  { id = "new_tab_menu", label = "Open the new tab menu", keys = "ctrl+shift+space" },
+  { id = "zoom_in", label = "Increase font size", keys = "ctrl+plus" },
+  { id = "zoom_out", label = "Decrease font size", keys = "ctrl+minus" },
+  { id = "zoom_reset", label = "Reset font size", keys = "ctrl+0" },
+  { id = "fullscreen", label = "Toggle full screen", keys = "f11" },
+  { id = "profile_1", label = "New tab with profile 1", keys = "ctrl+shift+1" },
+  { id = "profile_2", label = "New tab with profile 2", keys = "ctrl+shift+2" },
+  { id = "profile_3", label = "New tab with profile 3", keys = "ctrl+shift+3" },
+]
+
+[[app]]
+id = "media_player"
+name = "Media Player"
+aliases = ["media player", "windows media player", "groove", "music player"]
+kind = "desktop"
+launch = ["shell:AppsFolder\\Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"]
+aumid = "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"
+exe = ["Microsoft.Media.Player.exe"]
+title = ["Media Player"]
+actions = [
+  { id = "play_pause", label = "Play or pause", keys = "ctrl+p" },
+  { id = "next_track", label = "Next track", keys = "ctrl+f" },
+  { id = "prev_track", label = "Previous track", keys = "ctrl+b" },
+  { id = "shuffle", label = "Toggle shuffle", keys = "ctrl+h" },
+  { id = "repeat", label = "Toggle repeat", keys = "ctrl+t" },
+  { id = "mute", label = "Mute", keys = "f7" },
+  { id = "volume_down", label = "Volume down", keys = "f8" },
+  { id = "volume_up", label = "Volume up", keys = "f9" },
+]
+
+[[app]]
+id = "photos"
+name = "Photos"
+aliases = ["photos", "photos app", "gallery"]
+kind = "store"
+launch = ["ms-photos:"]
+aumid = "Microsoft.Windows.Photos_8wekyb3d8bbwe!App"
+exe = ["Photos.exe"]
+title = ["Photos"]
+actions = [
+  { id = "next", label = "Next photo", keys = "right", say = ["next photo"] },
+  { id = "previous", label = "Previous photo", keys = "left", say = ["previous photo"] },
+  { id = "rotate", label = "Rotate", keys = "ctrl+r", say = ["rotate the photo"] },
+  { id = "fullscreen", label = "Full screen", keys = "f11" },
+  { id = "delete", label = "Delete the photo", keys = "delete", confirm = "Deletes the photo on screen." },
+]
+
+[[app]]
+id = "snipping_tool"
+name = "Snipping Tool"
+aliases = ["snipping tool", "snip tool", "snip and sketch"]
+kind = "store"
+launch = ["ms-screenclip:"]
+aumid = "Microsoft.ScreenSketch_8wekyb3d8bbwe!App"
+exe = ["SnippingTool.exe"]
+title = ["Snipping Tool"]
+actions = [
+  { id = "new_snip", label = "New snip", keys = "ctrl+n" },
+  { id = "save", label = "Save the snip", keys = "ctrl+s" },
+  { id = "copy", label = "Copy the snip", keys = "ctrl+c" },
+]
+
+[[app]]
+id = "task_manager"
+name = "Task Manager"
+aliases = ["task manager", "taskmgr"]
+kind = "system"
+launch = ["taskmgr"]
+exe = ["Taskmgr.exe"]
+actions = []
+
+[[app]]
+id = "clock"
+name = "Clock"
+aliases = ["clock", "alarms", "alarm clock", "stopwatch", "focus sessions"]
+kind = "store"
+launch = ["ms-clock:"]
+aumid = "Microsoft.WindowsAlarms_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "camera"
+name = "Camera"
+aliases = ["camera", "camera app", "webcam app"]
+kind = "store"
+launch = ["microsoft.windows.camera:"]
+aumid = "Microsoft.WindowsCamera_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "store"
+name = "Microsoft Store"
+aliases = ["microsoft store", "store", "windows store", "app store"]
+kind = "store"
+launch = ["ms-windows-store:"]
+aumid = "Microsoft.WindowsStore_8wekyb3d8bbwe!App"
+actions = [
+  { id = "search", label = "Search the Store", uri = "ms-windows-store://search/?query={q}" },
+  { id = "updates", label = "Check app updates", uri = "ms-windows-store://downloadsandupdates" },
+]
+
+[[app]]
+id = "sticky_notes"
+name = "Sticky Notes"
+aliases = ["sticky notes", "stickies", "notes app"]
+kind = "store"
+launch = ["shell:AppsFolder\\Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App"]
+aumid = "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "todo"
+name = "Microsoft To Do"
+aliases = ["to do", "todo", "microsoft to do", "to do list app"]
+kind = "store"
+launch = ["shell:AppsFolder\\Microsoft.Todos_8wekyb3d8bbwe!App"]
+aumid = "Microsoft.Todos_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "sound_recorder"
+name = "Sound Recorder"
+aliases = ["sound recorder", "voice recorder", "recorder"]
+kind = "store"
+launch = ["shell:AppsFolder\\Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe!App"]
+aumid = "Microsoft.WindowsSoundRecorder_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "phone_link"
+name = "Phone Link"
+aliases = ["phone link", "your phone", "phone app"]
+kind = "store"
+launch = ["shell:AppsFolder\\Microsoft.YourPhone_8wekyb3d8bbwe!App"]
+aumid = "Microsoft.YourPhone_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "weather_app"
+name = "Weather"
+aliases = ["weather app", "msn weather"]
+kind = "store"
+launch = ["msnweather:"]
+aumid = "Microsoft.BingWeather_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "xbox"
+name = "Xbox"
+aliases = ["xbox", "xbox app"]
+kind = "store"
+launch = ["xbox:"]
+aumid = "Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App"
+actions = []
+
+[[app]]
+id = "clipchamp"
+name = "Clipchamp"
+aliases = ["clipchamp", "clip champ", "video editor"]
+kind = "store"
+launch = ["shell:AppsFolder\\Clipchamp.Clipchamp_yxz26nhyzhsrt!App"]
+aumid = "Clipchamp.Clipchamp_yxz26nhyzhsrt!App"
+actions = []
+
+[[app]]
+id = "feedback_hub"
+name = "Feedback Hub"
+aliases = ["feedback hub"]
+kind = "store"
+launch = ["feedback-hub:"]
+aumid = "Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "get_help"
+name = "Get Help"
+aliases = ["get help", "windows help", "microsoft support app"]
+kind = "store"
+launch = ["ms-contact-support:"]
+aumid = "Microsoft.GetHelp_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "windows_security"
+name = "Windows Security"
+aliases = ["windows security", "windows defender", "defender", "antivirus"]
+kind = "store"
+launch = ["windowsdefender:"]
+aumid = "Microsoft.SecHealthUI_8wekyb3d8bbwe!SecHealthUI"
+actions = [
+  { id = "virus_protection", label = "Virus and threat protection", uri = "windowsdefender://threat", say = ["virus scan page", "virus and threat protection"] },
+  { id = "firewall", label = "Firewall and network protection", uri = "windowsdefender://network" },
+]
+
+[[app]]
+id = "copilot"
+name = "Copilot"
+aliases = ["copilot", "microsoft copilot", "windows copilot"]
+kind = "store"
+launch = ["ms-copilot:"]
+aumid = "Microsoft.Copilot_8wekyb3d8bbwe!App"
+actions = []
+
+[[app]]
+id = "quick_assist"
+name = "Quick Assist"
+aliases = ["quick assist", "remote help"]
+kind = "store"
+launch = ["ms-quick-assist:"]
+actions = []
+
+[[app]]
+id = "cmd"
+name = "Command Prompt"
+aliases = ["command prompt", "cmd", "dos prompt"]
+kind = "system"
+launch = ["cmd"]
+exe = ["cmd.exe"]
+actions = []
+
+[[app]]
+id = "powershell"
+name = "PowerShell"
+aliases = ["powershell", "power shell", "pwsh"]
+kind = "system"
+launch = ["powershell"]
+exe = ["powershell.exe", "pwsh.exe"]
+actions = []

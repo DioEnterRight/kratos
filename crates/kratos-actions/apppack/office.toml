@@ -1,0 +1,263 @@
+# Microsoft 365 desktop apps. Shortcuts are the documented Windows defaults.
+# Sending mail is gated behind a local confirmation.
+
+[[app]]
+id = "word"
+name = "Microsoft Word"
+aliases = ["word", "ms word", "microsoft word", "winword"]
+kind = "desktop"
+launch = ["winword"]
+exe = ["WINWORD.EXE"]
+actions = [
+  { id = "new_file", label = "New document", keys = "ctrl+n", say = ["new document"] },
+  { id = "open_file", label = "Open a document", keys = "ctrl+o" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "save_as", label = "Save as", keys = "f12" },
+  { id = "print", label = "Print", keys = "ctrl+p" },
+  { id = "close_window", label = "Close the document", keys = "ctrl+w" },
+  { id = "bold", label = "Bold", keys = "ctrl+b", say = ["make it bold"] },
+  { id = "italic", label = "Italic", keys = "ctrl+i" },
+  { id = "underline", label = "Underline", keys = "ctrl+u" },
+  { id = "align_center", label = "Center align", keys = "ctrl+e", say = ["center the text"] },
+  { id = "align_left", label = "Left align", keys = "ctrl+l" },
+  { id = "align_right", label = "Right align", keys = "ctrl+r" },
+  { id = "justify", label = "Justify", keys = "ctrl+j" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+  { id = "redo", label = "Redo", keys = "ctrl+y" },
+  { id = "find", label = "Find in the navigation pane", keys = "ctrl+f" },
+  { id = "replace", label = "Find and replace", keys = "ctrl+h" },
+  { id = "go_to", label = "Go to a page or heading", keys = "ctrl+g" },
+  { id = "hyperlink", label = "Insert a hyperlink", keys = "ctrl+k" },
+  { id = "page_break", label = "Insert a page break", keys = "ctrl+enter" },
+  { id = "grow_font", label = "Increase font size", keys = "ctrl+shift+period" },
+  { id = "shrink_font", label = "Decrease font size", keys = "ctrl+shift+comma" },
+  { id = "grow_font_1", label = "Increase font size by 1 point", keys = "ctrl+rightbracket" },
+  { id = "shrink_font_1", label = "Decrease font size by 1 point", keys = "ctrl+leftbracket" },
+  { id = "font_dialog", label = "Open the Font dialog", keys = "ctrl+d" },
+  { id = "bullets", label = "Apply bulleted list style", keys = "ctrl+shift+l" },
+  { id = "spelling", label = "Check spelling and grammar", keys = "f7" },
+  { id = "change_case", label = "Change case", keys = "shift+f3" },
+  { id = "comment", label = "Insert a comment", keys = "ctrl+alt+m" },
+  { id = "track_changes", label = "Turn Track Changes on or off", keys = "ctrl+shift+e" },
+  { id = "single_spacing", label = "Single line spacing", keys = "ctrl+1" },
+  { id = "double_spacing", label = "Double line spacing", keys = "ctrl+2" },
+  { id = "one_half_spacing", label = "1.5 line spacing", keys = "ctrl+5" },
+  { id = "heading_1", label = "Heading 1 style", keys = "ctrl+alt+1" },
+  { id = "heading_2", label = "Heading 2 style", keys = "ctrl+alt+2" },
+  { id = "heading_3", label = "Heading 3 style", keys = "ctrl+alt+3" },
+  { id = "normal_style", label = "Normal style", keys = "ctrl+shift+n" },
+  { id = "clear_formatting", label = "Clear character formatting", keys = "ctrl+space" },
+  { id = "subscript", label = "Subscript", keys = "ctrl+equals" },
+  { id = "superscript", label = "Superscript", keys = "ctrl+shift+equals" },
+  { id = "insert_date", label = "Insert the date", keys = "alt+shift+d" },
+  { id = "insert_time", label = "Insert the time", keys = "alt+shift+t" },
+  { id = "ribbon", label = "Show or hide the ribbon", keys = "ctrl+f1" },
+  { id = "select_all", label = "Select all", keys = "ctrl+a" },
+  { id = "dictate", label = "Dictate", keys = "alt+backtick" },
+]
+
+[[app]]
+id = "excel"
+name = "Microsoft Excel"
+aliases = ["excel", "ms excel", "microsoft excel", "spreadsheet app"]
+kind = "desktop"
+launch = ["excel"]
+exe = ["EXCEL.EXE"]
+actions = [
+  { id = "new_file", label = "New workbook", keys = "ctrl+n", say = ["new workbook"] },
+  { id = "open_file", label = "Open a workbook", keys = "ctrl+o" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "save_as", label = "Save as", keys = "f12" },
+  { id = "print", label = "Print", keys = "ctrl+p" },
+  { id = "close_window", label = "Close the workbook", keys = "ctrl+w" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+  { id = "redo", label = "Redo", keys = "ctrl+y" },
+  { id = "find", label = "Find", keys = "ctrl+f" },
+  { id = "replace", label = "Find and replace", keys = "ctrl+h" },
+  { id = "go_to", label = "Go to", keys = "ctrl+g" },
+  { id = "create_table", label = "Create a table", keys = "ctrl+t" },
+  { id = "filter", label = "Toggle filters", keys = "ctrl+shift+l", say = ["add filter", "toggle filter"] },
+  { id = "autosum", label = "AutoSum", keys = "alt+equals", say = ["auto sum", "sum this column"] },
+  { id = "insert_date", label = "Insert today's date", keys = "ctrl+semicolon" },
+  { id = "insert_time", label = "Insert the current time", keys = "ctrl+shift+semicolon" },
+  { id = "format_cells", label = "Format cells", keys = "ctrl+1" },
+  { id = "bold", label = "Bold", keys = "ctrl+b" },
+  { id = "italic", label = "Italic", keys = "ctrl+i" },
+  { id = "underline", label = "Underline", keys = "ctrl+u" },
+  { id = "currency_format", label = "Currency format", keys = "ctrl+shift+4" },
+  { id = "percent_format", label = "Percentage format", keys = "ctrl+shift+5" },
+  { id = "date_format", label = "Date format", keys = "ctrl+shift+3" },
+  { id = "select_column", label = "Select the column", keys = "ctrl+space" },
+  { id = "select_row", label = "Select the row", keys = "shift+space" },
+  { id = "insert_cells", label = "Insert cells", keys = "ctrl+shift+plus" },
+  { id = "delete_cells", label = "Delete cells", keys = "ctrl+minus" },
+  { id = "next_sheet", label = "Next sheet", keys = "ctrl+pagedown" },
+  { id = "prev_sheet", label = "Previous sheet", keys = "ctrl+pageup" },
+  { id = "new_sheet", label = "Insert a new sheet", keys = "shift+f11" },
+  { id = "edit_cell", label = "Edit the active cell", keys = "f2" },
+  { id = "absolute_reference", label = "Toggle absolute references", keys = "f4" },
+  { id = "fill_down", label = "Fill down", keys = "ctrl+d" },
+  { id = "fill_right", label = "Fill right", keys = "ctrl+r" },
+  { id = "flash_fill", label = "Flash Fill", keys = "ctrl+e" },
+  { id = "line_break", label = "New line in the cell", keys = "alt+enter" },
+  { id = "go_home", label = "Go to cell A1", keys = "ctrl+home" },
+  { id = "go_end", label = "Go to the last used cell", keys = "ctrl+end" },
+  { id = "show_formulas", label = "Show formulas", keys = "ctrl+backtick" },
+  { id = "calculate", label = "Calculate all workbooks", keys = "f9" },
+  { id = "hyperlink", label = "Insert a hyperlink", keys = "ctrl+k" },
+  { id = "chart", label = "Insert a chart", keys = "alt+f1" },
+  { id = "chart_sheet", label = "Create a chart sheet", keys = "f11" },
+  { id = "hide_rows", label = "Hide rows", keys = "ctrl+9" },
+  { id = "hide_columns", label = "Hide columns", keys = "ctrl+0" },
+  { id = "outline_border", label = "Apply an outline border", keys = "ctrl+shift+7" },
+  { id = "print_preview", label = "Print preview", keys = "ctrl+f2" },
+  { id = "select_all", label = "Select all", keys = "ctrl+a" },
+  { id = "ribbon", label = "Show or hide the ribbon", keys = "ctrl+f1" },
+]
+
+[[app]]
+id = "powerpoint"
+name = "Microsoft PowerPoint"
+aliases = ["powerpoint", "power point", "ppt", "microsoft powerpoint"]
+kind = "desktop"
+launch = ["powerpnt"]
+exe = ["POWERPNT.EXE"]
+actions = [
+  { id = "new_file", label = "New presentation", keys = "ctrl+n" },
+  { id = "new_slide", label = "New slide", keys = "ctrl+m", say = ["add a slide", "nayi slide"] },
+  { id = "duplicate_slide", label = "Duplicate the slide", keys = "ctrl+d" },
+  { id = "slideshow", label = "Start the slide show from the beginning", keys = "f5", say = ["start the slideshow", "start presentation", "present"] },
+  { id = "slideshow_current", label = "Start the slide show from the current slide", keys = "shift+f5" },
+  { id = "end_show", label = "End the slide show", keys = "esc" },
+  { id = "next_slide", label = "Next slide", keys = "n", say = ["next slide", "agli slide"] },
+  { id = "prev_slide", label = "Previous slide", keys = "p", say = ["previous slide", "pichli slide"] },
+  { id = "black_screen", label = "Black screen during the show", keys = "b" },
+  { id = "white_screen", label = "White screen during the show", keys = "w" },
+  { id = "pen", label = "Pen during the show", keys = "ctrl+p" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+  { id = "redo", label = "Redo", keys = "ctrl+y" },
+  { id = "group", label = "Group objects", keys = "ctrl+g" },
+  { id = "ungroup", label = "Ungroup objects", keys = "ctrl+shift+g" },
+  { id = "hyperlink", label = "Insert a hyperlink", keys = "ctrl+k" },
+  { id = "bold", label = "Bold", keys = "ctrl+b" },
+  { id = "italic", label = "Italic", keys = "ctrl+i" },
+  { id = "underline", label = "Underline", keys = "ctrl+u" },
+  { id = "align_center", label = "Center align", keys = "ctrl+e" },
+  { id = "align_left", label = "Left align", keys = "ctrl+l" },
+  { id = "align_right", label = "Right align", keys = "ctrl+r" },
+  { id = "grow_font", label = "Increase font size", keys = "ctrl+shift+period" },
+  { id = "shrink_font", label = "Decrease font size", keys = "ctrl+shift+comma" },
+  { id = "copy_format", label = "Copy formatting", keys = "ctrl+shift+c" },
+  { id = "paste_format", label = "Paste formatting", keys = "ctrl+shift+v" },
+  { id = "find", label = "Find", keys = "ctrl+f" },
+  { id = "replace", label = "Replace", keys = "ctrl+h" },
+  { id = "select_all", label = "Select all", keys = "ctrl+a" },
+  { id = "ribbon", label = "Show or hide the ribbon", keys = "ctrl+f1" },
+]
+
+[[app]]
+id = "outlook"
+name = "Microsoft Outlook"
+aliases = ["outlook", "ms outlook", "microsoft outlook", "outlook mail"]
+kind = "desktop"
+launch = ["outlook"]
+exe = ["OUTLOOK.EXE", "olk.exe"]
+actions = [
+  { id = "new_item", label = "New item", keys = "ctrl+n" },
+  { id = "new_message", label = "New email message", keys = "ctrl+shift+m", say = ["new email", "compose email", "write an email"] },
+  { id = "reply", label = "Reply", keys = "ctrl+r", say = ["reply to this email"] },
+  { id = "reply_all", label = "Reply all", keys = "ctrl+shift+r" },
+  { id = "forward", label = "Forward", keys = "ctrl+f", say = ["forward this email"] },
+  { id = "send", label = "Send the message", keys = "alt+s", confirm = "Sends the email that is open." },
+  { id = "mail", label = "Go to Mail", keys = "ctrl+1" },
+  { id = "calendar", label = "Go to Calendar", keys = "ctrl+2" },
+  { id = "people", label = "Go to People", keys = "ctrl+3" },
+  { id = "tasks", label = "Go to Tasks", keys = "ctrl+4" },
+  { id = "new_appointment", label = "New appointment", keys = "ctrl+shift+a" },
+  { id = "new_meeting", label = "New meeting request", keys = "ctrl+shift+q" },
+  { id = "new_task", label = "New task", keys = "ctrl+shift+k" },
+  { id = "new_contact", label = "New contact", keys = "ctrl+shift+c" },
+  { id = "search", label = "Search mail", keys = "ctrl+e" },
+  { id = "send_receive", label = "Send and receive all", keys = "f9" },
+  { id = "mark_read", label = "Mark as read", keys = "ctrl+q" },
+  { id = "mark_unread", label = "Mark as unread", keys = "ctrl+u" },
+  { id = "flag", label = "Flag for follow-up", keys = "insert" },
+  { id = "move_to_folder", label = "Move to folder", keys = "ctrl+shift+v" },
+  { id = "inbox", label = "Go to Inbox", keys = "ctrl+shift+i" },
+  { id = "outbox", label = "Go to Outbox", keys = "ctrl+shift+o" },
+  { id = "go_to_folder", label = "Go to a folder", keys = "ctrl+y" },
+  { id = "address_book", label = "Open the address book", keys = "ctrl+shift+b" },
+  { id = "spelling", label = "Check spelling", keys = "f7" },
+  { id = "print", label = "Print", keys = "ctrl+p" },
+  { id = "delete", label = "Delete the selected item", keys = "delete", confirm = "Deletes the selected email or item." },
+]
+
+[[app]]
+id = "onenote"
+name = "Microsoft OneNote"
+aliases = ["onenote", "one note", "microsoft onenote"]
+kind = "desktop"
+launch = ["onenote"]
+exe = ["ONENOTE.EXE"]
+actions = [
+  { id = "new_page", label = "New page", keys = "ctrl+n" },
+  { id = "new_section", label = "New section", keys = "ctrl+t" },
+  { id = "new_window", label = "New window", keys = "ctrl+m" },
+  { id = "todo_tag", label = "To Do tag", keys = "ctrl+1" },
+  { id = "important_tag", label = "Important tag", keys = "ctrl+2" },
+  { id = "question_tag", label = "Question tag", keys = "ctrl+3" },
+  { id = "remove_tags", label = "Remove all tags", keys = "ctrl+0" },
+  { id = "search", label = "Search all notebooks", keys = "ctrl+e" },
+  { id = "find", label = "Search this page", keys = "ctrl+f" },
+  { id = "hyperlink", label = "Insert a link", keys = "ctrl+k" },
+  { id = "bullets", label = "Bulleted list", keys = "ctrl+period" },
+  { id = "numbering", label = "Numbered list", keys = "ctrl+slash" },
+  { id = "insert_date", label = "Insert the date", keys = "alt+shift+d" },
+  { id = "insert_time", label = "Insert the time", keys = "alt+shift+t" },
+  { id = "insert_date_time", label = "Insert the date and time", keys = "alt+shift+f" },
+  { id = "dock", label = "Dock to the desktop", keys = "ctrl+alt+d" },
+  { id = "heading_1", label = "Heading 1", keys = "ctrl+alt+1" },
+  { id = "heading_2", label = "Heading 2", keys = "ctrl+alt+2" },
+  { id = "bold", label = "Bold", keys = "ctrl+b" },
+  { id = "italic", label = "Italic", keys = "ctrl+i" },
+  { id = "underline", label = "Underline", keys = "ctrl+u" },
+]
+
+[[app]]
+id = "teams"
+name = "Microsoft Teams"
+aliases = ["teams", "ms teams", "microsoft teams"]
+kind = "store"
+launch = ["msteams:"]
+aumid = "MSTeams_8wekyb3d8bbwe!MSTeams"
+exe = ["ms-teams.exe"]
+actions = [
+  { id = "shortcuts", label = "Show keyboard shortcuts", keys = "ctrl+period" },
+  { id = "search", label = "Go to search", keys = "ctrl+e" },
+  { id = "new_chat", label = "Start a new chat", keys = "ctrl+n" },
+  { id = "activity", label = "Open Activity", keys = "ctrl+1" },
+  { id = "chat", label = "Open Chat", keys = "ctrl+2" },
+  { id = "teams_view", label = "Open Teams", keys = "ctrl+3" },
+  { id = "calendar", label = "Open Calendar", keys = "ctrl+4" },
+  { id = "settings", label = "Open settings", keys = "ctrl+comma" },
+  { id = "toggle_mute", label = "Mute or unmute in a call", keys = "ctrl+shift+m", say = ["mute me in teams", "unmute me in teams"] },
+  { id = "toggle_video", label = "Turn the camera on or off", keys = "ctrl+shift+o" },
+  { id = "raise_hand", label = "Raise or lower your hand", keys = "ctrl+shift+k" },
+  { id = "share_screen", label = "Share your screen", keys = "ctrl+shift+e" },
+  { id = "accept_audio", label = "Accept an audio call", keys = "ctrl+shift+a" },
+  { id = "accept_video", label = "Accept a video call", keys = "ctrl+shift+s" },
+  { id = "decline_call", label = "Decline a call", keys = "ctrl+shift+d" },
+  { id = "leave_call", label = "Leave the call", keys = "ctrl+shift+h", say = ["hang up teams", "leave the meeting"] },
+  { id = "expand_compose", label = "Expand the compose box", keys = "ctrl+shift+x" },
+]
+
+[[app]]
+id = "onedrive"
+name = "OneDrive"
+aliases = ["onedrive", "one drive"]
+kind = "desktop"
+launch = ["shell:OneDrive"]
+actions = [
+  { id = "web", label = "Open OneDrive on the web", url = "https://onedrive.live.com" },
+]

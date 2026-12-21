@@ -38,32 +38,178 @@ pub enum TileZone {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
-    Move { x: i32, y: i32 },
-    Click { x: i32, y: i32, #[serde(default)] button: Button },
-    DoubleClick { x: i32, y: i32, #[serde(default)] button: Button },
-    ButtonDown { #[serde(default)] button: Button },
-    ButtonUp { #[serde(default)] button: Button },
-    Scroll { x: i32, y: i32, dx: i32, dy: i32 },
-    Drag { from_x: i32, from_y: i32, to_x: i32, to_y: i32, #[serde(default)] button: Button, #[serde(default = "default_duration_ms")] duration_ms: u64 },
-    Type { text: String },
-    Key { key: String },
-    Hotkey { keys: Vec<String> },
-    Wait { ms: u64 },
-    FocusWindow { title: String },
-    MinimizeWindow { title: String },
-    MaximizeWindow { title: String },
-    CloseWindow { title: String },
-    TileWindow { title: String, #[serde(default)] zone: TileZone },
-    OpenApp { app: String, #[serde(default)] args: Vec<String> },
-    Shell { command: String, #[serde(default)] cwd: Option<String> },
-    ClipboardWrite { text: String },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: Button,
+    },
+    DoubleClick {
+        x: i32,
+        y: i32,
+        #[serde(default)]
+        button: Button,
+    },
+    ButtonDown {
+        #[serde(default)]
+        button: Button,
+    },
+    ButtonUp {
+        #[serde(default)]
+        button: Button,
+    },
+    Scroll {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    Drag {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default)]
+        button: Button,
+        #[serde(default = "default_duration_ms")]
+        duration_ms: u64,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        key: String,
+    },
+    Hotkey {
+        keys: Vec<String>,
+    },
+    Wait {
+        ms: u64,
+    },
+    FocusWindow {
+        title: String,
+    },
+    MinimizeWindow {
+        title: String,
+    },
+    MaximizeWindow {
+        title: String,
+    },
+    CloseWindow {
+        title: String,
+    },
+    TileWindow {
+        title: String,
+        #[serde(default)]
+        zone: TileZone,
+    },
+    OpenApp {
+        app: String,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    Shell {
+        command: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    ClipboardWrite {
+        text: String,
+    },
     ClipboardRead,
-    FileDelete { path: String, #[serde(default)] permanent: bool },
-    FileMove { from: String, to: String },
-    Media { action: MediaAction },
+    FileDelete {
+        path: String,
+        #[serde(default)]
+        permanent: bool,
+    },
+    FileMove {
+        from: String,
+        to: String,
+    },
+    Media {
+        action: MediaAction,
+    },
+    /// Run one of the 52 native capabilities. The capability engine decides
+    /// whether a specific invocation is destructive and needs confirmation.
+    Capability {
+        id: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default)]
+        summary: String,
+    },
 }
 
-fn default_duration_ms() -> u64 { 120 }
+fn default_duration_ms() -> u64 {
+    120
+}
+
+/// The assistant's visible state. The HUD shaders receive [`AssistantMode::code`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMode {
+    #[default]
+    Idle,
+    Listening,
+    Thinking,
+    Executing,
+    Halted,
+    Speaking,
+}
+
+impl AssistantMode {
+    pub const ALL: [AssistantMode; 6] = [Self::Idle, Self::Listening, Self::Thinking, Self::Executing, Self::Speaking, Self::Halted];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "idle" | "standby" => Some(Self::Idle),
+            "listening" | "listen" => Some(Self::Listening),
+            "thinking" | "think" => Some(Self::Thinking),
+            "executing" | "execute" | "working" => Some(Self::Executing),
+            "halted" | "stopped" | "halt" => Some(Self::Halted),
+            "speaking" | "speak" => Some(Self::Speaking),
+            _ => None,
+        }
+    }
+
+    /// Shader code: 0 idle, 1 listening, 2 thinking, 3 executing, 4 halted, 5 speaking.
+    pub fn code(self) -> f32 {
+        match self {
+            Self::Idle => 0.0,
+            Self::Listening => 1.0,
+            Self::Thinking => 2.0,
+            Self::Executing => 3.0,
+            Self::Halted => 4.0,
+            Self::Speaking => 5.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "STANDBY",
+            Self::Listening => "LISTENING",
+            Self::Thinking => "THINKING",
+            Self::Executing => "EXECUTING",
+            Self::Halted => "HALTED",
+            Self::Speaking => "SPEAKING",
+        }
+    }
+}
+
+/// A physical display in virtual-desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub bounds: Rect,
+    /// The area not covered by the taskbar.
+    pub work: Rect,
+    pub primary: bool,
+    pub scale: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,13 +243,21 @@ impl Action {
             Action::MaximizeWindow { title } => format!("Maximize window matching \"{title}\""),
             Action::CloseWindow { title } => format!("Close window matching \"{title}\""),
             Action::TileWindow { title, zone } => format!("Tile window matching \"{title}\" to {zone:?}"),
-            Action::OpenApp { app, .. } => format!("Open application {app}"),
+            Action::OpenApp { app, args } if args.is_empty() => format!("Open application {app}"),
+            Action::OpenApp { app, args } => format!("Open application {app} with arguments {}", args.join(" ")),
             Action::Shell { command, .. } => format!("Run command: {command}"),
             Action::ClipboardWrite { text } => format!("Write {} characters to clipboard", text.chars().count()),
             Action::ClipboardRead => "Read clipboard".into(),
             Action::FileDelete { path, permanent } => format!("{} {path}", if *permanent { "Permanently delete" } else { "Move to trash" }),
             Action::FileMove { from, to } => format!("Move {from} to {to}"),
             Action::Media { action } => format!("Media: {action:?}"),
+            Action::Capability { id, summary, .. } => {
+                if summary.trim().is_empty() {
+                    format!("Run capability {id}")
+                } else {
+                    summary.clone()
+                }
+            }
         }
     }
 }
@@ -157,7 +311,7 @@ pub enum OverlayShape {
     Clear,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct SystemSnapshot {
     pub cpu_percent: f32,
     pub memory_used_mb: u64,
@@ -167,6 +321,32 @@ pub struct SystemSnapshot {
     pub uptime_secs: u64,
     pub download_kbps: f64,
     pub upload_kbps: f64,
+    /// Per-core usage (0..100), used by the HUD telemetry ring.
+    #[serde(default)]
+    pub cpu_cores: Vec<f32>,
+    /// Used and total space across fixed disks, in GB.
+    #[serde(default)]
+    pub disk_used_gb: f64,
+    #[serde(default)]
+    pub disk_total_gb: f64,
+}
+
+impl SystemSnapshot {
+    pub fn memory_fraction(&self) -> f32 {
+        if self.memory_total_mb == 0 {
+            0.0
+        } else {
+            (self.memory_used_mb as f64 / self.memory_total_mb as f64) as f32
+        }
+    }
+
+    pub fn disk_fraction(&self) -> f32 {
+        if self.disk_total_gb <= 0.0 {
+            0.0
+        } else {
+            (self.disk_used_gb / self.disk_total_gb) as f32
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -229,6 +409,11 @@ impl CapabilityOutcome {
     pub fn error(summary: impl Into<String>) -> Self {
         Self { ok: false, summary: summary.into(), data: serde_json::Value::Null, needs_confirmation: false }
     }
+    /// The invocation is held for a local, hardware-gated confirmation.
+    pub fn pending(view: ConfirmView) -> Self {
+        let summary = format!("Awaiting your confirmation in the HUD: {}", view.summary);
+        Self { ok: false, summary, data: serde_json::to_value(&view).unwrap_or_default(), needs_confirmation: true }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,4 +425,46 @@ pub struct SessionStatus {
     pub engine: String,
     pub model: String,
     pub memory_entries: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assistant_modes_parse_and_map_to_shader_codes() {
+        assert_eq!(AssistantMode::parse("LISTENING"), Some(AssistantMode::Listening));
+        assert_eq!(AssistantMode::parse("stopped"), Some(AssistantMode::Halted));
+        assert_eq!(AssistantMode::parse("nonsense"), None);
+        let codes: Vec<f32> = AssistantMode::ALL.iter().map(|m| m.code()).collect();
+        let mut unique = codes.clone();
+        unique.dedup();
+        assert_eq!(codes.len(), unique.len());
+        assert_eq!(AssistantMode::Halted.code(), 4.0);
+    }
+
+    #[test]
+    fn capability_action_roundtrips_and_summarises() {
+        let action: Action = serde_json::from_value(serde_json::json!({
+            "type": "capability", "id": "process_manager", "args": {"op": "kill", "pid": 42}, "summary": "End chrome.exe (pid 42)"
+        }))
+        .unwrap();
+        assert_eq!(action.summary(), "End chrome.exe (pid 42)");
+        let bare: Action = serde_json::from_value(serde_json::json!({"type": "capability", "id": "purge_protocol"})).unwrap();
+        assert_eq!(bare.summary(), "Run capability purge_protocol");
+    }
+
+    #[test]
+    fn snapshot_fractions_are_safe() {
+        let snap = SystemSnapshot {
+            memory_used_mb: 4096,
+            memory_total_mb: 16384,
+            disk_used_gb: 250.0,
+            disk_total_gb: 1000.0,
+            ..Default::default()
+        };
+        assert!((snap.memory_fraction() - 0.25).abs() < 1e-6);
+        assert!((snap.disk_fraction() - 0.25).abs() < 1e-6);
+        assert_eq!(SystemSnapshot::default().memory_fraction(), 0.0);
+    }
 }

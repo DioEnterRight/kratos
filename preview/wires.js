@@ -1,385 +1,308 @@
 /* ==========================================================================
-   KRATOS · wires.js — faded circuit pipelines inside the core orb
-   Draws PCB-style traces and arc buses on a canvas inside #coreOrb. Every
-   wire is brightest at its outer terminal and fades toward the centre;
-   arc buses fade in and out between connections; light packets travel the
-   traces and fade in and out along the way. Decorative only — it never
-   touches app.js state. Loaded after app.js.
+   KRATOS · wires.js — deep-space field and data conduits
+   The only thing behind the glass, so it carries the structure the liquid
+   glass refracts: star dust, a perspective lattice, orbit rings around the
+   reactor and Bézier conduits from every panel into the core with packets of
+   light travelling along them. Static layers are rendered once per layout;
+   only the packets animate (30 fps, 60 at ULTRA, 10 with reduced motion).
    ========================================================================== */
 
 (() => {
   'use strict';
 
-  const shell = document.getElementById('appShell');
-  const orb = document.getElementById('coreOrb');
-  if (!shell || !orb) return;
+  const K = window.KRATOS;
+  const canvas = document.getElementById('bgCanvas');
+  if (!K || !canvas) return;
+  const { bus, loop, Spring, state, quality, motion, util } = K;
+  const { clamp, rand } = util;
+  const g = canvas.getContext('2d');
+  if (!g) return;
 
-  const canvas = document.createElement('canvas');
-  canvas.className = 'wire-field';
-  canvas.setAttribute('aria-hidden', 'true');
-  const inner = orb.querySelector('.core-inner');
-  if (inner) orb.insertBefore(canvas, inner);
-  else orb.appendChild(canvas);
+  const PALETTE = {
+    idle: [94, 232, 255],
+    listening: [109, 255, 210],
+    thinking: [157, 148, 255],
+    executing: [255, 191, 94],
+    speaking: [124, 196, 255],
+    halted: [255, 84, 107],
+  };
+  const RATE = { idle: 0.7, listening: 1.2, thinking: 2.6, executing: 4.2, speaking: 1.6, halted: 0 };
+  const accent = PALETTE.idle.map((v) => new Spring(v, { stiffness: 60, damping: 14 }));
+  const flow = new Spring(1, { stiffness: 30, damping: 12 });
 
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  const view = { w: 0, h: 0, dpr: 1, cx: 0, cy: 0, r: 200 };
+  const staticLayer = document.createElement('canvas');
+  const sg = staticLayer.getContext('2d');
+  let conduits = [];
+  const packets = [];
+  let spawnAcc = 0;
+  let sprite = null;
+  let spriteKey = '';
 
-  const TAU = Math.PI * 2;
-  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  /* ───────────────────────── layout ───────────────────────── */
 
-  /* ───────────────────────── deterministic rng ───────────────────────── */
+  const rectOf = (id) => {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return r.width && r.height ? r : null;
+  };
 
-  function mulberry32(seed) {
-    let a = seed >>> 0;
-    return () => {
-      a = (a + 0x6d2b79f5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  function cubic(p0, p1, p2, p3, t) {
+    const u = 1 - t;
+    return [
+      u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+      u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1],
+    ];
+  }
+
+  function conduit(from, toward, kind) {
+    const angle = Math.atan2(from[1] - view.cy, from[0] - view.cx);
+    const end = [view.cx + Math.cos(angle) * view.r * 1.02, view.cy + Math.sin(angle) * view.r * 1.02];
+    const dx = end[0] - from[0];
+    const dy = end[1] - from[1];
+    const c1 = toward === 'h' ? [from[0] + dx * 0.55, from[1]] : [from[0], from[1] + dy * 0.55];
+    const c2 = toward === 'h' ? [end[0] - dx * 0.35, end[1] - dy * 0.1] : [end[0] - dx * 0.1, end[1] - dy * 0.35];
+    const samples = [];
+    for (let i = 0; i <= 48; i += 1) samples.push(cubic(from, c1, c2, end, i / 48));
+    return { from, c1, c2, end, samples, kind };
+  }
+
+  function layout() {
+    const dprCap = [1, 1, 1.5, 2][quality.tier] || 1;
+    view.dpr = Math.min(window.devicePixelRatio || 1, dprCap);
+    view.w = window.innerWidth;
+    view.h = window.innerHeight;
+    canvas.width = Math.round(view.w * view.dpr);
+    canvas.height = Math.round(view.h * view.dpr);
+    staticLayer.width = canvas.width;
+    staticLayer.height = canvas.height;
+
+    const reactor = rectOf('reactor');
+    view.cx = reactor ? reactor.left + reactor.width / 2 : view.w / 2;
+    view.cy = reactor ? reactor.top + reactor.height / 2 : view.h * 0.45;
+    view.r = reactor ? Math.min(reactor.width, reactor.height) * 0.46 : Math.min(view.w, view.h) * 0.22;
+
+    conduits = [];
+    for (const id of ['memoryPanel', 'telemetryPanel', 'contextPanel']) {
+      const r = rectOf(id);
+      if (r) conduits.push(conduit([r.right, r.top + r.height * 0.5], 'h', 'left'));
+    }
+    for (const id of ['feedPanel', 'timersPanel']) {
+      const r = rectOf(id);
+      if (r) conduits.push(conduit([r.left, r.top + r.height * 0.42], 'h', id === 'feedPanel' ? 'feed' : 'right'));
+    }
+    const deck = rectOf('commandForm');
+    if (deck) conduits.push(conduit([deck.left + deck.width * 0.5, deck.top], 'v', 'deck'));
+    const top = rectOf('chromeTop');
+    if (top) conduits.push(conduit([top.left + top.width * 0.5, top.bottom], 'v', 'top'));
+    drawStatic();
+  }
+
+  /* ───────────────────────── static layer ───────────────────────── */
+
+  function drawStatic() {
+    const { w, h, dpr, cx, cy, r } = view;
+    sg.setTransform(dpr, 0, 0, dpr, 0, 0);
+    sg.clearRect(0, 0, w, h);
+
+    // Star dust: deterministic per size so resizes don't reshuffle the sky.
+    let seed = 1337;
+    const rnd = () => {
+      seed = (seed * 16807) % 2147483647;
+      return seed / 2147483647;
     };
-  }
-  const rnd = mulberry32(0x4b52);
-
-  /* ───────────────────────── geometry ───────────────────────── */
-
-  const RADIAL_STEPS = 9;
-  const ARC_STEPS = 9;
-
-  function buildTrace(angle, r0, r1, jogs) {
-    const pts = [];
-    const push = (r, a) => pts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
-    let a = angle;
-    let r = r0;
-    push(r, a);
-    for (const jog of jogs) {
-      const at = Math.min(jog.at, r1 - 0.04);
-      for (let i = 1; i <= RADIAL_STEPS; i += 1) push(r + ((at - r) * i) / RADIAL_STEPS, a);
-      r = at;
-      for (let i = 1; i <= ARC_STEPS; i += 1) push(r, a + (jog.delta * i) / ARC_STEPS);
-      a += jog.delta;
+    const stars = Math.round((w * h) / (quality.tier >= 2 ? 5200 : 9000));
+    for (let i = 0; i < stars; i += 1) {
+      const x = rnd() * w;
+      const y = rnd() * h;
+      const a = 0.08 + rnd() * rnd() * 0.6;
+      const s = 0.35 + rnd() * 0.9;
+      sg.fillStyle = `rgba(${rnd() > 0.85 ? '255,236,210' : '200,236,255'},${a.toFixed(3)})`;
+      sg.fillRect(x, y, s, s);
     }
-    for (let i = 1; i <= RADIAL_STEPS; i += 1) push(r + ((r1 - r) * i) / RADIAL_STEPS, a);
 
-    // Cumulative length so packets travel at a constant speed.
-    const cum = [0];
-    for (let i = 1; i < pts.length; i += 1) {
-      cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+    // Perspective lattice below the horizon.
+    const horizon = cy + r * 0.15;
+    sg.lineWidth = 1;
+    for (let i = 1; i <= 14; i += 1) {
+      const z = i / 14;
+      const y = horizon + (h - horizon) * z * z;
+      sg.strokeStyle = `rgba(120,205,255,${(0.012 + z * 0.05).toFixed(3)})`;
+      sg.beginPath();
+      sg.moveTo(0, y);
+      sg.lineTo(w, y);
+      sg.stroke();
     }
-    return { pts, cum, len: cum[cum.length - 1] };
-  }
+    for (let i = -18; i <= 18; i += 1) {
+      const x = cx + i * (w / 18);
+      sg.strokeStyle = `rgba(120,205,255,${(0.05 - Math.abs(i) * 0.0022).toFixed(3)})`;
+      sg.beginPath();
+      sg.moveTo(cx + i * 6, horizon);
+      sg.lineTo(x, h);
+      sg.stroke();
+    }
 
-  function at(trace, dist) {
-    const { pts, cum } = trace;
-    const d = Math.max(0, Math.min(cum[cum.length - 1], dist));
-    let lo = 0;
-    let hi = cum.length - 1;
-    while (hi - lo > 1) {
-      const mid = (lo + hi) >> 1;
-      if (cum[mid] <= d) lo = mid;
-      else hi = mid;
+    // Orbit rings and bearing ticks around the reactor (behind the WebGL core).
+    sg.save();
+    sg.translate(cx, cy);
+    [1.18, 1.42, 1.86].forEach((k, i) => {
+      sg.setLineDash(i === 1 ? [2, 7] : []);
+      sg.strokeStyle = `rgba(140,220,255,${(0.07 - i * 0.018).toFixed(3)})`;
+      sg.beginPath();
+      sg.arc(0, 0, r * k, 0, Math.PI * 2);
+      sg.stroke();
+    });
+    sg.setLineDash([]);
+    for (let d = 0; d < 360; d += 5) {
+      const a = (d * Math.PI) / 180;
+      const len = d % 30 === 0 ? 10 : 4;
+      sg.strokeStyle = `rgba(160,230,255,${d % 30 === 0 ? 0.16 : 0.07})`;
+      sg.beginPath();
+      sg.moveTo(Math.cos(a) * r * 1.42, Math.sin(a) * r * 1.42);
+      sg.lineTo(Math.cos(a) * (r * 1.42 + len), Math.sin(a) * (r * 1.42 + len));
+      sg.stroke();
     }
-    const span = cum[hi] - cum[lo] || 1;
-    const k = (d - cum[lo]) / span;
-    return { x: pts[lo].x + (pts[hi].x - pts[lo].x) * k, y: pts[lo].y + (pts[hi].y - pts[lo].y) * k };
-  }
+    sg.restore();
 
-  const TRACES = [];
-  const TRACE_COUNT = 18;
-  for (let i = 0; i < TRACE_COUNT; i += 1) {
-    const angle = (i / TRACE_COUNT) * TAU + (rnd() - 0.5) * 0.17;
-    const r0 = 0.1 + rnd() * 0.1;
-    const r1 = 0.69 + rnd() * 0.15;
-    const dir = rnd() < 0.5 ? -1 : 1;
-    const jogs = [{ at: 0.36 + rnd() * 0.12, delta: dir * (0.07 + rnd() * 0.1) }];
-    if (rnd() < 0.5) {
-      const second = 0.6 + rnd() * 0.08;
-      if (second < r1 - 0.06) jogs.push({ at: second, delta: -dir * (0.035 + rnd() * 0.05) });
+    // Conduit beds: a wide soft channel and a hairline core.
+    for (const c of conduits) {
+      for (const [width, alpha] of [[5, 0.025], [1, 0.11]]) {
+        sg.lineWidth = width;
+        sg.strokeStyle = `rgba(150,222,255,${alpha})`;
+        sg.beginPath();
+        sg.moveTo(c.from[0], c.from[1]);
+        sg.bezierCurveTo(c.c1[0], c.c1[1], c.c2[0], c.c2[1], c.end[0], c.end[1]);
+        sg.stroke();
+      }
+      sg.fillStyle = 'rgba(190,240,255,0.5)';
+      sg.beginPath();
+      sg.arc(c.from[0], c.from[1], 1.8, 0, Math.PI * 2);
+      sg.fill();
     }
-    const trace = buildTrace(angle, r0, r1, jogs);
-    // Junctions: the start and end of each bend, measured along the trace.
-    const knots = [];
-    let seg = 0;
-    let rPrev = r0;
-    for (const jog of jogs) {
-      const atR = Math.min(jog.at, r1 - 0.04);
-      seg += atR - rPrev;
-      knots.push(seg);
-      seg += Math.abs(jog.delta) * atR;
-      knots.push(seg);
-      rPrev = atR;
-    }
-    trace.marks = knots.map((d) => ({ ...at(trace, d), d }));
-    trace.alpha = 0.42 + rnd() * 0.42;
-    trace.width = 0.72 + rnd() * 0.62;
-    trace.term = 1.7 + rnd() * 1.3;
-    trace.phase = rnd() * TAU;
-    trace.speed = 0.8 + rnd() * 0.5;
-    TRACES.push(trace);
   }
 
-  const BUSES = [];
-  const BUS_RADII = [0.53, 0.585, 0.64, 0.695, 0.75, 0.8];
-  for (let i = 0; i < 10; i += 1) {
-    const radius = BUS_RADII[Math.floor(rnd() * BUS_RADII.length)] + (rnd() - 0.5) * 0.012;
-    const start = rnd() * TAU;
-    const sweep = 0.28 + rnd() * 0.5;
-    BUSES.push({
-      radius,
-      start,
-      sweep,
-      dir: rnd() < 0.6 ? 1 : -1,
-      alpha: 0.26 + rnd() * 0.2,
-      width: 0.62 + rnd() * 0.4,
-      phase: rnd() * TAU,
+  /* ───────────────────────── packets ───────────────────────── */
+
+  function glowSprite(rgb) {
+    const key = rgb.map((v) => Math.round(v / 8)).join(',');
+    if (key === spriteKey && sprite) return sprite;
+    spriteKey = key;
+    sprite = document.createElement('canvas');
+    sprite.width = 32;
+    sprite.height = 32;
+    const sgc = sprite.getContext('2d');
+    const grad = sgc.createRadialGradient(16, 16, 0, 16, 16, 16);
+    grad.addColorStop(0, 'rgba(255,255,255,1)');
+    grad.addColorStop(0.18, `rgba(${rgb.join(',')},0.95)`);
+    grad.addColorStop(0.5, `rgba(${rgb.join(',')},0.25)`);
+    grad.addColorStop(1, `rgba(${rgb.join(',')},0)`);
+    sgc.fillStyle = grad;
+    sgc.fillRect(0, 0, 32, 32);
+    return sprite;
+  }
+
+  function spawn(kind, outward) {
+    if (!conduits.length || packets.length > (quality.tier >= 2 ? 48 : 24)) return;
+    const pool = kind ? conduits.filter((c) => c.kind === kind) : conduits;
+    const c = pool.length ? pool[Math.floor(Math.random() * pool.length)] : conduits[0];
+    packets.push({ c, t: 0, speed: rand(0.32, 0.6), size: rand(0.7, 1.25), outward: !!outward });
+  }
+
+  function pointAt(c, t) {
+    const f = clamp(t, 0, 1) * 48;
+    const i = Math.min(47, Math.floor(f));
+    const k = f - i;
+    const a = c.samples[i];
+    const b = c.samples[i + 1];
+    return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+  }
+
+  function frame(dt) {
+    const target = PALETTE[state.mode] || PALETTE.idle;
+    accent.forEach((s, i) => s.set(target[i]).step(dt));
+    flow.set(state.mode === 'halted' ? 0 : 1).step(dt);
+    const rgb = accent.map((s) => Math.round(clamp(s.value, 0, 255)));
+
+    if (!motion.reduced) {
+      spawnAcc += dt * (RATE[state.mode] ?? 0.7);
+      while (spawnAcc >= 1) {
+        spawnAcc -= 1;
+        spawn(null, state.mode === 'executing' && Math.random() < 0.4);
+      }
+    }
+
+    const { dpr, w, h } = view;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, canvas.width, canvas.height);
+    g.drawImage(staticLayer, 0, 0);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (!w || !h) return;
+
+    const glow = glowSprite(rgb);
+    g.globalCompositeOperation = 'lighter';
+    for (let i = packets.length - 1; i >= 0; i -= 1) {
+      const p = packets[i];
+      p.t += dt * p.speed * flow.value * (motion.reduced ? 0.3 : 1);
+      if (p.t >= 1) {
+        packets.splice(i, 1);
+        continue;
+      }
+      const t = p.outward ? 1 - p.t : p.t;
+      const head = pointAt(p.c, t);
+      const tail = pointAt(p.c, p.outward ? t + 0.09 : t - 0.09);
+      const fade = Math.sin(Math.PI * p.t);
+      const grad = g.createLinearGradient(tail[0], tail[1], head[0], head[1]);
+      grad.addColorStop(0, `rgba(${rgb.join(',')},0)`);
+      grad.addColorStop(1, `rgba(${rgb.join(',')},${(0.55 * fade).toFixed(3)})`);
+      g.strokeStyle = grad;
+      g.lineWidth = 1.6 * p.size;
+      g.beginPath();
+      g.moveTo(tail[0], tail[1]);
+      g.lineTo(head[0], head[1]);
+      g.stroke();
+      const s = 14 * p.size;
+      g.globalAlpha = 0.35 + 0.65 * fade;
+      g.drawImage(glow, head[0] - s / 2, head[1] - s / 2, s, s);
+      g.globalAlpha = 1;
+    }
+    g.globalCompositeOperation = 'source-over';
+  }
+
+  /* ───────────────────────── wiring ───────────────────────── */
+
+  let resizeTimer = 0;
+  const relayout = () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(layout, 160);
+  };
+  window.addEventListener('resize', relayout, { passive: true });
+  bus.on('quality', relayout);
+  bus.on('boot:done', () => setTimeout(layout, 950));
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(relayout);
+    ['stage', 'feedPanel', 'telemetryPanel', 'deck'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) ro.observe(el);
     });
   }
 
-  const PACKETS = TRACES.map((trace, i) => ({
-    trace,
-    phase: (i * 0.37 + rnd() * 0.3) % 1,
-    speed: 0.1 + rnd() * 0.15,
-    dir: rnd() < 0.72 ? 1 : -1,
-    length: 0.1 + rnd() * 0.09,
-    width: 1.1 + rnd() * 0.6,
-  }));
+  bus.on('exec', () => {
+    for (let i = 0; i < 3; i += 1) spawn(null, false);
+    spawn('feed', true);
+  });
+  bus.on('feed', (e) => {
+    if (e.entry.kind === 'result') spawn('feed', true);
+    if (e.entry.kind === 'safety' || e.entry.kind === 'error') spawn('deck', true);
+  });
+  bus.on('caption', (e) => {
+    if (e.who === 'user' && e.text) spawn('deck', false);
+  });
 
-  /* ───────────────────────── colours ───────────────────────── */
-
-  const FALLBACK = { accent: '95,231,255', ice: '214,244,255' };
-
-  function toRgb(value, fallback) {
-    const hex = /^#([0-9a-f]{6})$/i.exec(value || '');
-    if (hex) {
-      const n = parseInt(hex[1], 16);
-      return `${(n >> 16) & 255},${(n >> 8) & 255},${n & 255}`;
-    }
-    const rgb = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(value || '');
-    if (rgb) return `${Math.round(+rgb[1])},${Math.round(+rgb[2])},${Math.round(+rgb[3])}`;
-    return fallback;
-  }
-
-  const rgba = (rgb, a) => `rgba(${rgb},${a})`;
-
-  let accent = FALLBACK.accent;
-  let ice = FALLBACK.ice;
-  let mode = 'idle';
-
-  function refreshColors() {
-    const style = getComputedStyle(shell);
-    accent = toRgb(style.getPropertyValue('--accent').trim(), FALLBACK.accent);
-    ice = toRgb(style.getPropertyValue('--ice').trim(), FALLBACK.ice);
-    mode = shell.dataset.mode || 'idle';
-  }
-
-  /* ───────────────────────── drawing ───────────────────────── */
-
-  const SPEED = { idle: 1, listening: 1.55, thinking: 2.2, executing: 2.9, halted: 0 };
-  let size = 0;
-  let dpr = 1;
-  let time = 0;
-  let raf = 0;
-  let last = 0;
-
-  function resize() {
-    const rect = orb.getBoundingClientRect();
-    if (rect.width < 4) return;
-    dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-    size = rect.width;
-    const px = Math.max(2, Math.round(size * dpr));
-    if (canvas.width !== px || canvas.height !== px) {
-      canvas.width = px;
-      canvas.height = px;
-    }
-  }
-
-  function drawBuses(half, t, speed) {
-    for (const bus of BUSES) {
-      const breathe = 0.8 + 0.2 * Math.sin(t * 0.7 + bus.phase);
-      const steps = 22;
-      const r = bus.radius * half;
-      ctx.lineWidth = bus.width;
-      for (let s = 0; s < steps; s += 1) {
-        const u0 = s / steps;
-        const u1 = (s + 1) / steps;
-        const mid = (u0 + u1) / 2;
-        // Eases to zero at both ends so connections dissolve into the dark.
-        const env = Math.pow(Math.sin(Math.PI * mid), 1.25);
-        const drift = 0.76 + 0.24 * Math.sin(t * (0.5 + speed * 0.25) * bus.dir + mid * 6 + bus.phase);
-        const alpha = bus.alpha * env * drift * breathe;
-        if (alpha < 0.008) continue;
-        const a0 = bus.start + bus.dir * u0 * bus.sweep;
-        const a1 = bus.start + bus.dir * u1 * bus.sweep;
-        ctx.strokeStyle = rgba(s % 5 === 0 ? ice : accent, Math.min(1, alpha));
-        ctx.beginPath();
-        ctx.arc(0, 0, r, a0, a1, bus.dir < 0);
-        ctx.stroke();
-      }
-      // Connection pads at both ends of the bus.
-      for (const end of [0, 1]) {
-        const a = bus.start + bus.dir * end * bus.sweep;
-        const x = Math.cos(a) * r;
-        const y = Math.sin(a) * r;
-        ctx.fillStyle = rgba(accent, 0.34 * breathe);
-        ctx.beginPath();
-        ctx.arc(x, y, 1.5, 0, TAU);
-        ctx.fill();
-      }
-    }
-  }
-
-  function drawTraces(half, t, speed) {
-    for (const trace of TRACES) {
-      const breathe = 0.82 + 0.18 * Math.sin(t * 0.55 + trace.phase);
-      const { pts } = trace;
-      const first = pts[0];
-      const lastPt = pts[pts.length - 1];
-      // Fade from outer terminal to the centre: bright outside, gone inside.
-      const grad = ctx.createLinearGradient(lastPt.x * half, lastPt.y * half, first.x * half, first.y * half);
-      const a = trace.alpha * breathe;
-      grad.addColorStop(0, rgba(ice, Math.min(1, a)));
-      grad.addColorStop(0.24, rgba(accent, a * 0.74));
-      grad.addColorStop(0.56, rgba(accent, a * 0.3));
-      grad.addColorStop(0.82, rgba(accent, a * 0.08));
-      grad.addColorStop(1, rgba(accent, 0));
-
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = trace.width;
-      ctx.lineJoin = 'round';
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(first.x * half, first.y * half);
-      for (let i = 1; i < pts.length; i += 1) ctx.lineTo(pts[i].x * half, pts[i].y * half);
-      ctx.stroke();
-
-      // Outer terminal: a glowing pad with a thin ring.
-      const ox = lastPt.x * half;
-      const oy = lastPt.y * half;
-      ctx.save();
-      ctx.shadowColor = rgba(accent, 0.75);
-      ctx.shadowBlur = 7;
-      ctx.fillStyle = rgba(ice, Math.min(1, 0.62 + 0.3 * breathe));
-      ctx.beginPath();
-      ctx.arc(ox, oy, trace.term, 0, TAU);
-      ctx.fill();
-      ctx.restore();
-      ctx.strokeStyle = rgba(accent, 0.5 * breathe);
-      ctx.lineWidth = 0.7;
-      ctx.beginPath();
-      ctx.arc(ox, oy, trace.term + 2.6, 0, TAU);
-      ctx.stroke();
-
-      // Junction vias where a trace bends.
-      for (let i = 1; i < trace.marks.length; i += 1) {
-        const m = trace.marks[i];
-        const fade = Math.max(0.1, 1 - m.d / trace.len);
-        const s = 2.2;
-        ctx.save();
-        ctx.translate(m.x * half, m.y * half);
-        ctx.rotate(Math.PI / 4);
-        ctx.fillStyle = rgba(accent, 0.72 * fade * breathe);
-        ctx.fillRect(-s / 2, -s / 2, s, s);
-        ctx.restore();
-      }
-    }
-  }
-
-  function drawPackets(half, t, speed) {
-    const tailAlpha = [0.7, 0.42, 0.22, 0.1, 0.03];
-    for (const p of PACKETS) {
-      const u = (((p.phase + t * p.speed * (0.55 + speed * 0.5)) % 1) + 1) % 1;
-      // Envelope fades the packet in on arrival and out as it leaves.
-      const env = Math.min(1, Math.sin(Math.PI * u) * 1.7);
-      if (env < 0.04) continue;
-      const trace = p.trace;
-      const leadDist = (p.dir > 0 ? u : 1 - u) * trace.len;
-      const direction = p.dir > 0 ? 1 : -1;
-      const trail = trace.len * p.length;
-
-      // Trailing tail, dimmest at the end, drawn as tapering segments.
-      let prev = at(trace, leadDist);
-      for (let k = 1; k <= tailAlpha.length; k += 1) {
-        const d = leadDist - direction * trail * (k / tailAlpha.length);
-        if (d < 0 || d > trace.len) break;
-        const cur = at(trace, d);
-        ctx.strokeStyle = rgba(accent, tailAlpha[k - 1] * env);
-        ctx.lineWidth = p.width * (1 - (k - 1) / (tailAlpha.length + 1.2));
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(prev.x * half, prev.y * half);
-        ctx.lineTo(cur.x * half, cur.y * half);
-        ctx.stroke();
-        prev = cur;
-      }
-
-      // Bright head.
-      ctx.save();
-      ctx.shadowColor = rgba(accent, 0.9 * env);
-      ctx.shadowBlur = 8;
-      ctx.fillStyle = rgba(ice, Math.min(1, 0.92 * env));
-      ctx.beginPath();
-      ctx.arc(prev.x * half, prev.y * half, p.width * 0.92, 0, TAU);
-      ctx.fill();
-      ctx.restore();
-    }
-  }
-
-  function draw(t) {
-    if (!size) resize();
-    if (!size || size < 4) return;
-    const half = size / 2;
-    const speed = reduceMotion.matches ? 0 : SPEED[mode] ?? 1;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, size, size);
-    ctx.save();
-    ctx.translate(half, half);
-    ctx.globalCompositeOperation = 'lighter';
-    drawBuses(half, t, speed);
-    drawTraces(half, t, speed);
-    drawPackets(half, t, speed);
-    ctx.restore();
-    ctx.globalCompositeOperation = 'source-over';
-  }
-
-  /* ───────────────────────── loop ───────────────────────── */
-
-  function tick(now) {
-    raf = 0;
-    if (document.hidden) return;
-    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
-    last = now;
-    const speed = SPEED[mode] ?? 1;
-    if (!reduceMotion.matches && speed > 0) {
-      time += dt * (0.4 + speed * 0.62);
-      draw(time);
-      raf = window.requestAnimationFrame(tick);
-    } else {
-      draw(time);
-    }
-  }
-
-  function kick() {
-    if (document.hidden || raf) return;
-    refreshColors();
-    if (reduceMotion.matches || (SPEED[mode] ?? 1) === 0) {
-      draw(time);
-      return;
-    }
-    last = performance.now();
-    raf = window.requestAnimationFrame(tick);
-  }
-
-  refreshColors();
-  resize();
-  draw(0);
-  if (typeof ResizeObserver === 'function') {
-    const ro = new ResizeObserver(() => { resize(); draw(time); });
-    ro.observe(orb);
-  }
-  window.addEventListener('resize', () => { resize(); draw(time); });
-  new MutationObserver(() => { refreshColors(); kick(); }).observe(shell, { attributes: true, attributeFilter: ['data-mode'] });
-  document.addEventListener('visibilitychange', kick);
-  reduceMotion.addEventListener?.('change', kick);
-  // Safety net in case a frame was dropped while the tab was hidden.
-  window.setInterval(() => { if (!document.hidden && mode !== 'halted') kick(); }, 4800);
-  kick();
+  layout();
+  let stop = loop.add(frame, { name: 'wires', fps: motion.reduced ? 10 : quality.tier === 3 ? 60 : 30 });
+  bus.on('quality', () => {
+    stop();
+    stop = loop.add(frame, { name: 'wires', fps: motion.reduced ? 10 : quality.tier === 3 ? 60 : 30 });
+  });
 })();

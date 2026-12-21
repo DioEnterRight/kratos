@@ -3,12 +3,27 @@
 //! Everything in this crate is deterministic and safe to unit test on every OS.
 //! Win32, DXGI, X11, audio devices and GPU code live in the platform crates.
 
+pub mod agent_pointer;
 pub mod config;
+pub mod connectors;
+pub mod events;
+pub mod latency;
+pub mod memview;
+pub mod persona;
+pub mod proactive;
 pub mod safety;
+pub mod settings;
+pub mod tool_lane;
 pub mod types;
+pub mod voicelock;
+pub mod wakeprefs;
 
 pub use config::{KratosConfig, Secrets};
-pub use safety::{ConfirmTicket, PendingConfirmation, SafetyGate, SafetyMode};
+pub use events::{
+    ActiveContext, EventBus, FeedEntry, FeedKind, KratosEvent, LiveLevels, LiveStats, Speaker, ToastLevel, WakeSource, SPECTRUM_BINS,
+};
+pub use safety::{stop_command, ConfirmTicket, PendingConfirmation, SafetyGate, SafetyMode, StopWord};
+pub use settings::{SecretValue, SettingsSnapshot, SettingsUpdate};
 pub use types::*;
 
 use thiserror::Error;
@@ -32,3 +47,13 @@ pub enum KratosError {
 }
 
 pub type Result<T> = std::result::Result<T, KratosError>;
+
+/// Milliseconds since the Unix epoch (0 if the clock is before 1970).
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Seconds since the Unix epoch (0 if the clock is before 1970).
+pub fn unix_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}

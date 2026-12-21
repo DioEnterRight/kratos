@@ -1,0 +1,248 @@
+//! Full `Agent::handle` turns against a portable-hooks engine in a temp dir,
+//! with the brain served by scripted loopback HTTP servers or in-test brains.
+
+mod common;
+
+use common::{MockServer, Reply};
+use kratos_actions::brain::{Brain, BrainReply, ChatMessage, FallbackBrain, GeminiRest, OpenAiCompatible, Role, ToolCall, ToolSpec};
+use kratos_actions::{Agent, Source};
+use kratos_core::config::BrainConfig;
+use kratos_core::{KratosConfig, Result, SafetyGate, SafetyMode};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+fn agent_over(brain: Arc<dyn Brain>, gate: Arc<SafetyGate>, tweak: impl FnOnce(&mut KratosConfig)) -> (tempfile::TempDir, Agent) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = common::engine(dir.path(), gate, tweak);
+    (dir, Agent::new(engine, Arc::new(FallbackBrain::new(vec![brain]))))
+}
+
+fn ollama(server: &MockServer) -> Arc<dyn Brain> {
+    Arc::new(OpenAiCompatible::new("ollama", &format!("{}/v1", server.url()), "llama3.2", None, &BrainConfig::default()))
+}
+
+fn memories(agent: &Agent) -> u64 {
+    agent.engine.ctx.memory.stats().unwrap().memories
+}
+
+fn text(t: &str) -> Result<BrainReply> {
+    Ok(BrainReply { text: t.into(), tool_calls: Vec::new(), provider: "test".into(), raw: None, latency_ms: 0.0 })
+}
+
+fn calls(c: Vec<ToolCall>) -> Result<BrainReply> {
+    Ok(BrainReply { text: String::new(), tool_calls: c, provider: "test".into(), raw: None, latency_ms: 0.0 })
+}
+
+fn cap(id: &str, args: Value) -> ToolCall {
+    ToolCall { id: kratos_actions::brain::synthetic_call_id(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) }
+}
+
+#[test]
+fn openai_turn_runs_the_tool_and_returns_a_speakable_reply() {
+    let server = MockServer::start(vec![
+        Reply::openai_calls(&[(
+            "call_1",
+            "capability",
+            json!({"id": "cerebro_memory", "args": {"op": "remember", "content": "The staging server lives at 10.0.0.4"}}),
+        )]),
+        Reply::openai_text("**Noted**, sir:\n- staging server saved"),
+    ]);
+    let (_d, agent) = agent_over(ollama(&server), Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("please keep in mind: the staging server lives at 10.0.0.4", Source::Hud);
+    assert_eq!(reply.text, "Noted, sir: staging server saved.");
+    assert_eq!(reply.provider, "ollama · llama3.2");
+    assert_eq!(reply.actions.len(), 1);
+    assert!(reply.pending.is_none() && !reply.halted);
+    assert_eq!(memories(&agent), 1);
+    assert_eq!(agent.engine.ctx.gate.mode(), SafetyMode::Idle);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    let system = reqs[0].body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("J.A.R.V.I.S.") && system.contains("Capability manual") && system.contains("\"sir\""));
+    let tool_msg = reqs[1].body["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(tool_msg["role"], "tool");
+    assert_eq!(tool_msg["tool_call_id"], "call_1");
+    assert!(tool_msg["content"].as_str().unwrap().contains("\"ok\":true"));
+}
+
+#[test]
+fn a_held_step_ends_the_turn_and_nothing_after_it_runs() {
+    let server = MockServer::start(vec![Reply::openai_calls(&[
+        ("call_1", "capability", json!({"id": "system_command", "args": {"op": "run", "command": "echo hi"}})),
+        ("call_2", "capability", json!({"id": "cerebro_memory", "args": {"op": "remember", "content": "should never be stored"}})),
+    ])]);
+    let (_d, agent) = agent_over(ollama(&server), Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("run echo hi and then note it down", Source::Voice);
+    let pending = reply.pending.expect("confirmation pending");
+    assert!(pending.summary.contains("echo hi"), "{}", pending.summary);
+    assert!(reply.text.contains("Hold CONFIRM"), "{}", reply.text);
+    assert_eq!(memories(&agent), 0, "the call after the held one did not run");
+    assert_eq!(server.requests().len(), 1, "no further model round after a confirmation request");
+    assert_eq!(agent.engine.ctx.gate.pending_view().map(|v| v.id), Some(pending.id));
+    assert_eq!(agent.engine.ctx.gate.mode(), SafetyMode::AwaitingConfirmation);
+}
+
+#[test]
+fn gemini_turn_keeps_thought_signatures_across_rounds() {
+    let server = MockServer::start(vec![
+        Reply::gemini_parts(
+            json!([{ "functionCall": { "name": "capability", "args": { "id": "cerebro_memory", "args": "{\"op\":\"remember\",\"content\":\"Dexter prefers dark roast\"}" }, "id": "fc-7" }, "thoughtSignature": "U0lHLTc=" }]),
+        ),
+        Reply::gemini_parts(json!([{ "text": "Dark roast it is, sir." }])),
+    ]);
+    let brain: Arc<dyn Brain> = Arc::new(
+        GeminiRest::new("gemini-2.5-flash", "k".into(), &BrainConfig::default()).with_base_url(&format!("{}/v1beta", server.url())),
+    );
+    let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("keep in mind for the coffee order: dark roast", Source::Hud);
+    assert_eq!(reply.text, "Dark roast it is, sir.");
+    assert_eq!(memories(&agent), 1);
+    let second = &server.requests()[1].body;
+    assert_eq!(second["contents"][1]["parts"][0]["thoughtSignature"], "U0lHLTc=");
+    assert_eq!(second["contents"][2]["parts"][0]["functionResponse"]["id"], "fc-7");
+    assert_eq!(second["contents"][2]["parts"][0]["functionResponse"]["response"]["ok"], true);
+}
+
+/// Simulates the user acting mid-run while the model is thinking.
+struct Interrupting {
+    gate: Arc<SafetyGate>,
+    physical: bool,
+}
+
+impl Brain for Interrupting {
+    fn label(&self) -> String {
+        "interrupting".into()
+    }
+    fn chat(&self, _messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        if self.physical {
+            self.gate.on_physical_activity();
+        } else {
+            self.gate.hard_stop();
+        }
+        calls(vec![cap("cerebro_memory", json!({"op": "remember", "content": "must not be stored"}))])
+    }
+}
+
+#[test]
+fn a_hard_stop_during_reasoning_fences_the_rest_of_the_run() {
+    let gate = Arc::new(SafetyGate::default());
+    let (_d, agent) = agent_over(Arc::new(Interrupting { gate: gate.clone(), physical: false }), gate.clone(), |_| {});
+    let reply = agent.handle("store something for me eventually", Source::Hud);
+    assert!(reply.halted);
+    assert!(reply.text.starts_with("Stopped"), "{}", reply.text);
+    assert_eq!(memories(&agent), 0);
+    assert_eq!(gate.mode(), SafetyMode::Stopped);
+}
+
+#[test]
+fn physical_takeover_pauses_the_run() {
+    let gate = Arc::new(SafetyGate::default());
+    let (_d, agent) = agent_over(Arc::new(Interrupting { gate: gate.clone(), physical: true }), gate.clone(), |_| {});
+    let reply = agent.handle("store something for me eventually", Source::Hud);
+    assert!(!reply.halted);
+    assert!(reply.text.starts_with("Paused — you took the controls"), "{}", reply.text);
+    assert_eq!(memories(&agent), 0);
+    assert_eq!(gate.mode(), SafetyMode::Idle, "the run ends cleanly after the pause");
+}
+
+/// Starts a new, distinct timer every round; answers the wrap-up note.
+struct Busy {
+    rounds: Mutex<u32>,
+    saw_wrap_up: Mutex<bool>,
+}
+
+impl Brain for Busy {
+    fn label(&self) -> String {
+        "busy".into()
+    }
+    fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        if messages.last().is_some_and(|m| m.role == Role::User && m.content.contains("step budget")) {
+            *self.saw_wrap_up.lock().unwrap() = true;
+            return text("Two timers are running, sir; the third will have to wait.");
+        }
+        let mut n = self.rounds.lock().unwrap();
+        *n += 1;
+        calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600 + *n, "label": format!("t{n}")}))])
+    }
+}
+
+#[test]
+fn a_spent_step_budget_ends_with_a_closing_sentence() {
+    let brain = Arc::new(Busy { rounds: Mutex::new(0), saw_wrap_up: Mutex::new(false) });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = 2);
+    let reply = agent.handle("start as many timers as you like", Source::Hud);
+    assert_eq!(agent.engine.timers().len(), 2, "exactly max_tool_rounds rounds ran");
+    assert!(*brain.saw_wrap_up.lock().unwrap());
+    assert_eq!(reply.text, "Two timers are running, sir; the third will have to wait.");
+    assert_eq!(reply.actions.len(), 2);
+}
+
+/// Replies with plain text and records what it was sent.
+struct Chatty(Mutex<Vec<Vec<ChatMessage>>>);
+
+impl Brain for Chatty {
+    fn label(&self) -> String {
+        "chatty".into()
+    }
+    fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        self.0.lock().unwrap().push(messages.to_vec());
+        text("Understood.")
+    }
+}
+
+#[test]
+fn durable_facts_are_captured_once_and_questions_or_secrets_never() {
+    let brain = Arc::new(Chatty(Mutex::new(Vec::new())));
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
+    agent.handle("My favourite colour is teal", Source::Hud);
+    assert_eq!(memories(&agent), 1);
+    agent.handle("My favourite colour is teal", Source::Hud);
+    assert_eq!(memories(&agent), 1, "the same fact is not stored twice");
+    agent.handle("what's my favourite colour?", Source::Hud);
+    agent.handle("I love that my password is hunter2", Source::Hud);
+    assert_eq!(memories(&agent), 1);
+    // The conversation so far travels with the next request.
+    // (the model-assisted memory extractor may call the same brain in the background: skip its request)
+    let last = brain
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|req| !req.first().is_some_and(|m| m.content.starts_with("You extract durable")))
+        .cloned()
+        .unwrap();
+    assert!(last.iter().any(|m| m.role == Role::Assistant && m.content == "Understood."));
+}
+
+#[test]
+fn history_survives_a_restart_through_cerebros_turn_log() {
+    let brain = Arc::new(Chatty(Mutex::new(Vec::new())));
+    let dir = tempfile::tempdir().unwrap();
+    let engine = common::engine(dir.path(), Arc::new(SafetyGate::default()), |_| {});
+    let first = Agent::new(engine.clone(), Arc::new(FallbackBrain::new(vec![brain.clone()])));
+    first.handle("we were planning the launch party", Source::Hud);
+    drop(first);
+    // A new agent over the same Cerebro (as after a restart).
+    let second = Agent::new(engine, Arc::new(FallbackBrain::new(vec![brain.clone()])));
+    second.handle("where were we, exactly", Source::Hud);
+    let sent = brain.0.lock().unwrap().last().cloned().unwrap();
+    let contents: Vec<&str> = sent.iter().skip(1).map(|m| m.content.as_str()).collect();
+    assert_eq!(contents, vec!["we were planning the launch party", "Understood.", "where were we, exactly"]);
+}
+
+#[test]
+fn an_unreachable_model_falls_back_to_the_offline_engine_mid_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = common::engine(dir.path(), Arc::new(SafetyGate::default()), |_| {});
+    let cfg = BrainConfig { base_url: "http://127.0.0.1:9/v1".into(), ..BrainConfig::default() };
+    let chain: Vec<Arc<dyn Brain>> = vec![
+        Arc::new(OpenAiCompatible::new("ollama", &cfg.base_url, "llama3.2", None, &cfg)),
+        Arc::new(kratos_actions::brain::OfflineBrain::new(kratos_actions::intent::IntentContext::default())),
+    ];
+    let agent = Agent::new(engine, Arc::new(FallbackBrain::new(chain)));
+    let reply = agent.handle("run command echo hello", Source::Voice);
+    assert!(reply.provider.starts_with("offline"), "{}", reply.provider);
+    assert!(reply.pending.is_some(), "the offline engine still routes through the confirmation gate: {}", reply.text);
+    assert!(!reply.text.contains("**"));
+}

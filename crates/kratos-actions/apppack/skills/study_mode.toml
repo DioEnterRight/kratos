@@ -1,0 +1,19 @@
+name = "study mode"
+aliases = ["study setup", "padhai mode"]
+description = "Clock (focus sessions), Google Classroom and YouTube Music, with notifications muted to Focus"
+
+[[step]]
+app = "settings"
+action = "quiethours"
+
+[[step]]
+app = "clock"
+action = "open"
+
+[[step]]
+app = "google_classroom"
+action = "open"
+
+[[step]]
+app = "youtube_music"
+action = "open"

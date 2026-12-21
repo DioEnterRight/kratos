@@ -1,0 +1,160 @@
+# Web browsers. Shortcuts are the browsers' documented Windows defaults.
+# Brave and Opera GX share Chromium's table through `inherit`.
+
+[[app]]
+id = "chrome"
+name = "Google Chrome"
+aliases = ["chrome", "google chrome", "chrome browser"]
+kind = "desktop"
+launch = ["chrome"]
+exe = ["chrome.exe"]
+actions = [
+  { id = "new_tab", label = "New tab", keys = "ctrl+t", say = ["naya tab", "open a new tab"] },
+  { id = "new_window", label = "New window", keys = "ctrl+n" },
+  { id = "incognito", label = "New incognito window", keys = "ctrl+shift+n", say = ["incognito", "incognito mode", "private window", "incognito window", "new incognito window"] },
+  { id = "close_tab", label = "Close tab", keys = "ctrl+w", say = ["close this tab", "tab band karo"] },
+  { id = "close_window", label = "Close window", keys = "ctrl+shift+w" },
+  { id = "reopen_tab", label = "Reopen closed tab", keys = "ctrl+shift+t", say = ["reopen the last tab", "restore closed tab", "undo close tab"] },
+  { id = "next_tab", label = "Next tab", keys = "ctrl+tab", say = ["agla tab", "switch to the next tab"] },
+  { id = "prev_tab", label = "Previous tab", keys = "ctrl+shift+tab", say = ["pichla tab", "switch to the previous tab"] },
+  { id = "tab_1", label = "Switch to tab 1", keys = "ctrl+1", say = ["first tab", "go to tab 1"] },
+  { id = "tab_2", label = "Switch to tab 2", keys = "ctrl+2", say = ["second tab", "go to tab 2"] },
+  { id = "tab_3", label = "Switch to tab 3", keys = "ctrl+3", say = ["third tab", "go to tab 3"] },
+  { id = "tab_4", label = "Switch to tab 4", keys = "ctrl+4", say = ["fourth tab", "go to tab 4"] },
+  { id = "tab_5", label = "Switch to tab 5", keys = "ctrl+5", say = ["fifth tab", "go to tab 5"] },
+  { id = "tab_6", label = "Switch to tab 6", keys = "ctrl+6", say = ["sixth tab", "go to tab 6"] },
+  { id = "tab_7", label = "Switch to tab 7", keys = "ctrl+7", say = ["seventh tab", "go to tab 7"] },
+  { id = "tab_8", label = "Switch to tab 8", keys = "ctrl+8", say = ["eighth tab", "go to tab 8"] },
+  { id = "last_tab", label = "Switch to the last tab", keys = "ctrl+9", say = ["last tab"] },
+  { id = "address_bar", label = "Focus the address bar", keys = "ctrl+l", say = ["address bar", "url bar"] },
+  { id = "search_tabs", label = "Search open tabs", keys = "ctrl+shift+a" },
+  { id = "find", label = "Find on page", keys = "ctrl+f", say = ["find in page"] },
+  { id = "find_next", label = "Find next match", keys = "ctrl+g" },
+  { id = "find_prev", label = "Find previous match", keys = "ctrl+shift+g" },
+  { id = "reload", label = "Reload page", keys = "ctrl+r", say = ["refresh", "refresh the page", "reload"] },
+  { id = "hard_reload", label = "Hard reload", keys = "ctrl+shift+r", say = ["hard refresh"] },
+  { id = "stop_loading", label = "Stop loading", keys = "esc" },
+  { id = "back", label = "Go back", keys = "alt+left", say = ["previous page", "peeche jao"] },
+  { id = "forward", label = "Go forward", keys = "alt+right", say = ["next page"] },
+  { id = "home", label = "Open the home page", keys = "alt+home" },
+  { id = "history", label = "Open history", keys = "ctrl+h", say = ["browser history", "show history"] },
+  { id = "downloads", label = "Open downloads", keys = "ctrl+j", say = ["show downloads", "browser downloads"] },
+  { id = "bookmarks", label = "Open the bookmarks manager", keys = "ctrl+shift+o", say = ["bookmark manager"] },
+  { id = "bookmark_page", label = "Bookmark this page", keys = "ctrl+d", say = ["bookmark this", "save bookmark"] },
+  { id = "bookmarks_bar", label = "Show or hide the bookmarks bar", keys = "ctrl+shift+b" },
+  { id = "clear_data", label = "Open clear browsing data", keys = "ctrl+shift+delete", say = ["clear browsing data", "clear history"] },
+  { id = "devtools", label = "Open developer tools", keys = "ctrl+shift+i", say = ["dev tools", "inspect element"] },
+  { id = "console", label = "Open the JavaScript console", keys = "ctrl+shift+j" },
+  { id = "view_source", label = "View page source", keys = "ctrl+u" },
+  { id = "task_manager", label = "Open the browser task manager", keys = "shift+esc" },
+  { id = "print", label = "Print page", keys = "ctrl+p" },
+  { id = "save_page", label = "Save page", keys = "ctrl+s" },
+  { id = "zoom_in", label = "Zoom in", keys = "ctrl+plus" },
+  { id = "zoom_out", label = "Zoom out", keys = "ctrl+minus" },
+  { id = "zoom_reset", label = "Reset zoom", keys = "ctrl+0", say = ["actual size"] },
+  { id = "fullscreen", label = "Toggle full screen", keys = "f11", say = ["full screen"] },
+  { id = "menu", label = "Open the browser menu", keys = "alt+f" },
+  { id = "scroll_top", label = "Scroll to the top", keys = "home" },
+  { id = "scroll_bottom", label = "Scroll to the bottom", keys = "end" },
+  { id = "page_down", label = "Scroll down a page", keys = "pagedown", say = ["scroll down"] },
+  { id = "page_up", label = "Scroll up a page", keys = "pageup", say = ["scroll up"] },
+]
+
+[[app]]
+id = "edge"
+name = "Microsoft Edge"
+aliases = ["edge", "microsoft edge", "edge browser"]
+kind = "desktop"
+launch = ["msedge"]
+exe = ["msedge.exe"]
+inherit = "chrome"
+actions = [
+  { id = "incognito", label = "New InPrivate window", keys = "ctrl+shift+n", say = ["inprivate", "in private window", "incognito", "private window", "incognito window", "new incognito window"] },
+  { id = "collections", label = "Open collections", keys = "ctrl+shift+y" },
+  { id = "vertical_tabs", label = "Toggle vertical tabs", keys = "ctrl+shift+comma" },
+  { id = "read_aloud", label = "Read aloud", keys = "ctrl+shift+u" },
+  { id = "immersive_reader", label = "Immersive reader", keys = "f9" },
+  { id = "favorites", label = "Open favorites", keys = "ctrl+shift+o" },
+]
+
+[[app]]
+id = "brave"
+name = "Brave"
+aliases = ["brave", "brave browser"]
+kind = "desktop"
+launch = ["brave"]
+exe = ["brave.exe"]
+inherit = "chrome"
+actions = [
+  { id = "incognito", label = "New private window", keys = "ctrl+shift+n", say = ["incognito", "private window", "incognito window", "new incognito window"] },
+]
+
+[[app]]
+id = "opera_gx"
+name = "Opera GX"
+aliases = ["opera", "opera gx"]
+kind = "desktop"
+launch = ["opera"]
+exe = ["opera.exe"]
+actions = [
+  { id = "new_tab", label = "New tab", keys = "ctrl+t" },
+  { id = "close_tab", label = "Close tab", keys = "ctrl+w" },
+  { id = "reopen_tab", label = "Reopen closed tab", keys = "ctrl+shift+t" },
+  { id = "next_tab", label = "Next tab", keys = "ctrl+tab" },
+  { id = "address_bar", label = "Focus the address bar", keys = "ctrl+l" },
+  { id = "find", label = "Find on page", keys = "ctrl+f" },
+  { id = "reload", label = "Reload page", keys = "ctrl+r" },
+  { id = "incognito", label = "New private window", keys = "ctrl+shift+n", say = ["incognito", "private window", "incognito window", "new incognito window"] },
+]
+
+[[app]]
+id = "firefox"
+name = "Mozilla Firefox"
+aliases = ["firefox", "mozilla", "mozilla firefox"]
+kind = "desktop"
+launch = ["firefox"]
+exe = ["firefox.exe"]
+actions = [
+  { id = "new_tab", label = "New tab", keys = "ctrl+t" },
+  { id = "new_window", label = "New window", keys = "ctrl+n" },
+  { id = "incognito", label = "New private window", keys = "ctrl+shift+p", say = ["incognito", "private window", "private browsing", "incognito window", "new incognito window"] },
+  { id = "close_tab", label = "Close tab", keys = "ctrl+w" },
+  { id = "close_window", label = "Close window", keys = "ctrl+shift+w" },
+  { id = "reopen_tab", label = "Reopen closed tab", keys = "ctrl+shift+t" },
+  { id = "next_tab", label = "Next tab", keys = "ctrl+tab" },
+  { id = "prev_tab", label = "Previous tab", keys = "ctrl+shift+tab" },
+  { id = "tab_1", label = "Switch to tab 1", keys = "ctrl+1" },
+  { id = "tab_2", label = "Switch to tab 2", keys = "ctrl+2" },
+  { id = "tab_3", label = "Switch to tab 3", keys = "ctrl+3" },
+  { id = "tab_4", label = "Switch to tab 4", keys = "ctrl+4" },
+  { id = "tab_5", label = "Switch to tab 5", keys = "ctrl+5" },
+  { id = "tab_6", label = "Switch to tab 6", keys = "ctrl+6" },
+  { id = "tab_7", label = "Switch to tab 7", keys = "ctrl+7" },
+  { id = "tab_8", label = "Switch to tab 8", keys = "ctrl+8" },
+  { id = "last_tab", label = "Switch to the last tab", keys = "ctrl+9" },
+  { id = "address_bar", label = "Focus the address bar", keys = "ctrl+l" },
+  { id = "web_search", label = "Focus the search bar", keys = "ctrl+k" },
+  { id = "find", label = "Find on page", keys = "ctrl+f" },
+  { id = "find_next", label = "Find next match", keys = "f3" },
+  { id = "find_prev", label = "Find previous match", keys = "shift+f3" },
+  { id = "reload", label = "Reload page", keys = "f5" },
+  { id = "hard_reload", label = "Hard reload", keys = "ctrl+f5" },
+  { id = "back", label = "Go back", keys = "alt+left" },
+  { id = "forward", label = "Go forward", keys = "alt+right" },
+  { id = "home", label = "Open the home page", keys = "alt+home" },
+  { id = "history", label = "Open the history sidebar", keys = "ctrl+h" },
+  { id = "downloads", label = "Open downloads", keys = "ctrl+j" },
+  { id = "bookmarks", label = "Open the bookmarks sidebar", keys = "ctrl+b" },
+  { id = "bookmark_page", label = "Bookmark this page", keys = "ctrl+d" },
+  { id = "clear_data", label = "Clear recent history", keys = "ctrl+shift+delete" },
+  { id = "devtools", label = "Open developer tools", keys = "ctrl+shift+i" },
+  { id = "console", label = "Open the web console", keys = "ctrl+shift+k" },
+  { id = "view_source", label = "View page source", keys = "ctrl+u" },
+  { id = "reader_view", label = "Toggle reader view", keys = "f9" },
+  { id = "print", label = "Print page", keys = "ctrl+p" },
+  { id = "save_page", label = "Save page", keys = "ctrl+s" },
+  { id = "zoom_in", label = "Zoom in", keys = "ctrl+plus" },
+  { id = "zoom_out", label = "Zoom out", keys = "ctrl+minus" },
+  { id = "zoom_reset", label = "Reset zoom", keys = "ctrl+0" },
+  { id = "fullscreen", label = "Toggle full screen", keys = "f11" },
+]

@@ -1,13 +1,35 @@
-//! Native capability backend for Kratos: the 51-capability registry plus the
-//! portable building blocks (host hooks, telemetry, files, network) that the
-//! platform layer in `kratos-app` plugs into.
+//! Native capability backend for Kratos: the 52-capability registry, the
+//! capability engine that implements every one of them, the language brains,
+//! the offline intent engine, the Prometheus WebAssembly sandbox and the
+//! conversational agent loop that ties them together.
 
+pub mod agent;
+pub mod apppack;
+pub mod apps;
+pub mod brain;
+pub mod engine;
 pub mod files;
+pub mod guard;
 pub mod host;
+pub mod intent;
+pub mod memory_pipeline;
+pub mod netpool;
 pub mod network;
+pub mod parallel;
+pub mod prewarm;
+pub mod prometheus;
 pub mod registry;
+pub mod routines;
+pub mod sentinel;
+pub mod sysctl;
 pub mod telemetry;
+pub mod timeparse;
+pub mod uia;
+pub mod verify;
 
-pub use host::{truncate, PlatformHooks, PortableHooks, ProcessRow};
+pub use agent::{Agent, AgentReply, Source};
+pub use brain::{build_brain, Brain, FallbackBrain};
+pub use engine::{CapabilityEngine, EngineContext};
+pub use host::{truncate, CameraFrame, PlatformHooks, PortableHooks, ProcessRow};
 pub use registry::{Capability, CapabilityGroup, SetupState, CAPABILITIES};
 pub use telemetry::Telemetry;

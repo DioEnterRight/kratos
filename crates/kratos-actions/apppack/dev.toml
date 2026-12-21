@@ -1,0 +1,232 @@
+# Developer tools. VS Code entries follow its default Windows keybindings;
+# Cursor and VSCodium inherit them.
+
+[[app]]
+id = "vscode"
+name = "Visual Studio Code"
+aliases = ["vs code", "vscode", "visual studio code", "code editor"]
+kind = "desktop"
+launch = ["code"]
+exe = ["Code.exe"]
+actions = [
+  { id = "command_palette", label = "Open the command palette", keys = "ctrl+shift+p", say = ["command palette"] },
+  { id = "quick_open", label = "Quick open a file", keys = "ctrl+p", say = ["go to file", "file search", "open file by name"] },
+  { id = "terminal", label = "Toggle the terminal", keys = "ctrl+backtick", say = ["open terminal", "toggle terminal", "terminal kholo"] },
+  { id = "new_terminal", label = "New terminal", keys = "ctrl+shift+backtick" },
+  { id = "split_terminal", label = "Split the terminal", keys = "ctrl+shift+5" },
+  { id = "go_to_line", label = "Go to line", keys = "ctrl+g" },
+  { id = "split_editor", label = "Split the editor", keys = "ctrl+backslash", say = ["split editor", "split screen"] },
+  { id = "sidebar", label = "Toggle the sidebar", keys = "ctrl+b" },
+  { id = "explorer", label = "Show the explorer", keys = "ctrl+shift+e" },
+  { id = "search", label = "Search in files", keys = "ctrl+shift+f", say = ["search in files", "find in files"] },
+  { id = "source_control", label = "Show source control", keys = "ctrl+shift+g" },
+  { id = "run_debug", label = "Show Run and Debug", keys = "ctrl+shift+d" },
+  { id = "extensions", label = "Show extensions", keys = "ctrl+shift+x" },
+  { id = "settings", label = "Open settings", keys = "ctrl+comma" },
+  { id = "keyboard_shortcuts", label = "Open keyboard shortcuts", keys = ["ctrl+k", "ctrl+s"] },
+  { id = "color_theme", label = "Pick a color theme", keys = ["ctrl+k", "ctrl+t"] },
+  { id = "start_debugging", label = "Start debugging", keys = "f5", say = ["run the code", "debug"] },
+  { id = "run_without_debugging", label = "Run without debugging", keys = "ctrl+f5" },
+  { id = "stop_debugging", label = "Stop debugging", keys = "shift+f5" },
+  { id = "toggle_breakpoint", label = "Toggle breakpoint", keys = "f9" },
+  { id = "step_over", label = "Step over", keys = "f10" },
+  { id = "step_into", label = "Step into", keys = "f11" },
+  { id = "step_out", label = "Step out", keys = "shift+f11" },
+  { id = "go_to_definition", label = "Go to definition", keys = "f12" },
+  { id = "find_references", label = "Show references", keys = "shift+f12" },
+  { id = "rename_symbol", label = "Rename symbol", keys = "f2" },
+  { id = "format_document", label = "Format document", keys = "shift+alt+f", say = ["format the file", "format code"] },
+  { id = "toggle_comment", label = "Toggle line comment", keys = "ctrl+slash", say = ["comment this line", "comment out"] },
+  { id = "delete_line", label = "Delete line", keys = "ctrl+shift+k" },
+  { id = "move_line_up", label = "Move line up", keys = "alt+up" },
+  { id = "move_line_down", label = "Move line down", keys = "alt+down" },
+  { id = "copy_line_down", label = "Copy line down", keys = "shift+alt+down" },
+  { id = "add_next_occurrence", label = "Add selection to the next match", keys = "ctrl+d" },
+  { id = "select_all_occurrences", label = "Select all occurrences", keys = "ctrl+shift+l" },
+  { id = "cursor_above", label = "Add cursor above", keys = "ctrl+alt+up" },
+  { id = "cursor_below", label = "Add cursor below", keys = "ctrl+alt+down" },
+  { id = "find", label = "Find", keys = "ctrl+f" },
+  { id = "replace", label = "Replace", keys = "ctrl+h" },
+  { id = "replace_in_files", label = "Replace in files", keys = "ctrl+shift+h" },
+  { id = "close_tab", label = "Close editor", keys = "ctrl+w" },
+  { id = "close_all", label = "Close all editors", keys = ["ctrl+k", "ctrl+w"] },
+  { id = "reopen_tab", label = "Reopen closed editor", keys = "ctrl+shift+t" },
+  { id = "new_file", label = "New file", keys = "ctrl+n" },
+  { id = "open_file", label = "Open file", keys = "ctrl+o" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "save_all", label = "Save all", keys = ["ctrl+k", "s"] },
+  { id = "new_window", label = "New window", keys = "ctrl+shift+n" },
+  { id = "next_tab", label = "Next editor", keys = "ctrl+pagedown" },
+  { id = "prev_tab", label = "Previous editor", keys = "ctrl+pageup" },
+  { id = "group_1", label = "Focus editor group 1", keys = "ctrl+1" },
+  { id = "group_2", label = "Focus editor group 2", keys = "ctrl+2" },
+  { id = "group_3", label = "Focus editor group 3", keys = "ctrl+3" },
+  { id = "zen_mode", label = "Toggle Zen mode", keys = ["ctrl+k", "z"] },
+  { id = "zoom_in", label = "Zoom in", keys = "ctrl+plus" },
+  { id = "zoom_out", label = "Zoom out", keys = "ctrl+minus" },
+  { id = "problems", label = "Show problems", keys = "ctrl+shift+m" },
+  { id = "output", label = "Show output", keys = "ctrl+shift+u" },
+  { id = "toggle_panel", label = "Toggle the panel", keys = "ctrl+j" },
+  { id = "go_to_symbol", label = "Go to symbol in the file", keys = "ctrl+shift+o" },
+  { id = "workspace_symbol", label = "Go to symbol in the workspace", keys = "ctrl+t" },
+  { id = "suggest", label = "Trigger suggestions", keys = "ctrl+space" },
+  { id = "quick_fix", label = "Quick fix", keys = "ctrl+period" },
+  { id = "word_wrap", label = "Toggle word wrap", keys = "alt+z" },
+  { id = "fold_all", label = "Fold all", keys = ["ctrl+k", "ctrl+0"] },
+  { id = "unfold_all", label = "Unfold all", keys = ["ctrl+k", "ctrl+j"] },
+  { id = "fold", label = "Fold region", keys = "ctrl+shift+leftbracket" },
+  { id = "unfold", label = "Unfold region", keys = "ctrl+shift+rightbracket" },
+  { id = "next_problem", label = "Go to the next problem", keys = "f8" },
+  { id = "markdown_preview", label = "Open markdown preview", keys = "ctrl+shift+v" },
+  { id = "markdown_preview_side", label = "Open markdown preview to the side", keys = ["ctrl+k", "v"] },
+  { id = "back", label = "Go back", keys = "alt+left" },
+  { id = "forward", label = "Go forward", keys = "alt+right" },
+  { id = "fullscreen", label = "Toggle full screen", keys = "f11" },
+]
+
+[[app]]
+id = "cursor"
+name = "Cursor"
+aliases = ["cursor", "cursor editor", "cursor ai"]
+kind = "desktop"
+launch = ["cursor"]
+exe = ["Cursor.exe"]
+inherit = "vscode"
+actions = []
+
+[[app]]
+id = "vscodium"
+name = "VSCodium"
+aliases = ["vscodium", "codium"]
+kind = "desktop"
+launch = ["codium"]
+exe = ["VSCodium.exe"]
+inherit = "vscode"
+actions = []
+
+[[app]]
+id = "visual_studio"
+name = "Visual Studio"
+aliases = ["visual studio", "vs", "devenv"]
+kind = "desktop"
+launch = ["devenv"]
+exe = ["devenv.exe"]
+actions = [
+  { id = "start_debugging", label = "Start debugging", keys = "f5" },
+  { id = "run_without_debugging", label = "Start without debugging", keys = "ctrl+f5" },
+  { id = "stop_debugging", label = "Stop debugging", keys = "shift+f5" },
+  { id = "toggle_breakpoint", label = "Toggle breakpoint", keys = "f9" },
+  { id = "step_over", label = "Step over", keys = "f10" },
+  { id = "step_into", label = "Step into", keys = "f11" },
+  { id = "step_out", label = "Step out", keys = "shift+f11" },
+  { id = "build", label = "Build the solution", keys = "ctrl+shift+b", say = ["build solution"] },
+  { id = "go_to_all", label = "Go to all", keys = "ctrl+comma" },
+  { id = "feature_search", label = "Feature search", keys = "ctrl+q" },
+  { id = "format_document", label = "Format document", keys = ["ctrl+k", "ctrl+d"] },
+  { id = "comment", label = "Comment selection", keys = ["ctrl+k", "ctrl+c"] },
+  { id = "uncomment", label = "Uncomment selection", keys = ["ctrl+k", "ctrl+u"] },
+  { id = "go_to_definition", label = "Go to definition", keys = "f12" },
+  { id = "quick_fix", label = "Quick actions and refactorings", keys = "ctrl+period" },
+  { id = "rename_symbol", label = "Rename", keys = ["ctrl+r", "ctrl+r"] },
+  { id = "search", label = "Find in files", keys = "ctrl+shift+f" },
+  { id = "solution_explorer", label = "Solution Explorer", keys = "ctrl+alt+l" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "save_all", label = "Save all", keys = "ctrl+shift+s" },
+]
+
+[[app]]
+id = "roblox_studio"
+name = "Roblox Studio"
+aliases = ["roblox studio", "studio", "rstudio roblox"]
+kind = "desktop"
+launch = ["RobloxStudioBeta"]
+exe = ["RobloxStudioBeta.exe"]
+actions = [
+  { id = "play", label = "Playtest (Play)", keys = "f5", say = ["playtest", "play test", "test the game"] },
+  { id = "run", label = "Run the simulation", keys = "f8" },
+  { id = "stop", label = "Stop the playtest", keys = "shift+f5", say = ["stop playtest", "stop the test"] },
+  { id = "select_tool", label = "Select tool", keys = "ctrl+1" },
+  { id = "move_tool", label = "Move tool", keys = "ctrl+2" },
+  { id = "scale_tool", label = "Scale tool", keys = "ctrl+3" },
+  { id = "rotate_tool", label = "Rotate tool", keys = "ctrl+4" },
+  { id = "duplicate", label = "Duplicate selection", keys = "ctrl+d" },
+  { id = "group", label = "Group selection", keys = "ctrl+g" },
+  { id = "ungroup", label = "Ungroup", keys = "ctrl+u" },
+  { id = "local_space", label = "Toggle local or world space", keys = "ctrl+l" },
+  { id = "focus_selection", label = "Focus the camera on the selection", keys = "f" },
+  { id = "save", label = "Save", keys = "ctrl+s" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+  { id = "redo", label = "Redo", keys = "ctrl+y" },
+]
+
+[[app]]
+id = "github_desktop"
+name = "GitHub Desktop"
+aliases = ["github desktop"]
+kind = "desktop"
+launch = ["github desktop"]
+exe = ["GitHubDesktop.exe"]
+actions = []
+
+[[app]]
+id = "postman"
+name = "Postman"
+aliases = ["postman"]
+kind = "desktop"
+launch = ["postman"]
+exe = ["Postman.exe"]
+actions = []
+
+[[app]]
+id = "android_studio"
+name = "Android Studio"
+aliases = ["android studio"]
+kind = "desktop"
+launch = ["studio64"]
+exe = ["studio64.exe"]
+actions = []
+
+[[app]]
+id = "unity_hub"
+name = "Unity Hub"
+aliases = ["unity hub", "unity"]
+kind = "desktop"
+launch = ["unity hub"]
+exe = ["Unity Hub.exe"]
+actions = []
+
+[[app]]
+id = "blender"
+name = "Blender"
+aliases = ["blender"]
+kind = "desktop"
+launch = ["blender"]
+exe = ["blender.exe"]
+actions = []
+
+[[app]]
+id = "notepad_plus_plus"
+name = "Notepad++"
+aliases = ["notepad++", "notepad plus plus", "npp"]
+kind = "desktop"
+launch = ["notepad++"]
+exe = ["notepad++.exe"]
+actions = []
+
+[[app]]
+id = "git_bash"
+name = "Git Bash"
+aliases = ["git bash", "bash"]
+kind = "desktop"
+launch = ["git bash"]
+exe = ["mintty.exe"]
+actions = []
+
+[[app]]
+id = "docker_desktop"
+name = "Docker Desktop"
+aliases = ["docker", "docker desktop"]
+kind = "desktop"
+launch = ["docker desktop"]
+exe = ["Docker Desktop.exe"]
+actions = []

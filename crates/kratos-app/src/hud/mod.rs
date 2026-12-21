@@ -1,411 +1,1615 @@
-//! Native HUD: a `wgpu` + `winit` window that renders the Liquid Glass
-//! instrument cluster entirely with WGSL shaders (no web view, no browser).
+//! Native HUD (Mark II): a frameless, per-pixel transparent `winit` window
+//! rendered entirely with `wgpu` + WGSL — a spatial Stark-holographic HUD with
+//! Liquid Glass optics floating over the desktop, plus the particle orb overlay
+//! that takes over while you work in other apps. No web view.
 //!
-//! Two fullscreen pipelines share one uniform buffer:
-//! * `hud.wgsl` — background, grid, core rings, orb with faded circuit
-//!   pipelines, and the glass rails / deck;
-//! * `core.wgsl` — additive overlay with orbiting signal beads, the radar
-//!   blade while working, the listening waveform and corner reticles.
+//! * [`state`]  — the HUD model: modes, springs, cadence, lock, captions, feed, telemetry
+//! * [`ui`]     — spatial layout + per-frame build of wings, overlay and contract uniforms
+//! * [`gpu`]    — core → heart → wings → compositor → overlay render graph
+//! * [`frame`]  — the uniform contract shared with the core/compositor shaders
+//! * [`core`], [`fx`] — arc/neural core and Liquid Glass compositor
+//! * [`orb`], [`cursor`] — particle orb (heart + overlay window) and the KRATOS cursors
+//! * [`text`]   — fontdue glyph atlas renderer with per-target batches
+//! * [`input`]  — keyboard / pointer handling that turns gestures into commands
+//! * [`theme`]  — palettes (`orb` derives everything from the orb colour)
 //!
-//! The shaders are validated offline with `naga` in the tests below.
+//! The HUD never calls the brain directly: it renders [`KratosEvent`]s from the
+//! runtime and sends [`HudCommand`]s back.
 
-use std::sync::Arc;
+mod connectors;
+mod core;
+pub mod cursor;
+mod frame;
+mod fx;
+mod ghost;
+mod gpu;
+mod input;
+mod memory;
+pub mod orb;
+mod routines;
+mod settings;
+mod state;
+pub mod text;
+mod theme;
+mod ui;
+mod voicelock;
+mod wake;
+mod wakefx;
+
+use crate::link::{HudCommand, HudLink};
+use anyhow::{anyhow, Context};
+use cursor::{cursor_image, CursorKind};
+use gpu::{FrameData, Renderer};
+use kratos_core::{AssistantMode, EventBus, KratosConfig, KratosEvent, SafetyGate, ToastLevel};
+use orb::{OrbAction, OrbOverlay, OrbSettings};
+use state::{AudioFrame, Battery, Effect, Hit, HudState, Prefs};
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use text::TextRenderer;
+use theme::Theme;
+use ui::{BuildOutput, ClockText, Layout, Look, TextCache};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{CursorIcon, CustomCursor, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId, WindowLevel};
 
-pub const HUD_WGSL: &str = include_str!("shaders/hud.wgsl");
-pub const CORE_WGSL: &str = include_str!("shaders/core.wgsl");
+/// Smallest usable window (logical px).
+pub const MIN_WIDTH: f64 = 960.0;
+pub const MIN_HEIGHT: f64 = 600.0;
+/// Event-drain / safety-sync cadence while nothing is visible.
+const BACKGROUND_TICK: Duration = Duration::from_millis(250);
+/// Width of the invisible resize border of the frameless window (logical px).
+const RESIZE_BORDER: f64 = 6.0;
+/// How often the battery state is read.
+const BATTERY_POLL: Duration = Duration::from_secs(30);
+/// Two clicks on empty space within this window toggle maximize.
+const DOUBLE_CLICK: Duration = Duration::from_millis(380);
 
-/// Uniform block shared by both pipelines. `mode` uses the codes below.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct Uniforms {
-    pub time: f32,
-    pub width: f32,
-    pub height: f32,
-    pub mode: f32,
+/// Wake-up sent by the runtime's event bus.
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    Wake,
 }
 
-/// Map an assistant mode name to the shader's mode code.
-pub fn mode_code(name: &str) -> f32 {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "listening" => 1.0,
-        "thinking" => 2.0,
-        "executing" => 3.0,
-        "halted" | "stopped" => 4.0,
-        _ => 0.0,
+/// Frame interval for the given pacing inputs (pure, unit-tested): full rate
+/// while anything moves or the HUD has focus (the core always breathes), the
+/// idle rate when unfocused and settled, 1 fps (the clock) in reduced motion.
+pub fn frame_interval(animating: bool, focused: bool, motion: bool, max_fps: u32, idle_fps: u32) -> Duration {
+    let fps = if animating || (focused && motion) {
+        max_fps
+    } else if motion {
+        idle_fps
+    } else {
+        1
+    };
+    Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 240)))
+}
+
+/// Resize edge under a window-space point of a frameless window, if any.
+pub fn resize_direction(x: f64, y: f64, width: f64, height: f64, border: f64) -> Option<ResizeDirection> {
+    let (l, r, t, b) = (x < border, x > width - border, y < border, y > height - border);
+    match (l, r, t, b) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, ..) => Some(ResizeDirection::West),
+        (_, true, ..) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (.., true) => Some(ResizeDirection::South),
+        _ => None,
     }
 }
 
-fn build_pipeline(
-    device: &wgpu::Device,
-    layout: &wgpu::PipelineLayout,
-    label: &str,
-    source: &str,
-    format: wgpu::TextureFormat,
-    blend: Option<wgpu::BlendState>,
-) -> wgpu::RenderPipeline {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+/// Initial logical window size: the configured size, clamped to 94 % of the monitor.
+pub fn initial_size(width: u32, height: u32, monitor_logical: Option<(f64, f64)>) -> (f64, f64) {
+    let mut w = f64::from(width).max(MIN_WIDTH);
+    let mut h = f64::from(height).max(MIN_HEIGHT);
+    if let Some((mw, mh)) = monitor_logical {
+        w = w.min((mw * 0.94).max(MIN_WIDTH));
+        h = h.min((mh * 0.94).max(MIN_HEIGHT));
+    }
+    (w, h)
 }
 
-struct Gpu {
+/// Pixel scale for an offscreen snapshot of the given size.
+pub fn snapshot_scale(width: u32, height: u32) -> f32 {
+    (width as f32 / 1600.0).min(height as f32 / 900.0).clamp(0.75, 3.0)
+}
+
+/// GPU objects that live as long as the window.
+struct Gfx {
+    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    base_pipeline: wgpu::RenderPipeline,
-    overlay_pipeline: wgpu::RenderPipeline,
-    uniforms: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    renderer: Renderer,
+    text: TextRenderer,
+    encode_srgb: bool,
+    /// The swapchain composes per-pixel alpha (DirectComposition on DX12).
+    transparent: bool,
 }
 
-impl Gpu {
-    fn new(window: Arc<Window>) -> Result<Self, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(window.clone()).map_err(|e| format!("cannot create a GPU surface: {e}"))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no compatible GPU adapter: {e}"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("cannot open GPU device: {e}"))?;
-
+impl Gfx {
+    /// `want_transparent`: ask for a DirectComposition swapchain with premultiplied alpha.
+    fn new(window: Arc<Window>, want_transparent: bool, particles: u32) -> anyhow::Result<Self> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        if want_transparent && cfg!(target_os = "windows") {
+            // A DXGI swapchain made from a DirectComposition visual is what lets DWM
+            // compose the HUD's alpha over the desktop.
+            desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            if std::env::var_os("WGPU_BACKEND").is_none() {
+                desc.backends = wgpu::Backends::DX12;
+            }
+        }
+        let instance = wgpu::Instance::new(desc);
+        let surface = instance.create_surface(window.clone()).context("cannot create a GPU surface for the HUD window")?;
+        let preference = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
+        let mut adapter = None;
+        let mut last_error = String::new();
+        for fallback in [false, true] {
+            let options = wgpu::RequestAdapterOptions {
+                power_preference: preference,
+                force_fallback_adapter: fallback,
+                compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
+            };
+            match pollster::block_on(instance.request_adapter(&options)) {
+                Ok(found) => {
+                    adapter = Some(found);
+                    break;
+                }
+                Err(err) => last_error = err.to_string(),
+            }
+        }
+        let adapter = adapter.ok_or_else(|| anyhow!("no GPU adapter can draw the HUD ({last_error}); update the graphics driver"))?;
+        tracing::info!(adapter = %gpu::adapter_label(&adapter), "HUD adapter");
+        let (device, queue) = gpu::request_device(&adapter)?;
         let size = window.inner_size();
-        let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-            .ok_or_else(|| "the adapter cannot present to this window surface".to_string())?;
-        // Fifo (vsync) keeps idle GPU use and CPU wake-ups low.
-        config.present_mode = wgpu::PresentMode::Fifo;
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb))
+            .or_else(|| caps.formats.iter().copied().find(|f| f.is_srgb()))
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| anyhow!("the GPU cannot present to this window"))?;
+        let alpha = [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied]
+            .into_iter()
+            .find(|m| want_transparent && caps.alpha_modes.contains(m));
+        let transparent = alpha.is_some();
+        if want_transparent && !transparent {
+            tracing::warn!(modes = ?caps.alpha_modes, "the GPU surface cannot compose alpha; using the opaque deep-space HUD");
+        }
+        let alpha_mode = alpha.unwrap_or(if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        });
+        let present_mode =
+            if caps.present_modes.contains(&wgpu::PresentMode::Fifo) { wgpu::PresentMode::Fifo } else { wgpu::PresentMode::AutoVsync };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
         surface.configure(&device, &config);
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kratos-hud-uniforms"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("kratos-hud-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let base_pipeline = build_pipeline(&device, &layout, "kratos-hud-base", HUD_WGSL, config.format, None);
-        let overlay_pipeline = build_pipeline(&device, &layout, "kratos-hud-overlay", CORE_WGSL, config.format, Some(wgpu::BlendState::ALPHA_BLENDING));
-
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kratos-hud-uniforms"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kratos-hud-bind-group"),
-            layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() }],
-        });
-
-        Ok(Self { surface, device, queue, config, base_pipeline, overlay_pipeline, uniforms, bind_group })
+        let renderer = Renderer::new(&device, format, config.width, config.height, particles);
+        let text = TextRenderer::new(&device, &queue, format, 1);
+        Ok(Self { window, surface, instance, adapter, device, queue, config, renderer, text, encode_srgb: !format.is_srgb(), transparent })
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+    fn resize(&mut self, size: PhysicalSize<u32>) {
+        if size.width == 0 || size.height == 0 {
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
+        self.config.width = size.width;
+        self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
+        self.renderer.resize(&self.device, size.width, size.height);
+    }
+}
+
+/// The custom KRATOS cursor set for the HUD window.
+struct Cursors {
+    arrow: CustomCursor,
+    hand: CustomCursor,
+    text: CustomCursor,
+    busy: CustomCursor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorChoice {
+    Custom(CursorKind),
+    Resize(ResizeDirection),
+}
+
+/// The window shell around [`HudState`].
+struct App {
+    events: Receiver<KratosEvent>,
+    bus: EventBus,
+    gate: Arc<SafetyGate>,
+    commands: Sender<HudCommand>,
+    config: Arc<KratosConfig>,
+    start_minimized: bool,
+    state: HudState,
+    gfx: Option<Gfx>,
+    orb: Option<OrbOverlay>,
+    /// The ghost cursor that leads KRATOS's injected input (`[hud] agent_cursor`).
+    ghost: Option<ghost::GhostOverlay>,
+    /// The ghost cursor window could not be created here (never retried).
+    ghost_refused: bool,
+    /// Orb colour (straight sRGB): the heart, the `orb` theme and the cursors.
+    orb_color: [f32; 3],
+    orb_hidden_by_user: bool,
+    layout: Layout,
+    cache: TextCache,
+    frame: FrameData,
+    out: BuildOutput,
+    cursor: Option<(f32, f32)>,
+    cursors: Option<Cursors>,
+    cursors_dirty: bool,
+    cursor_choice: Option<CursorChoice>,
+    mods: ModifiersState,
+    started: Instant,
+    last_frame: Option<Instant>,
+    last_orb_frame: Option<Instant>,
+    last_battery: Option<Instant>,
+    last_empty_click: Option<Instant>,
+    clock: ClockText,
+    clock_second: u64,
+    frame_index: u64,
+    hud_visible: bool,
+    minimized: bool,
+    occluded: bool,
+    fps_window: (u32, Instant),
+    quit_sent: bool,
+    failure: Option<anyhow::Error>,
+    /// The full-screen wake sequence while it plays.
+    wakefx: Option<wakefx::WakeOverlay>,
+    /// A wake event arrived; the sequence starts on the next loop turn.
+    wake_pending: bool,
+    last_wake: Option<Instant>,
+}
+
+impl App {
+    fn new(link: HudLink) -> Self {
+        let HudLink { events, bus, gate, commands, config, info, initial_mode, minimized, speak_replies } = link;
+        let orb_color = kratos_core::config::parse_hex_color(&config.orb.color).unwrap_or(theme::DEFAULT_ORB_SRGB);
+        let (theme, known) = Theme::resolve(&config.general.theme, orb_color);
+        if !known {
+            tracing::warn!(theme = %config.general.theme, expected = %theme::THEMES.join(", "), "unknown [general].theme; using orb");
+        }
+        let mut state = HudState::new(info, theme, config.general.animations, initial_mode);
+        state.configure(Prefs::from_config(&config));
+        state.speak_replies = speak_replies;
+        state.line.focused = true;
+        let now = Instant::now();
+        Self {
+            events,
+            bus,
+            gate,
+            commands,
+            config,
+            start_minimized: minimized,
+            state,
+            gfx: None,
+            orb: None,
+            ghost: None,
+            ghost_refused: false,
+            orb_color,
+            orb_hidden_by_user: false,
+            layout: Layout::compute(1600.0, 900.0, 1.0),
+            cache: TextCache::default(),
+            frame: FrameData::new(),
+            out: BuildOutput::default(),
+            cursor: None,
+            cursors: None,
+            cursors_dirty: true,
+            cursor_choice: None,
+            mods: ModifiersState::empty(),
+            started: now,
+            last_frame: None,
+            last_orb_frame: None,
+            last_battery: None,
+            last_empty_click: None,
+            clock: ClockText::now(),
+            clock_second: 0,
+            frame_index: 0,
+            hud_visible: true,
+            minimized,
+            occluded: false,
+            fps_window: (0, now),
+            quit_sent: false,
+            failure: None,
+            wakefx: None,
+            wake_pending: false,
+            last_wake: None,
+        }
     }
 
-    fn render(&mut self, time: f32, mode: f32, width: f32, height: f32) -> Result<(), String> {
-        let uniforms = Uniforms { time, width, height, mode };
-        self.queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
-
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return Ok(());
-            }
-            // Minimised or hidden windows simply skip the frame.
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(()),
-            wgpu::CurrentSurfaceTexture::Validation => return Err("surface validation error".into()),
-        };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kratos-hud-encoder") });
-        {
-            let color = Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.004, g: 0.012, b: 0.02, a: 1.0 }),
-                    store: wgpu::StoreOp::Store,
-                },
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("kratos-hud-pass"),
-                color_attachments: &[color],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.base_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            pass.set_pipeline(&self.overlay_pipeline);
-            pass.draw(0..3, 0..1);
+    fn window_attributes(&self, event_loop: &ActiveEventLoop, transparent: bool) -> WindowAttributes {
+        let hud = &self.config.hud;
+        let monitor = event_loop.primary_monitor();
+        let logical = monitor.as_ref().map(|m| {
+            let s = m.scale_factor();
+            let size = m.size();
+            (f64::from(size.width) / s, f64::from(size.height) / s)
+        });
+        let (width, height) = initial_size(hud.width, hud.height, logical);
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title("KRATOS")
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
+            .with_decorations(false)
+            .with_transparent(transparent)
+            .with_visible(false)
+            .with_window_level(if hud.always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal })
+            .with_active(!self.start_minimized);
+        if let Some(m) = monitor.as_ref() {
+            let s = m.scale_factor();
+            let (mw, mh) = logical.unwrap_or((width, height));
+            let pos = m.position();
+            let x = f64::from(pos.x) + ((mw - width) * 0.5).max(0.0) * s;
+            let y = f64::from(pos.y) + ((mh - height) * 0.5).max(0.0) * s;
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
         }
-        self.queue.submit(Some(encoder.finish()));
-        self.queue.present(frame);
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs
+                .with_class_name(crate::platform::HUD_WINDOW_CLASS)
+                .with_no_redirection_bitmap(transparent)
+                .with_undecorated_shadow(false);
+            // title-bar/Alt+Tab and taskbar icons from icon group 1, sized for the monitor DPI
+            let (small, big) = orb::window_icons(monitor.as_ref().map_or(1.0, |m| m.scale_factor()));
+            attrs = attrs.with_window_icon(small).with_taskbar_icon(big);
+        }
+        attrs
+    }
+
+    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+        let particles = self.config.orb.particles;
+        let want = self.config.hud.transparent;
+        let create = |app: &App, transparent: bool| -> anyhow::Result<Gfx> {
+            let window =
+                Arc::new(event_loop.create_window(app.window_attributes(event_loop, transparent)).context("cannot open the HUD window")?);
+            Gfx::new(window, transparent, particles)
+        };
+        let gfx = if want {
+            match create(self, true) {
+                Ok(g) if g.transparent => g,
+                Ok(g) => {
+                    // no alpha composition on this GPU/backend: rebuild a plain opaque window
+                    drop(g);
+                    create(self, false)?
+                }
+                Err(err) => {
+                    tracing::warn!("transparent HUD unavailable ({err:#}); opening the opaque HUD");
+                    create(self, false)?
+                }
+            }
+        } else {
+            create(self, false)?
+        };
+        let window = gfx.window.clone();
+        apply_backdrop(&window, &self.config.hud.backdrop, gfx.transparent);
+        if self.config.safety.excluded_from_capture {
+            exclude_from_capture(&window);
+        }
+        window.set_ime_allowed(true);
+        let size = window.inner_size();
+        self.layout = Layout::compute(size.width.max(1) as f32, size.height.max(1) as f32, window.scale_factor() as f32);
+        window.set_visible(true);
+        if self.start_minimized {
+            window.set_minimized(true);
+        } else {
+            window.focus_window();
+        }
+        // the particle orb overlay shares the HUD's GPU device
+        if self.config.orb.enabled && self.config.orb.show != "never" {
+            let settings = OrbSettings::from_config(&self.config);
+            match OrbOverlay::new(event_loop, &gfx.instance, &gfx.adapter, &gfx.device, &gfx.queue, gfx.transparent, settings) {
+                Ok(orb) => {
+                    self.orb_color = orb.color();
+                    if self.state.theme.is_orb() {
+                        self.state.theme = Theme::from_orb(self.orb_color);
+                    }
+                    self.orb = Some(orb);
+                }
+                Err(err) => tracing::warn!("the orb overlay could not start: {err:#}"),
+            }
+        }
+        self.sync_ghost(event_loop);
+        self.gfx = Some(gfx);
+        self.cursors_dirty = true;
+        self.refresh_cursors(event_loop);
+        window.request_redraw();
         Ok(())
     }
-}
 
-struct Running {
-    window: Arc<Window>,
-    gpu: Gpu,
-    start: Instant,
-    frames: u32,
-    title_at: Instant,
-}
-
-/// Window event loop state. `mode` can be changed through [`HudApp::set_mode`].
-pub struct HudApp {
-    mode: f32,
-    minimized: bool,
-    running: Option<Running>,
-    /// Global hotkeys (Alt+Space wake, double-Esc kill switch) on Windows.
-    #[cfg(target_os = "windows")]
-    hotkeys: Option<std::sync::mpsc::Receiver<crate::platform::windows::hotkeys::HotkeyEvent>>,
-}
-
-impl HudApp {
-    pub fn new(mode: f32, minimized: bool) -> Self {
-        #[cfg(target_os = "windows")]
-        let hotkeys = match crate::platform::windows::hotkeys::spawn_listener() {
-            Ok(rx) => Some(rx),
-            Err(err) => {
-                eprintln!("[kratos] global hotkeys unavailable: {err}");
-                None
-            }
-        };
-        Self {
-            mode,
-            minimized,
-            running: None,
-            #[cfg(target_os = "windows")]
-            hotkeys,
-        }
-    }
-
-    /// Switch the visual mode while the HUD is live (for the future model/voice loop).
-    #[allow(dead_code)]
-    pub fn set_mode(&mut self, mode: f32) {
-        self.mode = mode;
-    }
-}
-
-impl ApplicationHandler for HudApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.running.is_some() {
+    /// Opens or closes the ghost cursor to match the saved `[hud] agent_cursor`
+    /// (the SETTINGS snapshot follows every save).
+    fn sync_ghost(&mut self, event_loop: &ActiveEventLoop) {
+        let want = self.state.settings.snapshot.agent_cursor;
+        if want == self.ghost.is_some() || (want && self.ghost_refused) {
             return;
         }
-        let attributes = Window::default_attributes()
-            .with_title("KRATOS · HUD")
-            .with_inner_size(LogicalSize::new(1600.0, 900.0))
-            .with_min_inner_size(LogicalSize::new(960.0, 600.0));
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Arc::new(window),
-            Err(err) => {
-                eprintln!("[kratos] cannot create HUD window: {err}");
-                event_loop.exit();
+        if want {
+            self.ghost = ghost::GhostOverlay::new(self.orb_color);
+            self.ghost_refused = self.ghost.is_none();
+            if let Some(g) = self.ghost.as_mut() {
+                g.set_monitors(ghost_monitors(event_loop));
+            }
+        } else {
+            self.ghost = None;
+        }
+    }
+
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    fn drain_events(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(event) = self.events.try_recv() {
+            if let KratosEvent::AgentPointer { seq, x, y, kind, label } = event {
+                match self.ghost.as_mut() {
+                    Some(g) => g.push(&ghost::PointerEvent { seq, at: [x, y], kind, label }),
+                    // nobody draws it: never hold the input back
+                    None => kratos_core::agent_pointer::ArrivalBoard::global().mark_arrived(seq),
+                }
+                continue;
+            }
+            match &event {
+                KratosEvent::Wake { .. } => self.wake_pending = true,
+                // summoned while hidden: the energy flies in too
+                KratosEvent::Summon if !(self.hud_visible && !self.minimized && self.state.focused) => self.wake_pending = true,
+                _ => {}
+            }
+            self.state.apply(event);
+            any = true;
+        }
+        any
+    }
+
+    fn send(&mut self, command: HudCommand) {
+        if command == HudCommand::Quit {
+            if self.quit_sent {
                 return;
             }
-        };
-        // `kratos run --minimized` (used by the startup entry) opens straight
-        // to the taskbar so sign-in does not cover the desktop.
-        window.set_minimized(self.minimized);
-        // Keep the HUD out of screenshots and screen capture on Windows.
-        #[cfg(target_os = "windows")]
-        {
-            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = window.window_handle() {
-                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                    if !crate::platform::windows::exclude_from_capture(win32.hwnd.get()) {
-                        eprintln!("[kratos] warning: could not exclude the HUD from screen capture");
+            self.quit_sent = true;
+        }
+        if self.commands.send(command).is_err() {
+            tracing::debug!("runtime command channel closed");
+        }
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        self.send(HudCommand::Quit);
+        event_loop.exit();
+    }
+
+    fn summon(&mut self) {
+        if let Some(gfx) = &self.gfx {
+            gfx.window.set_visible(true);
+            gfx.window.set_minimized(false);
+            gfx.window.focus_window();
+            gfx.window.request_redraw();
+        }
+        self.hud_visible = true;
+        self.minimized = false;
+        self.state.focused = true;
+    }
+
+    fn apply_effects(&mut self, event_loop: &ActiveEventLoop) {
+        for effect in self.state.take_effects() {
+            match effect {
+                Effect::Command(command) => {
+                    if command == HudCommand::HardStop {
+                        // the kill switch latches locally first; the runtime is told second
+                        self.gate.hard_stop();
+                        self.state.sync_gate(self.gate.mode());
+                    }
+                    if command == HudCommand::OpenSettings {
+                        // from the gear chip, typed "settings" or the orb menu: show at once,
+                        // the runtime answers with fresh key states
+                        self.state.open_settings();
+                        self.summon();
+                    }
+                    self.send(command);
+                }
+                Effect::Summon => self.summon(),
+                Effect::Quit => self.quit(event_loop),
+                Effect::ToggleFullscreen => {
+                    if let Some(gfx) = &self.gfx {
+                        let fullscreen = gfx.window.fullscreen().is_some();
+                        gfx.window.set_fullscreen(if fullscreen { None } else { Some(Fullscreen::Borderless(None)) });
+                        self.state.fullscreen = !fullscreen;
+                    }
+                }
+                Effect::Minimize => {
+                    if let Some(gfx) = &self.gfx {
+                        gfx.window.set_minimized(true);
+                    }
+                }
+                Effect::Close => {
+                    if self.orb.is_some() {
+                        // KRATOS keeps running as the orb; Ctrl+Q or the orb's Quit exits
+                        if let Some(gfx) = &self.gfx {
+                            gfx.window.set_visible(false);
+                        }
+                        self.hud_visible = false;
+                        self.orb_hidden_by_user = false;
+                        self.state.release_input();
+                    } else {
+                        self.quit(event_loop);
+                    }
+                }
+                Effect::Paste => {
+                    if let Some(text) = clipboard_get() {
+                        let now = self.state.now;
+                        let single_line: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+                        if self.state.connectors.open {
+                            // pasted credentials go to the focused CONNECTORS field
+                            self.state.connectors.insert(&single_line);
+                        } else if self.state.settings.wake.open {
+                            self.state.settings.wake.insert(&single_line);
+                        } else if self.state.settings.open {
+                            // a pasted key goes into the focused SETTINGS field, never the command line
+                            self.state.settings.insert(&single_line);
+                        } else {
+                            self.state.line.insert(&single_line, now);
+                        }
+                    }
+                }
+                Effect::OrbColor(hex) => {
+                    if let Some(color) = kratos_core::config::parse_hex_color(&hex) {
+                        self.apply_orb_color(color, event_loop);
+                    }
+                }
+                Effect::Copy(text) => {
+                    if !clipboard_set(&text) {
+                        self.state.push_toast(ToastLevel::Warning, "Clipboard unavailable");
                     }
                 }
             }
         }
-        match Gpu::new(window.clone()) {
-            Ok(gpu) => {
-                let now = Instant::now();
-                self.running = Some(Running { window, gpu, start: now, frames: 0, title_at: now });
+    }
+
+    fn handle_orb_action(&mut self, action: OrbAction, event_loop: &ActiveEventLoop) {
+        match action {
+            OrbAction::OpenHud => {
+                self.state.unlock();
+                self.summon();
             }
-            Err(err) => {
-                eprintln!("[kratos] HUD GPU unavailable: {err}");
-                event_loop.exit();
+            OrbAction::Listen => {
+                self.state.unlock();
+                let listening = self.state.voice_active || self.state.mode == AssistantMode::Listening;
+                if !listening {
+                    self.send(HudCommand::VoiceToggle);
+                }
+            }
+            // the orb menu's Settings petal (maps to the HUD's open-settings command once it exists)
+            OrbAction::OpenSettings => {
+                self.state.unlock();
+                self.summon();
+                self.send(HudCommand::OpenSettings);
+            }
+            OrbAction::Hide => {
+                self.orb_hidden_by_user = true;
+                if let Some(orb) = self.orb.as_mut() {
+                    orb.set_visible(false);
+                }
+            }
+            OrbAction::Quit => self.quit(event_loop),
+            OrbAction::ColorChanged(color) => self.apply_orb_color(color, event_loop),
+        }
+    }
+
+    /// New orb colour: HUD theme (orb palette), the overlay orb and the cursors.
+    fn apply_orb_color(&mut self, color: [f32; 3], event_loop: &ActiveEventLoop) {
+        self.orb_color = color;
+        if self.state.theme.is_orb() {
+            self.state.theme = Theme::from_orb(color);
+        }
+        if let Some(orb) = self.orb.as_mut() {
+            if orb.color() != color {
+                orb.set_color(color);
+            }
+        }
+        self.cursors_dirty = true;
+        self.refresh_cursors(event_loop);
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+
+    /// Orb visibility per `[orb].show` (auto: while the HUD is hidden, minimized or unfocused).
+    fn sync_orb_visibility(&mut self) {
+        let hud_front = self.hud_visible && !self.minimized && self.state.focused;
+        let show = match self.config.orb.show.as_str() {
+            "never" => false,
+            "always" => !self.orb_hidden_by_user,
+            _ => !self.orb_hidden_by_user && !hud_front,
+        };
+        if let Some(orb) = self.orb.as_mut() {
+            // Never yank the orb away while its glass panel is out (the panel takes focus).
+            let show = show || (orb.is_visible() && orb.panel_open());
+            if orb.is_visible() != show {
+                orb.set_visible(show);
             }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _window_id: WindowId, event: WindowEvent) {
-        let Some(running) = self.running.as_mut() else {
+    fn refresh_cursors(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.cursors_dirty {
             return;
-        };
-        match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) {
-                    event_loop.exit();
+        }
+        let Some(gfx) = &self.gfx else { return };
+        let scale = gfx.window.scale_factor() as f32;
+        let make = |kind: CursorKind| -> Option<CustomCursor> {
+            let img = cursor_image(kind, self.orb_color, scale);
+            match CustomCursor::from_rgba(img.rgba, img.width, img.height, img.hotspot.0, img.hotspot.1) {
+                Ok(source) => Some(event_loop.create_custom_cursor(source)),
+                Err(err) => {
+                    tracing::warn!("custom cursor rejected: {err}");
+                    None
                 }
             }
-            WindowEvent::Resized(size) => running.gpu.resize(size.width, size.height),
+        };
+        self.cursors = match (make(CursorKind::Arrow), make(CursorKind::Hand), make(CursorKind::Text), make(CursorKind::Busy)) {
+            (Some(arrow), Some(hand), Some(text), Some(busy)) => Some(Cursors { arrow, hand, text, busy }),
+            _ => None,
+        };
+        self.cursors_dirty = false;
+        self.cursor_choice = None;
+        self.update_cursor_icon();
+    }
+
+    fn edge_at(&self, x: f32, y: f32) -> Option<ResizeDirection> {
+        let gfx = self.gfx.as_ref()?;
+        if gfx.window.is_maximized() || gfx.window.fullscreen().is_some() {
+            return None;
+        }
+        let size = gfx.window.inner_size();
+        let border = RESIZE_BORDER * gfx.window.scale_factor();
+        resize_direction(f64::from(x), f64::from(y), f64::from(size.width), f64::from(size.height), border)
+    }
+
+    fn update_cursor_icon(&mut self) {
+        let choice = match self.cursor {
+            None => None,
+            Some((x, y)) => match (self.state.hover, self.edge_at(x, y)) {
+                (Some(Hit::Field), _)
+                | (Some(Hit::Settings(settings::SettingsHit::Field(_))), _)
+                | (Some(Hit::Connectors(connectors::ConnectorsHit::Field(_))), _) => Some(CursorChoice::Custom(CursorKind::Text)),
+                (Some(Hit::Feed), _) => Some(CursorChoice::Custom(CursorKind::Arrow)),
+                (Some(_), _) => Some(CursorChoice::Custom(CursorKind::Hand)),
+                (None, Some(dir)) => Some(CursorChoice::Resize(dir)),
+                (None, None) if matches!(self.state.mode, AssistantMode::Thinking | AssistantMode::Executing) => {
+                    Some(CursorChoice::Custom(CursorKind::Busy))
+                }
+                (None, None) => Some(CursorChoice::Custom(CursorKind::Arrow)),
+            },
+        };
+        if choice == self.cursor_choice {
+            return;
+        }
+        self.cursor_choice = choice;
+        let Some(gfx) = &self.gfx else { return };
+        match (choice, &self.cursors) {
+            (Some(CursorChoice::Resize(dir)), _) => gfx.window.set_cursor(CursorIcon::from(dir)),
+            (Some(CursorChoice::Custom(kind)), Some(c)) => {
+                let cursor = match kind {
+                    CursorKind::Arrow => &c.arrow,
+                    CursorKind::Hand => &c.hand,
+                    CursorKind::Text => &c.text,
+                    CursorKind::Busy => &c.busy,
+                };
+                gfx.window.set_cursor(cursor.clone());
+            }
+            (Some(CursorChoice::Custom(kind)), None) => gfx.window.set_cursor(match kind {
+                CursorKind::Arrow => CursorIcon::Default,
+                CursorKind::Hand => CursorIcon::Pointer,
+                CursorKind::Text => CursorIcon::Text,
+                CursorKind::Busy => CursorIcon::Progress,
+            }),
+            (None, _) => {}
+        }
+    }
+
+    fn update_hover(&mut self) {
+        self.state.hover = self.cursor.and_then(|(x, y)| input::hit_at(&self.out.regions, &self.out.wings, x, y));
+        self.update_cursor_icon();
+    }
+
+    fn hit_under_cursor(&self) -> Option<Hit> {
+        self.cursor.and_then(|(x, y)| input::hit_at(&self.out.regions, &self.out.wings, x, y))
+    }
+
+    fn poll_battery(&mut self) {
+        let due = self.last_battery.is_none_or(|t| t.elapsed() >= BATTERY_POLL);
+        if due {
+            self.last_battery = Some(Instant::now());
+            self.state.battery = crate::platform::battery_status().map(|(percent, charging)| Battery { percent, charging });
+        }
+    }
+
+    fn look(&self, dt: f32) -> Look {
+        Look {
+            transparent: self.gfx.as_ref().is_some_and(|g| g.transparent),
+            encode_srgb: self.gfx.as_ref().is_some_and(|g| g.encode_srgb),
+            orb_srgb: self.orb_color,
+            frame_index: self.frame_index,
+            dt,
+        }
+    }
+
+    fn render(&mut self) {
+        let now = self.now();
+        let dt = (now - self.state.now).clamp(0.0, 0.25) as f32;
+        self.guard_hold();
+        self.state.sync_gate(self.gate.mode());
+        self.state.tick(now, &AudioFrame::read(&self.bus.levels));
+
+        let wall = Instant::now();
+        self.fps_window.0 += 1;
+        let span = wall.duration_since(self.fps_window.1).as_secs_f32();
+        if span >= 0.5 {
+            self.state.fps = self.fps_window.0 as f32 / span;
+            self.fps_window = (0, wall);
+        }
+        let second = now as u64;
+        if second != self.clock_second {
+            self.clock_second = second;
+            self.clock = ClockText::now();
+        }
+        self.frame_index += 1;
+        let look = self.look(dt);
+        let Some(gfx) = self.gfx.as_mut() else { return };
+        let surface_texture = match gfx.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                gfx.surface.configure(&gfx.device, &gfx.config);
+                gfx.window.request_redraw();
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Validation => {
+                tracing::error!("HUD surface validation error; reconfiguring");
+                gfx.surface.configure(&gfx.device, &gfx.config);
+                return;
+            }
+        };
+        let view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        gfx.renderer.set_wing_size(&gfx.device, self.layout.wings[0].tex);
+        gfx.text.clear();
+        ui::build(&self.state, &self.layout, &mut gfx.text, &mut self.cache, &mut self.frame, &self.clock, &look, &mut self.out);
+        gfx.renderer.render(&gfx.device, &gfx.queue, &view, &self.frame, &mut gfx.text);
+        gfx.window.pre_present_notify();
+        gfx.queue.present(surface_texture);
+        if let Some(area) = self.out.ime_area {
+            gfx.window.set_ime_cursor_area(
+                PhysicalPosition::new(area.x as f64, area.y as f64),
+                PhysicalSize::new(area.w.max(1.0) as f64, area.h.max(1.0) as f64),
+            );
+        }
+        self.state.line.scroll = self.out.field_scroll;
+        self.update_hover();
+        self.last_frame = Some(wall);
+    }
+
+    /// One orb overlay frame (ticks the state too when the HUD itself is not drawing).
+    fn render_orb(&mut self, hud_drawing: bool) {
+        if !hud_drawing {
+            let now = self.now();
+            self.state.sync_gate(self.gate.mode());
+            self.state.tick(now, &AudioFrame::read(&self.bus.levels));
+        }
+        let dt = self.last_orb_frame.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0).min(0.25);
+        let input = ui::orb_input(&self.state, &self.look(dt));
+        let caption = self.state.captions.kratos.text.trim();
+        let status = ui::status_line(&self.state);
+        let user = self.state.captions.user.text.trim();
+        let info = orb::OrbPanelInfo {
+            caption: (!caption.is_empty()).then(|| caption.to_string()),
+            status: (!status.trim().is_empty()).then_some(status),
+            user: (!user.is_empty()).then(|| user.to_string()),
+        };
+        let (Some(orb), Some(gfx)) = (self.orb.as_mut(), self.gfx.as_ref()) else { return };
+        orb.set_panel_info(info);
+        if let Err(err) = orb.frame(&gfx.device, &gfx.queue, &input) {
+            tracing::warn!("orb frame failed: {err:#}");
+        }
+        self.last_orb_frame = Some(Instant::now());
+    }
+
+    /// Start a pending wake sequence and draw its frames. Returns when the next frame is due.
+    fn drive_wake(&mut self, event_loop: &ActiveEventLoop, max_fps: u32) -> Option<Instant> {
+        if self.wake_pending {
+            self.wake_pending = false;
+            self.start_wake(event_loop);
+        }
+        let fx = self.wakefx.as_mut()?;
+        match fx.frame() {
+            wakefx::FxStatus::Running => {}
+            wakefx::FxStatus::Arrived => {
+                if let Some(orb) = self.orb.as_mut() {
+                    orb.flash();
+                }
+            }
+            wakefx::FxStatus::Done => {
+                // dropping the overlay destroys its windows and surfaces
+                self.wakefx = None;
+                return None;
+            }
+        }
+        Some(Instant::now() + frame_interval(true, true, true, max_fps.max(60), max_fps.max(60)))
+    }
+
+    fn start_wake(&mut self, event_loop: &ActiveEventLoop) {
+        let prefs = &self.state.settings.snapshot.wake;
+        let recent = self.last_wake.is_some_and(|t| t.elapsed().as_secs_f32() < wakefx::MIN_GAP_SECS);
+        if !prefs.wake_animation || self.wakefx.is_some() || recent {
+            if let Some(orb) = self.orb.as_mut() {
+                orb.flash();
+            }
+            return;
+        }
+        let Some(gfx) = self.gfx.as_ref() else { return };
+        let reduced = wakefx::reduced_motion(prefs.reduce_motion, crate::platform::system_animations(), self.state.motion);
+        let primary = event_loop.primary_monitor().map(|m| (m.position(), m.size()));
+        let mut monitors: Vec<[i32; 4]> = event_loop
+            .available_monitors()
+            .map(|m| {
+                let (p, s) = (m.position(), m.size());
+                [p.x, p.y, p.x + s.width as i32, p.y + s.height as i32]
+            })
+            .collect();
+        if let Some((p, _)) = primary {
+            // primary first: it is the fallback home of the sequence
+            monitors.sort_by_key(|r| !(r[0] == p.x && r[1] == p.y));
+        }
+        // the orb must be there to receive the energy
+        if let Some(orb) = self.orb.as_mut() {
+            if self.config.orb.show != "never" && !orb.is_visible() && !(self.hud_visible && !self.minimized && self.state.focused) {
+                orb.set_visible(true);
+            }
+        }
+        let target = self.orb.as_ref().filter(|o| o.is_visible()).map(|o| o.screen_target());
+        let hud = wakefx::HudGpu {
+            instance: &gfx.instance,
+            adapter: &gfx.adapter,
+            device: &gfx.device,
+            queue: &gfx.queue,
+            alpha: gfx.transparent,
+        };
+        match wakefx::WakeOverlay::start(event_loop, &hud, &monitors, target, self.orb_color, reduced) {
+            Ok(fx) => {
+                self.wakefx = Some(fx);
+                self.last_wake = Some(Instant::now());
+            }
+            Err(err) => {
+                tracing::info!("wake sequence skipped: {err:#}");
+                if let Some(orb) = self.orb.as_mut() {
+                    orb.flash();
+                }
+            }
+        }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(gfx) = &self.gfx {
+            gfx.window.request_redraw();
+        }
+    }
+
+    fn release_holds(&mut self) {
+        self.state.release_input();
+    }
+
+    /// Refuse a confirm gesture that did not come from the physical device (C3/G1).
+    fn reject_injected_confirm(&mut self) {
+        self.release_holds();
+        self.state.push_toast(ToastLevel::Warning, "Confirmation needs a physical press");
+        self.request_redraw();
+    }
+
+    /// An injected press while a hold is in progress aborts the hold.
+    fn guard_hold(&mut self) {
+        let holding = self.state.confirm.as_ref().is_some_and(|c| c.holding()) || self.state.settings.memory.holding();
+        if holding && crate::platform::last_press_injected() {
+            self.reject_injected_confirm();
+        }
+    }
+
+    fn hud_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                // Alt+F4 / taskbar close behave like the close glyph
+                self.state.push_effect(Effect::Close);
+                self.apply_effects(event_loop);
+            }
+            WindowEvent::Resized(size) => {
+                self.minimized = size.width == 0 || size.height == 0;
+                self.state.screen_origin = None;
+                if let Some(gfx) = self.gfx.as_mut() {
+                    gfx.resize(size);
+                    if !self.minimized {
+                        self.layout = Layout::compute(size.width as f32, size.height as f32, gfx.window.scale_factor() as f32);
+                        gfx.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                if let Some(gfx) = &self.gfx {
+                    let size = gfx.window.inner_size();
+                    self.layout = Layout::compute(size.width.max(1) as f32, size.height.max(1) as f32, scale_factor as f32);
+                    gfx.window.request_redraw();
+                }
+                self.cursors_dirty = true;
+                self.refresh_cursors(event_loop);
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.state.focused = focused;
+                if !focused {
+                    self.release_holds();
+                    self.mods = ModifiersState::empty();
+                }
+                self.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(mods) => self.mods = mods.state(),
+            WindowEvent::Moved(_) => self.state.screen_origin = None,
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.state.screen_origin.is_none() {
+                    self.state.screen_origin = self.gfx.as_ref().and_then(|gfx| ui::screen_origin(&gfx.window));
+                }
+                self.cursor = Some((position.x as f32, position.y as f32));
+                let size = [self.layout.width, self.layout.height];
+                self.state.set_pointer(Some([position.x as f32, position.y as f32]), size);
+                let before = self.state.hover;
+                self.update_hover();
+                if before != self.state.hover || self.state.parallax_enabled() {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.state.hover = None;
+                self.state.set_pointer(None, [self.layout.width, self.layout.height]);
+                self.cursor_choice = None;
+                self.request_redraw();
+            }
+            WindowEvent::MouseInput { state: button_state, button: MouseButton::Left, .. } => {
+                let hit = self.hit_under_cursor();
+                match button_state {
+                    ElementState::Pressed => {
+                        let wipe = Some(Hit::Settings(settings::SettingsHit::Memory(memory::MemHit::Wipe)));
+                        if (hit == Some(Hit::ConfirmHold) || hit == wipe) && press_injected() {
+                            self.reject_injected_confirm();
+                            return;
+                        }
+                        let edge = self.cursor.and_then(|(x, y)| self.edge_at(x, y));
+                        input::pointer_down(&mut self.state, hit);
+                        if hit.is_none() {
+                            if let Some(gfx) = &self.gfx {
+                                match edge {
+                                    Some(dir) => {
+                                        let _ = gfx.window.drag_resize_window(dir);
+                                    }
+                                    None => {
+                                        let double = self.last_empty_click.is_some_and(|t| t.elapsed() <= DOUBLE_CLICK);
+                                        if double {
+                                            self.last_empty_click = None;
+                                            gfx.window.set_maximized(!gfx.window.is_maximized());
+                                        } else {
+                                            self.last_empty_click = Some(Instant::now());
+                                            // drag the HUD by any empty area
+                                            let _ = gfx.window.drag_window();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ElementState::Released => input::pointer_up(&mut self.state, hit),
+                }
+                self.apply_effects(event_loop);
+                self.request_redraw();
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scale = self.layout.k.max(0.5);
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => (p.y as f32) / (36.0 * scale),
+                };
+                let hit = self.hit_under_cursor();
+                input::wheel(&mut self.state, hit, lines);
+                self.request_redraw();
+            }
+            WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
+                if is_synthetic {
+                    return;
+                }
+                let pressed = event.state == ElementState::Pressed;
+                let confirm_key =
+                    matches!(event.logical_key, Key::Named(NamedKey::Enter)) && self.mods.control_key() && self.state.confirm_pending();
+                if confirm_key && pressed && press_injected() {
+                    self.reject_injected_confirm();
+                    return;
+                }
+                input::key(&mut self.state, &event.logical_key, event.text.as_deref(), pressed, event.repeat, self.mods);
+                self.apply_effects(event_loop);
+                self.request_redraw();
+            }
+            WindowEvent::Ime(ime) => {
+                let now = self.state.now;
+                match ime {
+                    Ime::Commit(text) => {
+                        self.state.line.preedit.clear();
+                        self.state.line.insert(&text, now);
+                    }
+                    Ime::Preedit(text, _) => self.state.line.preedit = text,
+                    Ime::Enabled | Ime::Disabled => {}
+                }
+                self.request_redraw();
+            }
+            WindowEvent::HoveredFile(_) => {
+                self.state.drop_hover = true;
+                self.request_redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.state.drop_hover = false;
+                self.request_redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.state.drop_hover = false;
+                let now = self.state.now;
+                let quoted = format!("\"{}\" ", path.display());
+                self.state.line.focused = true;
+                self.state.line.insert(&quoted, now);
+                self.request_redraw();
+            }
             WindowEvent::RedrawRequested => {
-                let elapsed = running.start.elapsed();
-                let width = running.gpu.config.width as f32;
-                let height = running.gpu.config.height as f32;
-                if let Err(err) = running.gpu.render(elapsed.as_secs_f32(), self.mode, width, height) {
-                    eprintln!("[kratos] HUD render error: {err}");
+                if self.minimized || self.occluded || !self.hud_visible {
+                    return;
                 }
-                running.frames += 1;
-                if running.title_at.elapsed() >= Duration::from_secs(1) {
-                    let fps = running.frames as f32 / running.title_at.elapsed().as_secs_f32().max(0.001);
-                    running.window.set_title(&format!("KRATOS · HUD · {fps:.0} FPS"));
-                    running.frames = 0;
-                    running.title_at = Instant::now();
-                }
+                self.drain_events();
+                self.render();
+                self.apply_effects(event_loop);
             }
             _ => {}
         }
     }
+}
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        // Poll the global hotkey channel on every loop turn (non-blocking).
-        #[cfg(target_os = "windows")]
-        if let Some(rx) = &self.hotkeys {
-            use crate::platform::windows::hotkeys::HotkeyEvent;
-            while let Ok(event) = rx.try_recv() {
-                match event {
-                    HotkeyEvent::Wake => {
-                        // Alt+Space: bring the HUD forward in listening mode.
-                        self.mode = 1.0;
-                        if let Some(running) = &self.running {
-                            running.window.set_minimized(false);
-                            running.window.focus_window();
-                        }
-                    }
-                    // Double-Esc: hard stop. The HUD shows the halted (crimson) state.
-                    HotkeyEvent::Kill => self.mode = 4.0,
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_some() {
+            return;
+        }
+        if let Err(err) = self.open_window(event_loop) {
+            self.failure = Some(err);
+            event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Wake => {
+                if self.drain_events() {
+                    self.request_redraw();
                 }
             }
         }
-        if let Some(running) = &self.running {
-            running.window.request_redraw();
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        if self.wakefx.as_ref().is_some_and(|fx| fx.owns(window_id)) {
+            // click-through and never focused: the sequence draws on its own clock
+            return;
+        }
+        if let Some(orb) = self.orb.as_mut() {
+            if orb.window_id() == window_id {
+                if let Some(action) = orb.window_event(&event) {
+                    self.handle_orb_action(action, event_loop);
+                }
+                if matches!(event, WindowEvent::RedrawRequested) {
+                    let hud_drawing = self.hud_visible && !self.minimized && !self.occluded;
+                    self.render_orb(hud_drawing);
+                }
+                return;
+            }
+        }
+        self.hud_window_event(event_loop, event);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let received = self.drain_events();
+        self.state.sync_gate(self.gate.mode());
+        self.apply_effects(event_loop);
+        self.poll_battery();
+        self.sync_orb_visibility();
+        if self.cursors_dirty {
+            self.refresh_cursors(event_loop);
+        }
+        let now = Instant::now();
+        let mut next = now + BACKGROUND_TICK;
+        let max_fps = self.config.general.max_fps;
+        let hud_drawing = self.gfx.is_some() && self.hud_visible && !self.minimized && !self.occluded;
+        if hud_drawing {
+            let interval = frame_interval(self.state.animating(), self.state.focused, self.state.motion, max_fps, self.config.hud.idle_fps);
+            let due = self.last_frame.map(|t| t + interval).unwrap_or(now);
+            if received || due <= now {
+                self.request_redraw();
+                next = next.min(now + interval);
+            } else {
+                next = next.min(due);
+            }
+        }
+        if self.orb.as_ref().is_some_and(OrbOverlay::is_visible) {
+            let interval = frame_interval(true, true, self.state.motion, max_fps, max_fps);
+            let due = self.last_orb_frame.map(|t| t + interval).unwrap_or(now);
+            if due <= now {
+                self.render_orb(hud_drawing);
+                self.apply_effects(event_loop);
+                next = next.min(now + interval);
+            } else {
+                next = next.min(due);
+            }
+        }
+        if let Some(due) = self.drive_wake(event_loop, max_fps) {
+            next = next.min(due);
+        }
+        self.sync_ghost(event_loop);
+        if let Some(g) = self.ghost.as_mut() {
+            if g.wants_monitors() {
+                g.set_monitors(ghost_monitors(event_loop));
+            }
+            g.set_accent(self.orb_color);
+            if let Some(due) = g.tick(now) {
+                next = next.min(due);
+            }
+        }
+        if !hud_drawing && !self.orb.as_ref().is_some_and(OrbOverlay::is_visible) {
+            // nothing visible: keep draining events and mirroring the gate cheaply
+            self.state.tick(self.now(), &AudioFrame::SILENT);
+            self.apply_effects(event_loop);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // unregisters the ghost presenter (no engine thread waits on it any more)
+        self.ghost = None;
+        self.wakefx = None;
+        self.send(HudCommand::Quit);
+        self.bus.set_waker(Arc::new(|| {}));
+    }
+}
+
+/// Monitors for the ghost cursor (physical rects + DPI scale).
+fn ghost_monitors(event_loop: &ActiveEventLoop) -> Vec<ghost::Monitor> {
+    event_loop
+        .available_monitors()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            ghost::Monitor { rect: [p.x, p.y, p.x + s.width as i32, p.y + s.height as i32], scale: m.scale_factor() as f32 }
+        })
+        .collect()
+}
+
+/// Open the HUD window and block until it closes. Sends [`HudCommand::Quit`] on exit.
+pub fn run(link: HudLink) -> anyhow::Result<()> {
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("cannot start the window event loop")?;
+    let proxy = Mutex::new(event_loop.create_proxy());
+    link.bus.set_waker(Arc::new(move || {
+        if let Ok(proxy) = proxy.lock() {
+            let _ = proxy.send_event(UserEvent::Wake);
+        }
+    }));
+    let mut app = App::new(link);
+    let result = event_loop.run_app(&mut app);
+    app.send(HudCommand::Quit);
+    if let Some(err) = app.failure.take() {
+        return Err(err);
+    }
+    result.context("the HUD event loop failed")
+}
+
+/// How an offscreen snapshot is presented.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotStyle {
+    /// Render with a transparent window and composite over a neutral procedural wallpaper.
+    pub transparent_preview: bool,
+    /// Render the sealed "SYSTEM LOCKED" vault instead of the awake HUD.
+    pub locked: bool,
+    /// Override `[general].theme`.
+    pub theme: Option<String>,
+    /// Boot sealed, then wake and capture this many seconds into the unlock sequence.
+    pub unlock_after: Option<f32>,
+    /// Capture with the SETTINGS panel open.
+    pub settings: bool,
+}
+
+/// Render one frame offscreen (software adapters work) to a PNG with an explicit config
+/// and presentation (`kratos snapshot`). Every value drawn comes from
+/// live sources (`live::LiveSnapshot`: telemetry, Cerebro, config, clock); animations are
+/// settled by simulated time.
+pub fn snapshot_with(
+    out: &Path,
+    width: u32,
+    height: u32,
+    mode: AssistantMode,
+    cfg: &KratosConfig,
+    config_path: &Path,
+    style: &SnapshotStyle,
+) -> anyhow::Result<()> {
+    let width = width.clamp(320, 7680);
+    let height = height.clamp(240, 4320);
+    let (device, queue, adapter) = gpu::headless_device()?;
+    tracing::info!(%adapter, "snapshot adapter");
+    let live = crate::live::collect(cfg, config_path);
+    let orb_srgb = kratos_core::config::parse_hex_color(&cfg.orb.color).unwrap_or(theme::DEFAULT_ORB_SRGB);
+    let (theme, _) = Theme::resolve(style.theme.as_deref().unwrap_or(&cfg.general.theme), orb_srgb);
+    let mut state = HudState::new(live.info(), theme, cfg.general.animations, AssistantMode::Idle);
+    state.configure(Prefs { lock_on_start: style.locked || style.unlock_after.is_some(), ..Prefs::from_config(cfg) });
+    state.line.focused = true;
+    let mut t = 0.0f64;
+    let step = |state: &mut HudState, t: &mut f64, seconds: f64| {
+        let n = (seconds * 60.0).round() as usize;
+        for _ in 0..n {
+            *t += 1.0 / 60.0;
+            state.tick(*t, &AudioFrame::SILENT);
+        }
+    };
+    step(&mut state, &mut t, 1.6);
+    for event in live.events() {
+        state.apply(event);
+    }
+    if mode != AssistantMode::Idle {
+        state.apply(KratosEvent::Mode { mode });
+    }
+    step(&mut state, &mut t, 2.6);
+    if let Some(after) = style.unlock_after {
+        // the same wake the runtime sends on Alt+Space / a directive
+        state.apply(KratosEvent::Lock { locked: false });
+        step(&mut state, &mut t, f64::from(after.clamp(0.0, 5.0)));
+    }
+    if style.settings {
+        state.open_settings();
+        step(&mut state, &mut t, 1.2);
+    }
+
+    render_png(out, width, height, &mut state, cfg.orb.particles, orb_srgb, style.transparent_preview, (device, queue))
+}
+
+/// Render `state` offscreen into a PNG (two build passes: the first warms the text caches).
+#[allow(clippy::too_many_arguments)]
+fn render_png(
+    out: &Path,
+    width: u32,
+    height: u32,
+    state: &mut HudState,
+    particles: u32,
+    orb_srgb: [f32; 3],
+    transparent_preview: bool,
+    (device, queue): (wgpu::Device, wgpu::Queue),
+) -> anyhow::Result<()> {
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kratos-hud-snapshot"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = Renderer::new(&device, format, width, height, particles);
+    let mut text = TextRenderer::new(&device, &queue, format, 1);
+    let layout = Layout::compute(width as f32, height as f32, snapshot_scale(width, height));
+    renderer.set_wing_size(&device, layout.wings[0].tex);
+    let clock = ClockText::now();
+    let mut cache = TextCache::default();
+    let mut frame = FrameData::new();
+    let mut build_out = BuildOutput::default();
+    let look = Look { transparent: transparent_preview, encode_srgb: false, orb_srgb, frame_index: 1, dt: 1.0 / 60.0 };
+    // Two passes: the first lays out text and warms the caches; the second is the frame we keep.
+    for _ in 0..2 {
+        text.clear();
+        ui::build(state, &layout, &mut text, &mut cache, &mut frame, &clock, &look, &mut build_out);
+        state.take_effects();
+    }
+    renderer.render(&device, &queue, &view, &frame, &mut text);
+    let mut pixels = gpu::read_rgba(&device, &queue, &texture, width, height)?;
+    if transparent_preview {
+        compose_over_wallpaper(&mut pixels, width, height);
+    }
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    image::save_buffer(out, &pixels, width, height, image::ColorType::Rgba8).with_context(|| format!("writing {}", out.display()))?;
+    Ok(())
+}
+
+/// Composite a premultiplied RGBA frame over a neutral procedural desktop wallpaper
+/// (soft gradient with blurred light shapes), as DWM would over a real desktop.
+pub fn compose_over_wallpaper(pixels: &mut [u8], width: u32, height: u32) {
+    let (w, h) = (width as f32, height as f32);
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = (x as f32 / w, y as f32 / h);
+            let blob = |cx: f32, cy: f32, r: f32| (-((u - cx).powi(2) + (v - cy).powi(2) * 0.6) / (r * r)).exp();
+            let base = [0.20 + 0.10 * v, 0.24 + 0.08 * u, 0.30 + 0.06 * (1.0 - v)];
+            let b1 = blob(0.22, 0.30, 0.25);
+            let b2 = blob(0.78, 0.72, 0.30);
+            let wall = [
+                (base[0] + 0.35 * b1 + 0.10 * b2).min(1.0),
+                (base[1] + 0.25 * b1 + 0.22 * b2).min(1.0),
+                (base[2] + 0.18 * b1 + 0.38 * b2).min(1.0),
+            ];
+            let i = ((y * width + x) * 4) as usize;
+            let a = f32::from(pixels[i + 3]) / 255.0;
+            for c in 0..3 {
+                let hud = f32::from(pixels[i + c]) / 255.0;
+                pixels[i + c] = ((hud + wall[c] * (1.0 - a)).min(1.0) * 255.0).round() as u8;
+            }
+            pixels[i + 3] = 255;
         }
     }
 }
 
-/// Open the HUD window and block until it closes. When `minimized` is true the
-/// window starts in the taskbar (used by the sign-in startup entry).
-pub fn run(initial_mode: f32, minimized: bool) -> anyhow::Result<()> {
-    let event_loop = EventLoop::new()?;
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = HudApp::new(initial_mode, minimized);
-    event_loop.run_app(&mut app)?;
-    Ok(())
+/// Apply the DWM composition of the frameless HUD (backdrop, dark mode, corners).
+fn apply_backdrop(window: &Window, backdrop: &str, transparent: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                let (kind, known) = crate::platform::Backdrop::parse(backdrop);
+                if !known {
+                    tracing::warn!(%backdrop, "unknown [hud].backdrop (acrylic, mica, tabbed, none); using acrylic");
+                }
+                let report = crate::platform::apply_window_backdrop(win32.hwnd.get(), kind, transparent);
+                tracing::info!(?report, transparent, "HUD window composition");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, backdrop, transparent);
+    }
+}
+
+/// Keep the HUD out of screenshots and recordings (`WDA_EXCLUDEFROMCAPTURE`).
+fn exclude_from_capture(window: &Window) {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                if !crate::platform::exclude_window_from_capture(win32.hwnd.get()) {
+                    tracing::warn!("could not exclude the HUD from screen capture");
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+    }
+}
+
+/// Whether the press being handled came from `SendInput` rather than a physical device:
+/// the platform's low-level hooks record the latest press, and on Windows the message
+/// source of the event being dispatched is checked as well.
+fn press_injected() -> bool {
+    crate::platform::last_press_injected() || message_injected()
+}
+
+/// Whether the input message being dispatched was synthesized (`SendInput`).
+/// Must be called while handling the event.
+fn message_injected() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_INJECTED, INPUT_MESSAGE_SOURCE};
+        let mut source = INPUT_MESSAGE_SOURCE { deviceType: 0, originId: 0 };
+        // SAFETY: a plain out-parameter call on the UI thread; `source` outlives the call.
+        let ok = unsafe { GetCurrentInputMessageSource(&mut source) };
+        ok != 0 && source.originId == IMO_INJECTED
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn clipboard_get() -> Option<String> {
+    use kratos_actions::PlatformHooks;
+    let hooks = crate::platform::NativeHooks::new();
+    hooks
+        .system_control("clipboard", &serde_json::json!({ "op": "get" }))
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+        .filter(|t| !t.is_empty())
+}
+
+fn clipboard_set(text: &str) -> bool {
+    use kratos_actions::PlatformHooks;
+    let hooks = crate::platform::NativeHooks::new();
+    hooks.system_control("clipboard", &serde_json::json!({ "op": "set", "text": text })).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use naga::valid::{Capabilities, ValidationFlags, Validator};
 
-    fn validate(name: &str, source: &str) -> naga::Module {
-        let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name} failed to parse: {}", e.emit_to_string(source)));
-        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
-        validator.validate(&module).unwrap_or_else(|e| panic!("{name} failed validation: {e:?}"));
-        module
+    #[test]
+    fn pacing_uses_max_fps_while_visible_and_idle_fps_when_settled_in_the_background() {
+        assert_eq!(frame_interval(true, false, true, 120, 30), Duration::from_secs_f64(1.0 / 120.0));
+        assert_eq!(frame_interval(false, true, true, 144, 30), Duration::from_secs_f64(1.0 / 144.0), "focused: the core keeps breathing");
+        assert_eq!(frame_interval(false, false, true, 144, 30), Duration::from_secs_f64(1.0 / 30.0));
+        assert_eq!(frame_interval(false, true, false, 144, 30), Duration::from_secs(1), "reduced motion: only the clock ticks");
+        assert_eq!(frame_interval(true, true, true, 0, 30), Duration::from_secs(1), "fps clamps to at least 1");
+        assert_eq!(frame_interval(true, true, true, 1000, 30), Duration::from_secs_f64(1.0 / 240.0));
     }
 
     #[test]
-    fn hud_shader_parses_and_validates() {
-        let module = validate("hud.wgsl", HUD_WGSL);
-        assert!(module.entry_points.iter().any(|e| e.name == "vs_main"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fs_main"));
+    fn frameless_resize_edges() {
+        let (w, h, b) = (1600.0, 900.0, 6.0);
+        assert_eq!(resize_direction(2.0, 2.0, w, h, b), Some(ResizeDirection::NorthWest));
+        assert_eq!(resize_direction(1598.0, 898.0, w, h, b), Some(ResizeDirection::SouthEast));
+        assert_eq!(resize_direction(800.0, 2.0, w, h, b), Some(ResizeDirection::North));
+        assert_eq!(resize_direction(1597.0, 450.0, w, h, b), Some(ResizeDirection::East));
+        assert_eq!(resize_direction(800.0, 450.0, w, h, b), None, "the middle drags the window instead");
     }
 
     #[test]
-    fn core_overlay_shader_parses_and_validates() {
-        let module = validate("core.wgsl", CORE_WGSL);
-        assert_eq!(module.entry_points.len(), 2);
+    fn initial_size_fits_the_monitor() {
+        assert_eq!(initial_size(1600, 900, None), (1600.0, 900.0));
+        let (w, h) = initial_size(1600, 900, Some((1536.0, 864.0)));
+        assert!(w <= 1536.0 * 0.94 + 0.01 && h <= 864.0 * 0.94 + 0.01, "{w}×{h}");
+        assert_eq!(initial_size(100, 100, Some((4000.0, 3000.0))), (MIN_WIDTH, MIN_HEIGHT));
     }
 
     #[test]
-    fn uniform_block_matches_shader_layout() {
-        // Four f32 fields: time, width, height, mode.
-        let u = Uniforms { time: 1.0, width: 2.0, height: 3.0, mode: 4.0 };
-        let bytes = bytemuck::bytes_of(&u);
-        assert_eq!(bytes.len(), 16);
-        assert_eq!(std::mem::size_of::<Uniforms>(), 16);
-        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-            let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            assert_eq!(value, (i + 1) as f32);
+    fn snapshot_scale_tracks_resolution() {
+        assert_eq!(snapshot_scale(1600, 900), 1.0);
+        assert_eq!(snapshot_scale(3200, 1800), 2.0);
+        assert_eq!(snapshot_scale(320, 240), 0.75);
+    }
+
+    #[test]
+    fn hud_window_minimum_matches_contract() {
+        assert_eq!((MIN_WIDTH, MIN_HEIGHT), (960.0, 600.0));
+    }
+
+    #[test]
+    fn wallpaper_composite_is_opaque_and_keeps_the_hud() {
+        let mut px = vec![0u8; 4 * 4 * 4];
+        px[0..4].copy_from_slice(&[255, 64, 32, 255]);
+        compose_over_wallpaper(&mut px, 4, 4);
+        assert_eq!(&px[0..4], &[255, 64, 32, 255], "opaque HUD pixels are untouched");
+        assert!(px.chunks(4).all(|p| p[3] == 255));
+        assert!(px[4..8].iter().take(3).any(|&c| c > 30), "transparent pixels show the wallpaper");
+    }
+
+    /// Visual QA of the radial safety gate (a clearly labelled fixture confirmation, test only):
+    /// `cargo test -p kratos-app hud::tests::render_safety_gate_check -- --ignored`.
+    #[test]
+    #[ignore = "needs a GPU or software adapter (lavapipe/WARP)"]
+    fn render_safety_gate_check() {
+        let cfg = KratosConfig::default();
+        let (device, queue, _) = gpu::headless_device().expect("adapter");
+        let orb = kratos_core::config::parse_hex_color(&cfg.orb.color).unwrap_or(theme::DEFAULT_ORB_SRGB);
+        let info = crate::link::HudInfo { version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+        let mut state = HudState::new(info, Theme::from_orb(orb), true, AssistantMode::Executing);
+        state.configure(Prefs { lock_on_start: false, ..Prefs::from_config(&cfg) });
+        let mut t = 0.0;
+        for _ in 0..90 {
+            t += 1.0 / 60.0;
+            state.tick(t, &AudioFrame::SILENT);
         }
+        state.apply(KratosEvent::Confirm {
+            pending: Some(kratos_core::ConfirmView {
+                id: "qa-render-check".into(),
+                summary: "QA render check · hold-to-authorize gate layout (test fixture, no action attached)".into(),
+                reason: "Render check fixture".into(),
+            }),
+        });
+        for _ in 0..60 {
+            t += 1.0 / 60.0;
+            state.tick(t, &AudioFrame::SILENT);
+        }
+        if let Some(card) = state.confirm.as_mut() {
+            card.hold = 0.45;
+        }
+        let path = snap_dir().join("hud-gate-check.png");
+        render_png(&path, 1600, 900, &mut state, cfg.orb.particles, orb, false, (device, queue)).expect("render");
+        assert!(std::fs::metadata(&path).map(|m| m.len() > 10_000).unwrap_or(false));
     }
 
+    /// Visual QA of the kinetic user caption mid-animation (labelled fixture words, test only).
     #[test]
-    fn mode_codes_cover_every_state() {
-        assert_eq!(mode_code("idle"), 0.0);
-        assert_eq!(mode_code("LISTENING"), 1.0);
-        assert_eq!(mode_code("thinking"), 2.0);
-        assert_eq!(mode_code("executing"), 3.0);
-        assert_eq!(mode_code("halted"), 4.0);
-        assert_eq!(mode_code("stopped"), 4.0);
-        assert_eq!(mode_code("anything else"), 0.0);
+    #[ignore = "needs a GPU or software adapter (lavapipe/WARP)"]
+    fn render_kinetic_caption_check() {
+        let cfg = KratosConfig::default();
+        let (device, queue, _) = gpu::headless_device().expect("adapter");
+        let orb = kratos_core::config::parse_hex_color(&cfg.orb.color).unwrap_or(theme::DEFAULT_ORB_SRGB);
+        let info = crate::link::HudInfo { version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+        let mut state = HudState::new(info, Theme::from_orb(orb), true, AssistantMode::Listening);
+        state.configure(Prefs { lock_on_start: false, ..Prefs::from_config(&cfg) });
+        let mut t = 0.0;
+        let mut run = |state: &mut HudState, secs: f64| {
+            for _ in 0..(secs * 60.0) as usize {
+                t += 1.0 / 60.0;
+                state.tick(t, &AudioFrame::SILENT);
+            }
+        };
+        run(&mut state, 1.5);
+        state.apply(KratosEvent::Caption { who: kratos_core::Speaker::User, text: "kinetic caption render check".into(), partial: true });
+        run(&mut state, 0.24);
+        let path = snap_dir().join("hud-kinetic-check.png");
+        render_png(&path, 1600, 900, &mut state, cfg.orb.particles, orb, false, (device, queue)).expect("render");
+        assert!(std::fs::metadata(&path).map(|m| m.len() > 10_000).unwrap_or(false));
+    }
+
+    fn snap_dir() -> std::path::PathBuf {
+        std::env::var_os("KRATOS_HUD_SNAPSHOT_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("kratos-hud"))
+    }
+
+    /// Renders every mode, the sealed vault, a fixed preset and a transparent preview on
+    /// whatever adapter exists: `cargo test -p kratos-app hud::tests::render_snapshots -- --ignored`.
+    #[test]
+    #[ignore = "needs a GPU or software adapter (lavapipe/WARP)"]
+    fn render_snapshots() {
+        let dir = snap_dir();
+        let cfg = KratosConfig::default();
+        let config_path = dir.join("kratos.toml");
+        let plain = SnapshotStyle::default();
+        let cases: Vec<(&str, AssistantMode, SnapshotStyle)> = vec![
+            ("locked", AssistantMode::Idle, SnapshotStyle { locked: true, ..Default::default() }),
+            ("unlock", AssistantMode::Idle, SnapshotStyle { unlock_after: Some(0.42), ..Default::default() }),
+            ("idle", AssistantMode::Idle, plain.clone()),
+            ("listening", AssistantMode::Listening, plain.clone()),
+            ("thinking", AssistantMode::Thinking, plain.clone()),
+            ("executing", AssistantMode::Executing, plain.clone()),
+            ("speaking", AssistantMode::Speaking, plain.clone()),
+            ("halted", AssistantMode::Halted, plain.clone()),
+            ("ion-idle", AssistantMode::Idle, SnapshotStyle { theme: Some("ion".into()), ..Default::default() }),
+            ("transparent-idle", AssistantMode::Idle, SnapshotStyle { transparent_preview: true, ..Default::default() }),
+            ("settings", AssistantMode::Idle, SnapshotStyle { settings: true, ..Default::default() }),
+        ];
+        for (name, mode, style) in cases {
+            let path = dir.join(format!("hud-{name}.png"));
+            snapshot_with(&path, 1600, 900, mode, &cfg, &config_path, &style).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert!(std::fs::metadata(&path).map(|m| m.len() > 10_000).unwrap_or(false), "{name} snapshot is empty");
+        }
     }
 }

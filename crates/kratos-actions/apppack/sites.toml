@@ -1,0 +1,929 @@
+# Websites and web apps. Deep links take parameters in {braces}; every value is
+# percent-encoded before it is placed in the URL. Keyboard actions are the sites'
+# documented shortcuts and are sent only to a browser window showing that site.
+
+[[app]]
+id = "youtube"
+name = "YouTube"
+aliases = ["youtube", "you tube", "yt", "यूट्यूब"]
+kind = "site"
+home = "https://www.youtube.com"
+title = ["YouTube"]
+actions = [
+  { id = "search", label = "Search YouTube", url = "https://www.youtube.com/results?search_query={q}" },
+  { id = "watch", label = "Open a video by id", url = "https://www.youtube.com/watch?v={id}" },
+  { id = "shorts", label = "Open Shorts", url = "https://www.youtube.com/shorts", say = ["youtube shorts", "shorts"] },
+  { id = "channel", label = "Open a channel by handle", url = "https://www.youtube.com/@{handle}" },
+  { id = "subscriptions", label = "Open subscriptions", url = "https://www.youtube.com/feed/subscriptions", say = ["my subscriptions"] },
+  { id = "history", label = "Open watch history", url = "https://www.youtube.com/feed/history", say = ["youtube history"] },
+  { id = "watch_later", label = "Open Watch Later", url = "https://www.youtube.com/playlist?list=WL", say = ["watch later"] },
+  { id = "liked", label = "Open liked videos", url = "https://www.youtube.com/playlist?list=LL", say = ["liked videos"] },
+  { id = "trending", label = "Open trending", url = "https://www.youtube.com/feed/trending", say = ["youtube trending"] },
+  { id = "library", label = "Open your library", url = "https://www.youtube.com/feed/you" },
+  { id = "studio", label = "Open YouTube Studio", url = "https://studio.youtube.com", say = ["youtube studio"] },
+  { id = "upload", label = "Upload a video", url = "https://www.youtube.com/upload" },
+  { id = "play_pause", label = "Play or pause the video", keys = "k", say = ["pause the video", "play the video", "resume the video", "video pause karo", "video chalao", "pause youtube"] },
+  { id = "mute", label = "Mute or unmute the video", keys = "m", say = ["mute the video", "unmute the video", "mute youtube"] },
+  { id = "rewind_10", label = "Rewind 10 seconds", keys = "j", say = ["rewind", "go back 10 seconds", "peeche karo"] },
+  { id = "forward_10", label = "Forward 10 seconds", keys = "l", say = ["skip ahead", "forward 10 seconds", "aage karo"] },
+  { id = "fullscreen", label = "Toggle full screen", keys = "f", say = ["full screen the video", "fullscreen youtube"] },
+  { id = "captions", label = "Toggle captions", keys = "c", say = ["captions", "subtitles", "turn on subtitles", "turn off subtitles"] },
+  { id = "next_video", label = "Next video", keys = "shift+n", say = ["next video", "agla video", "skip video"] },
+  { id = "prev_video", label = "Previous video in the playlist", keys = "shift+p", say = ["previous video", "pichla video"] },
+  { id = "faster", label = "Speed up playback", keys = "shift+period", say = ["speed up the video", "faster playback"] },
+  { id = "slower", label = "Slow down playback", keys = "shift+comma", say = ["slow down the video", "slower playback"] },
+  { id = "next_chapter", label = "Next chapter", keys = "ctrl+right" },
+  { id = "prev_chapter", label = "Previous chapter", keys = "ctrl+left" },
+  { id = "next_frame", label = "Next frame while paused", keys = "period" },
+  { id = "prev_frame", label = "Previous frame while paused", keys = "comma" },
+  { id = "miniplayer", label = "Toggle the miniplayer", keys = "i", say = ["miniplayer", "mini player"] },
+  { id = "search_box", label = "Focus the search box", keys = "slash" },
+  { id = "shortcuts_help", label = "Show the shortcut list", keys = "shift+slash" },
+  { id = "restart", label = "Restart the video", keys = "0", say = ["restart the video", "play from the start"] },
+  { id = "seek_10", label = "Seek to 10 percent", keys = "1", say = ["jump to 10 percent"] },
+  { id = "seek_20", label = "Seek to 20 percent", keys = "2", say = ["jump to 20 percent"] },
+  { id = "seek_30", label = "Seek to 30 percent", keys = "3", say = ["jump to 30 percent"] },
+  { id = "seek_40", label = "Seek to 40 percent", keys = "4", say = ["jump to 40 percent"] },
+  { id = "seek_50", label = "Seek to 50 percent", keys = "5", say = ["jump to 50 percent"] },
+  { id = "seek_60", label = "Seek to 60 percent", keys = "6", say = ["jump to 60 percent"] },
+  { id = "seek_70", label = "Seek to 70 percent", keys = "7", say = ["jump to 70 percent"] },
+  { id = "seek_80", label = "Seek to 80 percent", keys = "8", say = ["jump to 80 percent"] },
+  { id = "seek_90", label = "Seek to 90 percent", keys = "9", say = ["jump to 90 percent"] },
+]
+
+[[app]]
+id = "youtube_music"
+name = "YouTube Music"
+aliases = ["youtube music", "yt music"]
+kind = "site"
+home = "https://music.youtube.com"
+title = ["YouTube Music"]
+actions = [
+  { id = "search", label = "Search YouTube Music", url = "https://music.youtube.com/search?q={q}" },
+]
+
+[[app]]
+id = "instagram"
+name = "Instagram"
+aliases = ["instagram", "insta", "ig", "इंस्टाग्राम"]
+kind = "site"
+home = "https://www.instagram.com"
+title = ["Instagram"]
+actions = [
+  { id = "profile", label = "Open a profile", url = "https://www.instagram.com/{user}/" },
+  { id = "explore", label = "Open Explore", url = "https://www.instagram.com/explore/", say = ["instagram explore"] },
+  { id = "reels", label = "Open Reels", url = "https://www.instagram.com/reels/", say = ["instagram reels", "reels"] },
+  { id = "direct", label = "Open direct messages", url = "https://www.instagram.com/direct/inbox/", say = ["instagram dms", "instagram messages", "insta dm"] },
+  { id = "tag", label = "Open a hashtag", url = "https://www.instagram.com/explore/tags/{tag}/" },
+  { id = "search", label = "Search Instagram for a hashtag", url = "https://www.instagram.com/explore/tags/{q}/" },
+  { id = "notifications", label = "Open notifications", url = "https://www.instagram.com/notifications/" },
+  { id = "settings", label = "Open account settings", url = "https://www.instagram.com/accounts/edit/" },
+]
+
+[[app]]
+id = "google"
+name = "Google"
+aliases = ["google", "google search"]
+kind = "site"
+home = "https://www.google.com"
+actions = [
+  { id = "search", label = "Search Google", url = "https://www.google.com/search?q={q}" },
+  { id = "images", label = "Search Google Images", url = "https://www.google.com/search?tbm=isch&q={q}" },
+  { id = "news", label = "Search Google News", url = "https://news.google.com/search?q={q}" },
+  { id = "videos", label = "Search Google Videos", url = "https://www.google.com/search?tbm=vid&q={q}" },
+  { id = "shopping", label = "Search Google Shopping", url = "https://www.google.com/search?tbm=shop&q={q}" },
+  { id = "lucky", label = "I'm Feeling Lucky", url = "https://www.google.com/search?btnI=1&q={q}" },
+]
+
+[[app]]
+id = "google_maps"
+name = "Google Maps"
+aliases = ["google maps", "maps", "map"]
+kind = "site"
+home = "https://www.google.com/maps"
+actions = [
+  { id = "search", label = "Search Google Maps", url = "https://www.google.com/maps/search/?api=1&query={q}" },
+  { id = "directions", label = "Directions", url = "https://www.google.com/maps/dir/?api=1&origin={from?}&destination={to}&travelmode={mode=driving}" },
+  { id = "directions_here", label = "Directions from my location", url = "https://www.google.com/maps/dir/?api=1&destination={to}&travelmode={mode=driving}" },
+]
+
+[[app]]
+id = "google_translate"
+name = "Google Translate"
+aliases = ["google translate", "translate", "translator"]
+kind = "site"
+home = "https://translate.google.com"
+actions = [
+  { id = "translate", label = "Translate text", url = "https://translate.google.com/?sl=auto&tl={to=en}&text={text}&op=translate" },
+]
+
+[[app]]
+id = "gmail"
+name = "Gmail"
+aliases = ["gmail", "google mail", "g mail", "email"]
+kind = "site"
+home = "https://mail.google.com"
+title = ["Gmail"]
+actions = [
+  { id = "compose", label = "Compose an email", url = "https://mail.google.com/mail/?view=cm&fs=1&to={to?}&su={subject?}&body={body?}" },
+  { id = "search", label = "Search mail", url = "https://mail.google.com/mail/u/0/#search/{q}" },
+  { id = "inbox", label = "Open the inbox", url = "https://mail.google.com/mail/u/0/#inbox", say = ["gmail inbox"] },
+  { id = "sent", label = "Open sent mail", url = "https://mail.google.com/mail/u/0/#sent", say = ["sent mail"] },
+  { id = "starred", label = "Open starred mail", url = "https://mail.google.com/mail/u/0/#starred" },
+  { id = "drafts", label = "Open drafts", url = "https://mail.google.com/mail/u/0/#drafts" },
+  { id = "spam", label = "Open spam", url = "https://mail.google.com/mail/u/0/#spam" },
+]
+
+[[app]]
+id = "google_drive"
+name = "Google Drive"
+aliases = ["google drive", "drive", "gdrive"]
+kind = "site"
+home = "https://drive.google.com"
+actions = [
+  { id = "search", label = "Search Drive", url = "https://drive.google.com/drive/search?q={q}" },
+  { id = "recent", label = "Recent files", url = "https://drive.google.com/drive/recent" },
+  { id = "shared", label = "Shared with me", url = "https://drive.google.com/drive/shared-with-me" },
+]
+
+[[app]]
+id = "google_docs"
+name = "Google Docs"
+aliases = ["google docs", "docs"]
+kind = "site"
+home = "https://docs.google.com/document/"
+actions = [
+  { id = "new", label = "New document", url = "https://docs.new", say = ["new google doc"] },
+]
+
+[[app]]
+id = "google_sheets"
+name = "Google Sheets"
+aliases = ["google sheets", "sheets"]
+kind = "site"
+home = "https://docs.google.com/spreadsheets/"
+actions = [
+  { id = "new", label = "New spreadsheet", url = "https://sheets.new", say = ["new google sheet"] },
+]
+
+[[app]]
+id = "google_slides"
+name = "Google Slides"
+aliases = ["google slides", "slides"]
+kind = "site"
+home = "https://docs.google.com/presentation/"
+actions = [
+  { id = "new", label = "New presentation", url = "https://slides.new", say = ["new google slides"] },
+]
+
+[[app]]
+id = "google_forms"
+name = "Google Forms"
+aliases = ["google forms", "forms"]
+kind = "site"
+home = "https://docs.google.com/forms/"
+actions = [
+  { id = "new", label = "New form", url = "https://forms.new" },
+]
+
+[[app]]
+id = "google_meet"
+name = "Google Meet"
+aliases = ["google meet", "meet"]
+kind = "site"
+home = "https://meet.google.com"
+actions = [
+  { id = "new", label = "Start a new meeting", url = "https://meet.new", say = ["new meeting", "start a meet"] },
+]
+
+[[app]]
+id = "google_calendar"
+name = "Google Calendar"
+aliases = ["google calendar", "calendar web"]
+kind = "site"
+home = "https://calendar.google.com"
+actions = [
+  { id = "new", label = "New event", url = "https://cal.new", say = ["new calendar event"] },
+]
+
+[[app]]
+id = "google_photos"
+name = "Google Photos"
+aliases = ["google photos"]
+kind = "site"
+home = "https://photos.google.com"
+actions = [
+  { id = "search", label = "Search photos", url = "https://photos.google.com/search/{q}" },
+]
+
+[[app]]
+id = "google_keep"
+name = "Google Keep"
+aliases = ["google keep", "keep notes"]
+kind = "site"
+home = "https://keep.google.com"
+actions = []
+
+[[app]]
+id = "google_classroom"
+name = "Google Classroom"
+aliases = ["google classroom", "classroom"]
+kind = "site"
+home = "https://classroom.google.com"
+actions = []
+
+[[app]]
+id = "google_scholar"
+name = "Google Scholar"
+aliases = ["google scholar", "scholar"]
+kind = "site"
+home = "https://scholar.google.com"
+actions = [
+  { id = "search", label = "Search Scholar", url = "https://scholar.google.com/scholar?q={q}" },
+]
+
+[[app]]
+id = "google_news"
+name = "Google News"
+aliases = ["google news", "news"]
+kind = "site"
+home = "https://news.google.com"
+actions = [
+  { id = "search", label = "Search news", url = "https://news.google.com/search?q={q}" },
+]
+
+[[app]]
+id = "github"
+name = "GitHub"
+aliases = ["github", "git hub"]
+kind = "site"
+home = "https://github.com"
+title = ["GitHub"]
+actions = [
+  { id = "repo", label = "Open a repository", url = "https://github.com/{owner}/{repo}" },
+  { id = "search", label = "Search repositories", url = "https://github.com/search?q={q}&type=repositories" },
+  { id = "code_search", label = "Search code", url = "https://github.com/search?q={q}&type=code" },
+  { id = "issues", label = "Open a repository's issues", url = "https://github.com/{owner}/{repo}/issues" },
+  { id = "new_issue", label = "Open a new issue form", url = "https://github.com/{owner}/{repo}/issues/new" },
+  { id = "pulls", label = "Open a repository's pull requests", url = "https://github.com/{owner}/{repo}/pulls" },
+  { id = "actions", label = "Open a repository's Actions", url = "https://github.com/{owner}/{repo}/actions" },
+  { id = "notifications", label = "Open notifications", url = "https://github.com/notifications", say = ["github notifications"] },
+  { id = "new_repo", label = "Create a repository", url = "https://github.com/new", say = ["new repo", "new repository"] },
+  { id = "profile", label = "Open a profile", url = "https://github.com/{user}" },
+  { id = "my_pulls", label = "My pull requests", url = "https://github.com/pulls" },
+  { id = "my_issues", label = "My issues", url = "https://github.com/issues" },
+  { id = "site_search", label = "Focus GitHub search", keys = "slash" },
+  { id = "file_finder", label = "File finder", keys = "t" },
+  { id = "open_dev", label = "Open the repository in github.dev", keys = "period" },
+  { id = "shortcuts_help", label = "Show keyboard shortcuts", keys = "shift+slash" },
+]
+
+[[app]]
+id = "x"
+name = "X (Twitter)"
+aliases = ["x", "twitter", "x.com"]
+kind = "site"
+home = "https://x.com"
+actions = [
+  { id = "search", label = "Search X", url = "https://x.com/search?q={q}" },
+  { id = "profile", label = "Open a profile", url = "https://x.com/{user}" },
+  { id = "compose", label = "Compose a post", url = "https://x.com/intent/tweet?text={text?}" },
+  { id = "notifications", label = "Open notifications", url = "https://x.com/notifications" },
+  { id = "messages", label = "Open messages", url = "https://x.com/messages" },
+]
+
+[[app]]
+id = "linkedin"
+name = "LinkedIn"
+aliases = ["linkedin", "linked in"]
+kind = "site"
+home = "https://www.linkedin.com/feed/"
+actions = [
+  { id = "search", label = "Search LinkedIn", url = "https://www.linkedin.com/search/results/all/?keywords={q}" },
+  { id = "jobs", label = "Search jobs", url = "https://www.linkedin.com/jobs/search/?keywords={q}" },
+  { id = "messaging", label = "Open messaging", url = "https://www.linkedin.com/messaging/" },
+  { id = "notifications", label = "Open notifications", url = "https://www.linkedin.com/notifications/" },
+  { id = "network", label = "Open My Network", url = "https://www.linkedin.com/mynetwork/" },
+  { id = "profile", label = "Open a profile", url = "https://www.linkedin.com/in/{user}/" },
+]
+
+[[app]]
+id = "reddit"
+name = "Reddit"
+aliases = ["reddit"]
+kind = "site"
+home = "https://www.reddit.com"
+actions = [
+  { id = "search", label = "Search Reddit", url = "https://www.reddit.com/search/?q={q}" },
+  { id = "subreddit", label = "Open a subreddit", url = "https://www.reddit.com/r/{sub}/" },
+  { id = "user", label = "Open a user", url = "https://www.reddit.com/user/{user}/" },
+  { id = "popular", label = "Open popular", url = "https://www.reddit.com/r/popular/" },
+  { id = "submit", label = "Create a post", url = "https://www.reddit.com/submit" },
+]
+
+[[app]]
+id = "facebook"
+name = "Facebook"
+aliases = ["facebook", "fb"]
+kind = "site"
+home = "https://www.facebook.com"
+actions = [
+  { id = "search", label = "Search Facebook", url = "https://www.facebook.com/search/top/?q={q}" },
+  { id = "messages", label = "Open Messenger", url = "https://www.facebook.com/messages/" },
+  { id = "marketplace", label = "Open Marketplace", url = "https://www.facebook.com/marketplace/" },
+]
+
+[[app]]
+id = "amazon"
+name = "Amazon India"
+aliases = ["amazon", "amazon india", "amazon.in"]
+kind = "site"
+home = "https://www.amazon.in"
+actions = [
+  { id = "search", label = "Search Amazon", url = "https://www.amazon.in/s?k={q}" },
+  { id = "orders", label = "Your orders", url = "https://www.amazon.in/gp/css/order-history", say = ["my amazon orders"] },
+  { id = "cart", label = "Your cart", url = "https://www.amazon.in/gp/cart/view.html", say = ["amazon cart"] },
+]
+
+[[app]]
+id = "amazon_us"
+name = "Amazon.com"
+aliases = ["amazon us", "amazon.com", "amazon america"]
+kind = "site"
+home = "https://www.amazon.com"
+actions = [
+  { id = "search", label = "Search Amazon.com", url = "https://www.amazon.com/s?k={q}" },
+]
+
+[[app]]
+id = "flipkart"
+name = "Flipkart"
+aliases = ["flipkart", "flip kart"]
+kind = "site"
+home = "https://www.flipkart.com"
+actions = [
+  { id = "search", label = "Search Flipkart", url = "https://www.flipkart.com/search?q={q}" },
+  { id = "cart", label = "Your cart", url = "https://www.flipkart.com/viewcart" },
+  { id = "orders", label = "Your orders", url = "https://www.flipkart.com/account/orders" },
+]
+
+[[app]]
+id = "wikipedia"
+name = "Wikipedia"
+aliases = ["wikipedia", "wiki"]
+kind = "site"
+home = "https://en.wikipedia.org"
+actions = [
+  { id = "search", label = "Search Wikipedia", url = "https://en.wikipedia.org/w/index.php?search={q}" },
+  { id = "article", label = "Open an article", url = "https://en.wikipedia.org/wiki/{title}" },
+  { id = "random", label = "Random article", url = "https://en.wikipedia.org/wiki/Special:Random", say = ["random wikipedia article"] },
+  { id = "search_hindi", label = "Search Hindi Wikipedia", url = "https://hi.wikipedia.org/w/index.php?search={q}" },
+]
+
+[[app]]
+id = "chatgpt"
+name = "ChatGPT"
+aliases = ["chatgpt", "chat gpt", "openai"]
+kind = "site"
+home = "https://chatgpt.com"
+actions = [
+  { id = "ask", label = "Ask ChatGPT", url = "https://chatgpt.com/?q={q}" },
+]
+
+[[app]]
+id = "claude"
+name = "Claude"
+aliases = ["claude", "claude ai", "claude.ai"]
+kind = "site"
+home = "https://claude.ai/new"
+actions = [
+  { id = "ask", label = "Ask Claude", url = "https://claude.ai/new?q={q}" },
+]
+
+[[app]]
+id = "gemini"
+name = "Gemini"
+aliases = ["gemini", "google gemini", "bard"]
+kind = "site"
+home = "https://gemini.google.com/app"
+actions = []
+
+[[app]]
+id = "perplexity"
+name = "Perplexity"
+aliases = ["perplexity"]
+kind = "site"
+home = "https://www.perplexity.ai"
+actions = [
+  { id = "search", label = "Ask Perplexity", url = "https://www.perplexity.ai/search?q={q}" },
+]
+
+[[app]]
+id = "netflix"
+name = "Netflix"
+aliases = ["netflix"]
+kind = "site"
+home = "https://www.netflix.com"
+actions = [
+  { id = "search", label = "Search Netflix", url = "https://www.netflix.com/search?q={q}" },
+  { id = "my_list", label = "My List", url = "https://www.netflix.com/browse/my-list" },
+]
+
+[[app]]
+id = "prime_video"
+name = "Prime Video"
+aliases = ["prime video", "amazon prime", "prime"]
+kind = "site"
+home = "https://www.primevideo.com"
+actions = [
+  { id = "search", label = "Search Prime Video", url = "https://www.primevideo.com/search/?phrase={q}" },
+]
+
+[[app]]
+id = "hotstar"
+name = "JioHotstar"
+aliases = ["hotstar", "jiohotstar", "disney hotstar"]
+kind = "site"
+home = "https://www.hotstar.com/in"
+actions = []
+
+[[app]]
+id = "spotify_web"
+name = "Spotify Web Player"
+aliases = ["spotify web", "web spotify", "open spotify web"]
+kind = "site"
+home = "https://open.spotify.com"
+actions = [
+  { id = "search", label = "Search Spotify on the web", url = "https://open.spotify.com/search/{q}" },
+]
+
+[[app]]
+id = "soundcloud"
+name = "SoundCloud"
+aliases = ["soundcloud", "sound cloud"]
+kind = "site"
+home = "https://soundcloud.com"
+actions = [
+  { id = "search", label = "Search SoundCloud", url = "https://soundcloud.com/search?q={q}" },
+]
+
+[[app]]
+id = "twitch"
+name = "Twitch"
+aliases = ["twitch"]
+kind = "site"
+home = "https://www.twitch.tv"
+actions = [
+  { id = "search", label = "Search Twitch", url = "https://www.twitch.tv/search?term={q}" },
+  { id = "channel", label = "Open a channel", url = "https://www.twitch.tv/{user}" },
+]
+
+[[app]]
+id = "bing"
+name = "Bing"
+aliases = ["bing"]
+kind = "site"
+home = "https://www.bing.com"
+actions = [
+  { id = "search", label = "Search Bing", url = "https://www.bing.com/search?q={q}" },
+  { id = "images", label = "Search Bing Images", url = "https://www.bing.com/images/search?q={q}" },
+]
+
+[[app]]
+id = "duckduckgo"
+name = "DuckDuckGo"
+aliases = ["duckduckgo", "duck duck go", "ddg"]
+kind = "site"
+home = "https://duckduckgo.com"
+actions = [
+  { id = "search", label = "Search DuckDuckGo", url = "https://duckduckgo.com/?q={q}" },
+]
+
+[[app]]
+id = "stackoverflow"
+name = "Stack Overflow"
+aliases = ["stack overflow", "stackoverflow"]
+kind = "site"
+home = "https://stackoverflow.com"
+actions = [
+  { id = "search", label = "Search Stack Overflow", url = "https://stackoverflow.com/search?q={q}" },
+]
+
+[[app]]
+id = "npm"
+name = "npm"
+aliases = ["npm", "npmjs"]
+kind = "site"
+home = "https://www.npmjs.com"
+actions = [
+  { id = "search", label = "Search npm", url = "https://www.npmjs.com/search?q={q}" },
+  { id = "package", label = "Open a package", url = "https://www.npmjs.com/package/{name}" },
+]
+
+[[app]]
+id = "crates_io"
+name = "crates.io"
+aliases = ["crates.io", "crates io", "rust crates"]
+kind = "site"
+home = "https://crates.io"
+actions = [
+  { id = "search", label = "Search crates.io", url = "https://crates.io/search?q={q}" },
+  { id = "crate", label = "Open a crate", url = "https://crates.io/crates/{name}" },
+]
+
+[[app]]
+id = "docs_rs"
+name = "Docs.rs"
+aliases = ["docs.rs", "docs rs", "rust docs"]
+kind = "site"
+home = "https://docs.rs"
+actions = [
+  { id = "search", label = "Search docs.rs", url = "https://docs.rs/releases/search?query={q}" },
+  { id = "crate", label = "Open crate docs", url = "https://docs.rs/{name}" },
+]
+
+[[app]]
+id = "mdn"
+name = "MDN Web Docs"
+aliases = ["mdn", "mozilla docs", "mdn web docs"]
+kind = "site"
+home = "https://developer.mozilla.org"
+actions = [
+  { id = "search", label = "Search MDN", url = "https://developer.mozilla.org/en-US/search?q={q}" },
+]
+
+[[app]]
+id = "pypi"
+name = "PyPI"
+aliases = ["pypi", "python packages"]
+kind = "site"
+home = "https://pypi.org"
+actions = [
+  { id = "search", label = "Search PyPI", url = "https://pypi.org/search/?q={q}" },
+]
+
+[[app]]
+id = "hugging_face"
+name = "Hugging Face"
+aliases = ["hugging face", "huggingface"]
+kind = "site"
+home = "https://huggingface.co"
+actions = [
+  { id = "search", label = "Search models", url = "https://huggingface.co/models?search={q}" },
+]
+
+[[app]]
+id = "pinterest"
+name = "Pinterest"
+aliases = ["pinterest"]
+kind = "site"
+home = "https://www.pinterest.com"
+actions = [
+  { id = "search", label = "Search Pinterest", url = "https://www.pinterest.com/search/pins/?q={q}" },
+]
+
+[[app]]
+id = "quora"
+name = "Quora"
+aliases = ["quora"]
+kind = "site"
+home = "https://www.quora.com"
+actions = [
+  { id = "search", label = "Search Quora", url = "https://www.quora.com/search?q={q}" },
+]
+
+[[app]]
+id = "imdb"
+name = "IMDb"
+aliases = ["imdb"]
+kind = "site"
+home = "https://www.imdb.com"
+actions = [
+  { id = "search", label = "Search IMDb", url = "https://www.imdb.com/find/?q={q}" },
+]
+
+[[app]]
+id = "medium"
+name = "Medium"
+aliases = ["medium"]
+kind = "site"
+home = "https://medium.com"
+actions = [
+  { id = "search", label = "Search Medium", url = "https://medium.com/search?q={q}" },
+]
+
+[[app]]
+id = "dev_to"
+name = "DEV Community"
+aliases = ["dev.to", "dev to", "dev community"]
+kind = "site"
+home = "https://dev.to"
+actions = [
+  { id = "search", label = "Search DEV", url = "https://dev.to/search?q={q}" },
+]
+
+[[app]]
+id = "hacker_news"
+name = "Hacker News"
+aliases = ["hacker news", "hn", "ycombinator"]
+kind = "site"
+home = "https://news.ycombinator.com"
+actions = []
+
+[[app]]
+id = "product_hunt"
+name = "Product Hunt"
+aliases = ["product hunt"]
+kind = "site"
+home = "https://www.producthunt.com"
+actions = []
+
+[[app]]
+id = "udemy"
+name = "Udemy"
+aliases = ["udemy"]
+kind = "site"
+home = "https://www.udemy.com"
+actions = [
+  { id = "search", label = "Search Udemy", url = "https://www.udemy.com/courses/search/?q={q}" },
+]
+
+[[app]]
+id = "coursera"
+name = "Coursera"
+aliases = ["coursera"]
+kind = "site"
+home = "https://www.coursera.org"
+actions = [
+  { id = "search", label = "Search Coursera", url = "https://www.coursera.org/search?query={q}" },
+]
+
+[[app]]
+id = "khan_academy"
+name = "Khan Academy"
+aliases = ["khan academy"]
+kind = "site"
+home = "https://www.khanacademy.org"
+actions = []
+
+[[app]]
+id = "leetcode"
+name = "LeetCode"
+aliases = ["leetcode", "leet code"]
+kind = "site"
+home = "https://leetcode.com"
+actions = [
+  { id = "problems", label = "Problem set", url = "https://leetcode.com/problemset/" },
+]
+
+[[app]]
+id = "codeforces"
+name = "Codeforces"
+aliases = ["codeforces"]
+kind = "site"
+home = "https://codeforces.com"
+actions = []
+
+[[app]]
+id = "wolfram_alpha"
+name = "Wolfram Alpha"
+aliases = ["wolfram alpha", "wolfram"]
+kind = "site"
+home = "https://www.wolframalpha.com"
+actions = [
+  { id = "search", label = "Ask Wolfram Alpha", url = "https://www.wolframalpha.com/input?i={q}" },
+]
+
+[[app]]
+id = "notion"
+name = "Notion"
+aliases = ["notion"]
+kind = "site"
+home = "https://www.notion.so"
+actions = []
+
+[[app]]
+id = "canva"
+name = "Canva"
+aliases = ["canva"]
+kind = "site"
+home = "https://www.canva.com"
+actions = []
+
+[[app]]
+id = "trello"
+name = "Trello"
+aliases = ["trello"]
+kind = "site"
+home = "https://trello.com"
+actions = []
+
+[[app]]
+id = "jira"
+name = "Jira"
+aliases = ["jira", "atlassian"]
+kind = "site"
+home = "https://id.atlassian.com/login"
+actions = []
+
+[[app]]
+id = "vercel"
+name = "Vercel"
+aliases = ["vercel"]
+kind = "site"
+home = "https://vercel.com/dashboard"
+actions = []
+
+[[app]]
+id = "netlify"
+name = "Netlify"
+aliases = ["netlify"]
+kind = "site"
+home = "https://app.netlify.com"
+actions = []
+
+[[app]]
+id = "cloudflare"
+name = "Cloudflare dashboard"
+aliases = ["cloudflare"]
+kind = "site"
+home = "https://dash.cloudflare.com"
+actions = []
+
+[[app]]
+id = "aws_console"
+name = "AWS Console"
+aliases = ["aws", "aws console", "amazon web services"]
+kind = "site"
+home = "https://console.aws.amazon.com"
+actions = []
+
+[[app]]
+id = "gcp_console"
+name = "Google Cloud Console"
+aliases = ["google cloud", "gcp", "cloud console"]
+kind = "site"
+home = "https://console.cloud.google.com"
+actions = []
+
+[[app]]
+id = "azure_portal"
+name = "Azure Portal"
+aliases = ["azure", "azure portal"]
+kind = "site"
+home = "https://portal.azure.com"
+actions = []
+
+[[app]]
+id = "outlook_web"
+name = "Outlook on the web"
+aliases = ["outlook web", "outlook.com", "hotmail"]
+kind = "site"
+home = "https://outlook.live.com/mail/0/"
+actions = []
+
+[[app]]
+id = "office_web"
+name = "Microsoft 365 on the web"
+aliases = ["office 365", "microsoft 365", "office online"]
+kind = "site"
+home = "https://www.office.com"
+actions = []
+
+[[app]]
+id = "telegram_web"
+name = "Telegram Web"
+aliases = ["telegram web", "web telegram"]
+kind = "site"
+home = "https://web.telegram.org"
+actions = []
+
+[[app]]
+id = "discord_web"
+name = "Discord Web"
+aliases = ["discord web", "web discord"]
+kind = "site"
+home = "https://discord.com/app"
+actions = []
+
+[[app]]
+id = "speedtest"
+name = "Speedtest"
+aliases = ["speedtest", "speed test", "internet speed test"]
+kind = "site"
+home = "https://www.speedtest.net"
+actions = []
+
+[[app]]
+id = "fast_com"
+name = "FAST.com"
+aliases = ["fast.com", "fast com"]
+kind = "site"
+home = "https://fast.com"
+actions = []
+
+[[app]]
+id = "cricbuzz"
+name = "Cricbuzz"
+aliases = ["cricbuzz", "cricket score", "live score"]
+kind = "site"
+home = "https://www.cricbuzz.com"
+actions = []
+
+[[app]]
+id = "zomato"
+name = "Zomato"
+aliases = ["zomato"]
+kind = "site"
+home = "https://www.zomato.com"
+actions = []
+
+[[app]]
+id = "swiggy"
+name = "Swiggy"
+aliases = ["swiggy"]
+kind = "site"
+home = "https://www.swiggy.com"
+actions = []
+
+[[app]]
+id = "irctc"
+name = "IRCTC"
+aliases = ["irctc", "train booking"]
+kind = "site"
+home = "https://www.irctc.co.in"
+actions = []
+
+[[app]]
+id = "myntra"
+name = "Myntra"
+aliases = ["myntra"]
+kind = "site"
+home = "https://www.myntra.com"
+actions = []
+
+[[app]]
+id = "higgsfield"
+name = "Higgsfield"
+aliases = ["higgsfield", "higgs field"]
+kind = "site"
+home = "https://higgsfield.ai"
+actions = []
+
+[[app]]
+id = "duolingo"
+name = "Duolingo"
+aliases = ["duolingo"]
+kind = "site"
+home = "https://www.duolingo.com"
+actions = []
+
+[[app]]
+id = "chess_com"
+name = "Chess.com"
+aliases = ["chess.com", "chess com", "chess"]
+kind = "site"
+home = "https://www.chess.com"
+actions = []
+
+[[app]]
+id = "roblox_create"
+name = "Roblox Creator Hub"
+aliases = ["creator hub", "roblox creator hub", "roblox create"]
+kind = "site"
+home = "https://create.roblox.com/dashboard/creations"
+actions = []
+
+[[app]]
+id = "devforum"
+name = "Roblox DevForum"
+aliases = ["devforum", "dev forum", "roblox devforum"]
+kind = "site"
+home = "https://devforum.roblox.com"
+actions = [
+  { id = "search", label = "Search the DevForum", url = "https://devforum.roblox.com/search?q={q}" },
+]
+
+[[app]]
+id = "youtube_studio"
+name = "YouTube Studio"
+aliases = ["yt studio"]
+kind = "site"
+home = "https://studio.youtube.com"
+actions = []
+
+[[app]]
+id = "upwork"
+name = "Upwork"
+aliases = ["upwork"]
+kind = "site"
+home = "https://www.upwork.com"
+actions = []
+
+[[app]]
+id = "fiverr"
+name = "Fiverr"
+aliases = ["fiverr"]
+kind = "site"
+home = "https://www.fiverr.com"
+actions = []

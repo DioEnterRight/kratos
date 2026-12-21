@@ -1,0 +1,380 @@
+//! The input motor: pointer, buttons, wheel, keys and Unicode typing through
+//! `SendInput`, in virtual-desktop pixels across every monitor.
+//!
+//! Moves are sent as absolute `MOUSEEVENTF_VIRTUALDESK` events (so apps and
+//! raw-input consumers see real motion) and finished with `SetCursorPos` for
+//! pixel-exact landing. Every operation checks the safety gate before it
+//! starts and between steps: after a double-Esc hard stop or a physical
+//! takeover the motor refuses to move, and buttons it holds are released.
+
+use super::hotkeys;
+use crate::platform::logic::{keys, motion};
+use kratos_core::{Button, KratosError, MediaAction, Result};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+
+/// Tag on every event Kratos injects (`dwExtraInfo`), for traceability in
+/// input logs and other hooks.
+const KRATOS_SIGNATURE: usize = 0x4B52_5453;
+
+/// Longest text accepted by one `type` action.
+const MAX_TYPE_CHARS: usize = 20_000;
+
+/// Mouse buttons currently held down by Kratos (bit 0 left, 1 right, 2 middle).
+static HELD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+fn halted() -> KratosError {
+    KratosError::Denied(
+        "synthetic input is halted by the safety brake (double-Esc hard stop or physical takeover); resume from the HUD".into(),
+    )
+}
+
+fn check() -> Result<()> {
+    if hotkeys::input_blocked() {
+        Err(halted())
+    } else {
+        Ok(())
+    }
+}
+
+/// Origin and size of the virtual desktop (all monitors).
+fn virtual_desktop() -> (i32, i32, i32, i32) {
+    // SAFETY: plain system metric queries.
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    }
+}
+
+fn send(inputs: &[INPUT]) -> Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: `inputs` is a valid slice of fully initialised INPUT structures.
+    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        Ok(())
+    } else {
+        Err(KratosError::Denied(format!(
+            "Windows rejected synthetic input ({}); an elevated window or the secure desktop may have focus",
+            std::io::Error::last_os_error()
+        )))
+    }
+}
+
+fn mouse_input(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: KRATOS_SIGNATURE } },
+    }
+}
+
+fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: KRATOS_SIGNATURE } },
+    }
+}
+
+fn scan_code(vk: u16) -> u16 {
+    // SAFETY: pure keyboard-layout translation.
+    unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 }
+}
+
+fn vk_down_up(vk: u16) -> [INPUT; 2] {
+    let scan = scan_code(vk);
+    let ext = if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+    [key_input(vk, scan, ext), key_input(vk, scan, ext | KEYEVENTF_KEYUP)]
+}
+
+fn move_event(x: i32, y: i32, vd: (i32, i32, i32, i32)) -> INPUT {
+    let nx = motion::normalize_axis(x, vd.0, vd.2);
+    let ny = motion::normalize_axis(y, vd.1, vd.3);
+    mouse_input(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)
+}
+
+/// Current pointer position in virtual-desktop pixels.
+pub fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    // SAFETY: writes into a local POINT.
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+/// Put the pointer exactly on (x, y) right now.
+fn jump(x: i32, y: i32) -> Result<()> {
+    hotkeys::note_synthetic_pointer(x, y);
+    send(&[move_event(x, y, virtual_desktop())])?;
+    // SAFETY: SetCursorPos takes virtual-desktop pixels; it corrects the
+    // at most one-pixel rounding of the normalized move.
+    unsafe { SetCursorPos(x, y) };
+    Ok(())
+}
+
+/// Follow `path` at a steady cadence over `duration`, checking the safety
+/// gate before every step.
+fn follow(path: &[(i32, i32)], duration: Duration) -> Result<()> {
+    let vd = virtual_desktop();
+    let started = Instant::now();
+    let step = duration / path.len().max(1) as u32;
+    for (i, &(x, y)) in path.iter().enumerate() {
+        if hotkeys::input_blocked() {
+            return Err(halted());
+        }
+        hotkeys::note_synthetic_pointer(x, y);
+        send(&[move_event(x, y, vd)])?;
+        let due = started + step * (i as u32 + 1);
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+    }
+    Ok(())
+}
+
+/// Move the pointer. `human`: an eased Bézier glide of ~120–260 ms (by
+/// distance) at ~240 Hz; otherwise an instant jump. Returns elapsed ms.
+pub fn move_to(x: i32, y: i32, human: bool) -> Result<u64> {
+    check()?;
+    let started = Instant::now();
+    if human {
+        let from = cursor_pos();
+        let distance = motion::distance(from, (x, y));
+        if distance >= 3.0 {
+            let ms = motion::human_duration_ms(distance);
+            let path = motion::bezier_path(from, (x, y), motion::steps_for(ms), 0.08);
+            follow(&path, Duration::from_millis(ms))?;
+        }
+        hotkeys::note_synthetic_pointer(x, y);
+        // SAFETY: pixel-exact landing after the glide.
+        unsafe { SetCursorPos(x, y) };
+    } else {
+        jump(x, y)?;
+    }
+    Ok(started.elapsed().as_millis() as u64)
+}
+
+fn button_flags(button: Button) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, u32) {
+    match button {
+        Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 1),
+        Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 2),
+        Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 4),
+    }
+}
+
+/// Click `count` times (1 = click, 2 = double-click) at (x, y).
+pub fn click(x: i32, y: i32, button: Button, count: u32) -> Result<()> {
+    check()?;
+    jump(x, y)?;
+    let (down, up, _) = button_flags(button);
+    // Well inside the double-click time so a double-click registers.
+    // SAFETY: plain query of the user's double-click time.
+    let gap = Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() } / 8).clamp(15, 60));
+    for i in 0..count.clamp(1, 3) {
+        if i > 0 {
+            std::thread::sleep(gap);
+            check()?;
+        }
+        send(&[mouse_input(0, 0, 0, down), mouse_input(0, 0, 0, up)])?;
+    }
+    Ok(())
+}
+
+/// Press or release one button at the current position. Held buttons are
+/// tracked and released automatically by the safety brakes.
+pub fn button(button: Button, down: bool) -> Result<()> {
+    let (down_flag, up_flag, bit) = button_flags(button);
+    if down {
+        check()?;
+        send(&[mouse_input(0, 0, 0, down_flag)])?;
+        HELD_BUTTONS.fetch_or(bit, Ordering::SeqCst);
+    } else {
+        // Releasing is always allowed, even while halted.
+        send(&[mouse_input(0, 0, 0, up_flag)])?;
+        HELD_BUTTONS.fetch_and(!bit, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// Release every mouse button Kratos holds. Called by the safety brakes;
+/// returns how many were released.
+pub fn release_held() -> usize {
+    let held = HELD_BUTTONS.swap(0, Ordering::SeqCst);
+    let mut released = 0;
+    for b in [Button::Left, Button::Right, Button::Middle] {
+        let (_, up, bit) = button_flags(b);
+        if held & bit != 0 && send(&[mouse_input(0, 0, 0, up)]).is_ok() {
+            released += 1;
+        }
+    }
+    released
+}
+
+/// Scroll at (x, y): `dy` > 0 scrolls up, `dx` > 0 scrolls right; 120 is one
+/// notch. (0, 0) means "where the pointer is".
+pub fn scroll(x: i32, y: i32, dx: i32, dy: i32) -> Result<()> {
+    check()?;
+    if (x, y) != (0, 0) {
+        jump(x, y)?;
+    }
+    for (delta, flag) in [(dy, MOUSEEVENTF_WHEEL), (dx, MOUSEEVENTF_HWHEEL)] {
+        for chunk in motion::wheel_chunks(delta) {
+            check()?;
+            send(&[mouse_input(0, 0, chunk as u32, flag)])?;
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    Ok(())
+}
+
+/// Press at `from`, glide to `to` over `duration_ms`, release.
+pub fn drag(from: (i32, i32), to: (i32, i32), button_kind: Button, duration_ms: u64) -> Result<()> {
+    check()?;
+    jump(from.0, from.1)?;
+    std::thread::sleep(Duration::from_millis(30));
+    button(button_kind, true)?;
+    std::thread::sleep(Duration::from_millis(40));
+    let ms = duration_ms.clamp(60, 5_000);
+    let path = motion::bezier_path(from, to, motion::steps_for(ms), 0.04);
+    let glide = follow(&path, Duration::from_millis(ms));
+    if glide.is_ok() {
+        hotkeys::note_synthetic_pointer(to.0, to.1);
+        // SAFETY: pixel-exact landing before the release.
+        unsafe { SetCursorPos(to.0, to.1) };
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // Always release, even when the brake interrupted the glide.
+    let released = button(button_kind, false);
+    glide.and(released)
+}
+
+/// Type text with Unicode key events (any layout, any script). Newlines and
+/// tabs are sent as Enter and Tab. Returns the number of characters typed.
+pub fn type_text(text: &str) -> Result<usize> {
+    check()?;
+    let count = text.chars().count();
+    if count > MAX_TYPE_CHARS {
+        return Err(KratosError::Denied(format!("text is too long to type ({count} characters, limit {MAX_TYPE_CHARS})")));
+    }
+    let mut batch: Vec<INPUT> = Vec::with_capacity(64);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() != Some(&'\n') {
+                    batch.extend(vk_down_up(keys::VK_RETURN));
+                }
+            }
+            '\n' => batch.extend(vk_down_up(keys::VK_RETURN)),
+            '\t' => batch.extend(vk_down_up(keys::VK_TAB)),
+            _ => {
+                let mut units = [0u16; 2];
+                for &unit in c.encode_utf16(&mut units).iter() {
+                    batch.push(key_input(0, unit, KEYEVENTF_UNICODE));
+                    batch.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+            }
+        }
+        // Small batches keep slow apps from dropping characters while a long
+        // text still types in well under a second.
+        if batch.len() >= 48 {
+            send(&batch)?;
+            batch.clear();
+            std::thread::sleep(Duration::from_millis(2));
+            check()?;
+        }
+    }
+    send(&batch)?;
+    Ok(count)
+}
+
+/// Resolve a key name to its virtual key plus the modifiers the current
+/// keyboard layout needs to produce it (e.g. `?` = Shift + `/`).
+fn resolve_key(name: &str) -> Result<Vec<u16>> {
+    let mut chars = name.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if !ch.is_ascii_alphanumeric() && !ch.is_whitespace() && (ch as u32) <= 0xFFFF {
+            // SAFETY: pure keyboard-layout translation of one UTF-16 unit.
+            let scan = unsafe { VkKeyScanW(ch as u16) };
+            if scan != -1 {
+                let vk = (scan & 0xFF) as u16;
+                let shift_state = ((scan >> 8) & 0xFF) as u8;
+                let mut out = Vec::new();
+                if shift_state & 1 != 0 {
+                    out.push(keys::VK_SHIFT);
+                }
+                if shift_state & 2 != 0 {
+                    out.push(keys::VK_CONTROL);
+                }
+                if shift_state & 4 != 0 {
+                    out.push(keys::VK_MENU);
+                }
+                out.push(vk);
+                return Ok(out);
+            }
+        }
+    }
+    keys::vk_from_name(name).map(|vk| vec![vk]).ok_or_else(|| KratosError::Denied(format!("unknown key name `{name}`")))
+}
+
+/// Press and release one key (with any layout modifiers it needs).
+pub fn press_key(name: &str) -> Result<()> {
+    hotkey(&[name.to_string()])
+}
+
+/// Press a chord such as `["ctrl", "shift", "s"]` (a single entry may also
+/// be a combo string like `"ctrl+shift+s"`): modifiers down, keys down, then
+/// everything released in reverse order.
+pub fn hotkey(names: &[String]) -> Result<()> {
+    check()?;
+    let names: Vec<String> =
+        if names.len() == 1 && names[0].len() > 1 && names[0].contains('+') { keys::split_combo(&names[0]) } else { names.to_vec() };
+    if names.is_empty() {
+        return Err(KratosError::Denied("a hotkey needs at least one key".into()));
+    }
+    let mut vks = Vec::new();
+    for name in &names {
+        vks.extend(resolve_key(name)?);
+    }
+    let chord = keys::order_chord(&vks);
+    let downs: Vec<INPUT> =
+        chord.iter().map(|&vk| key_input(vk, scan_code(vk), if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 })).collect();
+    send(&downs)?;
+    std::thread::sleep(Duration::from_millis(if chord.len() > 1 { 25 } else { 8 }));
+    let ups: Vec<INPUT> = chord
+        .iter()
+        .rev()
+        .map(|&vk| key_input(vk, scan_code(vk), KEYEVENTF_KEYUP | if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 }))
+        .collect();
+    send(&ups)
+}
+
+/// Send a media or volume key.
+pub fn media_key(action: MediaAction) -> Result<String> {
+    check()?;
+    send(&vk_down_up(keys::media_vk(action)))?;
+    let label = match action {
+        MediaAction::PlayPause => "play/pause",
+        MediaAction::Next => "next track",
+        MediaAction::Previous => "previous track",
+        MediaAction::Stop => "stop",
+        MediaAction::VolumeUp => "volume up",
+        MediaAction::VolumeDown => "volume down",
+        MediaAction::Mute => "mute toggle",
+    };
+    Ok(format!("media key sent: {label}"))
+}

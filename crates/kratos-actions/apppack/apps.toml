@@ -1,0 +1,210 @@
+# Media, communication and gaming apps (WhatsApp is intentionally not covered).
+
+[[app]]
+id = "spotify"
+name = "Spotify"
+aliases = ["spotify", "spotify app"]
+kind = "desktop"
+launch = ["spotify:"]
+aumid = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+exe = ["Spotify.exe"]
+actions = [
+  { id = "search", label = "Search Spotify", uri = "spotify:search:{q}" },
+  { id = "play_pause", label = "Play or pause", keys = "space" },
+  { id = "next_track", label = "Next track", keys = "ctrl+right" },
+  { id = "prev_track", label = "Previous track", keys = "ctrl+left" },
+  { id = "volume_up", label = "Volume up", keys = "ctrl+up" },
+  { id = "volume_down", label = "Volume down", keys = "ctrl+down" },
+  { id = "shuffle", label = "Toggle shuffle", keys = "ctrl+s" },
+  { id = "repeat", label = "Toggle repeat", keys = "ctrl+r" },
+  { id = "web", label = "Open the Spotify web player", url = "https://open.spotify.com" },
+]
+
+[[app]]
+id = "vlc"
+name = "VLC media player"
+aliases = ["vlc", "vlc player", "vlc media player"]
+kind = "desktop"
+launch = ["vlc"]
+exe = ["vlc.exe"]
+actions = [
+  { id = "play_pause", label = "Play or pause", keys = "space" },
+  { id = "fullscreen", label = "Toggle full screen", keys = "f" },
+  { id = "mute", label = "Mute", keys = "m" },
+  { id = "next_track", label = "Next item", keys = "n" },
+  { id = "prev_track", label = "Previous item", keys = "p" },
+  { id = "stop", label = "Stop", keys = "s" },
+  { id = "volume_up", label = "Volume up", keys = "ctrl+up" },
+  { id = "volume_down", label = "Volume down", keys = "ctrl+down" },
+  { id = "jump_back_short", label = "Jump back 3 seconds", keys = "shift+left" },
+  { id = "jump_forward_short", label = "Jump forward 3 seconds", keys = "shift+right" },
+  { id = "jump_back", label = "Jump back 10 seconds", keys = "alt+left" },
+  { id = "jump_forward", label = "Jump forward 10 seconds", keys = "alt+right" },
+  { id = "jump_back_long", label = "Jump back 1 minute", keys = "ctrl+left" },
+  { id = "jump_forward_long", label = "Jump forward 1 minute", keys = "ctrl+right" },
+  { id = "next_frame", label = "Next frame", keys = "e" },
+  { id = "show_time", label = "Show the time", keys = "t" },
+  { id = "slower", label = "Slower", keys = "leftbracket" },
+  { id = "faster", label = "Faster", keys = "rightbracket" },
+  { id = "normal_speed", label = "Normal speed", keys = "equals" },
+  { id = "subtitles", label = "Cycle subtitle tracks", keys = "v" },
+  { id = "audio_track", label = "Cycle audio tracks", keys = "b" },
+  { id = "open_file", label = "Open a file", keys = "ctrl+o" },
+  { id = "playlist", label = "Toggle the playlist", keys = "ctrl+l" },
+]
+
+[[app]]
+id = "discord"
+name = "Discord"
+aliases = ["discord"]
+kind = "desktop"
+launch = ["discord:"]
+exe = ["Discord.exe"]
+actions = [
+  { id = "quick_switcher", label = "Quick switcher", keys = "ctrl+k" },
+  { id = "toggle_mute", label = "Toggle mute", keys = "ctrl+shift+m", say = ["mute discord", "unmute discord"] },
+  { id = "toggle_deafen", label = "Toggle deafen", keys = "ctrl+shift+d", say = ["deafen discord"] },
+  { id = "shortcuts", label = "Show keyboard shortcuts", keys = "ctrl+slash" },
+  { id = "prev_channel", label = "Previous channel", keys = "alt+up" },
+  { id = "next_channel", label = "Next channel", keys = "alt+down" },
+  { id = "emoji_picker", label = "Emoji picker", keys = "ctrl+e" },
+  { id = "mark_read", label = "Mark the channel as read", keys = "esc" },
+  { id = "web", label = "Open Discord on the web", url = "https://discord.com/app" },
+]
+
+[[app]]
+id = "slack"
+name = "Slack"
+aliases = ["slack"]
+kind = "desktop"
+launch = ["slack:"]
+exe = ["slack.exe"]
+actions = [
+  { id = "quick_switcher", label = "Jump to a conversation", keys = "ctrl+k" },
+  { id = "back", label = "Go back in history", keys = "ctrl+leftbracket" },
+  { id = "forward", label = "Go forward in history", keys = "ctrl+rightbracket" },
+  { id = "shortcuts", label = "Show keyboard shortcuts", keys = "ctrl+slash" },
+  { id = "search", label = "Search", keys = "ctrl+g" },
+  { id = "prev_channel", label = "Previous conversation", keys = "alt+up" },
+  { id = "next_channel", label = "Next conversation", keys = "alt+down" },
+  { id = "mark_read", label = "Mark the conversation as read", keys = "esc" },
+]
+
+[[app]]
+id = "zoom"
+name = "Zoom"
+aliases = ["zoom", "zoom meetings", "zoom app"]
+kind = "desktop"
+launch = ["zoom"]
+exe = ["Zoom.exe"]
+actions = [
+  { id = "toggle_mute", label = "Mute or unmute my audio", keys = "alt+a", say = ["mute me in zoom", "unmute me in zoom"] },
+  { id = "toggle_video", label = "Start or stop my video", keys = "alt+v" },
+  { id = "share_screen", label = "Start or stop screen sharing", keys = "alt+s" },
+  { id = "record", label = "Start or stop local recording", keys = "alt+r" },
+  { id = "chat", label = "Show or hide chat", keys = "alt+h" },
+  { id = "participants", label = "Show or hide participants", keys = "alt+u" },
+  { id = "raise_hand", label = "Raise or lower my hand", keys = "alt+y" },
+  { id = "fullscreen", label = "Toggle full screen", keys = "alt+f" },
+  { id = "leave_call", label = "End or leave the meeting", keys = "alt+q", confirm = "Ends or leaves the Zoom meeting." },
+]
+
+[[app]]
+id = "telegram"
+name = "Telegram"
+aliases = ["telegram", "telegram desktop"]
+kind = "desktop"
+launch = ["tg:"]
+exe = ["Telegram.exe"]
+actions = [
+  { id = "web", label = "Open Telegram Web", url = "https://web.telegram.org" },
+]
+
+[[app]]
+id = "steam"
+name = "Steam"
+aliases = ["steam"]
+kind = "desktop"
+launch = ["steam:"]
+exe = ["steam.exe", "steamwebhelper.exe"]
+actions = [
+  { id = "library", label = "Open the game library", uri = "steam://open/games", say = ["my games", "steam library"] },
+  { id = "downloads", label = "Open downloads", uri = "steam://open/downloads" },
+  { id = "friends", label = "Open the friends list", uri = "steam://open/friends" },
+  { id = "store", label = "Open the store", uri = "steam://store" },
+  { id = "run_game", label = "Launch a game by app id", uri = "steam://rungameid/{appid}" },
+]
+
+[[app]]
+id = "epic_games"
+name = "Epic Games Launcher"
+aliases = ["epic games", "epic", "epic games launcher"]
+kind = "desktop"
+launch = ["com.epicgames.launcher:"]
+exe = ["EpicGamesLauncher.exe"]
+actions = []
+
+[[app]]
+id = "roblox"
+name = "Roblox"
+aliases = ["roblox", "roblox player"]
+kind = "desktop"
+launch = ["roblox player"]
+exe = ["RobloxPlayerBeta.exe"]
+actions = [
+  { id = "web", label = "Open Roblox on the web", url = "https://www.roblox.com/home" },
+  { id = "create", label = "Open the Creator Hub", url = "https://create.roblox.com/dashboard/creations" },
+  { id = "docs", label = "Open the Roblox docs", url = "https://create.roblox.com/docs" },
+  { id = "devforum_search", label = "Search the DevForum", url = "https://devforum.roblox.com/search?q={q}" },
+]
+
+[[app]]
+id = "obs"
+name = "OBS Studio"
+aliases = ["obs", "obs studio"]
+kind = "desktop"
+launch = ["obs studio"]
+exe = ["obs64.exe"]
+actions = []
+
+[[app]]
+id = "figma"
+name = "Figma"
+aliases = ["figma"]
+kind = "desktop"
+launch = ["figma"]
+exe = ["Figma.exe"]
+actions = [
+  { id = "web", label = "Open Figma files on the web", url = "https://www.figma.com/files" },
+]
+
+[[app]]
+id = "gimp"
+name = "GIMP"
+aliases = ["gimp"]
+kind = "desktop"
+launch = ["gimp"]
+actions = []
+
+[[app]]
+id = "audacity"
+name = "Audacity"
+aliases = ["audacity"]
+kind = "desktop"
+launch = ["audacity"]
+exe = ["Audacity.exe"]
+actions = [
+  { id = "record", label = "Record", keys = "r" },
+  { id = "play_stop", label = "Play or stop", keys = "space" },
+  { id = "save_project", label = "Save the project", keys = "ctrl+s" },
+  { id = "undo", label = "Undo", keys = "ctrl+z" },
+]
+
+[[app]]
+id = "capcut"
+name = "CapCut"
+aliases = ["capcut", "cap cut"]
+kind = "desktop"
+launch = ["capcut"]
+exe = ["CapCut.exe"]
+actions = []

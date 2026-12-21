@@ -1,208 +1,278 @@
-//! The runtime bridge: connects the MCP server, the CLI and (later) the HUD
-//! to the native hooks, the hardware safety gate and Cerebro memory.
+//! The MCP bridge: exposes the runtime's engine, agent, memory and native
+//! hooks to MCP clients through [`DesktopBridge`].
 //!
 //! Rules enforced here, never in the model or the MCP client:
-//! * a latched hard stop refuses every action until a *local* resume;
-//! * destructive actions only ever produce a confirmation ticket — the MCP
-//!   path cannot confirm, and only `confirm_and_execute` (driven by the local
-//!   two-step pill) runs the exact action the user saw;
-//! * `DesktopBridge::resume` exposed to MCP always returns false.
+//! * a latched hard stop refuses every action; MCP can latch it (`stop`) but
+//!   never clear it (`resume` always answers false, and the `resume` directive
+//!   is refused for [`Source::Mcp`]);
+//! * shell commands, file changes, window closes and other destructive input
+//!   only ever file a local confirmation — MCP has no path that confirms. A
+//!   headless `kratos mcp` process has no HUD to show the card, so there the
+//!   request is refused with instructions instead of being parked in a gate
+//!   nobody can answer;
+//! * the session-wide stop latch (double-Esc, HUD STOP, any KRATOS process)
+//!   halts this process too, even without hooks of its own;
+//! * `system` passthrough is filtered: secrets never leave the machine, the
+//!   sign-in entry is local-only, raw `act` must use the confirmed `act` tool,
+//!   and power transitions or window closes become confirmations.
 
-use kratos_actions::host::proposed_action_summary;
-use kratos_actions::{PlatformHooks, Telemetry, CAPABILITIES};
+use crate::platform;
+use crate::runtime::{execute_action, KratosRuntime};
+use kratos_actions::brain::ToolCall;
+use kratos_actions::{truncate, Agent, CapabilityEngine, PlatformHooks, Source, CAPABILITIES};
 use kratos_core::safety::destructive_reason;
 use kratos_core::{
-    ActOutcome, Action, ConfirmTicket, ConfirmView, KratosError, Observation, OverlayShape, Result, SafetyGate, SafetyMode, SessionStatus,
+    ActOutcome, Action, AssistantMode, CapabilityOutcome, ConfirmView, EventBus, FeedKind, KratosError, KratosEvent, Observation,
+    OverlayShape, Result, SafetyGate, SafetyMode, SessionStatus,
 };
 use kratos_mcp::DesktopBridge;
-use kratos_memory::{Cerebro, SearchHit};
+use kratos_memory::SearchHit;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// What the MCP `system` tool may do with an op.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemRoute {
+    /// Forward to the native hooks unchanged.
+    Pass,
+    /// Refuse with a reason.
+    Deny(String),
+    /// Run through a capability (which files a confirmation when needed).
+    Capability(&'static str, Value),
+    /// Run as a desktop action (confirmation when destructive).
+    Act(Action),
+}
+
+/// Policy for MCP `system` ops. Pure, so it is unit-tested exhaustively.
+pub fn route_system(op: &str, arg: &Value) -> SystemRoute {
+    match op {
+        "secret_store" | "secret_load" | "secret_remove" => {
+            SystemRoute::Deny("credentials never leave this machine over MCP; manage them locally with `kratos secret`".into())
+        }
+        "startup" => SystemRoute::Deny("the sign-in entry can only be changed locally (`kratos startup enable|disable`)".into()),
+        "act" => SystemRoute::Deny("use the `act` tool so destructive input gets a local confirmation".into()),
+        "power_state" => {
+            let state = arg.get("state").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+            match state.as_str() {
+                "abort" | "cancel" => SystemRoute::Capability("power_controls", json!({ "op": "cancel_shutdown" })),
+                "sleep" | "restart" | "shutdown" => SystemRoute::Capability("power_controls", json!({ "op": state })),
+                other => SystemRoute::Deny(format!("unknown power state `{other}` (sleep, restart, shutdown, abort)")),
+            }
+        }
+        "window_control" if arg.get("operation").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case("close")) => {
+            SystemRoute::Act(Action::CloseWindow { title: arg.get("title").and_then(Value::as_str).unwrap_or("active").to_string() })
+        }
+        _ => SystemRoute::Pass,
+    }
+}
+
+/// Why an MCP-submitted action must wait for a local confirmation.
+pub fn local_confirmation_reason(action: &Action) -> Option<String> {
+    match action {
+        // Shell commands always wait, exactly like the system_command capability.
+        Action::Shell { .. } => Some(
+            destructive_reason(action).unwrap_or_else(|| "Shell commands from MCP clients always run behind a local confirmation.".into()),
+        ),
+        other => destructive_reason(other),
+    }
+}
+
+/// What an MCP client is told when an action needs the user's own approval
+/// and no HUD shares this process's safety gate.
+pub fn headless_confirmation_notice(summary: &str, reason: &str) -> String {
+    format!(
+        "Needs local confirmation: {summary} ({reason}). MCP clients cannot approve actions, and this MCP server runs \
+         without a HUD, so nothing was queued. Run it yourself on this PC from the KRATOS HUD or with \
+         `kratos ask` / `kratos invoke --confirm`."
+    )
+}
+
 pub struct RuntimeBridge {
-    #[allow(dead_code)] // kept for the HUD/voice loop
-    hooks: Arc<dyn PlatformHooks>,
-    gate: SafetyGate,
-    telemetry: Mutex<Telemetry>,
-    memory: Arc<Cerebro>,
-    engine: String,
-    model: String,
+    engine: Arc<CapabilityEngine>,
+    agent: Arc<Agent>,
     revision: AtomicU64,
     overlays: Mutex<Vec<OverlayShape>>,
-    #[allow(dead_code)] // surfaced once the HUD shows session uptime
-    started: Instant,
+    /// True when a local HUD shares this gate (its confirmation cards are
+    /// visible and answerable); false for the standalone `kratos mcp` process.
+    shared_gate: bool,
 }
 
 impl RuntimeBridge {
-    pub fn new(hooks: Arc<dyn PlatformHooks>, gate: SafetyGate, memory: Arc<Cerebro>, engine: impl Into<String>, model: impl Into<String>) -> Self {
-        Self {
-            hooks,
-            gate,
-            telemetry: Mutex::new(Telemetry::new()),
-            memory,
-            engine: engine.into(),
-            model: model.into(),
-            revision: AtomicU64::new(1),
-            overlays: Mutex::new(Vec::new()),
-            started: Instant::now(),
+    pub fn new(engine: Arc<CapabilityEngine>, agent: Arc<Agent>) -> Self {
+        Self { engine, agent, revision: AtomicU64::new(1), overlays: Mutex::new(Vec::new()), shared_gate: true }
+    }
+
+    /// Bridge over a runtime whose HUD shows and answers confirmation cards.
+    pub fn from_runtime(runtime: &KratosRuntime) -> Self {
+        Self::new(runtime.engine.clone(), runtime.agent.clone())
+    }
+
+    /// Bridge for the standalone `kratos mcp` process: no HUD shares the gate,
+    /// so actions that need confirmation are refused with instructions.
+    pub fn headless(runtime: &KratosRuntime) -> Self {
+        Self { shared_gate: false, ..Self::from_runtime(runtime) }
+    }
+
+    /// Withdraw a card nobody can see and tell the client what to do instead.
+    fn refuse_headless(&self, view: &ConfirmView) -> CapabilityOutcome {
+        self.gate().cancel_local(Some(&view.id));
+        let notice = headless_confirmation_notice(&view.summary, &view.reason);
+        CapabilityOutcome {
+            ok: false,
+            summary: notice,
+            data: json!({ "requires_local_confirmation": true, "summary": view.summary, "reason": view.reason }),
+            needs_confirmation: false,
         }
     }
 
-    pub fn gate(&self) -> &SafetyGate {
-        &self.gate
+    pub fn gate(&self) -> &Arc<SafetyGate> {
+        &self.engine.ctx.gate
     }
 
-    #[allow(dead_code)]
-    pub fn hooks(&self) -> &Arc<dyn PlatformHooks> {
-        &self.hooks
+    fn hooks(&self) -> &Arc<dyn PlatformHooks> {
+        &self.engine.ctx.hooks
     }
 
-    #[allow(dead_code)]
-    pub fn memory(&self) -> &Arc<Cerebro> {
-        &self.memory
+    fn bus(&self) -> &EventBus {
+        &self.engine.ctx.bus
     }
 
-    #[allow(dead_code)]
-    pub fn uptime_secs(&self) -> u64 {
-        self.started.elapsed().as_secs()
-    }
-
-#[allow(dead_code)] // HUD-facing API, exercised by tests and the MCP bridge
+    #[cfg(test)]
     pub fn overlays(&self) -> Vec<OverlayShape> {
         self.overlays.lock().map(|o| o.clone()).unwrap_or_default()
-    }
-
-    /// The local HUD's resume control. No MCP client can reach this.
-#[allow(dead_code)] // HUD-facing API, exercised by tests and the MCP bridge
-    pub fn resume_locally(&self) -> bool {
-        let resumed = self.gate.resume();
-        if resumed {
-            self.bump();
-        }
-        resumed
-    }
-
-    /// Local two-step confirmation: the HUD calls this after the hold gesture.
-    /// The ticket carries the exact action the user was shown.
-#[allow(dead_code)] // HUD-facing API, exercised by tests and the MCP bridge
-    pub fn confirm_and_execute(&self, id: &str) -> Option<Result<ActOutcome>> {
-        let ticket = self.gate.confirm_local(id)?;
-        Some(self.run_ticket(&ticket))
-    }
-
-#[allow(dead_code)] // HUD-facing API, exercised by tests and the MCP bridge
-    pub fn cancel_confirmation(&self, id: Option<&str>) -> bool {
-        let cancelled = self.gate.cancel_local(id);
-        if cancelled {
-            self.bump();
-        }
-        cancelled
     }
 
     fn bump(&self) -> u64 {
         self.revision.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-#[allow(dead_code)] // HUD-facing API, exercised by tests and the MCP bridge
-    fn run_ticket(&self, ticket: &ConfirmTicket) -> Result<ActOutcome> {
-        let started = Instant::now();
-        // `confirm_local` removed the pending entry, so a ticket is single-use.
-        let action = ticket.action();
-        let outcome = self.execute(action);
-        let revision = self.bump();
-        Ok(match outcome {
-            Ok(summary) => ActOutcome { ok: true, summary, elapsed_ms: started.elapsed().as_secs_f32() * 1000.0, revision, pending_confirmation: None },
-            Err(err) => ActOutcome { ok: false, summary: err.to_string(), elapsed_ms: started.elapsed().as_secs_f32() * 1000.0, revision, pending_confirmation: None },
-        })
-    }
-
-    /// Execute one already-approved action through the native hooks.
-    fn execute(&self, action: &Action) -> Result<String> {
-        match action {
-            Action::OpenApp { app, args } => self.hooks.open_target(app, args),
-            Action::Shell { command, cwd } => self.hooks.run_shell(command, cwd.as_deref()),
-            Action::Media { action } => self.hooks.media(*action),
-            other => {
-                let value = serde_json::to_value(other).map_err(|e| KratosError::Other(e.to_string()))?;
-                let out = self.hooks.system_control("act", &value)?;
-                Ok(out
-                    .get("summary")
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| proposed_action_summary(other)))
-            }
-        }
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
     }
 
     fn stopped(&self) -> bool {
-        self.gate.mode() == SafetyMode::Stopped
+        if self.gate().mode() == SafetyMode::Stopped {
+            return true;
+        }
+        // Another KRATOS process (or the double-Esc hook) latched the shared stop.
+        if platform::global_stop_active() {
+            self.gate().hard_stop();
+            return true;
+        }
+        false
+    }
+
+    fn refuse_when_stopped(&self) -> Result<()> {
+        if self.stopped() {
+            Err(KratosError::Denied(
+                "hard stop is latched: only the local user can resume (HUD RESUME or `resume` typed in the HUD)".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn act_outcome(&self, out: &CapabilityOutcome, started: Instant, revision: u64) -> ActOutcome {
+        let pending = if out.needs_confirmation { serde_json::from_value::<ConfirmView>(out.data.clone()).ok() } else { None };
+        ActOutcome {
+            ok: out.ok,
+            summary: out.summary.clone(),
+            elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+            revision,
+            pending_confirmation: pending,
+        }
+    }
+
+    fn request_confirmation(&self, action: Action, reason: String, started: Instant) -> ActOutcome {
+        if !self.shared_gate {
+            return ActOutcome {
+                ok: false,
+                summary: headless_confirmation_notice(&action.summary(), &reason),
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                revision: self.revision(),
+                pending_confirmation: None,
+            };
+        }
+        let view = self.gate().request_confirmation(action, reason);
+        self.bus().confirm(Some(view.clone()));
+        self.bus().feed(FeedKind::Safety, "Confirmation required", format!("MCP · {} — {}", view.summary, view.reason), None, None);
+        ActOutcome {
+            ok: false,
+            summary: "awaiting local confirmation".into(),
+            elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+            revision: self.bump(),
+            pending_confirmation: Some(view),
+        }
     }
 }
 
 impl DesktopBridge for RuntimeBridge {
     fn status(&self) -> Result<SessionStatus> {
-        let memory_entries = self.memory.stats().map(|s| s.memories).unwrap_or(0);
+        let memory_entries = self.engine.ctx.memory.stats().map(|s| s.memories).unwrap_or(0);
         Ok(SessionStatus {
-            mode: self.gate.mode(),
-            revision: self.revision.load(Ordering::SeqCst),
-            pending_confirmation: self.gate.pending_view(),
+            mode: self.gate().mode(),
+            revision: self.revision(),
+            pending_confirmation: self.gate().pending_view(),
             capabilities: CAPABILITIES.len(),
-            engine: self.engine.clone(),
-            model: self.model.clone(),
+            engine: self.engine.config().brain.provider.clone(),
+            model: self.agent.brain.labels().join(" → "),
             memory_entries,
         })
     }
 
     fn observe(&self, monitor: usize) -> Result<Observation> {
-        self.hooks.capture_screen().map(|mut obs| {
+        self.hooks().capture_screen().map(|mut obs| {
             obs.monitor_index = monitor;
+            obs.revision = self.revision();
             obs
         })
     }
 
     fn act(&self, action: Action) -> Result<ActOutcome> {
         let started = Instant::now();
-        if self.stopped() {
-            return Err(KratosError::Denied("hard stop is latched: resume locally in the HUD before acting".into()));
+        self.refuse_when_stopped()?;
+        if let Action::Capability { id, args, .. } = &action {
+            let out = self.capability(id, args.clone())?;
+            return Ok(self.act_outcome(&out, started, self.revision()));
         }
-        if let Some(existing) = self.gate.pending_view() {
+        if let Some(existing) = self.gate().pending_view() {
             return Ok(ActOutcome {
                 ok: false,
                 summary: format!("a different action is awaiting local confirmation: {}", existing.summary),
                 elapsed_ms: 0.0,
-                revision: self.revision.load(Ordering::SeqCst),
+                revision: self.revision(),
                 pending_confirmation: Some(existing),
             });
         }
-        if let Some(reason) = destructive_reason(&action) {
-            let view = self.gate.request_confirmation(action, reason);
-            return Ok(ActOutcome {
-                ok: false,
-                summary: "awaiting local confirmation".into(),
-                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
-                revision: self.revision.load(Ordering::SeqCst),
-                pending_confirmation: Some(view),
-            });
+        if let Some(reason) = local_confirmation_reason(&action) {
+            return Ok(self.request_confirmation(action, reason, started));
         }
-        let outcome = self.execute(&action);
+        let summary = action.summary();
+        self.bus().feed(FeedKind::Tool, format!("MCP · {summary}"), "", None, None);
+        let out = execute_action(&self.engine, &action);
         let revision = self.bump();
-        Ok(match outcome {
-            Ok(summary) => ActOutcome { ok: true, summary, elapsed_ms: started.elapsed().as_secs_f32() * 1000.0, revision, pending_confirmation: None },
-            Err(err) => ActOutcome { ok: false, summary: err.to_string(), elapsed_ms: started.elapsed().as_secs_f32() * 1000.0, revision, pending_confirmation: None },
-        })
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        self.bus().feed(
+            if out.ok { FeedKind::Result } else { FeedKind::Error },
+            summary,
+            truncate(&out.summary, 200),
+            Some(out.ok),
+            Some(ms),
+        );
+        Ok(self.act_outcome(&out, started, revision))
     }
 
     fn annotate(&self, shapes: Vec<OverlayShape>) -> Result<()> {
-        if self.stopped() {
-            return Err(KratosError::Denied("hard stop is latched".into()));
-        }
-        // The native click-through overlay window consumes this list; when no
-        // overlay is active the shapes are still tracked for the HUD to render.
-        let value = serde_json::to_value(&shapes).map_err(|e| KratosError::Other(e.to_string()))?;
-        match self.hooks.system_control("overlay", &value) {
+        self.refuse_when_stopped()?;
+        // The native overlay draws the shapes when present; the list is kept
+        // either way so the HUD can render it.
+        let value = serde_json::to_value(&shapes)?;
+        match self.hooks().system_control("overlay", &value) {
             Ok(_) | Err(KratosError::NotConfigured(_)) => {
                 *self.overlays.lock().map_err(|_| KratosError::Other("overlay state poisoned".into()))? = shapes;
+                self.bump();
                 Ok(())
             }
             Err(err) => Err(err),
@@ -210,163 +280,271 @@ impl DesktopBridge for RuntimeBridge {
     }
 
     fn resume(&self) -> Result<bool> {
-        // MCP clients may ask, but a hard stop is cleared only by the local
-        // HUD gesture (`resume_locally`).
+        // A hard stop is cleared only by a local gesture in the HUD.
         Ok(false)
     }
 
     fn stop(&self) -> Result<()> {
-        self.gate.hard_stop();
+        self.gate().hard_stop();
+        platform::set_global_stop(true);
+        let bus = self.bus();
+        bus.mode(AssistantMode::Halted);
+        bus.emit(KratosEvent::Halted { reason: "MCP client requested a stop".into() });
+        bus.confirm(None);
+        bus.feed(FeedKind::Safety, "HARD STOP", "Requested by an MCP client. Resume locally in the HUD.", Some(true), None);
         self.bump();
         Ok(())
     }
 
-    fn system(&self, op: &str, arg: serde_json::Value) -> Result<serde_json::Value> {
-        match op {
-            "snapshot" => {
-                let mut telemetry = self.telemetry.lock().map_err(|_| KratosError::Other("telemetry lock poisoned".into()))?;
-                Ok(serde_json::to_value(telemetry.snapshot()).unwrap_or(serde_json::Value::Null))
-            }
-            other => self.hooks.system_control(other, &arg),
+    fn system(&self, op: &str, arg: Value) -> Result<Value> {
+        match route_system(op, &arg) {
+            SystemRoute::Deny(reason) => Err(KratosError::Denied(reason)),
+            SystemRoute::Capability(id, args) => Ok(serde_json::to_value(self.capability(id, args)?)?),
+            SystemRoute::Act(action) => Ok(serde_json::to_value(self.act(action)?)?),
+            SystemRoute::Pass => match op {
+                "snapshot" => Ok(serde_json::to_value(self.engine.snapshot())?),
+                other => self.hooks().system_control(other, &arg),
+            },
         }
     }
 
     fn memory_remember(&self, content: &str, kind: &str, importance: f32) -> Result<i64> {
-        self.memory
-            .remember(content, kind, "mcp", importance.clamp(0.0, 1.0))
-            .map_err(|e| KratosError::Other(format!("memory error: {e}")))
+        // follows [memory] mode: RAM in short_term, refused when off
+        let new = kratos_memory::NewMemory::new(content).kind(kind).source("mcp").importance(importance.clamp(0.0, 1.0));
+        match self.engine.mind.remember(new).map_err(|e| KratosError::Other(format!("memory error: {e}")))? {
+            Some(report) => Ok(report.id),
+            None => Err(KratosError::NotConfigured("memory is off ([memory] mode = \"off\"); switch it to long_term or short_term".into())),
+        }
     }
 
-    fn memory_search(&self, query: &str, limit: usize) -> Result<serde_json::Value> {
-        let hits: Vec<SearchHit> = self.memory.search(query, limit.clamp(1, 25)).map_err(|e| KratosError::Other(format!("memory error: {e}")))?;
-        Ok(serde_json::json!({ "query": query, "hits": hits }))
+    fn memory_search(&self, query: &str, limit: usize) -> Result<Value> {
+        let hits: Vec<SearchHit> =
+            self.engine.mind.search(query, limit.clamp(1, 25)).map_err(|e| KratosError::Other(format!("memory error: {e}")))?;
+        Ok(json!({ "query": query, "hits": hits }))
     }
-}
 
-/// Convenience for the HUD: the pending confirmation as the pill needs it.
-#[allow(dead_code)]
-pub fn pending_pill(bridge: &RuntimeBridge) -> Option<ConfirmView> {
-    bridge.gate().pending_view()
+    fn capability(&self, id: &str, args: Value) -> Result<CapabilityOutcome> {
+        self.refuse_when_stopped()?;
+        let call = ToolCall { id: "mcp".into(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) };
+        let (_, out) = self.agent.execute_tool(&call);
+        self.bump();
+        if !self.shared_gate && out.needs_confirmation {
+            if let Ok(view) = serde_json::from_value::<ConfirmView>(out.data.clone()) {
+                return Ok(self.refuse_headless(&view));
+            }
+        }
+        Ok(out)
+    }
+
+    fn command(&self, text: &str) -> Result<Value> {
+        // Mirror a session-wide stop into this gate first; the agent then
+        // answers (and refuses actions) exactly as it does for a local latch.
+        let _ = self.stopped();
+        let mut reply = self.agent.handle(text, Source::Mcp);
+        self.bump();
+        if !self.shared_gate {
+            if let Some(view) = reply.pending.take() {
+                let refused = self.refuse_headless(&view);
+                reply.text = format!("{} {}", reply.text.trim(), refused.summary).trim().to_string();
+            }
+        }
+        Ok(json!({
+            "text": reply.text,
+            "provider": reply.provider,
+            "actions": reply.actions,
+            "pending_confirmation": reply.pending,
+            "halted": reply.halted,
+            "elapsed_ms": reply.elapsed_ms,
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::testkit::{runtime, RecordingHooks};
     use kratos_core::Button;
-    use std::sync::atomic::AtomicUsize;
 
-    #[derive(Default)]
-    struct CountingHooks {
-        opened: Mutex<Vec<String>>,
-        shells: Mutex<Vec<String>>,
-        acts: AtomicUsize,
-        capture: AtomicUsize,
-    }
-
-    impl PlatformHooks for CountingHooks {
-        fn open_target(&self, target: &str, _args: &[String]) -> Result<String> {
-            self.opened.lock().unwrap().push(target.into());
-            Ok(format!("opened {target}"))
-        }
-        fn run_shell(&self, command: &str, _cwd: Option<&str>) -> Result<String> {
-            self.shells.lock().unwrap().push(command.into());
-            Ok(format!("ran {command}"))
-        }
-        fn system_control(&self, op: &str, arg: &serde_json::Value) -> Result<serde_json::Value> {
-            match op {
-                "act" => {
-                    self.acts.fetch_add(1, Ordering::SeqCst);
-                    Ok(serde_json::json!({ "summary": arg["type"] }))
-                }
-                "overlay" => Ok(serde_json::json!({ "shapes": arg })),
-                _ => Err(KratosError::NotConfigured(op.into())),
-            }
-        }
-        fn capture_screen(&self) -> Result<Observation> {
-            self.capture.fetch_add(1, Ordering::SeqCst);
-            Ok(Observation {
-                revision: 1,
-                monitor_index: 0,
-                width: 1280,
-                height: 720,
-                scale_factor: 1.0,
-                cursor: (0, 0),
-                active_window: None,
-                monitors: vec![],
-                captured_ms: 1.0,
-                png: vec![1, 2, 3],
-            })
-        }
-    }
-
-    fn bridge() -> (RuntimeBridge, Arc<CountingHooks>) {
-        let hooks = Arc::new(CountingHooks::default());
-        let gate = SafetyGate::new(3.0, std::time::Duration::from_millis(400), std::time::Duration::from_secs(30));
-        let memory = Arc::new(Cerebro::open_in_memory().unwrap());
-        (RuntimeBridge::new(hooks.clone(), gate, memory, "local", "test"), hooks)
+    fn bridge(dir: &std::path::Path) -> (Arc<KratosRuntime>, RuntimeBridge, Arc<RecordingHooks>) {
+        let (rt, hooks, _events) = runtime(dir);
+        let b = RuntimeBridge::from_runtime(&rt);
+        (rt, b, hooks)
     }
 
     #[test]
-    fn benign_click_goes_to_native_act_without_confirmation() {
-        let (b, hooks) = bridge();
+    fn benign_click_goes_straight_to_the_native_motor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, b, hooks) = bridge(dir.path());
         let outcome = b.act(Action::Click { x: 5, y: 6, button: Button::Left }).unwrap();
-        assert!(outcome.ok);
+        assert!(outcome.ok, "{}", outcome.summary);
         assert!(outcome.pending_confirmation.is_none());
-        assert_eq!(hooks.acts.load(Ordering::SeqCst), 1);
+        assert_eq!(hooks.count("sys:act"), 1);
     }
 
     #[test]
-    fn destructive_action_needs_local_confirmation_then_runs_exactly_that_action() {
-        let (b, hooks) = bridge();
-        let shell = Action::Shell { command: "rm -rf /tmp/kratos-test".into(), cwd: None };
-        let outcome = b.act(shell.clone()).unwrap();
+    fn every_shell_command_waits_for_local_confirmation_then_runs_exactly_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, b, hooks) = bridge(dir.path());
+        // Even a harmless-looking command is held.
+        let outcome = b.act(Action::Shell { command: "dir".into(), cwd: None }).unwrap();
         assert!(!outcome.ok);
         let view = outcome.pending_confirmation.expect("pending view");
-        assert_eq!(view.summary, shell.summary());
-        // Nothing ran yet.
-        assert!(hooks.shells.lock().unwrap().is_empty());
-        // MCP resume can never clear the pending state.
-        assert!(!b.resume().unwrap());
-        // A second action cannot slip in while one is pending.
+        assert_eq!(hooks.count("shell:dir"), 0);
+        assert!(!b.resume().unwrap(), "MCP can never confirm or resume");
         let second = b.act(Action::OpenApp { app: "notepad".into(), args: vec![] }).unwrap();
-        assert!(second.pending_confirmation.is_some());
-        assert!(hooks.opened.lock().unwrap().is_empty());
-        // Local confirmation executes exactly the reviewed action.
-        let confirmed = b.confirm_and_execute(&view.id).expect("ticket").unwrap();
-        assert!(confirmed.ok);
-        assert_eq!(hooks.shells.lock().unwrap().as_slice(), ["rm -rf /tmp/kratos-test"]);
-        // The same ticket cannot be replayed.
-        assert!(b.confirm_and_execute(&view.id).is_none());
+        assert!(second.pending_confirmation.is_some(), "nothing slips in while a prompt is open");
+        assert_eq!(hooks.count("open:notepad"), 0);
+        let done = rt.confirm(&view.id).expect("local ticket");
+        assert!(done.ok, "{}", done.summary);
+        assert_eq!(hooks.count("shell:dir"), 1);
+        assert!(rt.confirm(&view.id).is_none(), "tickets are single-use");
+        assert_eq!(hooks.count("shell:dir"), 1);
     }
 
     #[test]
-    fn hard_stop_blocks_everything_until_local_resume() {
-        let (b, hooks) = bridge();
+    fn destructive_capabilities_from_mcp_are_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, b, hooks) = bridge(dir.path());
+        let out = b.capability("system_command", json!({ "command": "echo from-mcp" })).unwrap();
+        assert!(out.needs_confirmation && !out.ok);
+        assert_eq!(hooks.count("shell:echo from-mcp"), 0);
+        let view: ConfirmView = serde_json::from_value(out.data).unwrap();
+        assert!(rt.confirm(&view.id).unwrap().ok);
+        assert_eq!(hooks.count("shell:echo from-mcp"), 1);
+        // The act tool's capability variant takes the same path.
+        let via_act = b
+            .act(Action::Capability { id: "system_command".into(), args: json!({ "command": "echo again" }), summary: String::new() })
+            .unwrap();
+        assert!(via_act.pending_confirmation.is_some());
+        assert_eq!(hooks.count("shell:echo again"), 0);
+        // Benign capabilities just run.
+        assert!(b.capability("system_monitor", json!({})).unwrap().ok);
+    }
+
+    #[test]
+    fn headless_mcp_refuses_confirmations_instead_of_parking_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, hooks, _events) = runtime(dir.path());
+        let b = RuntimeBridge::headless(&rt);
+        let shell = b.act(Action::Shell { command: "dir".into(), cwd: None }).unwrap();
+        assert!(!shell.ok && shell.pending_confirmation.is_none());
+        assert!(shell.summary.starts_with("Needs local confirmation"), "{}", shell.summary);
+        assert!(shell.summary.contains("without a HUD"), "{}", shell.summary);
+        assert!(rt.gate.pending_view().is_none(), "nothing is parked in a gate nobody can answer");
+        let cap = b.capability("system_command", json!({ "command": "echo from-mcp" })).unwrap();
+        assert!(!cap.ok && !cap.needs_confirmation);
+        assert_eq!(cap.data["requires_local_confirmation"], json!(true));
+        assert!(rt.gate.pending_view().is_none());
+        assert_eq!(hooks.count("shell:echo from-mcp"), 0);
+        assert_eq!(hooks.count("shell:dir"), 0);
+        // Benign work still runs headless.
+        assert!(b.capability("system_monitor", json!({})).unwrap().ok);
+    }
+
+    #[test]
+    fn headless_notice_names_the_action_reason_and_the_local_ways_to_run_it() {
+        let text = headless_confirmation_notice("Run: dir", "shell command");
+        assert!(text.contains("Run: dir") && text.contains("shell command"));
+        assert!(text.contains("kratos invoke --confirm") && text.contains("HUD"));
+        assert!(!text.contains("  "), "no stray indentation from the line continuation: {text}");
+    }
+
+    #[test]
+    fn mcp_can_stop_but_never_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, b, hooks) = bridge(dir.path());
         b.stop().unwrap();
-        let err = b.act(Action::OpenApp { app: "calc".into(), args: vec![] }).unwrap_err();
-        assert!(matches!(err, KratosError::Denied(_)));
-        assert!(b.status().unwrap().mode == SafetyMode::Stopped);
-        assert!(!b.resume().unwrap(), "mcp resume must not clear a hard stop");
-        assert!(b.resume_locally());
+        assert_eq!(b.status().unwrap().mode, SafetyMode::Stopped);
+        assert!(matches!(b.act(Action::OpenApp { app: "calc".into(), args: vec![] }), Err(KratosError::Denied(_))));
+        assert!(matches!(b.capability("system_monitor", json!({})), Err(KratosError::Denied(_))));
+        assert!(!b.resume().unwrap());
+        let reply = b.command("resume").unwrap();
+        assert!(reply["text"].as_str().unwrap().contains("only be released from the HUD"), "{reply}");
+        assert_eq!(rt.gate.mode(), SafetyMode::Stopped);
+        assert!(rt.resume_local(), "the local HUD path releases it");
         assert!(b.act(Action::OpenApp { app: "calc".into(), args: vec![] }).unwrap().ok);
-        assert_eq!(hooks.opened.lock().unwrap().as_slice(), ["calc"]);
+        assert_eq!(hooks.count("open:calc"), 1);
+    }
+
+    #[test]
+    fn command_runs_an_agent_turn_and_can_latch_the_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, b, _) = bridge(dir.path());
+        let hello = b.command("hello").unwrap();
+        assert!(hello["text"].as_str().unwrap().contains("service"), "{hello}");
+        assert_eq!(hello["halted"], false);
+        let soft = b.command("stop").unwrap();
+        assert_eq!(soft["text"], "Stopped.", "{soft}");
+        assert_eq!(soft["halted"], false, "a plain stop cancels without latching");
+        let stop = b.command("halt").unwrap();
+        assert_eq!(stop["halted"], true);
+        assert_eq!(rt.gate.mode(), SafetyMode::Stopped);
     }
 
     #[test]
     fn cancel_drops_the_pending_action() {
-        let (b, hooks) = bridge();
-        let view = b.act(Action::FileDelete { path: "/tmp/x".into(), permanent: true }).unwrap().pending_confirmation.unwrap();
-        assert!(b.cancel_confirmation(Some(&view.id)));
-        assert!(b.confirm_and_execute(&view.id).is_none());
-        assert!(hooks.acts.load(Ordering::SeqCst) == 0);
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, b, hooks) = bridge(dir.path());
+        let view = b.act(Action::FileDelete { path: "/tmp/kratos-x".into(), permanent: true }).unwrap().pending_confirmation.unwrap();
+        assert!(rt.cancel(Some(&view.id)));
+        assert!(rt.confirm(&view.id).is_none());
         assert!(b.gate().pending_view().is_none());
+        // secret lookups and the read-only Store-app listing of the background app index are fine
+        assert!(
+            hooks.calls().iter().all(|c| c == "sys:secret_load" || c == "sys:apps_folder"),
+            "nothing touched the desktop: {:?}",
+            hooks.calls()
+        );
     }
 
     #[test]
-    fn status_reports_registry_and_memory() {
-        let (b, _) = bridge();
+    fn system_policy_blocks_secrets_and_routes_risky_ops() {
+        assert!(matches!(route_system("secret_load", &json!({"name": "GEMINI_API_KEY"})), SystemRoute::Deny(_)));
+        assert!(matches!(route_system("secret_store", &json!({})), SystemRoute::Deny(_)));
+        assert!(matches!(route_system("startup", &json!({"enabled": true})), SystemRoute::Deny(_)));
+        assert!(matches!(route_system("act", &json!({"type": "click"})), SystemRoute::Deny(_)));
+        assert_eq!(
+            route_system("power_state", &json!({"state": "shutdown"})),
+            SystemRoute::Capability("power_controls", json!({"op": "shutdown"}))
+        );
+        assert_eq!(
+            route_system("power_state", &json!({"state": "abort"})),
+            SystemRoute::Capability("power_controls", json!({"op": "cancel_shutdown"}))
+        );
+        assert!(matches!(route_system("power_state", &json!({"state": "explode"})), SystemRoute::Deny(_)));
+        assert_eq!(
+            route_system("window_control", &json!({"title": "Notepad", "operation": "CLOSE"})),
+            SystemRoute::Act(Action::CloseWindow { title: "Notepad".into() })
+        );
+        assert_eq!(route_system("window_control", &json!({"title": "Notepad", "operation": "focus"})), SystemRoute::Pass);
+        for op in ["snapshot", "volume", "media", "battery", "list_windows", "monitors", "now_playing", "ocr", "clipboard"] {
+            assert_eq!(route_system(op, &json!({})), SystemRoute::Pass, "{op}");
+        }
+    }
+
+    #[test]
+    fn system_tool_applies_the_policy_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, b, hooks) = bridge(dir.path());
+        let vault_reads = hooks.count("sys:secret_load");
+        assert!(matches!(b.system("secret_load", json!({"name": "X"})), Err(KratosError::Denied(_))));
+        assert_eq!(hooks.count("sys:secret_load"), vault_reads, "MCP never reaches the vault");
+        let shutdown = b.system("power_state", json!({"state": "shutdown"})).unwrap();
+        assert_eq!(shutdown["needs_confirmation"], true, "{shutdown}");
+        assert!(!hooks.calls().iter().any(|c| c == "sys:power_state"), "no power transition without confirmation");
+        let snap = b.system("snapshot", Value::Null).unwrap();
+        assert!(snap.get("cpu_percent").is_some());
+        assert!(!hooks.calls().iter().any(|c| c == "sys:secret_store" || c == "sys:secret_remove"));
+    }
+
+    #[test]
+    fn status_reports_registry_brain_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, b, _) = bridge(dir.path());
         let status = b.status().unwrap();
-        assert_eq!(status.capabilities, 51);
+        assert_eq!(status.capabilities, 52);
+        assert_eq!(status.engine, "offline");
+        assert!(status.model.contains("offline"));
         b.memory_remember("kratos runs on windows", "note", 0.8).unwrap();
         assert_eq!(b.status().unwrap().memory_entries, 1);
         let hits = b.memory_search("windows", 5).unwrap();
@@ -374,19 +552,23 @@ mod tests {
     }
 
     #[test]
-    fn annotations_are_tracked() {
-        let (b, _) = bridge();
+    fn annotations_are_tracked_and_observe_marks_the_monitor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_rt, b, _) = bridge(dir.path());
         b.annotate(vec![OverlayShape::Circle { x: 1, y: 2, radius: 3, label: Some("t".into()) }]).unwrap();
         assert_eq!(b.overlays().len(), 1);
         b.annotate(vec![]).unwrap();
         assert!(b.overlays().is_empty());
+        let obs = b.observe(2).unwrap();
+        assert_eq!(obs.monitor_index, 2);
+        assert_eq!((obs.width, obs.height), (64, 32));
     }
 
     #[test]
-    fn observe_marks_requested_monitor() {
-        let (b, hooks) = bridge();
-        let obs = b.observe(2).unwrap();
-        assert_eq!(obs.monitor_index, 2);
-        assert_eq!(hooks.capture.load(Ordering::SeqCst), 1);
+    fn shell_reason_is_always_present() {
+        assert!(local_confirmation_reason(&Action::Shell { command: "dir".into(), cwd: None }).is_some());
+        assert!(local_confirmation_reason(&Action::Shell { command: "rm -rf /".into(), cwd: None }).unwrap().len() > 10);
+        assert!(local_confirmation_reason(&Action::Click { x: 0, y: 0, button: Button::Left }).is_none());
+        assert!(local_confirmation_reason(&Action::FileMove { from: "a".into(), to: "b".into() }).is_some());
     }
 }

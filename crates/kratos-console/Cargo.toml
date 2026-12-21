@@ -1,0 +1,29 @@
+[package]
+name = "kratos-console"
+description = "kratos.com: the console launcher that lets shells wait for the GUI-subsystem kratos.exe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+# The same resource writer as kratos.exe (icon, version info, manifest); it
+# reads CARGO_PKG_NAME to describe this binary as kratos.com.
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "kratos-console"
+path = "src/main.rs"
+
+# A subset of kratos-app's windows-sys 0.61 features, so building both
+# binaries together never changes the feature set (or the build cache) of the
+# windows-sys that kratos.exe uses.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_Threading",
+] }
