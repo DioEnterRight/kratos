@@ -27,6 +27,7 @@ use super::voicelock::{EnrollHit, EnrollSheet};
 use super::wake::{WakeHit, WakeSheet};
 use crate::link::HudCommand;
 use kratos_core::config::{PATIENCE_DEFAULT_MS, PATIENCE_MAX_MS, PATIENCE_MIN_MS};
+use kratos_core::moments::{MomentKind, MomentToggles};
 use kratos_core::persona::STYLES;
 use kratos_core::settings::{
     mask, validate_update, SettingsSnapshot, SettingsUpdate, VoiceLockUpdate, GEMINI_VOICES, KEY_SLOTS, ORB_SWATCHES, VOICE_MODES,
@@ -78,6 +79,10 @@ pub enum SettingsHit {
     Speak,
     /// `[hud].agent_cursor` (the ghost cursor).
     AgentCursor,
+    /// `[hud].effects`: the moment effects master switch.
+    Effects,
+    /// One moment effect's switch (index into [`MomentKind::ALL`]).
+    Effect(u8),
     /// Gemini voice stepper: `true` = next.
     GeminiVoice(bool),
     /// Windows voice stepper: `true` = next.
@@ -142,6 +147,8 @@ pub struct SettingsPanel {
     pub speak: bool,
     /// Show the ghost cursor while KRATOS drives the mouse and keyboard.
     pub agent_cursor: bool,
+    /// Moment effect switches (`[hud].effects`, `[hud].effect_*`).
+    pub effects: MomentToggles,
     pub gemini_voice: usize,
     /// `None` = automatic (best installed voice).
     pub tts_voice: Option<usize>,
@@ -182,6 +189,7 @@ impl Default for SettingsPanel {
             voice_mode: 0,
             speak: true,
             agent_cursor: true,
+            effects: MomentToggles::default(),
             gemini_voice: 0,
             tts_voice: None,
             tts_rate: 1.05,
@@ -223,6 +231,7 @@ impl SettingsPanel {
         self.voice_mode = index_of(&VOICE_MODES, &snap.voice_mode).unwrap_or(0);
         self.speak = snap.speak_replies;
         self.agent_cursor = snap.agent_cursor;
+        self.effects = snap.effects;
         self.gemini_voice = index_of(&GEMINI_VOICES, &snap.gemini_voice).unwrap_or(0);
         let wanted = snap.tts_voice.trim().to_ascii_lowercase();
         self.tts_voice = (!wanted.is_empty()).then(|| snap.voices.iter().position(|v| v.to_ascii_lowercase().contains(&wanted))).flatten();
@@ -424,6 +433,7 @@ impl SettingsPanel {
             tts_pitch: self.tts_pitch,
             ptt_hotkey: self.ptt.clone(),
             agent_cursor: self.agent_cursor,
+            effects: Some(self.effects),
             patience_ms: Some(self.patience_ms),
             // never switched on without a voiceprint (enrollment turns it on itself)
             voice_lock: Some(Box::new(VoiceLockUpdate {
@@ -486,6 +496,17 @@ impl SettingsPanel {
             }
             SettingsHit::AgentCursor => {
                 self.agent_cursor = !self.agent_cursor;
+                None
+            }
+            SettingsHit::Effects => {
+                self.effects.enabled = !self.effects.enabled;
+                None
+            }
+            SettingsHit::Effect(i) => {
+                if let Some(kind) = MomentKind::ALL.get(usize::from(i)) {
+                    let on = self.effects.get(*kind);
+                    self.effects.set(*kind, !on);
+                }
                 None
             }
             SettingsHit::GeminiVoice(next) => {
@@ -636,6 +657,22 @@ mod tests {
         p.apply_snapshot(snapshot());
         assert!(!p.saving);
         assert_eq!(p.status, Some(("Saved ✓".into(), true)));
+    }
+
+    #[test]
+    fn moment_effect_switches_reach_the_update() {
+        let mut snap = snapshot();
+        snap.effects.set(MomentKind::Error, false);
+        let mut p = SettingsPanel::new(snap);
+        p.show();
+        assert!(!p.effects.get(MomentKind::Error), "loaded from the snapshot");
+        p.click(SettingsHit::Effect(MomentKind::Error.index() as u8));
+        p.click(SettingsHit::Effect(MomentKind::Listening.index() as u8));
+        p.click(SettingsHit::Effects);
+        p.click(SettingsHit::Effect(200));
+        let update = p.build_update().unwrap();
+        let fx = update.effects.unwrap();
+        assert!(!fx.enabled && fx.get(MomentKind::Error) && !fx.get(MomentKind::Listening));
     }
 
     #[test]

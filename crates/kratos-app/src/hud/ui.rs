@@ -38,6 +38,8 @@ mod connectors_view;
 mod detail;
 #[path = "memory_view.rs"]
 mod memory_view;
+#[path = "moments_view.rs"]
+mod moments_view;
 #[path = "routines_view.rs"]
 mod routines_view;
 #[path = "settings_view.rs"]

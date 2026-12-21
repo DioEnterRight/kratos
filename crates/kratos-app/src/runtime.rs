@@ -2149,6 +2149,7 @@ mod tests {
             agent_cursor: true,
             voice_lock: None,
             patience_ms: Some(1200),
+            effects: None,
         };
         rt.apply_settings(update).unwrap();
         assert!(hooks.calls().iter().any(|c| c == "sys:secret_store"));

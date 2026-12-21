@@ -533,6 +533,8 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     ink.put(&fitted, r.right() + 10.0 * k, r.cy() - ink.lh(&tst) * 0.5, &tst);
     let rb = Rect::new(col.x, r.bottom() + 16.0 * k, col.w, 26.0 * k);
     super::routines_view::open_button(c, p, ink, out, rb, a);
+    let ey = label(c, ink, col.x, rb.bottom() + 14.0 * k, "MOMENT EFFECTS", a);
+    super::moments_view::draw(c, p, ink, out, col.x, ey, col.w, s.bottom() - 60.0 * k, a);
 
     // footer: status, keys, SAVE
     let fy = s.bottom() - 52.0 * k;
