@@ -43,7 +43,7 @@ pub(super) fn glass(c: &Ctx, glass: &mut GlassList) {
     glass.push(GlassShape {
         rect: sheet_rect(c).array(),
         shape: [glass_kind::CAPSULE, 34.0 * k, 8.0 * k, 1.0],
-        tint: rgba(mix(c.acc, [0.0; 3], 0.88), 0.95 * a),
+        tint: rgba(mix(c.acc, [0.0; 3], 0.88), a),
         rim: [1.8 * k, 1.15 * a, super::rim_angle(c), 2.6 * k],
     });
 }

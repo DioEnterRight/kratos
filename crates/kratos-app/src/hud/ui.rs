@@ -2204,6 +2204,24 @@ fn link_section(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, y: f32, w: f32)
 // Overlay (screen space)
 // ---------------------------------------------------------------------------------------------
 
+/// How far any Settings sheet is open (0 closed .. 1 fully shown).
+fn sheet_alpha(st: &HudState) -> f32 {
+    let s = &st.settings;
+    [
+        s.appear.value,
+        s.wake.appear.value,
+        s.routines.appear.value,
+        s.enroll.appear.value,
+        s.memory.appear.value,
+        s.instructions.appear.value,
+        s.learned.appear.value,
+        st.connectors.appear.value,
+    ]
+    .into_iter()
+    .fold(0.0_f32, f32::max)
+    .clamp(0.0, 1.0)
+}
+
 fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut BuildOutput, glass: &mut GlassList) {
     let l = c.l;
     let st = c.st;
@@ -2224,19 +2242,27 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
     memory_view::glass(c, glass);
     instructions_view::glass(c, glass);
     learned_view::glass(c, glass);
-    detail::overlay_details(c, p, ink);
+    // an open sheet is solid frosted glass: HUD ink that would paint over it stays hidden
+    let clear = sheet_alpha(st) < 0.01;
+    if clear {
+        detail::overlay_details(c, p, ink);
+    }
     window_controls(c, p, out, glass);
-    clock_arc(c, p, ink, clock);
-    callouts(c, p, ink);
-    lock_title(c, p, ink);
-    mode_and_status(c, p, ink, glass);
+    if clear {
+        clock_arc(c, p, ink, clock);
+        callouts(c, p, ink);
+        lock_title(c, p, ink);
+        mode_and_status(c, p, ink, glass);
+    }
     if c.gate > 0.01 {
         safety_gate(c, p, ink, out, glass);
     }
-    if c.gate < 0.99 {
+    if c.gate < 0.99 && clear {
         captions(c, p, ink, 1.0 - c.gate);
     }
-    kinetic_words(c, p, ink);
+    if clear {
+        kinetic_words(c, p, ink);
+    }
     capsule(c, p, ink, out);
     settings_view::draw(c, p, ink, out);
     wake_view::draw(c, p, ink, out);
@@ -2248,8 +2274,10 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
     instructions_view::draw(c, p, ink, out);
     learned_view::draw(c, p, ink, out);
     toasts(c, p, ink, out);
-    shockwave(c, p);
-    embers(c, p);
+    if clear {
+        shockwave(c, p);
+        embers(c, p);
+    }
     detail::pointer(c, p, ink);
     // the core is clickable: unlock while sealed (the gate registers its own hold region)
     if st.sealed && !st.confirm_pending() {
