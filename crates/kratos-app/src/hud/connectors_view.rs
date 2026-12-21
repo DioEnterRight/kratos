@@ -144,6 +144,12 @@ fn row(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput, r: Rect, 
     p.fill(Rect::new(r.x, r.y + 6.0 * k, 2.0 * k, r.h - 12.0 * k), 1.0 * k, rgba(col, 0.75 * a));
     let removable = removable(item);
     let action = row_action(item);
+    // a learned app's row is its on/off switch
+    let action_label = match (item.kind.as_str(), action) {
+        ("ui", RowAction::Disconnect) => "TURN OFF",
+        ("ui", RowAction::Connect) => "TURN ON",
+        _ => action.label(),
+    };
     let bw = 78.0 * k;
     let rx = if removable { r.right() - 22.0 * k } else { r.right() };
     let br = Rect::new(rx - bw, r.cy() - 11.0 * k, bw, 22.0 * k);
@@ -153,7 +159,7 @@ fn row(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput, r: Rect, 
         ink,
         out,
         br,
-        action.label(),
+        action_label,
         hit,
         matches!(action, RowAction::SignIn | RowAction::Connect | RowAction::Setup(_) | RowAction::TurnOn),
         a,
@@ -174,8 +180,13 @@ fn row(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput, r: Rect, 
     let fitted = ink.fit(&name, &nst, text_w);
     ink.put(&fitted, r.x + 10.0 * k, r.y + 5.0 * k, &nst);
     let dst = ink.st(FontFace::Body, 9.5, rgba(c.dim, 0.95 * a));
-    let detail =
-        if item.detail.is_empty() { format!("needs: {}", item.needs) } else { format!("{} · needs: {}", item.detail, item.needs) };
+    let detail = if item.needs.is_empty() {
+        item.detail.clone()
+    } else if item.detail.is_empty() {
+        format!("needs: {}", item.needs)
+    } else {
+        format!("{} · needs: {}", item.detail, item.needs)
+    };
     let fitted = ink.fit(&detail, &dst, br.x - 8.0 * k - (r.x + 10.0 * k));
     ink.put(&fitted, r.x + 10.0 * k, r.y + 22.0 * k, &dst);
     p.rule(r.x + 10.0 * k, r.bottom(), r.right(), r.bottom(), 0.6 * k, rgba(c.faint, 0.35 * a), 0.0);
@@ -282,8 +293,11 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let col = cols[0];
     let mut y = heading(c, p, ink, col.x, col.y, col.w, "01", "ACTIVE", a);
     let mut hidden = 0;
-    for (i, item) in panel.snapshot.items.iter().enumerate().filter(|(_, it)| it.kind != "catalog" && !is_custom(it)) {
-        if y + row_h > col.bottom() {
+    // "Learned apps" (UI connectors) keep their own band at the bottom of the column
+    let learned: Vec<(usize, &ConnectorStatus)> = panel.snapshot.items.iter().enumerate().filter(|(_, it)| it.kind == "ui").collect();
+    let band = if learned.is_empty() { 0.0 } else { (learned.len().min(3) as f32 * (row_h + 4.0 * k)) + 24.0 * k };
+    for (i, item) in panel.snapshot.items.iter().enumerate().filter(|(_, it)| it.kind != "catalog" && it.kind != "ui" && !is_custom(it)) {
+        if y + row_h > col.bottom() - band {
             hidden += 1;
             continue;
         }
@@ -292,13 +306,13 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     }
     // CUSTOM: connectors built from websites ("make a connector for X"); off until turned on.
     let custom: Vec<(usize, &ConnectorStatus)> = panel.snapshot.items.iter().enumerate().filter(|(_, it)| is_custom(it)).collect();
-    if !custom.is_empty() && y + 18.0 * k + row_h <= col.bottom() {
+    if !custom.is_empty() && y + 18.0 * k + row_h <= col.bottom() - band {
         let sst = ink.st(FontFace::Display, 9.5, rgba(mix(c.acc, WHITE, 0.45), a)).tracking(0.28);
         ink.put("CUSTOM · BUILT FROM SITES", col.x, y + 4.0 * k, &sst);
         y += ink.lh(&sst) + 10.0 * k;
     }
     for (i, item) in custom {
-        if y + row_h > col.bottom() {
+        if y + row_h > col.bottom() - band {
             hidden += 1;
             continue;
         }
@@ -307,6 +321,21 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     }
     if hidden > 0 {
         hint(ink, col.x, y, col.w, &format!("+{hidden} more in kratos.toml"), c.faint, a);
+    }
+    if !learned.is_empty() {
+        let mut ly = label(c, ink, col.x, (col.bottom() - band).max(y), "LEARNED APPS · UI CONNECTORS", a);
+        let mut left = learned.len();
+        for (i, item) in learned {
+            if ly + row_h > col.bottom() {
+                break;
+            }
+            row(c, p, ink, out, Rect::new(col.x, ly, col.w, row_h), i, item, a);
+            ly += row_h + 4.0 * k;
+            left -= 1;
+        }
+        if left > 0 {
+            hint(ink, col.x, ly, col.w, &format!("+{left} more learned apps (say “list learned apps”)"), c.faint, a);
+        }
     }
 
     // 02 CATALOG

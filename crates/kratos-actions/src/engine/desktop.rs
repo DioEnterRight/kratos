@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const DESKTOP_USAGE: &str = "act | move | click | double_click | right_click | type | key | hotkey | scroll | windows | focus | minimize | maximize | restore | close | tile | cursor | ui_snapshot | ui_act | ui_show | do_it | draw | clear_drawing | app_action | app_type | app_actions";
+const DESKTOP_USAGE: &str = "act | move | click | double_click | right_click | type | key | hotkey | scroll | windows | focus | minimize | maximize | restore | close | tile | cursor | ui_snapshot | ui_act | ui_show | do_it | draw | clear_drawing | app_action | app_type | app_actions | ui_connector_build | ui_connector_list | ui_connector_enable | ui_connector_disable | ui_connector_remove";
 const TILE_ZONES: &[&str] = &["left", "right", "top", "bottom", "center", "top_left", "top_right", "bottom_left", "bottom_right"];
 /// Longest text the motor will type; longer text belongs on the clipboard.
 const MAX_TYPED_CHARS: usize = 10_000;
@@ -170,7 +170,15 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
         }
         "app_action" | "app" => crate::apppack::exec::app_action(e, a, confirmed),
         "app_type" => crate::apppack::exec::app_type(e, a, confirmed),
-        "app_actions" | "app_list" | "apps" => crate::apppack::exec::list_actions(a),
+        "app_actions" | "app_list" | "apps" => match super::uiconn::list_actions(e, a) {
+            Some(learned) => learned,
+            None => crate::apppack::exec::list_actions(a),
+        },
+        "ui_connector_build" | "learn_app" | "learn" => super::uiconn::build(e, a, confirmed),
+        "ui_connector_list" | "ui_connectors" | "learned_apps" => super::uiconn::list(e),
+        "ui_connector_enable" => super::uiconn::set_enabled(e, a, true),
+        "ui_connector_disable" => super::uiconn::set_enabled(e, a, false),
+        "ui_connector_remove" | "ui_connector_forget" => super::uiconn::remove(e, a, confirmed),
         "ui_snapshot" | "ui_tree" | "ui_dump" => super::uia::ui_snapshot(e, a),
         "ui_act" | "ui_click" => super::uia::ui_act(e, a, confirmed),
         "ui_show" | "show" | "point" => super::uia::ui_show(e, a),

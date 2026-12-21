@@ -26,6 +26,7 @@ mod pointer;
 mod security;
 mod settings;
 mod uia;
+pub(crate) mod uiconn;
 mod web;
 
 use crate::apps::AppEntry;

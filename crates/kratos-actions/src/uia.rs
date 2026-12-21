@@ -1109,6 +1109,10 @@ const DESTRUCTIVE_WORDS: &[&str] = &[
     "bhejo",
     "kharido",
     "bhugtan",
+    "logout",
+    "signout",
+    "unsubscribe",
+    "deactivate",
 ];
 
 /// Phrases (normalised) that are destructive even though no single word is.
@@ -1130,6 +1134,16 @@ const DESTRUCTIVE_PHRASES: &[&str] = &[
     "replace all",
     "post now",
     "sign and send",
+    "sign out",
+    "log out",
+    "log off",
+    "sign off",
+    "close account",
+    "clear all",
+    "clear history",
+    "clear browsing",
+    "clear data",
+    "close without",
 ];
 
 /// Why clicking a control named `name` needs the local confirmation, or `None`.
@@ -1615,6 +1629,12 @@ mod tests {
             "Submit",
             "Remove account",
             "Bhejo",
+            "Sign out",
+            "Log out of account",
+            "Logout",
+            "Clear history",
+            "Unsubscribe",
+            "Close without saving",
         ] {
             assert!(destructive_label(name).is_some(), "{name} must be gated");
         }

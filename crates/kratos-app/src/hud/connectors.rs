@@ -147,7 +147,7 @@ pub fn row_action(item: &ConnectorStatus) -> RowAction {
 
 /// Configured MCP servers and custom API connectors have a remove (×) button.
 pub fn removable(item: &ConnectorStatus) -> bool {
-    matches!(item.kind.as_str(), "stdio" | "http" | CUSTOM_API_KIND)
+    matches!(item.kind.as_str(), "stdio" | "http" | "ui" | CUSTOM_API_KIND)
 }
 
 /// Panel state.
@@ -449,6 +449,39 @@ mod tests {
         );
         p.apply_snapshot(s);
         assert_eq!(p.click(ConnectorsHit::Remove(5)), Some(HudCommand::Connector(ConnectorRequest::Remove("shop".into()))));
+    }
+
+    #[test]
+    fn learned_app_rows_toggle_and_remove_by_their_ui_id() {
+        let mut p = ConnectorsPanel::default();
+        let row = |id: &str, state: ConnState| ConnectorStatus {
+            id: format!("ui:{id}"),
+            name: id.into(),
+            kind: "ui".into(),
+            state,
+            detail: "6 views · 14 actions".into(),
+            ..Default::default()
+        };
+        p.apply_snapshot(ConnectorsSnapshot {
+            items: vec![row("notes", ConnState::Connected), row("paint", ConnState::Disabled)],
+            ..Default::default()
+        });
+        assert_eq!(
+            p.click(ConnectorsHit::Row(0)),
+            Some(HudCommand::Connector(ConnectorRequest::Disconnect("ui:notes".into()))),
+            "on -> turn off"
+        );
+        p.apply_snapshot(ConnectorsSnapshot {
+            items: vec![row("notes", ConnState::Connected), row("paint", ConnState::Disabled)],
+            ..Default::default()
+        });
+        assert_eq!(
+            p.click(ConnectorsHit::Row(1)),
+            Some(HudCommand::Connector(ConnectorRequest::Connect("ui:paint".into()))),
+            "off -> turn on"
+        );
+        p.apply_snapshot(ConnectorsSnapshot { items: vec![row("notes", ConnState::Connected)], ..Default::default() });
+        assert_eq!(p.click(ConnectorsHit::Remove(0)), Some(HudCommand::Connector(ConnectorRequest::Remove("ui:notes".into()))));
     }
 
     #[test]
