@@ -171,7 +171,10 @@ pub fn on_live_turn(agent: &Agent, user: &str, reply: &str) {
         }
     }
     if !user.is_empty() && kratos_actions::memory_pipeline::command_intent(&user).is_none() {
-        agent.memory.capture(&user, &reply, false);
+        // the same capture rule as a typed turn (rules, the broad personal-statement
+        // gate and the model pass), whichever route heard it
+        let legacy = agent.live_config().memory.auto_capture && kratos_actions::agent::should_auto_capture(&user);
+        agent.memory.capture(&user, &reply, legacy);
     }
 }
 

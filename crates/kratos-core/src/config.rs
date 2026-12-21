@@ -106,7 +106,8 @@ pub struct BrainConfig {
     pub max_tool_rounds: u32,
     /// Conversation turns kept in the prompt (older turns stay in Cerebro).
     pub history_turns: u32,
-    /// Extra standing instructions appended to the system prompt.
+    /// Legacy standing instructions; read as `[persona].instructions` (which
+    /// wins) and dropped the next time the INSTRUCTIONS sheet saves.
     pub persona_notes: String,
 }
 
@@ -562,12 +563,30 @@ impl Default for OrbConfig {
 pub struct PersonaConfig {
     /// caveman (≤12 words, default) | brief (≤2 short sentences) | normal.
     pub style: String,
+    /// Owner instructions: free text KRATOS always follows (after the safety
+    /// rules, which they can never override). Capped at
+    /// [`MAX_INSTRUCTIONS_CHARS`]; not a secret. Edited on the INSTRUCTIONS sheet.
+    pub instructions: String,
 }
 
 impl Default for PersonaConfig {
     fn default() -> Self {
-        Self { style: crate::persona::DEFAULT_STYLE.into() }
+        Self { style: crate::persona::DEFAULT_STYLE.into(), instructions: String::new() }
     }
+}
+
+/// Longest owner-instructions text, in characters.
+pub const MAX_INSTRUCTIONS_CHARS: usize = 4000;
+
+/// Owner instructions normalized for storage and prompts: line endings unified,
+/// control characters (except newline and tab) dropped, trailing blanks per line
+/// and around the text trimmed, and cut at [`MAX_INSTRUCTIONS_CHARS`].
+pub fn clean_instructions(raw: &str) -> String {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let kept: String = unified.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+    let lines: Vec<&str> = kept.lines().map(str::trim_end).collect();
+    let text = lines.join("\n");
+    text.trim().chars().take(MAX_INSTRUCTIONS_CHARS).collect::<String>().trim_end().to_string()
 }
 
 /// Parses `#RRGGBB` (or `RRGGBB`) into linear-ish 0..1 sRGB components.
@@ -931,6 +950,22 @@ impl KratosConfig {
     }
 
     /// Address used in speech and briefings, e.g. "sir" or "Dexter".
+    /// The owner instructions in force: `[persona].instructions`, plus the
+    /// legacy `[brain].persona_notes` when it says something else (read-only
+    /// migration; the INSTRUCTIONS sheet writes the merged text to
+    /// `[persona].instructions` and drops the old key).
+    pub fn owner_instructions(&self) -> String {
+        let new = clean_instructions(&self.persona.instructions);
+        let old = clean_instructions(&self.brain.persona_notes);
+        if old.is_empty() || new.contains(&old) {
+            new
+        } else if new.is_empty() {
+            old
+        } else {
+            clean_instructions(&format!("{new}\n{old}"))
+        }
+    }
+
     pub fn address(&self) -> String {
         let h = self.general.honorific.trim();
         if !h.is_empty() {

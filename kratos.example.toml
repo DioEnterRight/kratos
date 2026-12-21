@@ -96,7 +96,8 @@ request_timeout_secs = 90
 max_tool_rounds = 6
 # Conversation turns kept in the prompt (older turns stay in Cerebro).
 history_turns = 12
-# Extra standing instructions appended to the system prompt.
+# Legacy name for [persona].instructions below (still read; the INSTRUCTIONS sheet
+# moves it there on the next save).
 persona_notes = ""
 
 # ---------------------------------------------------------------------------
@@ -459,6 +460,10 @@ announce = "Gaming mode. Overdrive power plan is active."
 # caveman = 12 words or fewer, facts first | brief = two short sentences | normal.
 # Spoken replies are always capped at two sentences; the HUD shows the full text.
 style = "caveman"
+# Owner instructions: free text KRATOS always follows, in text and voice, after its
+# safety rules (they can never override those or the HUD confirmations). Up to 4000
+# characters; not a secret. Edit it live in Settings › INSTRUCTIONS.
+instructions = ""
 
 # ---------------------------------------------------------------------------
 # Connectors: external MCP servers (Settings › CONNECTORS adds these for you).

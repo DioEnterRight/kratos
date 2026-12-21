@@ -1026,6 +1026,27 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_session_still_gets_the_important_facts() {
+        let r = router();
+        capture_rules(&r, "My name is Dexter", "test").unwrap();
+        r.remember(NewMemory::new("User likes biryani.").kind("preference").importance(0.6)).unwrap();
+        r.remember(NewMemory::new("User is working on a Roblox game.").kind("project").importance(0.9)).unwrap();
+        r.remember(NewMemory::new("Yesterday the user debugged shaders all day.").kind("episode").importance(1.0)).unwrap();
+        let b = r.summary_bundle("", 600).unwrap();
+        assert!(b.chars().count() <= 600, "{b}");
+        let known = b.find("Also known:").unwrap_or_else(|| panic!("{b}"));
+        assert!(b.find("User's name is Dexter.").unwrap() < known, "profile first");
+        assert!(b.find("Roblox").unwrap() < b.find("biryani").unwrap(), "most important first: {b}");
+        assert!(!b.contains("shaders all day"), "episode summaries are not facts");
+        // a matching query keeps the sections it had and adds no filler when it found enough
+        let tight = r.summary_bundle("", 160).unwrap();
+        assert!(tight.chars().count() <= 160, "{tight}");
+        let off = router();
+        off.set_mode(MemoryMode::Off);
+        assert!(off.summary_bundle("", 600).unwrap().is_empty());
+    }
+
+    #[test]
     fn model_json_is_parsed_defensively() {
         let facts = parse_facts(
             "```json\n[{\"content\":\"User lives in Pune\",\"kind\":\"identity\",\"importance\":0.9,\"slot\":\"home\",\"pin\":true},\

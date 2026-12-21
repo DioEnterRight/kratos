@@ -40,9 +40,9 @@ const IDLE_FLUSH: Duration = Duration::from_secs(60);
 const MAX_MODEL_FACTS: usize = 6;
 /// Disk `kv` key holding the last consolidation date.
 const CONSOLIDATED_KEY: &str = "memory:consolidated";
-/// Prompt budget of the memory block in the Live setup and the REST agent.
-pub const LIVE_BUDGET: usize = 1200;
-pub const REST_BUDGET: usize = 1500;
+/// Budget of the memory block in every prompt, text and Live voice alike:
+/// profile (pinned core facts) plus the facts relevant now, about 600 tokens.
+pub const PROMPT_BUDGET: usize = 2400;
 
 /// Pipeline switches, changeable at runtime (Settings save / hot reload).
 #[derive(Debug)]
