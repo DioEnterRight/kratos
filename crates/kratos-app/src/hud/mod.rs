@@ -491,6 +491,12 @@ impl App {
                 }
                 continue;
             }
+            if matches!(event, KratosEvent::Halted { .. }) {
+                // a hard stop takes every mark down
+                if let Some(m) = self.marks.as_mut() {
+                    m.set(Vec::new());
+                }
+            }
             match &event {
                 KratosEvent::Wake { .. } => self.wake_pending = true,
                 // summoned while hidden: the energy flies in too

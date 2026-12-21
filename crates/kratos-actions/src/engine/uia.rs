@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 const PROBE_EVERY: Duration = Duration::from_millis(25);
 /// Longest text `ui_act` types or sets.
 const MAX_TEXT_CHARS: usize = 10_000;
+/// Two matches closer than this are the same answer: ask which one.
+const AMBIGUOUS_GAP: f32 = 0.05;
 /// A shown step waits this long for "do it".
 const SHOWN_TTL: Duration = Duration::from_secs(300);
 
@@ -44,6 +46,10 @@ pub(crate) struct Shown {
     action: UiAction,
     text: Option<String>,
     app: String,
+    /// The window it was shown in: "do it" acts only there.
+    window: UiWindow,
+    /// For a toggle: the state the user wants (the opposite of what was shown).
+    want_on: Option<bool>,
     at: Instant,
 }
 
@@ -109,6 +115,11 @@ impl UiaState {
     fn take_shown(&self) -> Option<Shown> {
         self.shown.lock().ok().and_then(|mut s| s.take()).filter(|s| s.at.elapsed() < SHOWN_TTL)
     }
+
+    /// Stop or a new directive: forget the marked step.
+    pub(crate) fn clear_shown(&self) -> bool {
+        self.shown.lock().map(|mut s| s.take().is_some()).unwrap_or(false)
+    }
 }
 
 fn parse_ui_action(a: &Args) -> Result<UiAction> {
@@ -132,6 +143,26 @@ pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcom
         return Err(KratosError::Denied(format!("`text` is required for {}", action.as_str())));
     }
     let target = resolve_target(e, a, action)?;
+    // two controls answer to the name: ask instead of guessing
+    if a.u64("id").is_none() && target.via != "app map" {
+        if let (Some(snap), Some(asked)) = (e.uia.last(), a.any_str(&["name", "element", "target", "query"])) {
+            let ranked = ranked_matches(&snap, &asked, action, None);
+            if let [first, second, ..] = ranked.as_slice() {
+                if second.score >= MATCH_THRESHOLD && first.score - second.score < AMBIGUOUS_GAP {
+                    let both: Vec<String> = ranked
+                        .iter()
+                        .take(3)
+                        .filter(|r| r.score >= MATCH_THRESHOLD)
+                        .map(|r| format!("{} {} \"{}\"", r.item.id, r.item.role, r.item.name))
+                        .collect();
+                    return Err(KratosError::Denied(format!(
+                        "more than one control matches \"{asked}\": {}; which one (by id)?",
+                        both.join("; ")
+                    )));
+                }
+            }
+        }
+    }
     let (target, probe) = probe_target(e, a, action, target)?;
     let name = if probe.name.trim().is_empty() { target.name.clone() } else { probe.name.clone() };
     let rect = probe.rect;
@@ -145,7 +176,8 @@ pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcom
     });
     let app = app_label(&target.window);
     if let Ok(mut s) = e.uia.shown.lock() {
-        *s = Some(Shown { name: name.clone(), action, text, app: app.clone(), at: Instant::now() });
+        let want_on = (action == UiAction::Toggle).then(|| probe.toggle.is_some_and(|t| t == 0)).filter(|_| probe.toggle.is_some());
+        *s = Some(Shown { name: name.clone(), action, text, app: app.clone(), window: target.window.clone(), want_on, at: Instant::now() });
     }
     Ok(CapabilityOutcome::with_data(
         format!("Marked \"{name}\" in {app}. Say \"do it\" and I will find it again and {} it.", action.as_str().replace('_', " ")),
@@ -158,6 +190,20 @@ pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcom
 pub(crate) fn ui_do_shown(e: &CapabilityEngine, confirmed: bool) -> Result<CapabilityOutcome> {
     let shown = e.uia.take_shown().ok_or_else(|| KratosError::Denied("nothing is marked on screen to do; show a step first".into()))?;
     e.ctx.bus.emit(KratosEvent::Overlay { shapes: Vec::new() });
+    // the same window, in front (or brought there), before anything else
+    ensure_foreground(e, &shown.window)
+        .map_err(|_| KratosError::Denied(format!("the {} window I marked is gone or hidden; show the step again", shown.app)))?;
+    if let Some(want) = shown.want_on {
+        let target = resolve_by_name(e, &shown.name, UiAction::Toggle, true)?;
+        let probe = e.ctx.hooks.ui_probe(&target.request())?;
+        if probe.exists && probe.toggle == Some(i32::from(want)) {
+            let state = if want { "on" } else { "off" };
+            return Ok(CapabilityOutcome::with_data(
+                format!("\"{}\" is already {state}; I left it as it is.", shown.name),
+                json!({ "element": shown.name, "unchanged": true, "state": state }),
+            ));
+        }
+    }
     let args = json!({ "op": "ui_act", "name": shown.name, "action": shown.action.as_str(), "text": shown.text });
     let mut out = ui_act(e, &Args(&args), confirmed)
         .map_err(|err| KratosError::Denied(format!("I could not find \"{}\" in {} again: {err}", shown.name, shown.app)))?;
@@ -735,6 +781,39 @@ mod tests {
         assert!(rx.try_iter().any(|ev| matches!(ev, kratos_core::KratosEvent::Overlay { shapes } if shapes.is_empty())), "marks cleared");
         let again = e.invoke("desktop_control", &json!({"op": "do_it"}));
         assert!(!again.ok && again.summary.to_lowercase().contains("nothing is marked"), "{}", again.summary);
+    }
+
+    #[test]
+    fn show_asks_when_two_controls_match_and_a_toggle_already_done_is_left_alone() {
+        let mock = UiMock::new();
+        mock.elements.lock().unwrap().push(el(6, "button", "Send", 700, pat::INVOKE));
+        let (_d, e) = engine_with(mock.clone());
+        let two = e.invoke("desktop_control", &json!({"op": "ui_show", "name": "send"}));
+        assert!(!two.ok && two.summary.contains("which one"), "{}", two.summary);
+        assert!(!e.uia.has_shown(), "nothing is marked when the target is ambiguous");
+
+        let shown = e.invoke("desktop_control", &json!({"op": "ui_show", "name": "request receipt", "action": "toggle"}));
+        assert!(shown.ok, "{}", shown.summary);
+        // the user ticked it themselves before saying "do it"
+        mock.elements.lock().unwrap().iter_mut().find(|el| el.name == "Request receipt").unwrap().toggle = Some(1);
+        let done = e.invoke("desktop_control", &json!({"op": "do_it"}));
+        assert!(done.ok && done.summary.contains("already on"), "{}", done.summary);
+        assert!(mock.acted.lock().unwrap().is_empty(), "an on switch is not toggled off");
+
+        assert!(e.invoke("desktop_control", &json!({"op": "ui_show", "name": "attach"})).ok);
+        assert!(e.uia.clear_shown(), "stop forgets the marked step");
+        assert!(!e.uia.has_shown());
+    }
+
+    #[test]
+    fn do_it_refuses_when_the_marked_window_is_gone() {
+        let mock = UiMock::new();
+        let (_d, e) = engine_with(mock.clone());
+        assert!(e.invoke("desktop_control", &json!({"op": "ui_show", "name": "attach"})).ok);
+        *mock.foreground.lock().unwrap() = 5; // another app in front, and focusing fails
+        let out = e.invoke("desktop_control", &json!({"op": "do_it"}));
+        assert!(!out.ok && out.summary.contains("gone or hidden"), "{}", out.summary);
+        assert!(mock.acted.lock().unwrap().is_empty());
     }
 
     #[test]

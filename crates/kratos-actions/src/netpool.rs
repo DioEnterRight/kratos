@@ -51,8 +51,19 @@ pub fn shared(loopback: bool, connect: Duration) -> Result<reqwest::blocking::Cl
     }
     let client = builder.build().map_err(|e| KratosError::Backend(format!("http client: {e}")))?;
     BUILDS.fetch_add(1, Ordering::SeqCst);
+    #[cfg(test)]
+    {
+        *profile_builds().lock().unwrap_or_else(|p| p.into_inner()).entry(key).or_insert(0) += 1;
+    }
     map.insert(key, client.clone());
     Ok(client)
+}
+
+/// Builds per profile (tests run in parallel, so the global count moves under them).
+#[cfg(test)]
+fn profile_builds() -> &'static Mutex<HashMap<(bool, u64), usize>> {
+    static BUILT: OnceLock<Mutex<HashMap<(bool, u64), usize>>> = OnceLock::new();
+    BUILT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// How many pooled clients this process has built (one per profile).
@@ -91,13 +102,15 @@ mod tests {
 
     #[test]
     fn clients_are_shared_per_profile() {
-        let a = shared(true, Duration::from_millis(1234)).unwrap();
+        let built = |ms: u64| profile_builds().lock().unwrap().get(&(true, ms)).copied().unwrap_or(0);
         let before = builds();
+        let a = shared(true, Duration::from_millis(1234)).unwrap();
         let _b = shared(true, Duration::from_millis(1234)).unwrap();
         let _c = shared(true, Duration::from_millis(1234)).unwrap();
-        assert_eq!(builds(), before, "the same profile reuses its client");
+        assert_eq!(built(1234), 1, "the same profile reuses its client");
         let _d = shared(true, Duration::from_millis(4321)).unwrap();
-        assert_eq!(builds(), before + 1, "a new profile builds one more");
+        assert_eq!(built(4321), 1, "a new profile builds one more");
+        assert!(builds() >= before + 2);
         drop(a);
     }
 
