@@ -1,4 +1,7 @@
-//! Cerebro schema, migrations (v1 → v2 → v3) and re-embedding.
+//! Cerebro schema, migrations (v1 → v2 → v3 → v4) and re-embedding.
+//!
+//! v4 adds the durable long-task tables (`plans`, `plan_steps`); upgrading a
+//! v3 store only creates them, it neither re-embeds nor rebuilds the FTS index.
 //!
 //! Every migration runs inside one `BEGIN IMMEDIATE` transaction and is
 //! idempotent: columns are added only when missing, FTS objects are created
@@ -10,7 +13,10 @@ use crate::{MemoryError, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashSet;
 
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
+
+/// The last version whose upgrade rewrites memories (columns, FTS, vectors).
+const MEMORY_LAYOUT_VERSION: i64 = 3;
 
 const PRAGMAS: &str = "PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -78,6 +84,39 @@ CREATE TABLE IF NOT EXISTS kv (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );";
+
+/// Durable long tasks (v4): one row per plan and one per DAG step. The JSON
+/// in `spec` / `state` is owned by `kratos-actions`; `PlanStore` creates the
+/// same tables (idempotently) when it opens the file on its own.
+pub(crate) const PLAN_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    goal TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    spec TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS plan_steps (
+    plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    ord INTEGER NOT NULL,
+    spec TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    iterations INTEGER NOT NULL DEFAULT 0,
+    result TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT '{}',
+    started_ms INTEGER,
+    checkpoint_ms INTEGER,
+    PRIMARY KEY (plan_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_plans_status ON plans(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_plan_steps_order ON plan_steps(plan_id, ord);";
 
 /// Full-text index over content (weight 1.0) and tags (weight 0.4 at query
 /// time), its vocabulary view, the sync triggers and secondary indexes.
@@ -147,8 +186,8 @@ pub(crate) fn configure(conn: &mut Connection, dim: usize) -> Result<OpenReport>
     if from_version > SCHEMA_VERSION {
         return Err(MemoryError::Other(format!("memory schema {from_version} is newer than supported {SCHEMA_VERSION}; update Kratos")));
     }
-    let mut report = OpenReport { from_version, migrated: false, reembedded: 0 };
-    if from_version < SCHEMA_VERSION {
+    let mut report = OpenReport { from_version, migrated: from_version < SCHEMA_VERSION, reembedded: 0 };
+    if from_version < MEMORY_LAYOUT_VERSION {
         // The FTS layout changed in v3 (content + tags). Drop the old triggers
         // and index first so re-embedding below cannot fire stale triggers.
         tx.execute_batch(
@@ -164,7 +203,6 @@ pub(crate) fn configure(conn: &mut Connection, dim: usize) -> Result<OpenReport>
         tx.execute("UPDATE entities SET mentions = (SELECT COUNT(*) FROM memory_entities WHERE entity_id = entities.id)", [])?;
         tx.execute_batch(FTS_TRIGGERS_INDEXES)?;
         tx.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')", [])?;
-        report.migrated = true;
     } else {
         tx.execute_batch(TABLES)?;
         add_missing_columns(&tx)?;
@@ -177,6 +215,9 @@ pub(crate) fn configure(conn: &mut Connection, dim: usize) -> Result<OpenReport>
             report.reembedded = reembed_all(&tx, dim, false)?;
         }
     }
+    // v3 → v4 (and every fresh or older store): the long-task tables. Pure
+    // additions, so existing rows are untouched.
+    tx.execute_batch(PLAN_TABLES)?;
     meta_set(&tx, "schema_version", &SCHEMA_VERSION.to_string())?;
     meta_set(&tx, "embed_version", &EMBED_VERSION.to_string())?;
     meta_set(&tx, "vector_dim", &dim.to_string())?;

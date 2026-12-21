@@ -15,6 +15,7 @@
 //!
 //! Fired routines run on their own short-lived threads through the
 //! capability engine, so guards, stop words and confirmations all apply.
+//! Long-task plans run on their own `kratos-plans` worker ([`run_plans`]).
 
 use crate::platform;
 use crate::runtime::KratosRuntime;
@@ -45,6 +46,25 @@ pub fn install_directive_runner(rt: &Arc<KratosRuntime>) {
         }
         line
     })));
+}
+
+/// How often the plan worker drives long tasks (watches poll on their own,
+/// slower, backed-off schedule).
+const PLAN_TICK: Duration = Duration::from_secs(1);
+
+/// The long-task worker: pick up the plans a previous run left alive (at
+/// their last checkpoint), then drive them until the runtime shuts down.
+pub fn run_plans(rt: Arc<KratosRuntime>) {
+    install_directive_runner(&rt);
+    let engine = rt.engine.clone();
+    match engine.plans.resume(&engine) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!("{n} long task(s) resumed after the restart"),
+        Err(e) => tracing::warn!("long tasks unavailable: {e}"),
+    }
+    while !rt.wait_stop(PLAN_TICK) {
+        engine.plans.tick(&engine);
+    }
 }
 
 fn run_fire(engine: &Arc<CapabilityEngine>, fire: Fire) {

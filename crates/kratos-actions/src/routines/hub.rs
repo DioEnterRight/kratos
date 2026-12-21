@@ -149,6 +149,12 @@ impl ProactiveHub {
         }
     }
 
+    /// The agent behind directive steps, when the runtime installed one
+    /// (long-task plans use it too).
+    pub fn directive_runner(&self) -> Option<DirectiveRunner> {
+        self.directive.read().ok().and_then(|d| d.clone())
+    }
+
     /// Install (or remove) the calendar connector behind meeting alerts.
     pub fn set_calendar(&self, source: Option<Arc<dyn CalendarSource>>) {
         if let Ok(mut c) = self.calendar.write() {
