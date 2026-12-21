@@ -1875,6 +1875,8 @@ struct Worker {
     pending_typed: VecDeque<String>,
     /// Announce-only Live replies in a row ("on it" with no tool call) that were pushed to act.
     live_nudges: u8,
+    /// The request a dropped session was working on: the next session picks it up.
+    live_resume: Option<(String, Instant)>,
     /// Typed directives the host is answering (no session could take them).
     typed_inflight: usize,
     // live spectra
@@ -1947,6 +1949,7 @@ impl Worker {
             reconnect_at: None,
             pending_typed: VecDeque::new(),
             live_nudges: 0,
+            live_resume: None,
             typed_inflight: 0,
             spectra: Spectra::new(now),
             last_mode: Some(AssistantMode::Idle),
@@ -3159,6 +3162,16 @@ impl Worker {
                 }
                 self.reconnect.reset();
                 self.reconnect_at = None;
+                if let Some((asked, at)) = self.live_resume.take() {
+                    if at.elapsed() < Duration::from_secs(120) {
+                        tracing::info!("voice link back: resuming the interrupted request");
+                        self.live_send(LinkIn::Text(format!(
+                            "The voice link dropped while you were doing this request. Carry on from where you were and finish it now, without asking again: {asked}"
+                        )));
+                        self.turn.awaiting_reply = true;
+                        self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
+                    }
+                }
                 self.voice_event(format!("live · {}", short_model(&model)));
                 self.preferred_model = Some(model);
             }
@@ -3336,6 +3349,11 @@ impl Worker {
         unanswered.extend(self.pending_typed.drain(..));
         let mid_turn = self.turn.in_progress();
         if mid_turn {
+            // a dropped link never ends the task: the next session carries it on
+            let asked = self.turn.captions.user_text();
+            if error.is_some() && !asked.trim().is_empty() {
+                self.live_resume = Some((asked, Instant::now()));
+            }
             self.finish_live_turn(true);
         }
         for text in unanswered {

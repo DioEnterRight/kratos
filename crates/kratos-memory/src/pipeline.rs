@@ -1037,7 +1037,7 @@ mod tests {
         let known = b.find("Also known:").unwrap_or_else(|| panic!("{b}"));
         assert!(b.find("User's name is Dexter.").unwrap() < known, "profile first");
         assert!(b.find("Roblox").unwrap() < b.find("biryani").unwrap(), "most important first: {b}");
-        assert!(!b.contains("shaders all day"), "episode summaries are not facts");
+        assert!(b.contains("shaders all day"), "the newest episode (what happened last) is kept");
         // a matching query keeps the sections it had and adds no filler when it found enough
         let tight = r.summary_bundle("", 160).unwrap();
         assert!(tight.chars().count() <= 160, "{tight}");

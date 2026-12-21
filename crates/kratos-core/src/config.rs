@@ -125,7 +125,7 @@ impl Default for BrainConfig {
             temperature: 0.35,
             max_tokens: 1024,
             request_timeout_secs: 90,
-            max_tool_rounds: 6,
+            max_tool_rounds: 16,
             history_turns: 12,
             persona_notes: String::new(),
         }

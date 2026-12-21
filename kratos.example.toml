@@ -93,7 +93,7 @@ max_tokens = 1024
 # HTTP timeout for one model request, in seconds.
 request_timeout_secs = 90
 # Tool-call rounds allowed per directive before KRATOS reports back (1..=24).
-max_tool_rounds = 6
+max_tool_rounds = 16
 # Conversation turns kept in the prompt (older turns stay in Cerebro).
 history_turns = 12
 # Legacy name for [persona].instructions below (still read; the INSTRUCTIONS sheet

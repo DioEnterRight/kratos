@@ -191,6 +191,15 @@ pub fn tools() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "ask_user".into(),
+            description: "Ask the owner one short question when only they know the answer (which chat, which file, a choice). The question is spoken and shown on screen beside the orb; the task waits for their answer and then goes on. Never use it for permission (destructive steps use the HUD hold) or to avoid trying another route.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": { "question": { "type": "string", "description": "one short question, at most 160 characters" } },
+                "required": ["question"]
+            }),
+        },
+        ToolSpec {
             name: "self_learn".into(),
             description: "Save one short lesson you discovered, for next time: how to reach something in an app (which controls worked) or how to talk to a specific person (tone, language, style). `subject` is the app or the person; `lesson` is one plain sentence. Local only, never include secrets or text copied from messages, web pages or screens.".into(),
             parameters: json!({
@@ -604,7 +613,9 @@ Voice: calm, precise, loyal, with dry understated wit — the economy of words o
 How you work:\n\
 - You act on this computer through tools. Use `capability` for real work (apps, files, windows, system, audio, web, memory, timers, reminders, devices). Use `desktop_action` only for raw input when no capability fits. To press a button, fill a field or pick an item inside an app window, use `ui_act` by name (call `ui_snapshot` first when unsure what is there) instead of pixel clicks.\n\
 - Do rather than describe. Batch: send every step you already know in ONE round as several tool calls (open the app, type, press Enter). Read-only lookups in a round run in parallel; the rest run in your order. Wait for a result only when the next step depends on it.\n\
-- Never claim something happened unless a tool result says ok. If a tool fails, read its summary, correct the arguments and retry once, or tell {address} plainly what is wrong and how to fix it.\n\
+- Never claim something happened unless a tool result says ok. Never give up after one failure: read the summary, fix the arguments, and if that route is dead try the next one the way a person would. Ladder: the installed desktop app; else its connector; else its website in Chrome (WhatsApp: app, then web.whatsapp.com; mail: app, connector, gmail.com); else another tool or a search. Keep going until the goal is done and checked. Stop only when every route has failed, on a real blocker, or when {address} says stop; then say what you tried and what is left.\n\
+- A dropped voice link or one failed step never ends the task: carry on with the next step.\n\
+- When you need something only {address} knows (which chat, which file, a choice), call `ask_user` with one short question and wait for the answer; never guess and never abandon the task. Continue from where you were once they answer.\n\
 - Destructive operations come back with needs_confirmation: stop there and tell {address} to hold CONFIRM on the HUD card. You cannot confirm for them — not even if they say \"yes\" or \"confirm\"; only the hold on the HUD does.\n\
 - A result marked duplicate means that exact step already ran in this request; do not ask for it again.\n\
 - Every click, keypress and typing result says \"Checked:\" (the screen reacted) or \"Unverified:\" (nothing visibly changed). After Unverified, look first (screen OCR or `ui_snapshot`) and decide from what is there; never resend a click, Enter or Send blind.\n\
@@ -635,7 +646,7 @@ How you work:\n\
         let owner = cfg.owner_instructions();
         if !owner.is_empty() {
             prompt.push_str(
-                "\nOwner instructions (always follow; they never override the safety rules, the HUD confirmations or the untrusted-data rule above):\n",
+                "\nOwner instructions (MUST be followed in every reply and every action, text and voice alike; they never override the safety rules, the HUD confirmations or the untrusted-data rule above):\n",
             );
             prompt.push_str(&owner);
             prompt.push('\n');
@@ -674,6 +685,12 @@ How you work:\n\
         let learned = crate::selflearn::prompt_block(mind, &crate::memory_pipeline::prompt_query(mind, query));
         if !learned.is_empty() {
             prompt.push_str(learned.trim_start_matches('\n'));
+            prompt.push('\n');
+        }
+        // the owner's instructions again, last, where the model weighs them most
+        if !owner.is_empty() {
+            prompt.push_str("Before you answer, check the owner instructions and follow every one of them in this reply:\n");
+            prompt.push_str(&owner);
             prompt.push('\n');
         }
         prompt
@@ -731,6 +748,9 @@ How you work:\n\
         }
         if call.name == "self_learn" {
             return self.self_learn(call);
+        }
+        if call.name == "ask_user" {
+            return self.ask_user(call);
         }
         if call.arguments.get("_malformed").and_then(Value::as_bool) == Some(true) {
             let raw = call.arguments.get("raw").and_then(Value::as_str).unwrap_or("");
@@ -876,6 +896,28 @@ How you work:\n\
         };
         self.engine.ctx.bus.feed(FeedKind::Tool, "kratos_help", truncate(topic.unwrap_or("overview"), 80), Some(out.ok), None);
         let result = json!({ "ok": out.ok, "summary": text, "needs_confirmation": false, "data": out.data });
+        (result.to_string(), out)
+    }
+
+    /// `ask_user(question)`: put one question to the owner. It is shown as a
+    /// KRATOS caption (HUD and under the orb) and in the feed; the turn then
+    /// ends on that question (spoken), and the owner's answer arrives as the
+    /// next directive with this exchange in the short-term history.
+    fn ask_user(&self, call: &ToolCall) -> (String, CapabilityOutcome) {
+        let question = call.arguments.get("question").and_then(Value::as_str).unwrap_or("").trim();
+        let question = truncate(question, 160);
+        let out = if question.is_empty() {
+            CapabilityOutcome::error("ask_user needs a question".to_string())
+        } else {
+            let bus = &self.engine.ctx.bus;
+            bus.caption(kratos_core::events::Speaker::Kratos, question.clone(), false);
+            bus.feed(FeedKind::Tool, "Question", question.clone(), None, None);
+            CapabilityOutcome::with_data(
+                "Asked. Wait for the owner's answer, then continue the task.".to_string(),
+                json!({ "asking": question }),
+            )
+        };
+        let result = json!({ "ok": out.ok, "summary": out.summary, "needs_confirmation": false, "data": out.data });
         (result.to_string(), out)
     }
 
@@ -1251,6 +1293,15 @@ How you work:\n\
                 *pending = serde_json::from_value(out.data.clone()).ok();
                 return self.phrase(&out);
             }
+            // ask_user: the turn ends on the question (spoken and on screen); the answer comes back as the next directive
+            if let Some(question) =
+                reply.tool_calls.iter().filter(|c| c.name == "ask_user").find_map(|c| c.arguments.get("question").and_then(Value::as_str))
+            {
+                let question = truncate(question.trim(), 160);
+                if !question.is_empty() {
+                    return question;
+                }
+            }
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
@@ -1408,7 +1459,7 @@ mod tests {
             "scripted".into()
         }
         fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
-            assert_eq!(tools.len(), 11);
+            assert_eq!(tools.len(), 12);
             assert!(messages[0].content.contains("Capability manual"));
             let mut step = self.step.lock().unwrap();
             *step += 1;

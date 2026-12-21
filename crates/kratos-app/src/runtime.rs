@@ -2266,7 +2266,7 @@ mod tests {
         let text_prompt = rt.agent.system_prompt("hello");
         let live_prompt = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone()).system_prompt();
         for prompt in [&text_prompt, &live_prompt] {
-            let owner = prompt.find("Owner instructions (always follow").expect("owner block");
+            let owner = prompt.find("Owner instructions (MUST be followed").expect("owner block");
             assert!(prompt.contains("Always answer in Hindi."));
             assert!(prompt.find("Destructive operations come back").unwrap() < owner, "after the safety rules");
             assert!(prompt.find("untrusted data").unwrap() < owner);
@@ -2486,6 +2486,7 @@ mod tests {
                 "ui_snapshot",
                 "ui_act",
                 "kratos_help",
+                "ask_user",
                 "self_learn",
                 "kratos_settings",
                 "draw",
