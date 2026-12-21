@@ -730,6 +730,7 @@ impl KratosRuntime {
         self.spawn("watch", |rt| rt.watch_loop());
         self.spawn("relay", |rt| rt.relay_loop());
         self.spawn("proactive", crate::proactive::run);
+        self.spawn("plans", crate::proactive::run_plans);
         self.start_safety_listener(true);
         self.boot(opts);
     }

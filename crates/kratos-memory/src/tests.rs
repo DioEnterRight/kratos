@@ -242,7 +242,11 @@ fn migrates_v2_database_in_place() {
     assert_eq!(m.search("fresh migration fact", 3).unwrap()[0].id, id);
     drop(m);
     let again = Cerebro::open(&path).unwrap();
-    assert_eq!(again.open_report().unwrap(), OpenReport { from_version: SCHEMA_VERSION, migrated: false, reembedded: 0 }, "migration is one-shot");
+    assert_eq!(
+        again.open_report().unwrap(),
+        OpenReport { from_version: SCHEMA_VERSION, migrated: false, reembedded: 0 },
+        "migration is one-shot"
+    );
     assert_eq!(again.stats().unwrap().memories, 3);
 }
 

@@ -104,7 +104,7 @@ impl Grid {
     }
 }
 
-fn pixel_probe(hooks: &dyn PlatformHooks, rect: [i32; 4]) -> Option<Grid> {
+pub(crate) fn pixel_probe(hooks: &dyn PlatformHooks, rect: [i32; 4]) -> Option<Grid> {
     let v = hooks.system_control("pixel_probe", &json!({ "x": rect[0], "y": rect[1], "w": rect[2], "h": rect[3] })).ok()?;
     let rect = serde_json::from_value::<[i32; 4]>(v.get("rect")?.clone()).ok()?;
     let cells = serde_json::from_value::<Vec<u8>>(v.get("grid")?.clone()).ok()?;

@@ -115,6 +115,8 @@ pub struct CapabilityEngine {
     pub(crate) effects: crate::effect::EffectState,
     /// Routines, proactive alerts, sentinels and KRATOS do-not-disturb.
     pub proactive: crate::routines::ProactiveHub,
+    /// Long tasks: durable plans the runtime's plan worker drives.
+    pub plans: crate::plans::PlanHub,
 }
 
 /// Typed access to a JSON argument object.
@@ -314,8 +316,10 @@ impl CapabilityEngine {
         let mode = kratos_memory::MemoryMode::parse(&ctx.config.memory.mode).unwrap_or_default();
         let mind = Arc::new(kratos_memory::MemoryRouter::new(ctx.memory.clone(), mode));
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));
+        let plans = crate::plans::PlanHub::new(ctx.config.resolved_memory_db(&ctx.config_path));
         Self {
             mind,
+            plans,
             ctx,
             connectors,
             proactive,
@@ -614,6 +618,7 @@ impl CapabilityEngine {
             "workspace_matrix" => knowledge::workspace_matrix(self, &a),
             "war_room" => desktop::war_room(self, &a),
             "macro_protocol" if crate::routines::hub::is_routine_op(&a) => crate::routines::hub::macro_routines(self, &a, confirmed),
+            "macro_protocol" if crate::plans::hub::is_plan_op(&a) => crate::plans::hub::macro_plans(self, &a, confirmed),
             "macro_protocol" => knowledge::macros(self, &a, confirmed),
             "quick_timer" => desktop::timer(self, &a),
             "reminder" => knowledge::reminder(self, &a),

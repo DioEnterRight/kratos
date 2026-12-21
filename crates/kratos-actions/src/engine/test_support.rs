@@ -23,6 +23,8 @@ pub fn engine_with_config(hooks: Arc<dyn PlatformHooks>, tweak: impl FnOnce(&mut
     cfg.prometheus.plugin_dir = Some(dir.path().join("plugins").to_string_lossy().to_string());
     // Nothing listens here: CDP probes fail fast and no browser is launched in tests.
     cfg.browser.cdp_url = "http://127.0.0.1:9".into();
+    // Routine and plan stores open this file lazily: keep it in the temp folder.
+    cfg.memory.db_path = Some(dir.path().join("cerebro.db").to_string_lossy().to_string());
     tweak(&mut cfg);
     let ctx = EngineContext {
         config: Arc::new(cfg),

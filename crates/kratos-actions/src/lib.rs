@@ -1,5 +1,6 @@
 //! Native capability backend for Kratos: the 52-capability registry, the
-//! capability engine that implements every one of them, the language brains,
+//! capability engine that implements every one of them, durable long-task
+//! plans, the language brains,
 //! the offline intent engine, the Prometheus WebAssembly sandbox and the
 //! conversational agent loop that ties them together.
 
@@ -17,6 +18,7 @@ pub mod memory_pipeline;
 pub mod netpool;
 pub mod network;
 pub mod parallel;
+pub mod plans;
 pub mod prewarm;
 pub mod prometheus;
 pub mod registry;
