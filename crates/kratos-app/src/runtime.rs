@@ -383,6 +383,7 @@ impl KratosRuntime {
         snap.wake.startup_registered = startup.active();
         // an entry made with `kratos startup enable` shows as on (saving keeps it)
         snap.wake.start_with_windows |= startup.command.is_some();
+        snap.full_access = crate::fullaccess::cached();
         snap
     }
 
@@ -1012,6 +1013,23 @@ impl KratosRuntime {
             }
             HudCommand::WakeReset => self.spawn("wake-reset", |rt| crate::wakeword::reset(&rt)),
             HudCommand::Routines(cmd) => self.spawn("routines", move |rt| crate::proactive::settings_command(&rt, cmd)),
+            HudCommand::FullAccess(on) => self.spawn("full-access", move |rt| match crate::fullaccess::switch(on) {
+                Ok((message, restart)) => {
+                    rt.bus.toast(ToastLevel::Success, message);
+                    rt.publish_settings(false);
+                    if restart && crate::fullaccess::hand_off(false) {
+                        // the elevated KRATOS waits for this one to let go of the HUD
+                        tracing::info!("full access: restarting as administrator");
+                        platform::restore_system_cursors();
+                        rt.shutdown();
+                        std::process::exit(0);
+                    }
+                }
+                Err(e) => {
+                    rt.bus.toast(ToastLevel::Warning, format!("Full access: {e}"));
+                    rt.publish_settings(false);
+                }
+            }),
             HudCommand::Quit => {
                 self.shutdown();
                 return false;
@@ -1186,10 +1204,11 @@ impl KratosRuntime {
         }
     }
 
-    /// Arm the hold-to-talk keys while `voice_mode = "push_to_talk"` (disarmed otherwise).
+    /// Arm the hold-to-talk keys whenever voice is on, in every listening mode
+    /// (auto and wake word too: holding the combo always opens the mic at once).
     fn arm_push_to_talk(&self) {
         let cfg = self.live_config();
-        let wanted = cfg.voice.enabled && matches!(cfg.voice.voice_mode.as_str(), "push_to_talk" | "wake_word") && self.with_voice;
+        let wanted = cfg.voice.enabled && self.with_voice;
         match platform::set_push_to_talk_hotkey(wanted.then_some(cfg.voice.ptt_hotkey.as_str())) {
             Ok(Some(label)) => tracing::info!(keys = %label, "push-to-talk armed"),
             Ok(None) => {}
@@ -1238,8 +1257,9 @@ impl KratosRuntime {
                 if pressed {
                     self.lock.set(false);
                     self.voice_command(VoiceCommand::Listen, true);
-                } else {
-                    // releasing the keys ends the utterance (a half-spoken one is still answered)
+                } else if matches!(self.live_config().voice.voice_mode.as_str(), "push_to_talk" | "wake_word") {
+                    // releasing the keys ends the utterance (a half-spoken one is still answered);
+                    // in auto mode the mic stays open and the pause ends the turn
                     self.voice_command(VoiceCommand::StopListening, false);
                 }
             }

@@ -147,6 +147,9 @@ pub struct SettingsSnapshot {
     /// `[hud].auto_draw`: KRATOS draws on screen by itself (rings before clicks).
     #[serde(default = "default_true")]
     pub auto_draw: bool,
+    /// Full access: KRATOS runs as administrator (the elevated launcher task is registered).
+    #[serde(default)]
+    pub full_access: bool,
     /// `[voice].voice_lock`.
     pub voice_lock: bool,
     /// `[voice].voice_lock_sensitivity`.
@@ -217,6 +220,7 @@ impl SettingsSnapshot {
             ptt_hotkey: cfg.voice.ptt_hotkey.clone(),
             agent_cursor: cfg.hud.agent_cursor,
             auto_draw: cfg.hud.auto_draw,
+            full_access: false,
             voice_lock: cfg.voice.voice_lock,
             voice_lock_sensitivity: cfg.voice.voice_lock_sensitivity.clone(),
             voice_lock_ptt: cfg.voice.voice_lock_ptt,

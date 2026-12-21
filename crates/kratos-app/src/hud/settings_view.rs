@@ -412,7 +412,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let tb = Rect::new(r.right() + 10.0 * k, y + 1.0 * k, col.right() - r.right() - 10.0 * k, 24.0 * k);
     button(c, p, ink, out, tb, "TEST VOICE", SettingsHit::TestVoice, false, a);
     y = r.bottom() + 4.0 * k;
-    y = hint(ink, col.x, y, col.w, "Click, then press the combo · works in push-to-talk", c.faint, a) + 12.0 * k;
+    y = hint(ink, col.x, y, col.w, "Click, then press the combo · hold to talk in any mode", c.faint, a) + 12.0 * k;
     // voice lock: owner-only voice, verified on this PC before anything is sent
     y = label(c, ink, col.x, y, "VOICE LOCK · OWNER ONLY", a);
     let r = toggle(c, p, out, col.x, y + 3.0 * k, panel.voice_lock, SettingsHit::VoiceLock, a);
@@ -482,7 +482,14 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let value = format!("{:.1} s", panel.patience_ms as f32 / 1000.0);
     ink.put_right(&value, col.right(), y - 1.0 * k, &vst);
     y = slider(c, p, out, col.x, ly, col.w, patience_notch(panel.patience_ms), PATIENCE_STOPS.len(), SettingsHit::Patience, a) + 4.0 * k;
-    hint(ink, col.x, y, col.w, "Longer = waits while you think mid-sentence", c.faint, a);
+    let y = hint(ink, col.x, y, col.w, "Longer = waits while you think mid-sentence", c.faint, a) + 14.0 * k;
+    // full access: run as administrator so admin windows never block KRATOS
+    let ly = label(c, ink, col.x, y, "FULL ACCESS · ADMIN", a);
+    let r = toggle(c, p, out, col.x, ly, panel.full_access, SettingsHit::FullAccess, a);
+    let fst = ink.st(FontFace::Body, 12.0, rgba(c.text, a));
+    let fitted = ink.fit("Control every window", &fst, (col.right() - r.right() - 10.0 * k).max(0.0));
+    ink.put(&fitted, r.right() + 10.0 * k, r.cy() - ink.lh(&fst) * 0.5, &fst);
+    hint(ink, col.x, r.bottom() + 6.0 * k, col.w, "Runs as admin · one UAC prompt · payment / delete asks stay", c.faint, a);
 
     // 04 APPEARANCE
     let col = cols[3];

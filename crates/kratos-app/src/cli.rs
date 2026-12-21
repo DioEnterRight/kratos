@@ -27,6 +27,9 @@ pub struct Cli {
     /// Launched by Windows at sign-in (Start with Windows): start quietly, then wake up and brief
     #[arg(long, global = true)]
     pub startup: bool,
+    /// Started by the full-access task (administrator); set by KRATOS itself
+    #[arg(long, global = true, hide = true)]
+    pub elevated: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -99,6 +102,12 @@ pub enum Command {
     },
     /// Render one HUD frame offscreen to a PNG
     Snapshot(SnapshotArgs),
+    /// Full access: run KRATOS as administrator so admin windows never block it (on, off, status)
+    FullAccess {
+        /// on, off or status
+        #[arg(default_value = "status")]
+        action: String,
+    },
     /// Release a hard stop latched by double-Esc or STOP in any KRATOS process of this session
     Resume,
     /// The KRATOS cursor theme (`[orb] system_cursor`)

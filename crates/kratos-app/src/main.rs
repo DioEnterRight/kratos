@@ -28,6 +28,7 @@ mod commands;
 mod connectors_ui;
 mod crash;
 mod doctor;
+mod fullaccess;
 mod hud;
 mod link;
 #[allow(dead_code)] // called by hud::snapshot once the Mark II HUD lands

@@ -1196,6 +1196,8 @@ How you work:\n\
         let rounds = cfg.brain.max_tool_rounds.max(1);
         let mut last_text = String::new();
         let mut stalls = 0u32;
+        // announce-only replies ("on it", "I'll open YouTube") get pushed to act, twice at most
+        let mut nudges = 0u32;
         for _ in 0..rounds {
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
@@ -1219,6 +1221,18 @@ How you work:\n\
                 last_text = reply.text.clone();
             }
             if reply.tool_calls.is_empty() {
+                if nudges < 2 && kratos_core::announce::promises_action(&reply.text) {
+                    // a promise is not a result: make the model act instead of ending here
+                    nudges += 1;
+                    messages.push(ChatMessage {
+                        role: Role::Assistant,
+                        content: reply.text.clone(),
+                        raw: reply.raw.clone(),
+                        ..Default::default()
+                    });
+                    messages.push(ChatMessage::user(kratos_core::announce::NUDGE));
+                    continue;
+                }
                 return if reply.text.is_empty() { Self::fallback_summary(actions, &address) } else { reply.text };
             }
             if !gate.run_allowed(epoch) {

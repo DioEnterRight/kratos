@@ -87,6 +87,8 @@ pub enum SettingsHit {
     Effect(u8),
     /// `[hud].auto_draw` (KRATOS draws on screen by itself).
     AutoDraw,
+    /// Full access: run KRATOS as administrator (applies at once, one UAC prompt).
+    FullAccess,
     /// Gemini voice stepper: `true` = next.
     GeminiVoice(bool),
     /// Windows voice stepper: `true` = next.
@@ -159,6 +161,8 @@ pub struct SettingsPanel {
     pub effects: MomentToggles,
     /// KRATOS circles what it is about to click and sketches while it explains.
     pub auto_draw: bool,
+    /// Full access (KRATOS runs as administrator); switched at once, not on SAVE.
+    pub full_access: bool,
     pub gemini_voice: usize,
     /// `None` = automatic (best installed voice).
     pub tts_voice: Option<usize>,
@@ -205,6 +209,7 @@ impl Default for SettingsPanel {
             agent_cursor: true,
             effects: MomentToggles::default(),
             auto_draw: true,
+            full_access: false,
             gemini_voice: 0,
             tts_voice: None,
             tts_rate: 1.05,
@@ -250,6 +255,7 @@ impl SettingsPanel {
         self.agent_cursor = snap.agent_cursor;
         self.effects = snap.effects;
         self.auto_draw = snap.auto_draw;
+        self.full_access = snap.full_access;
         self.gemini_voice = index_of(&GEMINI_VOICES, &snap.gemini_voice).unwrap_or(0);
         let wanted = snap.tts_voice.trim().to_ascii_lowercase();
         self.tts_voice = (!wanted.is_empty()).then(|| snap.voices.iter().position(|v| v.to_ascii_lowercase().contains(&wanted))).flatten();
@@ -539,6 +545,10 @@ impl SettingsPanel {
             SettingsHit::AutoDraw => {
                 self.auto_draw = !self.auto_draw;
                 None
+            }
+            SettingsHit::FullAccess => {
+                self.full_access = !self.full_access;
+                Some(PanelAction::Command(HudCommand::FullAccess(self.full_access)))
             }
             SettingsHit::GeminiVoice(next) => {
                 let n = GEMINI_VOICES.len();

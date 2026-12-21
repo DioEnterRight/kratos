@@ -1578,8 +1578,13 @@ async fn live_link_main(
     let mut running: HashMap<String, String> = HashMap::new();
     // The user's words in the current turn (input transcription).
     let mut turn_user = String::new();
+    // keepalive: a ping every 15 s keeps an idle session (and the NAT on the way) open
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
     loop {
         tokio::select! {
+            _ = keepalive.tick() => sink.ping().await?,
             msg = rx.recv() => match msg {
                 None | Some(LinkIn::Close) => {
                     sink.close().await;
@@ -1751,6 +1756,8 @@ struct LiveTurn {
     /// An interruption: drop the rest of this turn's model audio.
     muted: bool,
     tools_running: usize,
+    /// A tool ran in this turn (so its reply is not an announce-only promise).
+    tool_used: bool,
     awaiting_reply: bool,
     reply_deadline: Option<Instant>,
     /// The user's utterance ended (local VAD or push-to-talk release).
@@ -1866,6 +1873,8 @@ struct Worker {
     reconnect_at: Option<Instant>,
     /// Typed directives waiting for the answer they talked over to end.
     pending_typed: VecDeque<String>,
+    /// Announce-only Live replies in a row ("on it" with no tool call) that were pushed to act.
+    live_nudges: u8,
     /// Typed directives the host is answering (no session could take them).
     typed_inflight: usize,
     // live spectra
@@ -1937,6 +1946,7 @@ impl Worker {
             reconnect: Backoff::default(),
             reconnect_at: None,
             pending_typed: VecDeque::new(),
+            live_nudges: 0,
             typed_inflight: 0,
             spectra: Spectra::new(now),
             last_mode: Some(AssistantMode::Idle),
@@ -3216,6 +3226,7 @@ impl Worker {
             }
             LiveOut::ToolStarted { name } => {
                 self.turn.tools_running += 1;
+                self.turn.tool_used = true;
                 self.turn.awaiting_reply = false;
                 self.voice_event(format!("executing {name}"));
             }
@@ -3283,7 +3294,16 @@ impl Worker {
             }
             self.host.on_live_turn(&user, &reply);
         }
+        // "On it" with no tool call is a promise, not a result: push the model to act (twice at most)
+        let nudge = !cut && !self.turn.tool_used && self.live_nudges < 2 && kratos_core::announce::promises_action(&reply);
+        self.live_nudges = if nudge { self.live_nudges + 1 } else { 0 };
         self.turn = LiveTurn::default();
+        if nudge {
+            self.live_send(LinkIn::Text(kratos_core::announce::NUDGE.into()));
+            self.turn.awaiting_reply = true;
+            self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
+            return;
+        }
         // A directive typed over the answer that just ended is next.
         if let Some(text) = self.pending_typed.pop_front() {
             self.begin_typed_turn(text);
@@ -3329,6 +3349,12 @@ impl Worker {
         };
         let one_turn = l.one_turn;
         match error {
+            // a blip: reconnect once quietly before telling anyone the link dropped
+            Some(err) if self.reconnect.failures() == 0 => {
+                tracing::warn!("voice link blip ({err}); reconnecting quietly");
+                let delay = self.reconnect.next_delay().min(Duration::from_millis(400));
+                self.reconnect_at = Some(Instant::now() + delay);
+            }
             Some(err) if one_turn && !was_ready => {
                 self.report_error("Voice link failed", err);
                 self.stop_listening_now("voice link offline");

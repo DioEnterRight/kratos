@@ -62,6 +62,8 @@ pub enum HudCommand {
     SaveInstructions(String),
     /// Settings › ROUTINES & ALERTS.
     Routines(kratos_core::proactive::RoutinesCommand),
+    /// SETTINGS: the Full access switch (true = run as administrator, false = normally).
+    FullAccess(bool),
     /// The HUD window is closing.
     Quit,
 }

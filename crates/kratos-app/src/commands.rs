@@ -86,6 +86,15 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Some(Command::Startup { action }) => return startup(action),
         Some(Command::Snapshot(args)) => return snapshot(args, cli.config.as_deref()),
         Some(Command::Resume) => return resume_global(),
+        Some(Command::FullAccess { action }) => {
+            return match crate::fullaccess::command(action) {
+                Ok(line) => {
+                    out!("{line}");
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => Err(anyhow!("full access: {e}")),
+            };
+        }
         Some(Command::Cursor { action: CursorAction::Restore }) => return cursor_restore(),
         Some(Command::Ui { action }) => return crate::uia_cli::run(action),
         Some(Command::Mcp(McpArgs { print_config: true })) => return mcp_print_config(),
@@ -93,8 +102,8 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
     }
     let cfg = load_config(&config_path)?;
     match cli.command {
-        None => run_hud(cfg, config_path, RunArgs::default(), cli.startup),
-        Some(Command::Run(args)) => run_hud(cfg, config_path, args, cli.startup),
+        None => run_hud(cfg, config_path, RunArgs::default(), cli.startup, cli.elevated),
+        Some(Command::Run(args)) => run_hud(cfg, config_path, args, cli.startup, cli.elevated),
         Some(Command::Doctor(flags)) => doctor_cmd(&cfg, &config_path, flags.json),
         Some(Command::Config { action: ConfigAction::Show }) => {
             emit(&toml::to_string_pretty(&cfg)?);
@@ -115,6 +124,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
             | Command::Startup { .. }
             | Command::Snapshot(_)
             | Command::Resume
+            | Command::FullAccess { .. }
             | Command::Cursor { .. }
             | Command::Ui { .. },
         ) => Ok(ExitCode::SUCCESS),
@@ -136,8 +146,29 @@ pub fn report_fatal(err: &anyhow::Error, interactive_gui: bool) {
 // HUD
 // ---------------------------------------------------------------------------
 
-fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launch: bool) -> Result<ExitCode> {
-    if !platform::claim_hud_instance() {
+fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launch: bool, elevated: bool) -> Result<ExitCode> {
+    // Full access: a normal launch hands over to the elevated task (no prompt) and exits.
+    if !elevated && !crate::fullaccess::is_elevated() && !platform::activate_existing_hud() && crate::fullaccess::enabled() {
+        if crate::fullaccess::hand_off(startup_launch) {
+            tracing::info!("full access: handed over to the elevated launcher");
+            return Ok(ExitCode::SUCCESS);
+        }
+        tracing::warn!("full access: the elevated launcher did not start; running without it");
+    }
+    let startup_launch = if elevated { crate::fullaccess::take_handoff() } else { startup_launch };
+    // the instance that handed over (or switched full access on) may still be closing
+    let tries = if elevated { 40 } else { 1 };
+    let mut claimed = false;
+    for i in 0..tries {
+        if platform::claim_hud_instance() {
+            claimed = true;
+            break;
+        }
+        if i + 1 < tries {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    if !claimed {
         let raised = platform::activate_existing_hud();
         tracing::info!(raised, "a KRATOS HUD is already running");
         if platform::has_console() {

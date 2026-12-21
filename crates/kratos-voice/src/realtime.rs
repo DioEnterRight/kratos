@@ -475,6 +475,16 @@ impl LiveSink {
         self.closed
     }
 
+    /// Keepalive: a WebSocket ping, so an idle session (and any NAT on the way)
+    /// never goes quiet long enough to be dropped, and a dead link shows up now
+    /// instead of on the next spoken word.
+    pub async fn ping(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Ok(());
+        }
+        self.sink.send(Message::Ping(Vec::new().into())).await.map_err(|e| format!("live voice keepalive failed: {e}"))
+    }
+
     /// Send a close frame (best effort) and stop accepting writes.
     pub async fn close(&mut self) {
         if !self.closed {
