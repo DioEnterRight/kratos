@@ -169,7 +169,7 @@ fn persistent_database_reopens() {
     assert_eq!(m.stats().unwrap().memories, 1);
     assert_eq!(m.recent(5).unwrap()[0].content, "persisted across sessions");
     let report = m.open_report().unwrap();
-    assert_eq!(report, OpenReport { from_version: 3, migrated: false, reembedded: 0 });
+    assert_eq!(report, OpenReport { from_version: SCHEMA_VERSION, migrated: false, reembedded: 0 });
 }
 
 // ---------------------------------------------------------------------------
@@ -213,7 +213,7 @@ fn migrates_v2_database_in_place() {
     assert!(report.migrated);
     assert_eq!(report.reembedded, 3);
     let stats = m.stats().unwrap();
-    assert_eq!(stats.schema_version, 3);
+    assert_eq!(stats.schema_version, SCHEMA_VERSION);
     assert_eq!(stats.memories, 3);
     assert_eq!(stats.turns, 1);
     assert_eq!(stats.reminders_open, 1);
@@ -242,8 +242,53 @@ fn migrates_v2_database_in_place() {
     assert_eq!(m.search("fresh migration fact", 3).unwrap()[0].id, id);
     drop(m);
     let again = Cerebro::open(&path).unwrap();
-    assert_eq!(again.open_report().unwrap(), OpenReport { from_version: 3, migrated: false, reembedded: 0 }, "migration is one-shot");
+    assert_eq!(again.open_report().unwrap(), OpenReport { from_version: SCHEMA_VERSION, migrated: false, reembedded: 0 }, "migration is one-shot");
     assert_eq!(again.stats().unwrap().memories, 3);
+}
+
+#[test]
+fn migrates_v3_database_to_v4_keeping_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v3.db");
+    {
+        // A store exactly as v3 left it: the same memory layout, no plan tables.
+        let m = Cerebro::open(&path).unwrap();
+        m.remember("Dexter prefers dark themes in every editor", "preference", "test", 0.7).unwrap();
+        m.remember("The Kratos HUD uses the wgpu shader pipeline", "note", "test", 0.5).unwrap();
+        m.log_turn("user", "hello there").unwrap();
+        m.reminder_add("water the plants", 9_999_999_999).unwrap();
+        m.kv_set("macro:demo", &serde_json::json!({"steps": 1})).unwrap();
+        let inner = m.lock().unwrap();
+        inner
+            .conn
+            .execute_batch(
+                "DROP TABLE plan_steps; DROP TABLE plans;
+                 UPDATE memory_meta SET value = '3' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+    }
+    crate::RoutineStore::open(&path).unwrap().insert("Morning", &serde_json::json!({"steps": []}), true).unwrap();
+    let m = Cerebro::open(&path).unwrap();
+    assert_eq!(m.open_report().unwrap(), OpenReport { from_version: 3, migrated: true, reembedded: 0 }, "v3 → v4 adds tables only");
+    let stats = m.stats().unwrap();
+    assert_eq!((stats.schema_version, stats.memories, stats.turns, stats.reminders_open, stats.kv_entries), (4, 2, 1, 1, 1));
+    assert_eq!(m.search("wgpu shader", 3).unwrap()[0].content, "The Kratos HUD uses the wgpu shader pipeline");
+    assert!(m.recall("dark theme editors", &RecallOptions::new(3)).unwrap()[0].content.contains("dark themes"));
+    {
+        let inner = m.lock().unwrap();
+        for table in ["plans", "plan_steps"] {
+            let cols = schema::columns(&inner.conn, table).unwrap();
+            assert!(cols.contains("status"), "{table} was created");
+        }
+    }
+    let plans = crate::PlanStore::open(&path).unwrap();
+    let id = plans.create("watch the chat", &serde_json::json!({}), &[("1".into(), serde_json::json!({"kind": "say"}))]).unwrap();
+    assert_eq!(plans.steps(id).unwrap().len(), 1);
+    assert_eq!(crate::RoutineStore::open(&path).unwrap().list().unwrap().len(), 1, "routines survive the upgrade");
+    drop(m);
+    let again = Cerebro::open(&path).unwrap();
+    assert_eq!(again.open_report().unwrap(), OpenReport { from_version: 4, migrated: false, reembedded: 0 });
+    assert_eq!(crate::PlanStore::open(&path).unwrap().get(id).unwrap().unwrap().goal, "watch the chat");
 }
 
 #[test]

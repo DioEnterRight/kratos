@@ -15,7 +15,7 @@
 //! * **Self-maintaining** — near-duplicate merge on remember, auto-tagging,
 //!   score-based pruning that never drops pinned memories, FTS merges,
 //!   `PRAGMA optimize`, conditional `VACUUM`, versioned JSON export/import and
-//!   transactional, idempotent schema migrations (v1/v2 → v3).
+//!   transactional, idempotent schema migrations (v1/v2 → v3 → v4).
 //!
 //! No Python, no model files, no network.
 
@@ -23,6 +23,7 @@ mod embed;
 mod index;
 mod ops;
 pub mod pipeline;
+mod plans;
 mod query;
 mod router;
 mod schema;
@@ -32,6 +33,7 @@ pub use embed::{
     clamp_dim, embed, embed_with_dim, hamming, simhash, Code, CODE_BITS, EMBED_VERSION, MAX_VECTOR_DIM, MIN_VECTOR_DIM, VECTOR_DIM,
 };
 pub use ops::{RoutineRow, RoutineRun, RoutineStore, MAX_RUNS_PER_ROUTINE};
+pub use plans::{PlanRow, PlanStepRow, PlanStore, ACTIVE_PLAN_STATUSES, MAX_FINISHED_PLANS};
 pub use query::{sanitize_fts_query, RecallOptions, RecallWeights, ScoreExplain};
 pub use router::{Activity, MemoryMode, MemoryRouter, RouterStats, WipeReport, ACTIVITY_KEY, ACTIVITY_MAX};
 pub use schema::OpenReport;
