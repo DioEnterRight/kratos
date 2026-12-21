@@ -3,7 +3,7 @@
 Coding agents read this file before every change. Add anything they should always remember about this project.
 
 ## What KRATOS is
-- A native Windows 11 x64 J.A.R.V.I.S.-class assistant in pure Rust, shipped as `kratos.exe` (GUI subsystem, crate `kratos-app`, binary `kratos`) plus the `kratos.com` console launcher (crate `kratos-console`). Keep both in one folder. Version 0.2.4.
+- A native Windows 11 x64 J.A.R.V.I.S.-class assistant in pure Rust, shipped as `kratos.exe` (GUI subsystem, crate `kratos-app`, binary `kratos`) plus the `kratos.com` console launcher (crate `kratos-console`). Keep both in one folder. Version 0.2.5.
 - Product rules: no Electron, WebView, Python or Node in the product; Win32/WinRT through the `windows` / `windows-sys` crates; low CPU/GPU/RAM (no busy loops, never block the winit thread or an audio callback).
 - `preview/` is a dependency-free browser design showcase. It simulates everything and never touches the host; never claim its controls do.
 

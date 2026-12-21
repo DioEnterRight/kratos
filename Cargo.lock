@@ -1391,7 +1391,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kratos-actions"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "kratos-app"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "kratos-connectors"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1473,14 +1473,14 @@ dependencies = [
 
 [[package]]
 name = "kratos-console"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "kratos-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "serde",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "kratos-mcp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "kratos-actions",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "kratos-memory"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "kratos-voice"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",

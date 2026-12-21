@@ -4,6 +4,25 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+## 0.2.5 — 2026-12-21
+
+### Added
+- Every click, key and type is checked (UI Automation, a 16×16 pixel probe, then OCR): results say "Checked:" or "Unverified:", and an unverified step is never repeated blind.
+- Show-then-do: KRATOS marks the control on screen (`ui_show`) and acts when you say "do it".
+- Approve from the orb: hold the orb 0.9 s to confirm, right-click / Esc / flick to deny; injected presses are refused. The orb stays topmost and never takes focus.
+- Long tasks: durable plans (DAG steps, retries, `watch_until` for text, regions and window titles), checkpoints and resume after restart without repeating a side effect; plan_create / plans / plan_status / plan_cancel / plan_resolve.
+- Autopilot: skips holds for local tasks, still asks for payments, permanent deletes and turning off antivirus or firewall; a CAPTCHA beeps and waits for you. Saved logins stay bound to their domain.
+- `kratos_settings` (get/set KRATOS's own settings; lowering safety waits for your hold), `kratos_help` and an "About KRATOS" block, owner INSTRUCTIONS (Settings), memory injection for fresh sessions, and self-learn (navigation and person/tone lessons, LEARNED sheet; lessons are quoted data, never instructions).
+- Screen drawing: hand-drawn circles, boxes, arrows, underlines, highlights, notes and strokes in any colour, by voice or by the agent (`draw`), plus automatic marks before clicks (Settings toggle, on by default).
+- Moment effects: listening edge glow, thinking shimmer, executing energy line, done burst + check chip, error flash, approval pulse, drawing ink sweep, hard-stop border, autopilot badge, long-task breathing dot; a master switch and one switch each.
+- API connector builder ("make a connector for example.com"): explores the site in your own browser after a local confirmation with a Terms of Service notice, sends only reads, redacts captured traffic, keeps the credential in the DPAPI vault; each connector is off until you turn it on. Ideas ported from kalil0321/reverse-api-engineer (MIT).
+- UI connector builder ("learn Notes"): explores an app's UI without pressing destructive controls, saves reusable actions, replays them by name and fails loudly when the UI changed.
+
+### Changed
+- Routing: tasks run visibly on the desktop (real SendInput clicks plus the ghost cursor) unless you ask for an API, connector or background run.
+- Perf: the orb idles at `[hud].idle_fps` (30) instead of the full refresh rate; the long-task worker skips the database while nothing runs; the capability manual is built once.
+
+
 ### Added
 - **Connectors** (Settings › CONNECTORS, or type `connectors`): built-in Google (Gmail search/read/draft/send, Calendar list/create/free-busy, Drive search/recent/read) with your own Desktop OAuth client, GitHub (token) and Spotify (PKCE); an MCP client for any server over stdio or Streamable HTTP with OAuth 2.1; a one-click catalog; "Add custom MCP server". Connected tools reach the brain and Gemini Live as `<server>__<tool>`; writes always need the HUD hold; results are wrapped as untrusted data. New capability `connectors` (52 total); fast phrases "any new mail", "what's on my calendar today", "mera aaj ka schedule"; doctor lines per connector.
 - Wake word "KRATOS": free, offline, on-device keyword spotting in pure Rust (MFCC front end shared with the voice lock, subsequence DTW against 4 enrolled takes, both halves of the phrase must match, calibrated per user). New voice mode `wake_word`: nothing reaches Gemini or any speech service until the phrase is heard. The command said in the same breath is kept ("KRATOS open YouTube"). Sensitivity strict/normal/relaxed. With the voice lock on, a wake also needs the owner's voice. Templates are DPAPI-sealed in `wakeword.bin`.
