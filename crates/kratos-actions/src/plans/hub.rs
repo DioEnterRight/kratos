@@ -76,6 +76,10 @@ pub struct PlanHub {
     /// Plans with a step executing right now.
     busy: Mutex<HashSet<i64>>,
     resumed: AtomicBool,
+    /// No plan was active at the last look: ticks skip the database until a
+    /// plan is created or resolved, or the store changes (no SQLite query
+    /// every second while nothing runs).
+    idle: AtomicBool,
 }
 
 impl PlanHub {
@@ -86,6 +90,7 @@ impl PlanHub {
             adopted: Mutex::new(HashMap::new()),
             busy: Mutex::new(HashSet::new()),
             resumed: AtomicBool::new(false),
+            idle: AtomicBool::new(false),
         }
     }
 
@@ -105,6 +110,7 @@ impl PlanHub {
         *lock(&self.store) = Some(Arc::new(store));
         lock(&self.adopted).clear();
         self.resumed.store(false, Ordering::SeqCst);
+        self.idle.store(false, Ordering::SeqCst);
     }
 
     fn feed(e: &CapabilityEngine, plan: &PlanRow, detail: impl Into<String>, ok: Option<bool>) {
@@ -201,8 +207,15 @@ impl PlanHub {
 
     pub(crate) fn tick_at(&self, e: &CapabilityEngine, now: i64) -> usize {
         self.ensure_resumed(e);
+        if self.idle.load(Ordering::Acquire) {
+            return 0;
+        }
         let Ok(store) = self.store() else { return 0 };
         let plans = match store.active() {
+            Ok(p) if p.is_empty() => {
+                self.idle.store(true, Ordering::Release);
+                return 0;
+            }
             Ok(p) => p,
             Err(err) => {
                 tracing::warn!("could not read long tasks: {err}");
@@ -678,6 +691,7 @@ impl PlanHub {
         let rows: Vec<(String, Value)> = steps.iter().map(|s| (s.key.clone(), serde_json::to_value(s).unwrap_or(Value::Null))).collect();
         let id = store.create(goal, &limits.to_json(), &rows).map_err(mem_err)?;
         lock(&self.adopted).insert(id, e.guard.stop_generation());
+        self.idle.store(false, Ordering::Release);
         Ok(id)
     }
 
@@ -705,6 +719,7 @@ impl PlanHub {
 
     /// Settle an uncertain step after someone looked at the screen.
     pub fn resolve(&self, id: i64, key: &str, how: &str) -> Result<String> {
+        self.idle.store(false, Ordering::Release);
         let store = self.store()?;
         let plan = store.get(id).map_err(mem_err)?.ok_or_else(|| KratosError::Denied(format!("no plan #{id}")))?;
         if !plan.is_active() {
