@@ -325,6 +325,7 @@ impl MemoryRouter {
                 let memories = s.forget_ids(&ids)? as u64;
                 let turns = s.clear_turns()?;
                 let _ = s.kv_delete(ACTIVITY_KEY)?;
+                let _ = s.learn_clear()?;
                 let _ = s.maintain(u64::MAX);
                 Ok(WipeReport { memories, turns })
             })?
@@ -379,6 +380,39 @@ impl MemoryRouter {
         out.truncate(limit);
         out.reverse();
         Ok(out)
+    }
+
+    // ---- self-learn (lessons KRATOS discovered) ---------------------------
+
+    /// Save a lesson; `Ok(None)` when memory is off (nothing stored). Callers
+    /// redact secrets first.
+    pub fn learn_save(&self, subject: &str, lesson: &str, source: &str) -> Result<Option<crate::LearningSaved>> {
+        self.with_store(|s| s.learn_save(subject, lesson, source))
+    }
+
+    /// Every lesson of the current store, newest first (empty when off).
+    pub fn learn_list(&self) -> Result<Vec<crate::Learning>> {
+        Ok(self.with_store(|s| s.learn_list())?.unwrap_or_default())
+    }
+
+    /// Lessons relevant to `task`, best first (empty when off); they count as used.
+    pub fn learn_relevant(&self, task: &str, limit: usize) -> Result<Vec<crate::Learning>> {
+        Ok(self.with_store(|s| s.learn_relevant(task, limit, true))?.unwrap_or_default())
+    }
+
+    /// Owner edit of one lesson; `Ok(false)` when missing or memory is off.
+    pub fn learn_edit(&self, id: i64, subject: Option<&str>, lesson: &str) -> Result<bool> {
+        Ok(self.with_store(|s| s.learn_edit(id, subject, lesson))?.unwrap_or(false))
+    }
+
+    /// Delete one lesson.
+    pub fn learn_delete(&self, id: i64) -> Result<bool> {
+        Ok(self.with_store(|s| s.learn_delete(id))?.unwrap_or(false))
+    }
+
+    /// Delete every lesson of the current store; returns how many.
+    pub fn learn_clear(&self) -> Result<usize> {
+        Ok(self.with_store(|s| s.learn_clear())?.unwrap_or(0))
     }
 
     // ---- stats ------------------------------------------------------------

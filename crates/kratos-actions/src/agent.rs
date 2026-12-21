@@ -83,6 +83,8 @@ pub struct Agent {
     /// The configuration in force: starts as the engine's and follows every
     /// SETTINGS save (owner instructions, the About block, names).
     live_cfg: Mutex<Arc<kratos_core::config::KratosConfig>>,
+    /// Verified UI steps of the turn in progress (become one navigation lesson).
+    trail: crate::selflearn::NavTrail,
 }
 
 /// The tools every brain sees: capabilities, raw desktop input, the app pack and skills.
@@ -173,6 +175,18 @@ pub fn tools() -> Vec<ToolSpec> {
             parameters: json!({
                 "type": "object",
                 "properties": { "topic": { "type": "string", "description": "settings | hotkeys | voice | memory | safety | instructions | a capability id" } }
+            }),
+        },
+        ToolSpec {
+            name: "self_learn".into(),
+            description: "Save one short lesson you discovered, for next time: how to reach something in an app (which controls worked) or how to talk to a specific person (tone, language, style). `subject` is the app or the person; `lesson` is one plain sentence. Local only, never include secrets or text copied from messages, web pages or screens.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "subject": { "type": "string", "description": "the app or person the lesson is about" },
+                    "lesson": { "type": "string", "description": "one short plain sentence, at most 240 characters" }
+                },
+                "required": ["subject", "lesson"]
             }),
         },
     ]
@@ -416,6 +430,7 @@ impl Agent {
             style: Mutex::new(kratos_core::persona::normalize(&engine_style).to_string()),
             turn_stops: AtomicU64::new(0),
             live_cfg,
+            trail: crate::selflearn::NavTrail::default(),
         }
     }
 
@@ -563,6 +578,7 @@ How you work:\n\
         prompt.push_str(&crate::registry::manual());
         prompt.push('\n');
         prompt.push_str(&crate::selfknow::about(cfg, mind.mode()));
+        prompt.push_str(&crate::selflearn::rule(mind.mode()));
         // After every rule above: the owner's words can add to them, never replace them.
         let owner = cfg.owner_instructions();
         if !owner.is_empty() {
@@ -601,6 +617,12 @@ How you work:\n\
             if !memory.ends_with('\n') {
                 prompt.push('\n');
             }
+        }
+        // Lessons from earlier work: quoted data, offered only for related tasks.
+        let learned = crate::selflearn::prompt_block(mind, &crate::memory_pipeline::prompt_query(mind, query));
+        if !learned.is_empty() {
+            prompt.push_str(learned.trim_start_matches('\n'));
+            prompt.push('\n');
         }
         prompt
     }
@@ -654,6 +676,9 @@ How you work:\n\
         let started = Instant::now();
         if call.name == "kratos_help" {
             return self.kratos_help(call);
+        }
+        if call.name == "self_learn" {
+            return self.self_learn(call);
         }
         if call.arguments.get("_malformed").and_then(Value::as_bool) == Some(true) {
             let raw = call.arguments.get("raw").and_then(Value::as_str).unwrap_or("");
@@ -759,6 +784,7 @@ How you work:\n\
         };
         bus.feed(kind, id.clone(), truncate(&out.summary, 220), Some(out.ok), Some(ms));
         self.note_action(&id, &op, &out);
+        self.note_ui_step(from_model, &id, &op, &out);
         if out.ok && id == "cerebro_memory" && matches!(op.as_str(), "remember" | "store" | "save") {
             self.remembered.store(true, Ordering::Relaxed);
         }
@@ -790,6 +816,54 @@ How you work:\n\
         self.engine.ctx.bus.feed(FeedKind::Tool, "kratos_help", truncate(topic.unwrap_or("overview"), 80), Some(out.ok), None);
         let result = json!({ "ok": out.ok, "summary": text, "needs_confirmation": false, "data": out.data });
         (result.to_string(), out)
+    }
+
+    /// `self_learn(subject, lesson)`: the model saves one lesson. It is stored
+    /// as data (redacted, one line) and only ever quoted back into prompts; it
+    /// has no path to tools, settings or confirmations.
+    fn self_learn(&self, call: &ToolCall) -> (String, CapabilityOutcome) {
+        let arg = |k: &str| call.arguments.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (subject, lesson) = (arg("subject"), arg("lesson"));
+        let out = match crate::selflearn::save(&self.engine.mind, &subject, &lesson, "model") {
+            Ok(Some(saved)) => {
+                let said = if saved.created { "Noted for next time." } else { "Already knew that; refreshed it." };
+                CapabilityOutcome::with_data(said.to_string(), json!({ "id": saved.id, "created": saved.created }))
+            }
+            Ok(None) => CapabilityOutcome::error("Memory is off, so nothing was saved. The owner can turn it on in Settings.".to_string()),
+            Err(why) => CapabilityOutcome::error(why),
+        };
+        self.engine.ctx.bus.feed(FeedKind::Tool, "self_learn", truncate(&crate::selflearn::sanitize(&subject, 60), 80), Some(out.ok), None);
+        let result = json!({ "ok": out.ok, "summary": out.summary, "needs_confirmation": false, "data": out.data });
+        (result.to_string(), out)
+    }
+
+    /// Remember a verified UI step of this turn (only the control's name and
+    /// role, never typed text) while memory keeps anything.
+    fn note_ui_step(&self, from_model: bool, id: &str, op: &str, out: &CapabilityOutcome) {
+        if !from_model || !out.ok || id != "desktop_control" || op != "ui_act" || !self.engine.mind.mode().stores() {
+            return;
+        }
+        if out.data.get("verified").and_then(Value::as_bool) != Some(true) {
+            return;
+        }
+        let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+        let element = &out.data["element"];
+        self.trail.record(&text(&out.data["window"]), &text(&out.data["action"]), &text(&element["role"]), &text(&element["name"]));
+    }
+
+    /// A turn ended: when it used verified UI steps and went well, keep the
+    /// control path as a navigation lesson about that app. The trail is
+    /// cleared either way, so a lesson never spans two tasks.
+    pub fn finish_learning(&self, user: &str, reply: &str) {
+        let taken = self.trail.take_lesson(user);
+        if !self.engine.mind.mode().stores() || crate::selflearn::reply_failed(reply) {
+            return;
+        }
+        if let Some((app, lesson)) = taken {
+            if let Err(e) = crate::selflearn::save(&self.engine.mind, &app, &lesson, "ui") {
+                tracing::debug!("navigation lesson not saved: {e}");
+            }
+        }
     }
 
     fn phrase(&self, out: &CapabilityOutcome) -> String {
@@ -840,6 +914,7 @@ How you work:\n\
         }
         // Typed or spoken credentials never reach the turn log or memory.
         let (user, reply) = (kratos_core::safety::redact_secrets(user), kratos_core::safety::redact_secrets(reply));
+        self.finish_learning(&user, &reply);
         let mind = &self.engine.mind;
         let _ = mind.log_turn("user", &user);
         let _ = mind.log_turn("assistant", &reply);
@@ -1248,7 +1323,7 @@ mod tests {
             "scripted".into()
         }
         fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
-            assert_eq!(tools.len(), 8);
+            assert_eq!(tools.len(), 9);
             assert!(messages[0].content.contains("Capability manual"));
             let mut step = self.step.lock().unwrap();
             *step += 1;

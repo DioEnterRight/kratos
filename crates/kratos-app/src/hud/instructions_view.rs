@@ -158,7 +158,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     if first > 0 {
         let more = ink.st(FontFace::Mono, 9.0, rgba(c.faint, a));
         ink.put_right(
-            &format!("▲ {first} more line{} above", if first == 1 { "" } else { "s" }),
+            &format!("^ {first} more line{} above", if first == 1 { "" } else { "s" }),
             field.right() - 14.0 * k,
             field.y + 3.0 * k,
             &more,

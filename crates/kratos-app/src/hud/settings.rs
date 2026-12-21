@@ -21,6 +21,7 @@
 //! `ui/settings_view.rs`, keyboard and pointer routing in `input.rs`.
 
 use super::instructions::{InstrHit, InstructionsSheet};
+use super::learned::{LearnHit, LearnedSheet};
 use super::memory::{MemHit, MemorySheet};
 use super::routines::{RoutinesHit, RoutinesSheet};
 use super::state::Spring;
@@ -118,6 +119,8 @@ pub enum SettingsHit {
     Routines(RoutinesHit),
     /// Something on the INSTRUCTIONS sheet (its open button included).
     Instructions(InstrHit),
+    /// Something on the LEARNED sheet (its open button included).
+    Learned(LearnHit),
 }
 
 /// What a panel interaction asks the HUD shell to do.
@@ -172,6 +175,8 @@ pub struct SettingsPanel {
     pub routines: RoutinesSheet,
     /// The INSTRUCTIONS sheet (opened from SETTINGS; also by typing `instructions`).
     pub instructions: InstructionsSheet,
+    /// The LEARNED sheet: self-learn lessons (opened from SETTINGS).
+    pub learned: LearnedSheet,
 }
 
 impl Default for SettingsPanel {
@@ -205,6 +210,7 @@ impl Default for SettingsPanel {
             memory: MemorySheet::default(),
             routines: RoutinesSheet::default(),
             instructions: InstructionsSheet::default(),
+            learned: LearnedSheet::default(),
         };
         panel.load(&SettingsSnapshot::default());
         panel
@@ -278,6 +284,7 @@ impl SettingsPanel {
         }
         self.wake.sync(&snapshot.wake);
         self.instructions.sync(&snapshot.instructions);
+        self.learned.sync(&snapshot.learnings);
         if reload {
             self.load(&snapshot);
         } else if self.tts_voice.is_none() && !snapshot.tts_voice.trim().is_empty() {
@@ -306,6 +313,7 @@ impl SettingsPanel {
         self.appear.set(0.0);
         self.routines.hide();
         self.instructions.hide();
+        self.learned.hide();
     }
 
     fn wipe_keys(&mut self) {
@@ -471,6 +479,7 @@ impl SettingsPanel {
         match hit {
             SettingsHit::Routines(h) => self.routines.click(h),
             SettingsHit::Instructions(h) => self.instructions.click(h),
+            SettingsHit::Learned(h) => self.learned.click(h),
             SettingsHit::Sheet => {
                 self.focus = None;
                 None

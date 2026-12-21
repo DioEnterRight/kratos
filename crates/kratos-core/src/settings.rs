@@ -89,6 +89,32 @@ pub struct KeyStatus {
     pub set: bool,
 }
 
+/// One self-learn lesson as the LEARNED sheet shows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LearningView {
+    pub id: i64,
+    /// The app or person.
+    pub subject: String,
+    pub lesson: String,
+    /// `ui` | `model` | `user`.
+    pub source: String,
+    pub uses: u32,
+    pub updated_at: i64,
+}
+
+/// What the LEARNED sheet asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LearnRequest {
+    /// Replace one lesson's text.
+    Edit {
+        id: i64,
+        lesson: String,
+    },
+    Delete(i64),
+    /// Forget every lesson.
+    Clear,
+}
+
 /// Everything the SETTINGS panel shows.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettingsSnapshot {
@@ -136,6 +162,9 @@ pub struct SettingsSnapshot {
     /// legacy `[brain].persona_notes`); not a secret.
     #[serde(default)]
     pub instructions: String,
+    /// Self-learn lessons in the current memory store, newest first (empty when memory is off).
+    #[serde(default)]
+    pub learnings: Vec<LearningView>,
 }
 
 fn default_patience() -> u32 {
@@ -184,6 +213,7 @@ impl SettingsSnapshot {
             wake: crate::wakeprefs::WakePrefs::from_config(cfg),
             patience_ms: cfg.voice.patience_ms,
             instructions: cfg.owner_instructions(),
+            learnings: Vec::new(),
         }
     }
 

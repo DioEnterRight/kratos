@@ -535,6 +535,8 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     super::routines_view::open_button(c, p, ink, out, rb, a);
     let ib = Rect::new(col.x, rb.bottom() + 8.0 * k, col.w, 26.0 * k);
     super::instructions_view::open_button(c, p, ink, out, ib, a);
+    let lb = Rect::new(col.x, ib.bottom() + 8.0 * k, col.w, 26.0 * k);
+    super::learned_view::open_button(c, p, ink, out, lb, a);
 
     // footer: status, keys, SAVE
     let fy = s.bottom() - 52.0 * k;

@@ -21,6 +21,7 @@
 
 mod embed;
 mod index;
+mod learn;
 mod ops;
 pub mod pipeline;
 mod query;
@@ -30,6 +31,9 @@ mod tags;
 
 pub use embed::{
     clamp_dim, embed, embed_with_dim, hamming, simhash, Code, CODE_BITS, EMBED_VERSION, MAX_VECTOR_DIM, MIN_VECTOR_DIM, VECTOR_DIM,
+};
+pub use learn::{
+    clean_line as clean_learning_line, Learning, Saved as LearningSaved, LEARN_KEY, LEARN_MAX, LESSON_MAX, SOURCE_MAX, SUBJECT_MAX,
 };
 pub use ops::{RoutineRow, RoutineRun, RoutineStore, MAX_RUNS_PER_ROUTINE};
 pub use query::{sanitize_fts_query, RecallOptions, RecallWeights, ScoreExplain};

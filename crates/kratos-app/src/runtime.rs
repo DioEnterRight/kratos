@@ -372,6 +372,7 @@ impl KratosRuntime {
             self.speak_replies(),
             &self.config_path.display().to_string(),
         );
+        snap.learnings = crate::memory::learning_views(&self.engine.mind);
         snap.voices = platform::speech_voices();
         snap.voiceprint = crate::voicelock::exists();
         snap.wake.enrolled = crate::wakeword::exists();
@@ -957,6 +958,7 @@ impl KratosRuntime {
             HudCommand::OpenConnectors => self.spawn("connectors", |rt| crate::connectors_ui::handle(&rt, ConnectorRequest::Refresh, true)),
             HudCommand::Connector(req) => self.spawn("connectors", move |rt| crate::connectors_ui::handle(&rt, req, false)),
             HudCommand::SaveSettings(update) => self.save_settings(update),
+            HudCommand::Learn(req) => self.spawn("learn", move |rt| crate::memory::learn_request(&rt, req)),
             HudCommand::SaveInstructions(text) => self.spawn("instructions", move |rt| {
                 match rt.save_config_with(|existing| kratos_core::settings::set_instructions_in_toml(existing, &text)) {
                     Ok(()) => {
@@ -2412,6 +2414,7 @@ mod tests {
                 "ui_snapshot",
                 "ui_act",
                 "kratos_help",
+                "self_learn",
                 "memory_recall",
                 "memory_save",
                 "memory_forget"
