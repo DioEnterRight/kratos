@@ -14,6 +14,15 @@ use kratos_core::connectors::{
 use kratos_core::settings::mask;
 use kratos_core::SecretValue;
 
+/// `ConnectorStatus::kind` of connectors built from a website's API
+/// (mirrors `kratos_connectors::hub::CUSTOM_KIND`).
+pub const CUSTOM_API_KIND: &str = "custom-api";
+
+/// Rows of the CUSTOM group (built from sites; `custom-*` kinds).
+pub fn is_custom(item: &ConnectorStatus) -> bool {
+    item.kind.starts_with("custom")
+}
+
 /// Longest text accepted in one field.
 pub const FIELD_CAP: usize = 1024;
 
@@ -94,6 +103,9 @@ pub enum RowAction {
     Retry,
     /// Focus a credential field.
     Setup(CField),
+    /// Turn a custom API connector on / off (off by default).
+    TurnOn,
+    TurnOff,
     /// Working: no action.
     Wait,
 }
@@ -106,6 +118,8 @@ impl RowAction {
             RowAction::Disconnect => "DISCONNECT",
             RowAction::Retry => "RETRY",
             RowAction::Setup(_) => "SET UP",
+            RowAction::TurnOn => "TURN ON",
+            RowAction::TurnOff => "TURN OFF",
             RowAction::Wait => "…",
         }
     }
@@ -113,6 +127,9 @@ impl RowAction {
 
 /// The action for a row.
 pub fn row_action(item: &ConnectorStatus) -> RowAction {
+    if item.kind == CUSTOM_API_KIND {
+        return if item.state == ConnState::Connected { RowAction::TurnOff } else { RowAction::TurnOn };
+    }
     match item.state {
         ConnState::Connected => RowAction::Disconnect,
         ConnState::Connecting => RowAction::Wait,
@@ -126,6 +143,11 @@ pub fn row_action(item: &ConnectorStatus) -> RowAction {
             _ => RowAction::Retry,
         },
     }
+}
+
+/// Configured MCP servers and custom API connectors have a remove (×) button.
+pub fn removable(item: &ConnectorStatus) -> bool {
+    matches!(item.kind.as_str(), "stdio" | "http" | CUSTOM_API_KIND)
 }
 
 /// Panel state.
@@ -314,6 +336,8 @@ impl ConnectorsPanel {
                     RowAction::Connect | RowAction::Retry => ConnectorRequest::Connect(item.id),
                     RowAction::SignIn => ConnectorRequest::SignIn(item.id),
                     RowAction::Disconnect => ConnectorRequest::Disconnect(item.id),
+                    RowAction::TurnOn => ConnectorRequest::SetCustomEnabled { name: item.id, enabled: true },
+                    RowAction::TurnOff => ConnectorRequest::SetCustomEnabled { name: item.id, enabled: false },
                     RowAction::Setup(f) => {
                         self.focus = Some(f);
                         return None;
@@ -328,7 +352,7 @@ impl ConnectorsPanel {
             }
             ConnectorsHit::Remove(i) => {
                 let item = self.snapshot.items.get(usize::from(i))?;
-                if !matches!(item.kind.as_str(), "stdio" | "http") || self.busy {
+                if !removable(item) || self.busy {
                     return None;
                 }
                 self.busy = true;
@@ -395,6 +419,36 @@ mod tests {
         assert_eq!(p.click(ConnectorsHit::Remove(4)), None, "catalog rows cannot be removed");
         assert_eq!(p.click(ConnectorsHit::Remove(3)), Some(HudCommand::Connector(ConnectorRequest::Remove("fs".into()))));
         assert_eq!(p.click(ConnectorsHit::Row(99)), None);
+    }
+
+    #[test]
+    fn custom_api_rows_toggle_and_remove() {
+        let mut s = snap();
+        let custom = |id: &str, state: ConnState| ConnectorStatus {
+            id: id.into(),
+            name: id.into(),
+            kind: CUSTOM_API_KIND.into(),
+            state,
+            ..Default::default()
+        };
+        s.items.push(custom("shop", ConnState::Disabled));
+        s.items.push(custom("blog", ConnState::Connected));
+        let mut p = ConnectorsPanel::default();
+        p.apply_snapshot(s.clone());
+        p.show();
+        assert!(is_custom(&s.items[5]) && !is_custom(&s.items[0]));
+        assert_eq!(row_action(&s.items[5]).label(), "TURN ON", "new connectors start off");
+        assert_eq!(
+            p.click(ConnectorsHit::Row(5)),
+            Some(HudCommand::Connector(ConnectorRequest::SetCustomEnabled { name: "shop".into(), enabled: true }))
+        );
+        p.apply_snapshot(s.clone());
+        assert_eq!(
+            p.click(ConnectorsHit::Row(6)),
+            Some(HudCommand::Connector(ConnectorRequest::SetCustomEnabled { name: "blog".into(), enabled: false }))
+        );
+        p.apply_snapshot(s);
+        assert_eq!(p.click(ConnectorsHit::Remove(5)), Some(HudCommand::Connector(ConnectorRequest::Remove("shop".into()))));
     }
 
     #[test]
