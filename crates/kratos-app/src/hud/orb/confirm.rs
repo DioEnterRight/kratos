@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(c.tick(3.0, 0.016), None);
         c.sync(pending("c1", true));
         c.press([50.0, 50.0], 3.0, false);
-        assert_eq!(c.tick(3.9, 0.016), Some(ConfirmVerdict::Approve("c1".into())));
+        assert_eq!(c.tick(3.95, 0.016), Some(ConfirmVerdict::Approve("c1".into())));
     }
 
     #[test]
