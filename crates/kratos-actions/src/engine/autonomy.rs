@@ -341,6 +341,31 @@ pub fn voice_matrix(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome>
 // Proactive briefing
 // ---------------------------------------------------------------------------
 
+/// Spoken when the reminder store cannot be read: never pretend there are none.
+pub(crate) const REMINDERS_UNAVAILABLE: &str = "Reminders unavailable right now (the reminder store could not be read).";
+
+/// The briefing's reminder sentence. A store error says "unavailable" instead
+/// of silently reading as "no reminders".
+fn reminders_part(open: kratos_memory::Result<Vec<kratos_memory::Reminder>>, now: i64) -> Option<String> {
+    let reminders = match open {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!("briefing: reminders could not be read: {err}");
+            return Some(REMINDERS_UNAVAILABLE.into());
+        }
+    };
+    let horizon = now + 18 * 3600;
+    let soon: Vec<_> = reminders.iter().filter(|r| r.due_at <= horizon).collect();
+    let first = soon.first()?;
+    Some(format!(
+        "{} reminder{} ahead; next: {} {}.",
+        soon.len(),
+        if soon.len() == 1 { "" } else { "s" },
+        first.text,
+        crate::timeparse::describe_due(first.due_at, now)
+    ))
+}
+
 pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> String {
     let now = chrono::Local::now();
     let hour = chrono::Timelike::hour(&now);
@@ -376,17 +401,8 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
     };
     parts.push(vitals);
 
-    let reminders = e.ctx.memory.reminders_open(20).unwrap_or_default();
-    let horizon = kratos_core::unix_secs() + 18 * 3600;
-    let soon: Vec<_> = reminders.iter().filter(|r| r.due_at <= horizon).collect();
-    if let Some(first) = soon.first() {
-        parts.push(format!(
-            "{} reminder{} ahead; next: {} {}.",
-            soon.len(),
-            if soon.len() == 1 { "" } else { "s" },
-            first.text,
-            crate::timeparse::describe_due(first.due_at, kratos_core::unix_secs())
-        ));
+    if let Some(line) = reminders_part(e.ctx.memory.reminders_open(20), kratos_core::unix_secs()) {
+        parts.push(line);
     }
     let timers = e.timers();
     if !timers.is_empty() {
@@ -543,6 +559,25 @@ mod tests {
         let text = e.briefing(false);
         assert!(text.contains("It's"));
         assert!(text.contains("CPU"));
+        assert!(!text.contains("unavailable"), "a healthy store never says unavailable: {text}");
+    }
+
+    #[test]
+    fn a_reminder_store_error_reads_as_unavailable_not_as_none() {
+        let now = 1_700_000_000;
+        let err = reminders_part(Err(kratos_memory::MemoryError::Other("disk gone".into())), now);
+        assert_eq!(err.as_deref(), Some(REMINDERS_UNAVAILABLE));
+        assert_eq!(reminders_part(Ok(Vec::new()), now), None);
+        let r = kratos_memory::Reminder {
+            id: 1,
+            text: "call the plumber".into(),
+            due_at: now + 3600,
+            created_at: now,
+            done: false,
+            notified: false,
+        };
+        let line = reminders_part(Ok(vec![r]), now).expect("one reminder ahead");
+        assert!(line.starts_with("1 reminder ahead") && line.contains("call the plumber"), "{line}");
     }
 
     #[test]

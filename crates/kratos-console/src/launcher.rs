@@ -99,7 +99,8 @@ pub fn run() -> i32 {
 
 #[cfg(windows)]
 mod windows {
-    use crate::protocol::WaitOutcome;
+    use super::SELF_NAME;
+    use crate::protocol::{WaitOutcome, EXIT_LAUNCH_FAILED};
     use std::io::{self, BufRead, Write};
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
@@ -193,7 +194,15 @@ mod windows {
                 return WaitOutcome::HandedOff;
             }
         }
-        WaitOutcome::Exited(child.wait().ok().and_then(|status| status.code()))
+        match child.wait() {
+            Ok(status) => WaitOutcome::Exited(status.code()),
+            // Never pretend success: the wait itself failed, so the outcome
+            // of kratos.exe is unknown and the launcher reports a failure.
+            Err(err) => {
+                eprintln!("{SELF_NAME}: lost track of kratos.exe while waiting for it: {err}");
+                WaitOutcome::Exited(Some(EXIT_LAUNCH_FAILED))
+            }
+        }
     }
 
     /// Keep a console the launcher owns on screen until Enter is pressed.
@@ -201,6 +210,9 @@ mod windows {
         eprint!("\nPress Enter to close this window…");
         let _ = io::stderr().flush();
         let mut line = String::new();
-        let _ = io::stdin().lock().read_line(&mut line);
+        // A closed or broken stdin cannot be waited on: say so and close.
+        if let Err(err) = io::stdin().lock().read_line(&mut line) {
+            eprintln!("\n{SELF_NAME}: cannot read the console input ({err}); closing.");
+        }
     }
 }

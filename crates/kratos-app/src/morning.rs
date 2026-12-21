@@ -131,6 +131,8 @@ pub struct MorningFacts {
     pub unread_mail: Option<u32>,
     /// Today's open reminders ("call the plumber at 11:00").
     pub reminders: Vec<String>,
+    /// The reminder store could not be read: say so instead of "none".
+    pub reminders_unavailable: bool,
     /// Yesterday's directives to KRATOS (short).
     pub asked: Vec<String>,
     /// Notes / memories stored yesterday.
@@ -150,6 +152,7 @@ impl MorningFacts {
             && self.events.is_empty()
             && self.unread_mail.is_none()
             && self.reminders.is_empty()
+            && !self.reminders_unavailable
             && self.asked.is_empty()
             && self.notes.is_empty()
             && self.apps.is_empty()
@@ -170,6 +173,9 @@ impl MorningFacts {
         }
         if !self.reminders.is_empty() {
             out.push(format!("Reminders today: {}.", self.reminders.join("; ")));
+        }
+        if self.reminders_unavailable {
+            out.push("Reminders: unavailable (the reminder store could not be read).".into());
         }
         if !self.apps.is_empty() {
             let apps: Vec<String> = self.apps.iter().take(5).map(|(a, m)| format!("{a} {}", minutes(*m))).collect();
@@ -239,6 +245,9 @@ pub fn template_lines(f: &MorningFacts) -> Vec<String> {
     }
     if let Some(r) = f.reminders.first() {
         today.push(format!("reminder: {r}"));
+    }
+    if f.reminders_unavailable {
+        today.push("reminders unavailable".into());
     }
     if !today.is_empty() {
         lines.push(format!("Today: {}.", today.join(", ")));
@@ -332,16 +341,22 @@ pub fn gather(rt: &KratosRuntime, now: DateTime<Local>) -> MorningFacts {
             .collect();
     }
     let horizon = end + 24 * 3600;
-    if let Ok(open) = rt.memory.reminders_open(20) {
-        f.reminders = open
-            .iter()
-            .filter(|r| r.due_at < horizon)
-            .map(|r| {
-                let at = chrono::DateTime::from_timestamp(r.due_at, 0).map(|d| d.with_timezone(&Local).format("%H:%M").to_string());
-                short(&format!("{}{}", r.text, at.map(|a| format!(" at {a}")).unwrap_or_default()), 50)
-            })
-            .take(3)
-            .collect();
+    match rt.memory.reminders_open(20) {
+        Ok(open) => {
+            f.reminders = open
+                .iter()
+                .filter(|r| r.due_at < horizon)
+                .map(|r| {
+                    let at = chrono::DateTime::from_timestamp(r.due_at, 0).map(|d| d.with_timezone(&Local).format("%H:%M").to_string());
+                    short(&format!("{}{}", r.text, at.map(|a| format!(" at {a}")).unwrap_or_default()), 50)
+                })
+                .take(3)
+                .collect();
+        }
+        Err(err) => {
+            tracing::warn!("morning briefing: reminders could not be read: {err}");
+            f.reminders_unavailable = true;
+        }
     }
     if cfg.general.activity_log {
         let sum = activity::summarize(&activity::day_via(&rt.engine.mind, y));
@@ -385,6 +400,7 @@ mod tests {
             events: vec!["10:00 Design review".into(), "15:00 Investor call".into()],
             unread_mail: Some(7),
             reminders: vec!["pay rent at 11:00".into()],
+            reminders_unavailable: false,
             asked: vec!["open roblox studio".into()],
             notes: vec![],
             apps: vec![("Code".into(), 190), ("RobloxStudio".into(), 75), ("chrome".into(), 40)],
@@ -404,6 +420,15 @@ mod tests {
         let bare = MorningFacts { when: "x".into(), greeting: "Morning".into(), ..MorningFacts::default() };
         assert!(bare.is_empty());
         assert!(!facts().is_empty());
+    }
+
+    #[test]
+    fn a_reminder_store_error_says_unavailable_instead_of_none() {
+        let f = MorningFacts { when: "x".into(), greeting: "Morning".into(), reminders_unavailable: true, ..MorningFacts::default() };
+        assert!(!f.is_empty(), "an unreadable store is still news");
+        assert!(f.prompt().contains("Reminders: unavailable"));
+        assert!(template_lines(&f).iter().any(|l| l.contains("reminders unavailable")), "{:?}", template_lines(&f));
+        assert!(!facts().prompt().contains("unavailable"));
     }
 
     #[test]

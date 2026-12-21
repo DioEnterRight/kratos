@@ -136,7 +136,11 @@ impl ActionGuard {
     /// Runaway detector for model-issued calls (a typed "volume up" four
     /// times is the user, not a loop, so direct commands skip this).
     pub fn check_runaway(&self, id: &str, args: &Value, now: Instant) -> Verdict {
-        let Ok(mut s) = self.state.lock() else { return Verdict::Allow };
+        // A poisoned lock means a thread panicked mid-update: the history can
+        // no longer be trusted, so the brake fails closed (halt), never open.
+        let Ok(mut s) = self.state.lock() else {
+            return Verdict::Runaway(format!("the action guard is unavailable (poisoned state); {id} was halted to stay safe"));
+        };
         let key = format!("{id}|{args}");
         while s.calls.front().is_some_and(|(t, _)| now.duration_since(*t) > RUNAWAY_WINDOW) {
             s.calls.pop_front();
@@ -152,8 +156,13 @@ impl ActionGuard {
 
     /// Launch rate limiter, applied to every launch whatever asked for it.
     pub fn check_launch(&self, id: &str, args: &Value, now: Instant) -> Verdict {
-        let Ok(mut s) = self.state.lock() else { return Verdict::Allow };
         let Some(app) = launched_app(id, args) else { return Verdict::Allow };
+        // Fail closed: with a poisoned history a repeat launch cannot be ruled out.
+        let Ok(mut s) = self.state.lock() else {
+            return Verdict::BlockedLaunch(format!(
+                "Blocked launch of {app}: the action guard is unavailable (poisoned state). Ask the user to restart KRATOS."
+            ));
+        };
         while s.launches.front().is_some_and(|(t, _, _)| now.duration_since(*t) > LAUNCH_WINDOW) {
             s.launches.pop_front();
         }
@@ -257,5 +266,22 @@ mod tests {
         }
         let gen = g.stop_generation();
         assert_eq!(g.stopped(), gen + 1);
+    }
+
+    #[test]
+    fn a_poisoned_guard_fails_closed() {
+        let g = std::sync::Arc::new(ActionGuard::new());
+        let g2 = std::sync::Arc::clone(&g);
+        let poisoner = std::thread::spawn(move || {
+            let _held = g2.state.lock().expect("fresh lock");
+            panic!("poison the guard state on purpose");
+        });
+        assert!(poisoner.join().is_err(), "the helper thread must panic");
+        assert!(g.state.is_poisoned());
+        let t = Instant::now();
+        assert!(matches!(g.check_launch("open_app", &open("chrome"), t), Verdict::BlockedLaunch(_)));
+        assert!(matches!(g.check_runaway("audio_matrix", &json!({ "op": "up" }), t), Verdict::Runaway(_)));
+        // calls that are not launches are not the launch limiter's business
+        assert_eq!(g.check_launch("audio_matrix", &json!({ "op": "up" }), t), Verdict::Allow);
     }
 }

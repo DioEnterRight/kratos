@@ -140,7 +140,15 @@ pub fn capture_area(area: Area, with_cursor: bool) -> Result<Frame> {
         biClrImportant: 0,
     };
     let mut bgra = vec![0u8; w as usize * h as usize * 4];
-    // SAFETY: the buffer holds exactly w*h 32-bit pixels as described by `info`.
+    // GetDIBits requires that the bitmap is NOT selected into a device
+    // context, so put the original object back before reading the pixels.
+    if !gdi.old.is_null() {
+        // SAFETY: `old` came from the SelectObject above on this same DC.
+        unsafe { SelectObject(gdi.mem_dc, gdi.old) };
+        gdi.old = ptr::null_mut();
+    }
+    // SAFETY: the buffer holds exactly w*h 32-bit pixels as described by `info`;
+    // the bitmap is deselected, as GetDIBits requires.
     let rows = unsafe { GetDIBits(gdi.mem_dc, gdi.bitmap, 0, h as u32, bgra.as_mut_ptr() as *mut c_void, &mut info, DIB_RGB_COLORS) };
     drop(gdi);
     if rows == 0 {
