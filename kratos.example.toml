@@ -176,6 +176,9 @@ voice_lock_ptt = false
 # Wake word spotter: strict (fewer false wakes) | normal | relaxed (wakes more easily).
 # With the voice lock on, a wake also needs the owner's voice.
 wake_sensitivity = "normal"
+# Patience: how long a pause (ms, 600..2000) must last before KRATOS treats your
+# sentence as finished. Gemini Live end-of-speech and the local VAD both follow it.
+patience_ms = 1000
 
 # ---------------------------------------------------------------------------
 # Safety: hardware-gated brakes and local confirmations.

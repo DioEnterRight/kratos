@@ -1980,7 +1980,21 @@ pub(crate) mod testkit {
                 "media" => Ok(json!({ "summary": "media key sent" })),
                 "speak" => Ok(json!({ "summary": "spoken" })),
                 "overlay" => Ok(json!({ "shapes": arg })),
-                "capture_screen" => Ok(json!({ "width": 64, "height": 32, "png_base64": "AAEC", "captured_ms": 1.5, "cursor": [3, 4] })),
+                "capture_screen" => {
+                    // three side-by-side 64x32 displays; the payload says where it came from
+                    let index = arg.get("monitor").and_then(Value::as_u64).unwrap_or(0);
+                    if index > 2 {
+                        return Err(KratosError::Denied(format!("there is no display #{index}")));
+                    }
+                    let x = 64 * index as i64;
+                    Ok(json!({ "width": 64, "height": 32, "png_base64": "AAEC", "captured_ms": 1.5, "cursor": [3, 4], "origin": [x, 0] }))
+                }
+                "monitors" => Ok(json!((0..3)
+                    .map(|i| {
+                        let b = json!({ "x": 64 * i, "y": 0, "width": 64, "height": 32 });
+                        json!({ "index": i, "bounds": b, "work": b, "primary": i == 0, "scale": if i == 2 { 1.5 } else { 1.0 } })
+                    })
+                    .collect::<Vec<_>>())),
                 "secret_store" => {
                     let name = arg["name"].as_str().unwrap_or("").to_string();
                     let value = arg["value"].as_str().unwrap_or("").to_string();
@@ -2135,6 +2149,7 @@ mod tests {
             ptt_hotkey: "Ctrl+Space".into(),
             agent_cursor: true,
             voice_lock: None,
+            patience_ms: Some(1200),
         };
         rt.apply_settings(update).unwrap();
         assert!(hooks.calls().iter().any(|c| c == "sys:secret_store"));

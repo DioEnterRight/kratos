@@ -26,6 +26,7 @@ use super::state::Spring;
 use super::voicelock::{EnrollHit, EnrollSheet};
 use super::wake::{WakeHit, WakeSheet};
 use crate::link::HudCommand;
+use kratos_core::config::{PATIENCE_DEFAULT_MS, PATIENCE_MAX_MS, PATIENCE_MIN_MS};
 use kratos_core::persona::STYLES;
 use kratos_core::settings::{
     mask, validate_update, SettingsSnapshot, SettingsUpdate, VoiceLockUpdate, GEMINI_VOICES, KEY_SLOTS, ORB_SWATCHES, VOICE_MODES,
@@ -35,6 +36,14 @@ use kratos_core::SecretValue;
 
 /// Number of key fields (Gemini, OpenAI, Brave, Home Assistant).
 pub const KEY_FIELDS: usize = KEY_SLOTS.len();
+/// The Patience slider's notches (ms of pause before a sentence counts as done).
+pub const PATIENCE_STOPS: [u32; 9] = [600, 750, 900, 1000, 1100, 1200, 1400, 1700, 2000];
+
+/// The notch nearest `ms` (the slider's knob).
+pub fn patience_notch(ms: u32) -> usize {
+    PATIENCE_STOPS.iter().enumerate().min_by_key(|(_, s)| s.abs_diff(ms)).map_or(0, |(i, _)| i)
+}
+
 /// Longest text accepted in one field.
 pub const FIELD_CAP: usize = 512;
 
@@ -77,6 +86,8 @@ pub enum SettingsHit {
     Rate(bool),
     /// Pitch: `true` = higher.
     Pitch(bool),
+    /// Patience slider notch (index into [`PATIENCE_STOPS`]).
+    Patience(u8),
     TestVoice,
     /// Reply style segment (index into [`STYLES`]).
     Style(u8),
@@ -136,6 +147,8 @@ pub struct SettingsPanel {
     pub tts_voice: Option<usize>,
     pub tts_rate: f32,
     pub tts_pitch: f32,
+    /// `[voice].patience_ms`: the pause that ends a spoken sentence.
+    pub patience_ms: u32,
     pub style: usize,
     pub orb: usize,
     pub focus: Option<Field>,
@@ -173,6 +186,7 @@ impl Default for SettingsPanel {
             tts_voice: None,
             tts_rate: 1.05,
             tts_pitch: 0.9,
+            patience_ms: PATIENCE_DEFAULT_MS,
             style: 0,
             orb: 1,
             focus: None,
@@ -214,6 +228,7 @@ impl SettingsPanel {
         self.tts_voice = (!wanted.is_empty()).then(|| snap.voices.iter().position(|v| v.to_ascii_lowercase().contains(&wanted))).flatten();
         self.tts_rate = if snap.tts_rate > 0.0 { snap.tts_rate } else { 1.05 };
         self.tts_pitch = if snap.tts_pitch > 0.0 { snap.tts_pitch } else { 0.9 };
+        self.patience_ms = snap.patience_ms.clamp(PATIENCE_MIN_MS, PATIENCE_MAX_MS);
         self.style = index_of(&STYLES, &snap.style).unwrap_or(0);
         self.orb = index_of(&ORB_SWATCHES, &snap.orb_color).unwrap_or(1);
         self.voice_lock = snap.voice_lock && snap.voiceprint;
@@ -409,6 +424,7 @@ impl SettingsPanel {
             tts_pitch: self.tts_pitch,
             ptt_hotkey: self.ptt.clone(),
             agent_cursor: self.agent_cursor,
+            patience_ms: Some(self.patience_ms),
             // never switched on without a voiceprint (enrollment turns it on itself)
             voice_lock: Some(Box::new(VoiceLockUpdate {
                 enabled: self.voice_lock && self.snapshot.voiceprint,
@@ -497,6 +513,10 @@ impl SettingsPanel {
             }
             SettingsHit::Pitch(up) => {
                 self.tts_pitch = ((self.tts_pitch + if up { 0.05 } else { -0.05 }) * 100.0).round().clamp(0.0, 200.0) / 100.0;
+                None
+            }
+            SettingsHit::Patience(i) => {
+                self.patience_ms = PATIENCE_STOPS[usize::from(i).min(PATIENCE_STOPS.len() - 1)];
                 None
             }
             SettingsHit::TestVoice => Some(PanelAction::Command(HudCommand::TestVoice)),
@@ -658,7 +678,25 @@ mod tests {
         assert_eq!(u.voice_mode, "continuous");
         assert_eq!(u.style, "normal");
         assert_eq!(u.orb_color, "#00E5FF");
+        assert_eq!(u.patience_ms, Some(PATIENCE_DEFAULT_MS), "the snapshot's patience is sent back untouched");
         assert_eq!(p.click(SettingsHit::TestVoice), Some(PanelAction::Command(HudCommand::TestVoice)));
+    }
+
+    #[test]
+    fn the_patience_slider_snaps_to_notches_and_saves() {
+        let mut p = SettingsPanel::new(snapshot());
+        p.show();
+        assert_eq!(PATIENCE_STOPS[patience_notch(p.patience_ms)], PATIENCE_DEFAULT_MS);
+        p.click(SettingsHit::Patience(5));
+        assert_eq!(p.patience_ms, 1200);
+        p.click(SettingsHit::Patience(200));
+        assert_eq!(p.patience_ms, PATIENCE_MAX_MS, "an out-of-range notch clamps to the last one");
+        assert_eq!(patience_notch(1_050), 3, "ties snap to the lower notch");
+        assert_eq!(patience_notch(10), 0);
+        assert!(PATIENCE_STOPS.windows(2).all(|w| w[0] < w[1]));
+        assert!(PATIENCE_STOPS[0] >= PATIENCE_MIN_MS && *PATIENCE_STOPS.last().unwrap() == PATIENCE_MAX_MS);
+        p.click(SettingsHit::Patience(1));
+        assert_eq!(p.build_update().unwrap().patience_ms, Some(750));
     }
 
     #[test]

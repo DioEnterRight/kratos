@@ -519,6 +519,16 @@ pub fn speech_like(samples: &[f32]) -> bool {
     (0.008..=0.42).contains(&zcr) && hf_ratio(samples) < 1.1
 }
 
+/// Length of one VAD frame (the engine feeds 20 ms frames).
+pub const VAD_FRAME_MS: u32 = 20;
+
+/// Hangover frames for a patience (ms of pause that ends a sentence): the
+/// local VAD closes the utterance exactly when the user has been quiet that
+/// long, matching the Gemini Live end-of-speech silence.
+pub fn hangover_for(patience_ms: u32) -> u32 {
+    patience_ms.div_ceil(VAD_FRAME_MS).max(1)
+}
+
 /// Voice activity detector with an adaptive noise floor and a spectral gate:
 /// a frame opens the gate only when it is louder than the floor by a margin
 /// *and* [`speech_like`]; once open, energy alone keeps it open (fricatives),

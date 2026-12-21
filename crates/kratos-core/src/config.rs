@@ -193,7 +193,19 @@ pub struct VoiceConfig {
     pub voice_lock_ptt: bool,
     /// Wake word spotter: `strict`, `normal` or `relaxed`.
     pub wake_sensitivity: String,
+    /// Patience: how long a pause (ms) must last before KRATOS treats the
+    /// sentence as finished ([`PATIENCE_MIN_MS`]..=[`PATIENCE_MAX_MS`]). The
+    /// Gemini Live end-of-speech silence and the local VAD hangover both
+    /// follow it, so mid-sentence pauses are not cut off.
+    pub patience_ms: u32,
 }
+
+/// Shortest pause that may end a spoken turn.
+pub const PATIENCE_MIN_MS: u32 = 600;
+/// Longest pause KRATOS waits before answering.
+pub const PATIENCE_MAX_MS: u32 = 2_000;
+/// Default patience: lets the owner breathe mid-sentence (900-1200 ms band).
+pub const PATIENCE_DEFAULT_MS: u32 = 1_000;
 
 impl Default for VoiceConfig {
     fn default() -> Self {
@@ -234,6 +246,7 @@ impl Default for VoiceConfig {
             voice_lock_sensitivity: "normal".into(),
             voice_lock_ptt: false,
             wake_sensitivity: "normal".into(),
+            patience_ms: PATIENCE_DEFAULT_MS,
         }
     }
 }
@@ -871,6 +884,9 @@ impl KratosConfig {
                 "voice.stt_provider must be gemini_live, whisper, openai_stt, windows_speech or auto, not `{}`",
                 self.voice.stt_provider
             )));
+        }
+        if !(PATIENCE_MIN_MS..=PATIENCE_MAX_MS).contains(&self.voice.patience_ms) {
+            return Err(crate::KratosError::Config(format!("voice.patience_ms must be between {PATIENCE_MIN_MS} and {PATIENCE_MAX_MS}")));
         }
         if !(0.0..=1.0).contains(&self.voice.fx_amount) {
             return Err(crate::KratosError::Config("voice.fx_amount must be between 0 and 1".into()));

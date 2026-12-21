@@ -91,6 +91,8 @@ pub struct LiveConfig {
     pub tools: Vec<Value>,
     /// WebSocket endpoint without the key (defaults to the public endpoint).
     pub endpoint_base: String,
+    /// End-of-speech silence in ms (`[voice].patience_ms`).
+    pub silence_ms: u32,
 }
 
 impl LiveConfig {
@@ -105,6 +107,7 @@ impl LiveConfig {
             language: String::new(),
             tools: Vec::new(),
             endpoint_base: LIVE_ENDPOINT.to_string(),
+            silence_ms: kratos_core::config::PATIENCE_DEFAULT_MS,
         }
     }
 
@@ -143,7 +146,9 @@ pub fn setup_message(cfg: &LiveConfig) -> Value {
             "automaticActivityDetection": {
                 "disabled": false,
                 "prefixPaddingMs": 40,
-                "silenceDurationMs": 650
+                // patience: a mid-sentence pause is not the end of the turn
+                "silenceDurationMs": cfg.silence_ms,
+                "endOfSpeechSensitivity": "END_SENSITIVITY_LOW"
             }
         }
     });
@@ -694,6 +699,12 @@ mod tests {
         assert_eq!(msg["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "Charon");
         assert_eq!(msg["setup"]["systemInstruction"]["parts"][0]["text"], "You are Kratos.");
         assert!(msg["setup"].get("inputAudioTranscription").is_some());
+        let vad = &msg["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
+        assert_eq!(vad["silenceDurationMs"], 1_000, "default patience");
+        assert_eq!(vad["endOfSpeechSensitivity"], "END_SENSITIVITY_LOW", "a pause is not the end of a sentence");
+        let mut patient = cfg();
+        patient.silence_ms = 1_400;
+        assert_eq!(setup_message(&patient)["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 1_400);
     }
 
     #[test]

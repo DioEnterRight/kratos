@@ -129,6 +129,13 @@ pub struct SettingsSnapshot {
     /// The WAKE · STARTUP sheet (wake word, speech-to-text, Start with Windows, briefing).
     #[serde(default)]
     pub wake: crate::wakeprefs::WakePrefs,
+    /// `[voice].patience_ms`: the pause that ends a spoken sentence.
+    #[serde(default = "default_patience")]
+    pub patience_ms: u32,
+}
+
+fn default_patience() -> u32 {
+    crate::config::PATIENCE_DEFAULT_MS
 }
 
 impl SettingsSnapshot {
@@ -171,6 +178,7 @@ impl SettingsSnapshot {
             voice_lock_ptt: cfg.voice.voice_lock_ptt,
             voiceprint: false,
             wake: crate::wakeprefs::WakePrefs::from_config(cfg),
+            patience_ms: cfg.voice.patience_ms,
         }
     }
 
@@ -199,6 +207,8 @@ pub struct SettingsUpdate {
     /// Voice lock switches (`None` = leave kratos.toml as it is; boxed to keep
     /// `HudCommand::SaveSettings` small).
     pub voice_lock: Option<Box<VoiceLockUpdate>>,
+    /// `[voice].patience_ms` (`None` = leave kratos.toml as it is).
+    pub patience_ms: Option<u32>,
 }
 
 /// The SETTINGS panel's voice lock switches.
@@ -314,6 +324,12 @@ pub fn validate_update(update: &mut SettingsUpdate) -> Result<(), String> {
         return Err("rate must be 0.5..3.0 and pitch 0.0..2.0".into());
     }
     update.ptt_hotkey = normalize_hotkey(&update.ptt_hotkey)?;
+    if let Some(ms) = update.patience_ms {
+        use crate::config::{PATIENCE_MAX_MS, PATIENCE_MIN_MS};
+        if !(PATIENCE_MIN_MS..=PATIENCE_MAX_MS).contains(&ms) {
+            return Err(format!("patience must be {PATIENCE_MIN_MS}..{PATIENCE_MAX_MS} ms, not {ms}"));
+        }
+    }
     if let Some(lock) = update.voice_lock.as_mut() {
         lock.sensitivity = lock.sensitivity.trim().to_ascii_lowercase();
         if !crate::voicelock::SENSITIVITIES.contains(&lock.sensitivity.as_str()) {
@@ -413,6 +429,9 @@ pub fn apply_to_toml(existing: Option<&str>, update: &SettingsUpdate) -> Result<
     set("voice", "tts_pitch", value(f64::from(update.tts_pitch)))?;
     set("voice", "ptt_hotkey", value(update.ptt_hotkey.as_str()))?;
     set("hud", "agent_cursor", value(update.agent_cursor))?;
+    if let Some(ms) = update.patience_ms {
+        set("voice", "patience_ms", value(i64::from(ms)))?;
+    }
     if let Some(lock) = &update.voice_lock {
         set("voice", "voice_lock", value(lock.enabled))?;
         set("voice", "voice_lock_sensitivity", value(lock.sensitivity.as_str()))?;
@@ -458,6 +477,7 @@ mod tests {
             ptt_hotkey: "space + ctrl".into(),
             agent_cursor: false,
             voice_lock: Some(Box::new(VoiceLockUpdate { enabled: true, sensitivity: " Strict ".into(), push_to_talk: true })),
+            patience_ms: Some(1200),
         }
     }
 
@@ -580,6 +600,15 @@ mod tests {
         assert_eq!(cfg.voice.onecore_voice, "Guy");
         assert!((cfg.voice.tts_rate - 1.05).abs() < 1e-6);
         assert_eq!(cfg.voice.ptt_hotkey, "Ctrl+Space");
+        assert_eq!(cfg.voice.patience_ms, 1200, "the Patience slider reaches kratos.toml");
+        let mut too_eager = update();
+        too_eager.patience_ms = Some(100);
+        assert!(validate_update(&mut too_eager).is_err(), "patience below the floor is refused");
+        let mut untouched = update();
+        untouched.patience_ms = None;
+        validate_update(&mut untouched).unwrap();
+        let kept = apply_to_toml(Some("[voice]\npatience_ms = 1500\n"), &untouched).unwrap();
+        assert_eq!(KratosConfig::from_toml(&kept).unwrap().voice.patience_ms, 1500);
         // everything else stays at its default
         assert_eq!(cfg.voice.whisper_url, KratosConfig::default().voice.whisper_url);
     }

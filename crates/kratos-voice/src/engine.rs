@@ -414,6 +414,8 @@ pub struct VoiceSettings {
     pub voice_lock: Option<VoiceLockConfig>,
     /// Wake word mode (`None` = off or no wake word enrolled); filled in by the host.
     pub wake: Option<WakeConfig>,
+    /// `[voice].patience_ms`: the pause that ends a spoken sentence (local VAD and Gemini Live).
+    pub patience_ms: u32,
 }
 
 fn redacted(value: &Option<String>) -> &'static str {
@@ -452,6 +454,7 @@ impl std::fmt::Debug for VoiceSettings {
             .field("jarvis_fx", &self.jarvis_fx)
             .field("fx_amount", &self.fx_amount)
             .field("voice_lock", &self.voice_lock)
+            .field("patience_ms", &self.patience_ms)
             .finish()
     }
 }
@@ -523,6 +526,7 @@ impl VoiceSettings {
             barge_in: v.barge_in,
             jarvis_fx: v.jarvis_fx,
             fx_amount: v.fx_amount.clamp(0.0, 1.0),
+            patience_ms: v.patience_ms.clamp(kratos_core::config::PATIENCE_MIN_MS, kratos_core::config::PATIENCE_MAX_MS),
             voice_lock: None,
             wake: None,
         }
@@ -1012,9 +1016,14 @@ pub struct UtteranceSegmenter {
 
 impl UtteranceSegmenter {
     pub fn new(rate: u32) -> Self {
+        Self::with_patience(rate, kratos_core::config::PATIENCE_DEFAULT_MS)
+    }
+
+    /// A segmenter that closes an utterance after `patience_ms` of quiet.
+    pub fn with_patience(rate: u32, patience_ms: u32) -> Self {
         let rate = rate.max(8_000) as usize;
         let mut vad = VoiceActivityDetector::new();
-        vad.hangover_frames = 30;
+        vad.hangover_frames = crate::dsp::hangover_for(patience_ms);
         Self {
             vad,
             frame: rate / 50,
@@ -1356,6 +1365,8 @@ struct LinkPlan {
     voice: String,
     language: String,
     endpoint: String,
+    /// Gemini Live end-of-speech silence (the patience).
+    silence_ms: u32,
 }
 
 struct LiveLink {
@@ -1487,6 +1498,7 @@ async fn live_link_main(
         cfg.tools = tools.clone();
         cfg.language = plan.language.clone();
         cfg.endpoint_base = plan.endpoint.clone();
+        cfg.silence_ms = plan.silence_ms;
 
         let connect = tokio::time::timeout(CONNECT_TIMEOUT, realtime::connect_split(&cfg));
         tokio::pin!(connect);
@@ -1697,12 +1709,14 @@ struct ListenState {
 }
 
 impl ListenState {
-    fn new(one_turn: bool) -> Self {
+    fn new(one_turn: bool, patience_ms: u32) -> Self {
+        let mut vad = VoiceActivityDetector::new();
+        vad.hangover_frames = crate::dsp::hangover_for(patience_ms);
         Self {
             started: Instant::now(),
             heard_speech: false,
             one_turn,
-            vad: VoiceActivityDetector::new(),
+            vad,
             live_frames: Vec::with_capacity(FRAME * LIVE_SEND_FRAMES),
             last_speech: None,
             preroll: VecDeque::new(),
@@ -1879,6 +1893,7 @@ impl Worker {
         tx: Sender<Msg>,
     ) -> Self {
         let now = Instant::now();
+        let segmenter = UtteranceSegmenter::with_patience(STREAM_RATE, s.patience_ms);
         Self {
             route_label: describe_route(&route),
             voice_lock: s.voice_lock.as_ref().map(UplinkLock::new),
@@ -1897,7 +1912,7 @@ impl Worker {
             last_chunk_at: now,
             frame_buf: Vec::new(),
             listen: None,
-            segmenter: UtteranceSegmenter::new(STREAM_RATE),
+            segmenter,
             player: None,
             player_retry_at: None,
             player_idle_since: None,
@@ -2670,7 +2685,7 @@ impl Worker {
         if let Some(lock) = self.voice_lock.as_mut() {
             lock.reset();
         }
-        self.listen = Some(ListenState::new(!self.s.continuous));
+        self.listen = Some(ListenState::new(!self.s.continuous, self.s.patience_ms));
         self.echo = EchoGuard::new(self.s.barge_in);
         self.segmenter.reset();
         self.warm_until = None;
@@ -3097,6 +3112,7 @@ impl Worker {
             voice,
             language: self.s.language.clone(),
             endpoint: self.s.live_endpoint.clone(),
+            silence_ms: self.s.patience_ms,
         };
         match spawn_live_link(id, plan, self.host.clone(), self.tx.clone(), self.shared.clone()) {
             Ok(link) => {
@@ -3704,14 +3720,29 @@ mod tests {
         let mut events = seg.push(&sine(300.0, 16_000, 0.6, 0.3));
         assert_eq!(events.first(), Some(&SegmentEvent::SpeechStarted));
         assert!(seg.is_active());
-        events.extend(seg.push(&quiet(1.0)));
+        events.extend(seg.push(&quiet(1.3)));
         let utterances: Vec<&Vec<f32>> =
             events.iter().filter_map(|e| if let SegmentEvent::Utterance(u) = e { Some(u) } else { None }).collect();
         assert_eq!(utterances.len(), 1, "{events:?}");
         let len = utterances[0].len();
-        // pre-roll (≤ 300 ms) + 600 ms speech + ~600 ms hangover.
-        assert!(len > 16_000 && len < 26_000, "utterance length {len}");
+        // pre-roll (≤ 300 ms) + 600 ms speech + 1 s patience.
+        assert!(len > 24_000 && len < 32_000, "utterance length {len}");
         assert!(!seg.is_active());
+    }
+
+    #[test]
+    fn segmenter_waits_out_a_pause_shorter_than_the_patience() {
+        let mut seg = UtteranceSegmenter::with_patience(16_000, 1_200);
+        seg.push(&quiet(1.0));
+        let mut events = seg.push(&sine(300.0, 16_000, 0.5, 0.3));
+        events.extend(seg.push(&quiet(0.9)));
+        assert!(!events.iter().any(|e| matches!(e, SegmentEvent::Utterance(_))), "a 0.9 s pause is mid-sentence: {events:?}");
+        events.extend(seg.push(&sine(300.0, 16_000, 0.5, 0.3)));
+        events.extend(seg.push(&quiet(1.5)));
+        let cuts = events.iter().filter(|e| matches!(e, SegmentEvent::Utterance(_))).count();
+        assert_eq!(cuts, 1, "both halves arrive as one sentence: {events:?}");
+        assert_eq!(crate::dsp::hangover_for(1_000), 50);
+        assert_eq!(crate::dsp::hangover_for(1_010), 51, "never closes early");
     }
 
     #[test]
@@ -4017,6 +4048,7 @@ mod tests {
             voice: "Charon".into(),
             language: "auto".into(),
             endpoint,
+            silence_ms: 1_000,
         };
         let link = spawn_live_link(1, plan, host.clone(), tx, Arc::new(Mutex::new(LinkShared::default()))).expect("link thread");
         link.tx.send(LinkIn::Audio(pcm16le_bytes(&sine(300.0, 16_000, 0.04, 0.3)))).unwrap();
@@ -4447,7 +4479,7 @@ mod tests {
     fn auto_mode_sends_audio_only_while_the_user_speaks_and_opens_fast() {
         let host = Arc::new(MockHost::default());
         let (mut w, _msgs, mut link, _events) = worker_with_link(host);
-        w.listen = Some(ListenState::new(false));
+        w.listen = Some(ListenState::new(false, 1_000));
         let mut seed = 7u32;
         // 2 s of fan noise and hum: nothing goes to Gemini
         for i in 0..100 {
@@ -4480,9 +4512,25 @@ mod tests {
         let onset = onset.expect("speech opened the uplink");
         assert!(onset * 20 <= 60, "speech onset detected in {} ms", onset * 20);
         assert!(w.listen.as_ref().unwrap().hearing(Instant::now()), "LISTENING only on detected speech");
-        // silence: the utterance closes within 500 ms and audioStreamEnd follows
+        // a 700 ms breath mid-sentence does not end the turn (the old 360 ms hangover cut him off here)
+        for _ in 0..35 {
+            w.on_frame(noise(&mut seed, FRAME, 0.004));
+            assert!(
+                !link_messages(&mut link).iter().any(|m| matches!(m, LinkIn::StreamEnd)),
+                "a thinking pause shorter than the patience never ends the turn"
+            );
+        }
+        for i in 0..10 {
+            let mut frame = voice(FRAME, (25 + i) * FRAME);
+            for (v, n) in frame.iter_mut().zip(noise(&mut seed, FRAME, 0.004)) {
+                *v += n;
+            }
+            w.on_frame(frame);
+        }
+        assert!(link_messages(&mut link).iter().any(|m| matches!(m, LinkIn::Audio(_))), "the rest of the sentence still streams");
+        // silence: the utterance closes once the patience (1 s) has passed and audioStreamEnd follows
         let mut ended = None;
-        for i in 0..50 {
+        for i in 0..100 {
             w.on_frame(noise(&mut seed, FRAME, 0.004));
             if link_messages(&mut link).iter().any(|m| matches!(m, LinkIn::StreamEnd)) {
                 ended = Some(i + 1);
@@ -4490,7 +4538,7 @@ mod tests {
             }
         }
         let ended = ended.expect("end of utterance sent");
-        assert!(ended * 20 <= 500, "end of utterance after {} ms", ended * 20);
+        assert!((1_000..=1_200).contains(&(ended * 20)), "end of utterance after {} ms, patience is 1000 ms", ended * 20);
         assert!(w.turn.speech_end.is_some());
         for _ in 0..50 {
             w.on_frame(noise(&mut seed, FRAME, 0.004));

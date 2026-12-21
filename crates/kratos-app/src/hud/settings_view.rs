@@ -4,7 +4,7 @@
 //! APPEARANCE — with underline fields, glass pill segments, chevron steppers
 //! and lens swatches. Model and behaviour: [`crate::hud::settings`].
 
-use super::super::settings::{Field, SettingsHit, KEY_FIELDS};
+use super::super::settings::{patience_notch, Field, SettingsHit, KEY_FIELDS, PATIENCE_STOPS};
 use super::{rgba, Ctx, GlassList, Icon, Ink, Painter, Rect, WHITE};
 use crate::hud::frame::{glass_kind, GlassShape};
 use crate::hud::input::Region;
@@ -211,6 +211,49 @@ fn stepper(
     let fitted = ink.fit(value, &st, w - 2.0 * b - 12.0 * k);
     ink.put_center(&fitted, x + w * 0.5, y + h * 0.5 - ink.lh(&st) * 0.5, &st);
     p.rule(x + b + 4.0 * k, y + h, x + w - b - 4.0 * k, y + h, 0.6 * k, rgba(c.faint, 0.5 * a), 0.0);
+    y + h
+}
+
+/// A notched slider: a light track, a lit run up to the knob and one click
+/// target per notch; returns the row's bottom.
+fn slider(
+    c: &Ctx,
+    p: &mut Painter,
+    out: &mut BuildOutput,
+    x: f32,
+    y: f32,
+    w: f32,
+    selected: usize,
+    notches: usize,
+    hit: impl Fn(u8) -> SettingsHit,
+    a: f32,
+) -> f32 {
+    let k = c.l.k;
+    let h = 22.0 * k;
+    let n = notches.max(2);
+    let pad = 8.0 * k;
+    let span = w - 2.0 * pad;
+    let at = |i: usize| x + pad + span * i as f32 / (n - 1) as f32;
+    let cy = y + h * 0.5;
+    p.rule(x + pad, cy, x + w - pad, cy, 1.0 * k, rgba(c.faint, 0.6 * a), 0.0);
+    let knob = at(selected.min(n - 1));
+    p.rule(x + pad, cy, knob, cy, 1.6 * k, rgba(c.acc, 0.95 * a), 4.0 * k);
+    let cell = span / (n - 1) as f32;
+    for i in 0..n {
+        let tx = at(i);
+        let h_id = hit(i as u8);
+        let hv = hover(c, h_id);
+        let lit = i <= selected;
+        let tall = if i == 0 || i == n - 1 { 6.0 } else { 4.0 } * k;
+        p.line(tx, cy - tall, tx, cy + tall, 0.8 * k, rgba(if lit { c.acc } else { c.faint }, (0.55 + 0.45 * hv) * a));
+        if hv > 0.02 && i != selected {
+            p.glow(tx, cy, 9.0 * k, rgba(c.acc, 0.18 * hv * a));
+        }
+        region(out, h_id, Rect::new(tx - cell * 0.5, y, cell, h));
+    }
+    p.glow(knob, cy, 12.0 * k, rgba(c.acc, 0.3 * a));
+    p.fill(Rect::centered(knob, cy, 12.0 * k, 12.0 * k), 6.0 * k, rgba(mix(c.acc, WHITE, 0.65), a));
+    p.ring(knob, cy, 7.5 * k, 1.0 * k, rgba(mix(c.acc, WHITE, 0.3), 0.9 * a), 3.0 * k);
     y + h
 }
 
@@ -427,11 +470,19 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     field(c, p, ink, out, r, Field::Ollama, &panel.field_text(Field::Ollama), None, a);
     y = r.bottom() + 4.0 * k;
     y = hint(ink, col.x, y, col.w, "Local brain · ollama.com", c.faint, a) + 12.0 * k;
-    label(c, ink, col.x, y, "VOICE ROUTE", a);
+    y = label(c, ink, col.x, y, "VOICE ROUTE", a);
     let rst = ink.st(FontFace::Mono, 10.5, rgba(c.text, a));
     let route = if panel.snapshot.voice_route.is_empty() { "—".to_string() } else { panel.snapshot.voice_route.clone() };
     let fitted = ink.fit(&route, &rst, col.w);
-    ink.put(&fitted, col.x, y + 16.0 * k, &rst);
+    ink.put(&fitted, col.x, y, &rst);
+    y += ink.lh(&rst) + 14.0 * k;
+    // patience: how long a pause lasts before KRATOS answers
+    let ly = label(c, ink, col.x, y, "PATIENCE · PAUSE BEFORE REPLY", a);
+    let vst = ink.st(FontFace::Mono, 10.0, rgba(mix(c.acc, WHITE, 0.55), a));
+    let value = format!("{:.1} s", panel.patience_ms as f32 / 1000.0);
+    ink.put_right(&value, col.right(), y - 1.0 * k, &vst);
+    y = slider(c, p, out, col.x, ly, col.w, patience_notch(panel.patience_ms), PATIENCE_STOPS.len(), SettingsHit::Patience, a) + 4.0 * k;
+    hint(ink, col.x, y, col.w, "Longer = waits while you think mid-sentence", c.faint, a);
 
     // 04 APPEARANCE
     let col = cols[3];
