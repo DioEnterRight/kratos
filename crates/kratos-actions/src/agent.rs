@@ -1622,6 +1622,44 @@ mod tests {
         assert!(hits.iter().any(|h| h.content.contains("Feedback")), "the preference is remembered");
     }
 
+    /// First only promises ("on it"), then asks the owner a question.
+    struct Promiser {
+        step: Mutex<u32>,
+        nudged: Mutex<bool>,
+    }
+
+    impl Brain for Promiser {
+        fn label(&self) -> String {
+            "promiser".into()
+        }
+        fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+            let mut step = self.step.lock().unwrap();
+            *step += 1;
+            if *step == 1 {
+                return reply("On it, I'll take care of that right away.", vec![]);
+            }
+            *self.nudged.lock().unwrap() = messages.last().is_some_and(|m| m.content == kratos_core::announce::NUDGE);
+            reply(
+                "",
+                vec![ToolCall {
+                    id: "q1".into(),
+                    name: "ask_user".into(),
+                    arguments: json!({ "question": "Which chat should I message?" }),
+                }],
+            )
+        }
+    }
+
+    #[test]
+    fn a_promise_is_pushed_to_act_and_a_question_waits_for_the_owner() {
+        let brain = Arc::new(Promiser { step: Mutex::new(0), nudged: Mutex::new(false) });
+        let (_d, agent, _hooks) = mock_agent(brain.clone());
+        let out = agent.handle("do the thing we discussed earlier", Source::Hud);
+        assert!(*brain.nudged.lock().unwrap(), "the announce-only reply did not end the task");
+        assert_eq!(*brain.step.lock().unwrap(), 2);
+        assert_eq!(out.text, "Which chat should I message?", "the turn ends on the question, which is spoken");
+    }
+
     /// A slow model that opens a new app every round, forever.
     struct Busy {
         rounds: Mutex<u32>,

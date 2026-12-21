@@ -2265,6 +2265,9 @@ mod tests {
         assert_eq!(snap.instructions, "Call me Boss.\nAlways answer in Hindi.");
         let text_prompt = rt.agent.system_prompt("hello");
         let live_prompt = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone()).system_prompt();
+        // repeated as the very last block of the text prompt, after the live context and memory
+        let last = text_prompt.rfind("Always answer in Hindi.").unwrap();
+        assert!(last > text_prompt.find("Live context").unwrap(), "owner instructions close the prompt");
         for prompt in [&text_prompt, &live_prompt] {
             let owner = prompt.find("Owner instructions (MUST be followed").expect("owner block");
             assert!(prompt.contains("Always answer in Hindi."));
