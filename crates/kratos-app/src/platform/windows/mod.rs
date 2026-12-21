@@ -39,6 +39,7 @@ pub(crate) mod uia;
 mod windows_mgmt;
 mod winwatch;
 mod wlan;
+pub mod zorder;
 
 pub(crate) use crate::platform::logic::wide;
 pub use shell::shell_open;

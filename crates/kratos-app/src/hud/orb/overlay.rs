@@ -19,6 +19,7 @@ use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
 use super::store::{self, Corner, OrbStore};
 use super::{OrbAction, OrbInput, OrbPanelInfo, OrbSettings};
 use crate::hud::cursor::{cursor_image, working_cursor_image, CursorKind};
+use crate::platform::logic::zorder::TopmostGuard;
 use anyhow::{anyhow, Context};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -161,6 +162,8 @@ pub struct OrbOverlay {
     confirm: OrbConfirm,
     /// The caption currently shows the pending action's "Hold: …" label (pinned, no fade-out).
     confirm_caption: bool,
+    /// Paces the topmost re-check of the orb (and its glass panel).
+    topmost: TopmostGuard,
 }
 
 /// Win32 handle of a winit window (`None` elsewhere).
@@ -646,6 +649,7 @@ impl OrbOverlay {
             resized: false,
             confirm: OrbConfirm::new(ConfirmConfig::for_scale(scale as f32)),
             confirm_caption: false,
+            topmost: TopmostGuard::new(),
         };
         overlay.apply_native_style();
         if overlay.settings.system_cursor {
@@ -682,8 +686,19 @@ impl OrbOverlay {
             self.cursor = None;
             self.confirm.abort_hold();
         }
+        let before = crate::platform::foreground_window();
         self.window.set_visible(visible);
         if visible {
+            // showing must never take the focus from the user's app
+            let ours = native_handle(&self.window);
+            if ours.is_some() && crate::platform::foreground_window() == ours && before != ours {
+                if let Some(prev) = before {
+                    if !crate::platform::bring_to_front(prev) {
+                        tracing::debug!("orb: could not hand the focus back after showing");
+                    }
+                }
+            }
+            self.topmost.nudge();
             self.appear = 0.0;
             self.last_frame = None;
             self.apply_native_style();
@@ -974,6 +989,7 @@ impl OrbOverlay {
             self.set_window_rect(rect);
         }
         self.anim.open = true;
+        self.topmost.nudge();
         // the orb contracts as the menu blooms out of it
         self.press = 1.0;
         self.opened_at = Some(Instant::now());
@@ -1017,6 +1033,7 @@ impl OrbOverlay {
         self.hover_item = None;
         self.pressed_item = None;
         self.opened_at = None;
+        self.topmost.nudge();
         let o = layout.collapsed_origin;
         let side = self.side as i32;
         self.set_window_rect([o[0], o[1], o[0] + side, o[1] + side]);
@@ -1096,6 +1113,7 @@ impl OrbOverlay {
                 }
             }
             GestureEvent::DragEnd => {
+                self.topmost.nudge();
                 self.drag_grab = None;
                 self.settle();
             }
@@ -1237,6 +1255,8 @@ impl OrbOverlay {
     }
 
     fn mouse_input(&mut self, state: ElementState, button: MouseButton, t: f64) {
+        // every click is a moment another window may have slid above: re-check next frame
+        self.topmost.nudge();
         let pos = self.cursor.unwrap_or_else(|| self.center());
         let on_orb = match &self.layout {
             Some(l) => l.on_orb(pos),
@@ -1311,6 +1331,17 @@ impl OrbOverlay {
         }
     }
 
+    /// Lifts the orb (and its open glass panel, the same window) back above
+    /// foreign windows that slid over it, without activating it.
+    fn keep_on_top(&mut self, now: Instant) {
+        let Some(hwnd) = native_handle(&self.window) else { return };
+        let t = self.secs(now);
+        if self.topmost.due(t, crate::platform::foreground_window()) && crate::platform::keep_overlay_topmost(hwnd) {
+            self.topmost.raised(t);
+            tracing::debug!("orb: lifted back above a covering window");
+        }
+    }
+
     /// Hands a hold-to-confirm verdict to the host.
     fn confirm_verdict(&mut self, verdict: Option<ConfirmVerdict>) {
         let action = match verdict {
@@ -1371,6 +1402,7 @@ impl OrbOverlay {
             self.reconfigure();
         }
         self.update_cursor_icon();
+        self.keep_on_top(now);
         if self.occluded {
             return Ok(());
         }

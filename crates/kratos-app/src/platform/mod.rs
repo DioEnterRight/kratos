@@ -906,6 +906,22 @@ pub fn set_window_rect(hwnd: isize, rect: [i32; 4]) -> bool {
     }
 }
 
+/// Lift an overlay (orb, glass panel, ghost, marks) back above the foreign
+/// windows covering it, under KRATOS's own overlays, without activating it
+/// (`SWP_NOACTIVATE`). Returns true when it moved. Pace the calls with
+/// [`logic::zorder::TopmostGuard`].
+pub fn keep_overlay_topmost(hwnd: isize) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::zorder::keep_topmost(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
+
 /// Let an overlay window take keyboard focus (`WS_EX_NOACTIVATE` off) while
 /// its pop-up is open, or make it passive again.
 pub fn set_overlay_focusable(hwnd: isize, focusable: bool) -> bool {
