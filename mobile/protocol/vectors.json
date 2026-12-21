@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "handshakes": [
+    {
+      "mode": "pair",
+      "id": "p-0123456789abcdef",
+      "psk": "gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A",
+      "phone_private": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "phone_epk": "BFFcPW6545a5BNP-yn9U_c0MwemXvzddylFa0KbDtANfRTa-OlDzGPv5pUdZAqIhUCvvDVfgjFOyzApW8X2fk1Q",
+      "phone_nonce": "CAkKCwwNDg8QERITFBUWFw",
+      "pc_private": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2A",
+      "pc_epk": "BCYe-9NVDPBo7wE-1zZroy9db-VXtLKrzoreWMuhaKVeF4igsppWpqvsQITAyWvT3LymtQfzXb6p6YVwhHnYvck",
+      "pc_nonce": "ZGVmZ2hpamtsbW5vcHFycw",
+      "shared_secret": "dDTyxS4NCNxzOUquPS1V1biLxXDyHMK4-LgLJz3b928",
+      "transcript_hash": "d7jXcZNgLLXBERKI-8G3b_LxqcERauFfuqfgsCAc7WM",
+      "key_phone_to_pc": "BZfNeNDOv0qMizVK2pFA9_A4kQtNRYCmNQENgpYRcZ4",
+      "key_pc_to_phone": "Tvus93m03_9rc66RI3dhBaFjUkriRHWmzWDKoFTtwF4",
+      "pc_mac": "2blijhbiqBakw-uHulKtNrrM2yPfpdek-0-_VboxPiE",
+      "phone_mac": "d8SHzVXFgPJ5rjSbw8jxNw6Ca8OR-zIS0z6IoVeUglw",
+      "phone_to_pc": [
+        {
+          "counter": 0,
+          "plain": "{\"t\":\"ping\"}",
+          "frame": "CV0QASKdLBGTZTy950VM02G_iChjhFmASZUo7w"
+        },
+        {
+          "counter": 1,
+          "plain": "{\"t\":\"ask\",\"id\":1,\"text\":\"kholo Chrome ✓\"}",
+          "frame": "66X1m5MBaQ4N6S_VBOD35D7nkRCSfWEbb-GzLTRnJpmiaZP-xjDgQuvY4sxPhowck-4DWyxV6Kts7U9b"
+        }
+      ],
+      "pc_to_phone": [
+        {
+          "counter": 0,
+          "plain": "{\"t\":\"ping\"}",
+          "frame": "vOrgF8diWfUoBHC2komm6cVGTrWHOU3_OdC8Zw"
+        },
+        {
+          "counter": 1,
+          "plain": "{\"t\":\"ask\",\"id\":1,\"text\":\"kholo Chrome ✓\"}",
+          "frame": "0H9Ed5-VamHDGD7SPwhaqdSqYUtcSBYl86wqc08w3XnjNpQNnK5BfFnk_8itQYKG71F3uZjCGHmShiyL"
+        }
+      ]
+    },
+    {
+      "mode": "device",
+      "id": "d-fedcba9876543210",
+      "psk": "oaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-v8A",
+      "phone_private": "ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0-P0A",
+      "phone_epk": "BB8UAUa_sbJR-E9N2-DUzc_Xev2YSpUg41eUAh-DErue7JlaCLH6dwTfPcwLUKlmUmP7dxH5X5-KRJxQluR8iSs",
+      "phone_nonce": "KCkqKywtLi8wMTIzNDU2Nw",
+      "pc_private": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-f4A",
+      "pc_epk": "BL1XFLnCBABBHx5R2_9jZH8F0dcLVfwgDGytEML0YU3B5QSFYvcx9UVzwEIk2XOpFqWfUmqCaAdvwc-pKl8UPxk",
+      "pc_nonce": "hIWGh4iJiouMjY6PkJGSkw",
+      "shared_secret": "psDSEfral3jsmZm3NiculJd0owizmTk-ge3ZG8VUCY0",
+      "transcript_hash": "TJcMDR5Cz8goV627n_sBYkkwwK_7Ke9zGO3OLbdf5zI",
+      "key_phone_to_pc": "CBEKtNTphCfkxFWw3XByG3-4NHq50wZtskdPHkqCpLY",
+      "key_pc_to_phone": "BJlYR-u7Kk01Z9SqMFDsk7mL4HdRzYNiRDH373mosHA",
+      "pc_mac": "51-UEs_zc2YLjaqLHok6xBNFkIMSoBxL6yXjp-mUSZc",
+      "phone_mac": "0_lggadFxESw_eeZVXmk5ZOiToC5Zw7Qh1Mi3M9Kf3c",
+      "phone_to_pc": [
+        {
+          "counter": 0,
+          "plain": "{\"t\":\"ping\"}",
+          "frame": "09qULKUKZZEMbpTHCSeqEiblzS3vJgiqnp6-PA"
+        },
+        {
+          "counter": 1,
+          "plain": "{\"t\":\"ask\",\"id\":1,\"text\":\"kholo Chrome ✓\"}",
+          "frame": "at0_-wPQHYVxFAs7ZCLHgG8RbXhBFw1ORhTVDOfSHT2CrGQC_5US5-vXXf0YCL5041YEy4EOYBo-cdI2"
+        }
+      ],
+      "pc_to_phone": [
+        {
+          "counter": 0,
+          "plain": "{\"t\":\"ping\"}",
+          "frame": "dwCQJLNrdmyxbAJ4bn0yQLLkWR_tydvoj8I5IQ"
+        },
+        {
+          "counter": 1,
+          "plain": "{\"t\":\"ask\",\"id\":1,\"text\":\"kholo Chrome ✓\"}",
+          "frame": "9J-lRUWIyBn09gGBS8mLsMmUmMlZrpCUxYVQdaMLuTC65NjYXI8G3BrrpzVeiNyFFcypSIXC9RKlEPBb"
+        }
+      ]
+    }
+  ],
+  "pairing_link": {
+    "link": "kratos://pair?v=1&i=p-0123456789abcdef&k=gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A&p=47815&h=192.168.1.20,my-pc.local&n=My%20PC",
+    "id": "p-0123456789abcdef",
+    "key": "gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A",
+    "port": 47815,
+    "hosts": [
+      "192.168.1.20",
+      "my-pc.local"
+    ],
+    "name": "My PC"
+  }
+}
