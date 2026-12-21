@@ -4,11 +4,21 @@
 //! the only place in the voice crate that touches audio hardware. All
 //! processing (filters, VAD, resampling, WAV) stays in [`crate::dsp`].
 
+use crate::ring::SampleRing;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Microphone ring: about 1.4 s at 48 kHz (the voice thread reads every few ms).
+const CAPTURE_RING: usize = 1 << 16;
+/// Largest chunk handed to the voice thread at once.
+const CAPTURE_CHUNK_MAX: usize = 4_096;
+/// How often a blocked capture read looks at the ring again.
+const CAPTURE_POLL: Duration = Duration::from_millis(2);
+/// Speaker ring: about 11 s at 48 kHz; longer pushes wait in the producer backlog.
+const PLAYBACK_RING: usize = 1 << 19;
 
 /// A microphone or speaker enumerated from the host.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -112,26 +122,52 @@ pub struct CaptureHandle {
     pub sample_rate: u32,
     pub channels: u16,
     pub device_name: String,
-    chunks: Receiver<CaptureChunk>,
+    ring: Arc<SampleRing>,
     dropped_chunks: Arc<AtomicUsize>,
     fault: Arc<StreamFault>,
 }
 
 impl CaptureHandle {
-    /// Non-blocking receive of the next mono chunk.
+    /// Non-blocking receive of the audio captured since the last call
+    /// (at most [`CAPTURE_CHUNK_MAX`] samples).
     pub fn try_next_chunk(&self) -> Option<CaptureChunk> {
-        self.chunks.try_recv().ok()
+        let n = self.ring.len().min(CAPTURE_CHUNK_MAX);
+        if n == 0 {
+            return None;
+        }
+        let mut chunk = vec![0.0f32; n];
+        let got = self.ring.pop_into(&mut chunk);
+        chunk.truncate(got);
+        Some((self.sample_rate, chunk))
     }
 
-    /// Blocking receive, used by dedicated worker threads.
+    /// Blocking receive, used by dedicated worker threads. Fails once the
+    /// device reports a fatal error.
     pub fn recv_chunk(&self) -> Result<CaptureChunk, String> {
-        self.chunks.recv().map_err(|_| "capture stream closed".to_string())
+        loop {
+            if let Some(chunk) = self.try_next_chunk() {
+                return Ok(chunk);
+            }
+            if self.fault.failed() {
+                return Err(format!("capture stream closed: {}", self.fault.message()));
+            }
+            std::thread::sleep(CAPTURE_POLL);
+        }
     }
 
-    /// Blocking receive bounded by `timeout`; `None` on timeout or when the
-    /// stream has closed.
-    pub fn recv_chunk_timeout(&self, timeout: std::time::Duration) -> Option<CaptureChunk> {
-        self.chunks.recv_timeout(timeout).ok()
+    /// Blocking receive bounded by `timeout`; `None` on timeout or after a
+    /// fatal device error.
+    pub fn recv_chunk_timeout(&self, timeout: Duration) -> Option<CaptureChunk> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(chunk) = self.try_next_chunk() {
+                return Some(chunk);
+            }
+            if self.fault.failed() || Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(CAPTURE_POLL);
+        }
     }
 
     /// Number of chunks discarded because the consumer fell behind.
@@ -166,7 +202,7 @@ fn pick_device(
 fn run_input<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    tx: SyncSender<CaptureChunk>,
+    ring: Arc<SampleRing>,
     dropped: Arc<AtomicUsize>,
     fault: Arc<StreamFault>,
     label: &str,
@@ -176,23 +212,19 @@ where
     f32: FromSample<T>,
 {
     let channels = config.channels.max(1) as usize;
-    let rate = config.sample_rate;
     let err_label = label.to_string();
     let stream = device
         .build_input_stream(
             config,
             move |data: &[T], _: &_| {
-                let mut mono = Vec::with_capacity(data.len() / channels);
-                for frame in data.chunks(channels) {
-                    let mut acc = 0.0f32;
-                    for s in frame {
-                        acc += f32::from_sample(*s);
-                    }
-                    mono.push(acc / channels as f32);
-                }
-                // Never block the realtime callback: drop and count if the
-                // consumer has fallen behind.
-                if let Err(TrySendError::Full(_)) = tx.try_send((rate, mono)) {
+                // Realtime thread: down-mix straight into the ring. No
+                // allocation, no lock; if the voice thread fell behind the
+                // overflow is dropped and counted.
+                let frames = data.len() / channels;
+                let gain = 1.0 / channels as f32;
+                let taken = ring
+                    .push_with(frames, |i| data[i * channels..(i + 1) * channels].iter().map(|s| f32::from_sample(*s)).sum::<f32>() * gain);
+                if taken < frames {
                     dropped.fetch_add(1, Ordering::Relaxed);
                 }
             },
@@ -209,22 +241,22 @@ fn build_input(
     device: &cpal::Device,
     config: StreamConfig,
     format: SampleFormat,
-    tx: SyncSender<CaptureChunk>,
+    ring: Arc<SampleRing>,
     dropped: Arc<AtomicUsize>,
     fault: Arc<StreamFault>,
     label: &str,
 ) -> Result<Stream, String> {
     match format {
-        SampleFormat::I8 => run_input::<i8>(device, config, tx, dropped, fault, label),
-        SampleFormat::I16 => run_input::<i16>(device, config, tx, dropped, fault, label),
-        SampleFormat::I32 => run_input::<i32>(device, config, tx, dropped, fault, label),
-        SampleFormat::I64 => run_input::<i64>(device, config, tx, dropped, fault, label),
-        SampleFormat::U8 => run_input::<u8>(device, config, tx, dropped, fault, label),
-        SampleFormat::U16 => run_input::<u16>(device, config, tx, dropped, fault, label),
-        SampleFormat::U32 => run_input::<u32>(device, config, tx, dropped, fault, label),
-        SampleFormat::U64 => run_input::<u64>(device, config, tx, dropped, fault, label),
-        SampleFormat::F32 => run_input::<f32>(device, config, tx, dropped, fault, label),
-        SampleFormat::F64 => run_input::<f64>(device, config, tx, dropped, fault, label),
+        SampleFormat::I8 => run_input::<i8>(device, config, ring, dropped, fault, label),
+        SampleFormat::I16 => run_input::<i16>(device, config, ring, dropped, fault, label),
+        SampleFormat::I32 => run_input::<i32>(device, config, ring, dropped, fault, label),
+        SampleFormat::I64 => run_input::<i64>(device, config, ring, dropped, fault, label),
+        SampleFormat::U8 => run_input::<u8>(device, config, ring, dropped, fault, label),
+        SampleFormat::U16 => run_input::<u16>(device, config, ring, dropped, fault, label),
+        SampleFormat::U32 => run_input::<u32>(device, config, ring, dropped, fault, label),
+        SampleFormat::U64 => run_input::<u64>(device, config, ring, dropped, fault, label),
+        SampleFormat::F32 => run_input::<f32>(device, config, ring, dropped, fault, label),
+        SampleFormat::F64 => run_input::<f64>(device, config, ring, dropped, fault, label),
         other => Err(format!("unsupported input sample format: {other}")),
     }
 }
@@ -237,16 +269,16 @@ pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, String>
     let supported = device.default_input_config().map_err(|e| format!("microphone \"{}\" has no usable input config: {e}", info.name))?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
-    let (tx, rx) = sync_channel::<CaptureChunk>(32);
+    let ring = Arc::new(SampleRing::new(CAPTURE_RING));
     let dropped = Arc::new(AtomicUsize::new(0));
     let fault = Arc::new(StreamFault::default());
-    let stream = build_input(&device, config, format, tx, dropped.clone(), fault.clone(), &info.name)?;
+    let stream = build_input(&device, config, format, ring.clone(), dropped.clone(), fault.clone(), &info.name)?;
     Ok(CaptureHandle {
         _stream: stream,
         sample_rate: config.sample_rate,
         channels: config.channels,
         device_name: info.name,
-        chunks: rx,
+        ring,
         dropped_chunks: dropped,
         fault,
     })
@@ -259,15 +291,16 @@ pub fn record_seconds(seconds: f32, device_name: Option<&str>) -> Result<(Vec<f3
     let rate = capture.sample_rate;
     let wanted = (seconds.max(0.1) * rate as f32) as usize;
     let mut samples = Vec::with_capacity(wanted);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f32(seconds + 3.0);
+    let deadline = Instant::now() + Duration::from_secs_f32(seconds + 3.0);
     while samples.len() < wanted {
-        if std::time::Instant::now() > deadline {
+        if Instant::now() > deadline {
             return Err("the microphone stopped delivering audio".into());
         }
-        match capture.chunks.recv_timeout(std::time::Duration::from_millis(500)) {
-            Ok((_, chunk)) => samples.extend_from_slice(&chunk),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(_) => return Err("capture stream closed".into()),
+        if capture.has_failed() {
+            return Err(format!("capture stream closed: {}", capture.failure()));
+        }
+        if let Some((_, chunk)) = capture.recv_chunk_timeout(Duration::from_millis(500)) {
+            samples.extend_from_slice(&chunk);
         }
     }
     samples.truncate(wanted);
@@ -339,16 +372,16 @@ impl PlaybackTap {
     }
 }
 
-/// Shared queue behind a [`StreamingPlayer`]: the realtime callback pops,
-/// the voice thread pushes. `level` is the RMS of the most recent callback;
-/// `tap` holds what the device played most recently.
+/// Shared queue behind a [`StreamingPlayer`]: the realtime callback pops
+/// from a wait-free ring, the voice thread pushes. Audio that does not fit
+/// the ring waits in `backlog`, which only the voice thread touches (every
+/// push and every `queued()` poll moves as much as fits). `level` is the RMS
+/// of the most recent callback; `tap` holds what the device played most recently.
 pub struct StreamQueue {
-    samples: Mutex<std::collections::VecDeque<f32>>,
+    ring: SampleRing,
+    backlog: Mutex<std::collections::VecDeque<f32>>,
     level: AtomicU32,
     played: AtomicUsize,
-    /// Samples waiting; mirrored here so pollers never contend for the queue lock
-    /// with the realtime callback (lock contention used to cause audible dropouts).
-    pending: AtomicUsize,
     fault: StreamFault,
     tap: PlaybackTap,
     /// `clear()` ran: the next audio is a new stream, not an underrun.
@@ -448,10 +481,10 @@ fn soft_clip(v: f32) -> f32 {
 impl StreamQueue {
     fn new() -> Self {
         Self {
-            samples: Mutex::new(std::collections::VecDeque::new()),
+            ring: SampleRing::new(PLAYBACK_RING),
+            backlog: Mutex::new(std::collections::VecDeque::new()),
             level: AtomicU32::new(0),
             played: AtomicUsize::new(0),
-            pending: AtomicUsize::new(0),
             fault: StreamFault::default(),
             tap: PlaybackTap::default(),
             fresh: AtomicBool::new(false),
@@ -470,25 +503,45 @@ impl StreamQueue {
         &self.tap
     }
 
+    /// Voice thread: queue samples (the ring first, the rest in the backlog).
     pub fn push(&self, samples: &[f32]) {
-        if let Ok(mut q) = self.samples.lock() {
-            q.extend(samples.iter().copied());
-            self.pending.store(q.len(), Ordering::Relaxed);
+        let mut backlog = self.backlog.lock().unwrap_or_else(|p| p.into_inner());
+        Self::flush(&self.ring, &mut backlog);
+        if backlog.is_empty() {
+            let taken = self.ring.push(samples);
+            backlog.extend(samples[taken..].iter().copied());
+        } else {
+            backlog.extend(samples.iter().copied());
+        }
+    }
+
+    /// Move as much of the backlog into the ring as fits.
+    fn flush(ring: &SampleRing, backlog: &mut std::collections::VecDeque<f32>) {
+        while !backlog.is_empty() {
+            let (front, _) = backlog.as_slices();
+            let wanted = front.len();
+            let taken = ring.push(front);
+            backlog.drain(..taken);
+            if taken < wanted || taken == 0 {
+                break;
+            }
         }
     }
 
     /// Drop everything queued (barge-in, hard stop).
     pub fn clear(&self) {
-        if let Ok(mut q) = self.samples.lock() {
-            q.clear();
-        }
+        let mut backlog = self.backlog.lock().unwrap_or_else(|p| p.into_inner());
+        backlog.clear();
+        self.ring.clear();
         self.fresh.store(true, Ordering::Relaxed);
-        self.pending.store(0, Ordering::Relaxed);
         self.level.store(0f32.to_bits(), Ordering::Relaxed);
     }
 
+    /// Samples still waiting (ring and backlog); tops the ring up from the backlog.
     pub fn queued(&self) -> usize {
-        self.pending.load(Ordering::Relaxed)
+        let mut backlog = self.backlog.lock().unwrap_or_else(|p| p.into_inner());
+        Self::flush(&self.ring, &mut backlog);
+        self.ring.len() + backlog.len()
     }
 
     pub fn level(&self) -> f32 {
@@ -598,21 +651,12 @@ where
                 let mut sum = 0.0f32;
                 let mut n = 0usize;
                 let mut tap_at = queue.tap.cursor();
-                // Never block the realtime thread for long: the producer only holds the
-                // lock to append, so a few quick retries almost always succeed.
-                let mut guard = None;
-                for _ in 0..256 {
-                    if let Ok(g) = queue.samples.try_lock() {
-                        guard = Some(g);
-                        break;
-                    }
-                    std::hint::spin_loop();
-                }
+                // Realtime thread: wait-free ring reads only (no lock, no allocation).
                 let frames = data.len() / channels;
-                let play = guard.as_ref().is_some_and(|q| jitter.admit(q.len(), frames, &queue));
+                let play = jitter.admit(queue.ring.len(), frames, &queue);
                 let mut dried = false;
                 for frame in data.chunks_mut(channels) {
-                    let next = if play { guard.as_mut().and_then(|q| q.pop_front()) } else { None };
+                    let next = if play { queue.ring.pop() } else { None };
                     if play && next.is_none() {
                         dried = true;
                     }
@@ -629,10 +673,6 @@ where
                 if dried {
                     jitter.ran_dry();
                 }
-                if let Some(q) = guard.as_ref() {
-                    queue.pending.store(q.len(), Ordering::Relaxed);
-                }
-                drop(guard);
                 queue.tap.commit(tap_at);
                 let rms = if n > 0 { (sum / n as f32).sqrt() } else { 0.0 };
                 queue.level.store(rms.to_bits(), Ordering::Relaxed);
@@ -673,7 +713,8 @@ pub fn meter(samples: &[f32]) -> f32 {
 }
 
 struct PlaybackState {
-    samples: Mutex<Vec<f32>>,
+    /// Fixed before the stream starts: the callback reads it without a lock.
+    samples: Box<[f32]>,
     position: AtomicUsize,
     finished: AtomicBool,
     fault: StreamFault,
@@ -724,10 +765,7 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _: &_| {
-                let samples = match cb_state.samples.lock() {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
+                let samples = &cb_state.samples;
                 let total = samples.len();
                 for frame in data.chunks_mut(channels) {
                     let pos = cb_state.position.fetch_add(1, Ordering::Relaxed);
@@ -797,7 +835,7 @@ pub fn play_samples(samples: &[f32], rate: u32, device_name: Option<&str>) -> Re
         rs.process(samples)
     };
     let state = Arc::new(PlaybackState {
-        samples: Mutex::new(ready),
+        samples: ready.into_boxed_slice(),
         position: AtomicUsize::new(0),
         finished: AtomicBool::new(false),
         fault: StreamFault::default(),
@@ -867,6 +905,16 @@ mod tests {
         assert_eq!(q.queued(), 3);
         q.clear();
         assert_eq!(q.queued(), 0);
+        // more than the ring holds: the rest waits in the backlog, in order
+        let long: Vec<f32> = (0..PLAYBACK_RING + 1_000).map(|i| (i % 1_000) as f32 / 1_000.0).collect();
+        q.push(&long);
+        assert_eq!(q.queued(), long.len());
+        let mut head = vec![0.0f32; PLAYBACK_RING];
+        assert_eq!(q.ring.pop_into(&mut head), PLAYBACK_RING, "the device side sees a full ring");
+        assert_eq!(q.queued(), 1_000, "the poll moves the backlog in");
+        assert_eq!(q.ring.pop(), Some(long[PLAYBACK_RING]));
+        q.clear();
+        assert_eq!(q.queued(), 0, "a clear drops ring and backlog");
         assert_eq!(meter(&[0.0; 64]), 0.0);
         assert!(meter(&[0.5; 64]) > 0.8);
     }

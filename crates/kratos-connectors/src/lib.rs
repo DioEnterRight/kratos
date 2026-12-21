@@ -17,7 +17,7 @@ pub mod host;
 pub mod http;
 pub mod hub;
 #[cfg(windows)]
-mod job;
+pub mod job;
 pub mod jsonrpc;
 pub mod oauth;
 pub mod safety;

@@ -166,8 +166,50 @@ pub trait PlatformHooks: Send + Sync {
         self.system_control("act", &value).map(summary_of)
     }
 
+    /// Capture the primary display.
     fn capture_screen(&self) -> Result<Observation> {
         let v = self.system_control("capture_screen", &Value::Null)?;
+        self.observation_from(&v, None)
+    }
+
+    /// Capture display `index` (ordering as in [`NativeHooks::monitors`]).
+    /// Never falls back to another display: a missing display is an error.
+    fn capture_monitor(&self, index: usize) -> Result<Observation> {
+        let v = self.system_control("capture_screen", &json!({ "monitor": index }))?;
+        self.observation_from(&v, Some(index))
+    }
+
+    /// Build an [`Observation`] from a `capture_screen` payload. `requested`
+    /// is the display that was asked for (`None` = primary): its index, origin
+    /// and DPI scale come from the real display list, and a backend answer
+    /// that cannot be tied to that display is refused, never relabelled.
+    fn observation_from(&self, v: &Value, requested: Option<usize>) -> Result<Observation> {
+        let displays = self.monitors().unwrap_or_default();
+        let display = match requested {
+            Some(i) => displays.iter().find(|m| m.index == i),
+            None => displays.iter().find(|m| m.primary),
+        };
+        if let (Some(i), None, false) = (requested, display, displays.is_empty()) {
+            return Err(KratosError::Denied(format!("there is no display #{i} (found {})", displays.len())));
+        }
+        let reported_origin = v.get("origin").and_then(|o| Some((o.get(0)?.as_i64()? as i32, o.get(1)?.as_i64()? as i32)));
+        let origin = match (reported_origin, display) {
+            (Some(o), Some(d)) if o != (d.bounds.x, d.bounds.y) => {
+                return Err(KratosError::Backend(format!(
+                    "the capture came from ({}, {}) but display #{} starts at ({}, {}); refusing a mislabelled frame",
+                    o.0, o.1, d.index, d.bounds.x, d.bounds.y
+                )));
+            }
+            (Some(o), _) => o,
+            (None, Some(d)) => (d.bounds.x, d.bounds.y),
+            (None, None) if requested.unwrap_or(0) == 0 => (0, 0),
+            (None, None) => {
+                return Err(KratosError::Backend(format!(
+                    "the capture backend did not say which display it captured; refusing to label it display #{}",
+                    requested.unwrap_or(0)
+                )));
+            }
+        };
         let png = v
             .get("png_base64")
             .and_then(Value::as_str)
@@ -177,17 +219,18 @@ pub trait PlatformHooks: Send + Sync {
             .unwrap_or_default();
         Ok(Observation {
             revision: 0,
-            monitor_index: 0,
+            monitor_index: display.map_or(requested.unwrap_or(0), |d| d.index),
             width: v.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
             height: v.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
-            scale_factor: 1.0,
+            scale_factor: display.map_or(1.0, |d| f64::from(d.scale)),
             cursor: (
                 v.pointer("/cursor/0").and_then(Value::as_i64).unwrap_or(0) as i32,
                 v.pointer("/cursor/1").and_then(Value::as_i64).unwrap_or(0) as i32,
             ),
             active_window: self.active_window().ok().flatten(),
-            monitors: self.monitors().map(|m| m.into_iter().map(|m| m.bounds).collect()).unwrap_or_default(),
+            monitors: displays.iter().map(|m| m.bounds).collect(),
             captured_ms: v.get("captured_ms").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            origin,
             png,
         })
     }
@@ -386,57 +429,121 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Supervision of one run: on Windows a kill-on-close Job Object holding the
+/// child and everything it starts; elsewhere the child's process group.
+struct Supervisor {
+    #[cfg(windows)]
+    job: Option<kratos_connectors::job::RunJob>,
+}
+
+impl Supervisor {
+    fn adopt(child: &std::process::Child) -> Self {
+        #[cfg(windows)]
+        {
+            let job = kratos_connectors::job::RunJob::new().filter(|j| j.adopt(child));
+            Self { job }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    /// Timeout: end the child and every descendant.
+    fn kill(&mut self, child: &mut std::process::Child) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        // also by pid: covers a grandchild started before the child joined the job
+        kill_tree(child);
+    }
+
+    /// Normal exit: detached programs the command started may keep running.
+    fn release(self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job {
+            job.release();
+        }
+    }
+}
+
+/// A thread draining one output pipe, plus (on Windows) a duplicate of the
+/// pipe handle used to cancel its read when a grandchild keeps the pipe open.
+struct PipeReader {
+    thread: std::thread::JoinHandle<Vec<u8>>,
+    #[cfg(windows)]
+    cancel: Option<std::os::windows::io::OwnedHandle>,
+}
+
+impl PipeReader {
+    fn spawn<P>(pipe: P, head: usize, tail: usize) -> Self
+    where
+        P: std::io::Read + Send + 'static + PipeHandle,
+    {
+        #[cfg(windows)]
+        let cancel = pipe.duplicate();
+        let thread = std::thread::spawn(move || capture_stream(pipe, head, tail));
+        Self {
+            thread,
+            #[cfg(windows)]
+            cancel,
+        }
+    }
+
+    /// Wait until `grace`, then cancel the pending read; returns what was captured.
+    fn join(self, grace: Instant) -> Vec<u8> {
+        while !self.thread.is_finished() && Instant::now() < grace {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cancelled_at = Instant::now();
+        while !self.thread.is_finished() && cancelled_at.elapsed() < Duration::from_secs(1) {
+            #[cfg(windows)]
+            if let Some(handle) = &self.cancel {
+                kratos_connectors::job::cancel_pipe_io(handle);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.thread.is_finished() {
+            self.thread.join().unwrap_or_default()
+        } else {
+            tracing::warn!("a pipe reader did not stop; its output is dropped");
+            Vec::new()
+        }
+    }
+}
+
+/// Child pipes whose handle can be duplicated for cancellation.
+#[cfg(windows)]
+trait PipeHandle {
+    fn duplicate(&self) -> Option<std::os::windows::io::OwnedHandle>;
+}
+
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsHandle> PipeHandle for T {
+    fn duplicate(&self) -> Option<std::os::windows::io::OwnedHandle> {
+        self.as_handle().try_clone_to_owned().ok()
+    }
+}
+
+/// Elsewhere the process group is killed instead; nothing to duplicate.
+#[cfg(not(windows))]
+trait PipeHandle {}
+
+#[cfg(not(windows))]
+impl<T> PipeHandle for T {}
+
 /// Run a prepared command, capturing stdout/stderr with a hard timeout.
 ///
-/// The timeout covers the whole process tree: on expiry the child and its
-/// descendants are killed. Output is drained continuously (head and tail are
-/// kept), and grandchildren that inherited the pipes can delay the result by
-/// at most two seconds after the child itself has exited.
-pub fn run_captured(mut cmd: Command, timeout: Duration) -> Result<String> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().map_err(|e| KratosError::Backend(format!("spawn failed: {e}")))?;
-    let start = Instant::now();
-    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
-    let mut readers = 0;
-    if let Some(pipe) = child.stdout.take() {
-        let tx = tx.clone();
-        readers += 1;
-        std::thread::spawn(move || {
-            let _ = tx.send((false, capture_stream(pipe, CAPTURE_HEAD, CAPTURE_TAIL)));
-        });
-    }
-    if let Some(pipe) = child.stderr.take() {
-        let tx = tx.clone();
-        readers += 1;
-        std::thread::spawn(move || {
-            let _ = tx.send((true, capture_stream(pipe, CAPTURE_HEAD / 2, CAPTURE_TAIL / 2)));
-        });
-    }
-    drop(tx);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(15)),
-            _ => {
-                kill_tree(&mut child);
-                break None;
-            }
-        }
-    };
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let grace = Instant::now() + Duration::from_secs(2);
-    for _ in 0..readers {
-        match rx.recv_timeout(grace.saturating_duration_since(Instant::now())) {
-            Ok((true, bytes)) => err = bytes,
-            Ok((false, bytes)) => out = bytes,
-            Err(_) => break,
-        }
-    }
+/// The timeout covers the whole process tree: the child runs in its own
+/// kill-on-close Job Object, so on expiry (or if this function unwinds) the
+/// child and every descendant end at once. Output is drained continuously
+/// (head and tail are kept); grandchildren that inherited the pipes delay the
+/// result by at most two seconds, after which the readers are cancelled and
+/// joined, so no thread is left behind.
+pub fn run_captured(cmd: Command, timeout: Duration) -> Result<String> {
+    let (status, out, err) = supervise(cmd, timeout, (CAPTURE_HEAD, CAPTURE_TAIL))?;
     let mut text = String::from_utf8_lossy(&out).to_string();
     if !err.is_empty() {
         if !text.is_empty() {
@@ -450,6 +557,62 @@ pub fn run_captured(mut cmd: Command, timeout: Duration) -> Result<String> {
         Some(s) => Err(KratosError::Backend(format!("command exited with {s}: {}", truncate(&text, 1800)))),
         None => Err(KratosError::Backend(format!("command timed out after {}s: {}", timeout.as_secs(), truncate(&text, 600)))),
     }
+}
+
+/// Run a program under the same supervision as [`run_captured`] and return
+/// its raw stdout (an `adb exec-out screencap` PNG), at most `max` bytes.
+pub fn run_program_bytes(program: &str, args: &[&str], timeout: Duration, max: usize) -> Result<Vec<u8>> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let (status, out, err) = supervise(cmd, timeout, (max, 0))?;
+    let err = String::from_utf8_lossy(&err).trim().to_string();
+    match status {
+        None => Err(KratosError::Backend(format!("{program} timed out after {}s", timeout.as_secs()))),
+        Some(s) if !s.success() => Err(KratosError::Backend(format!("{program} exited with {s}: {}", truncate(&err, 600)))),
+        Some(_) if out.len() > max => Err(KratosError::Backend(format!("{program} returned more than {max} bytes"))),
+        Some(_) => Ok(out),
+    }
+}
+
+/// Spawn `cmd` in its own job, drain stdout (`(head, tail)` bytes kept) and
+/// stderr, enforce the timeout on the whole tree and join both readers.
+/// Returns the exit status (`None` = timed out and killed), stdout, stderr.
+fn supervise(mut cmd: Command, timeout: Duration, keep: (usize, usize)) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| KratosError::Backend(format!("spawn failed: {e}")))?;
+    let mut supervisor = Supervisor::adopt(&child);
+    let start = Instant::now();
+    let stdout = child.stdout.take().map(|pipe| PipeReader::spawn(pipe, keep.0, keep.1));
+    let stderr = child.stderr.take().map(|pipe| PipeReader::spawn(pipe, CAPTURE_HEAD / 2, CAPTURE_TAIL / 2));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(15)),
+            _ => {
+                supervisor.kill(&mut child);
+                break None;
+            }
+        }
+    };
+    if status.is_some() {
+        supervisor.release();
+    }
+    // Join both readers: give inherited pipes two seconds to close, then
+    // cancel the blocked reads; whatever was captured so far is kept.
+    let grace = Instant::now() + Duration::from_secs(2);
+    let out = stdout.map(|r| r.join(grace)).unwrap_or_default();
+    let err = stderr.map(|r| r.join(grace)).unwrap_or_default();
+    Ok((status, out, err))
 }
 
 /// Run a program directly (no shell) and capture its output.
@@ -697,6 +860,37 @@ mod tests {
         assert_eq!(ok.trim(), "kratos-ready");
         let err = run_shell_portable("exit 7", None, Duration::from_secs(5)).unwrap_err();
         assert!(err.to_string().contains("exited"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn raw_bytes_come_back_whole_or_not_at_all() {
+        let out = run_program_bytes("cmd", &["/D", "/C", "echo kratos-bytes"], Duration::from_secs(5), 1024).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out).trim(), "kratos-bytes");
+        let big = run_program_bytes("cmd", &["/D", "/C", "echo 0123456789abcdef"], Duration::from_secs(5), 8).unwrap_err();
+        assert!(big.to_string().contains("more than"), "a truncated image is refused, not returned: {big}");
+        let late = run_program_bytes("ping", &["-n", "30", "127.0.0.1"], Duration::from_millis(400), 1024).unwrap_err();
+        assert!(late.to_string().contains("timed out"), "{late}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_timeout_ends_the_whole_tree_quickly() {
+        // cmd starts ping as a grandchild that holds the output pipe for 30 s
+        let start = Instant::now();
+        let err = run_shell_portable("ping -n 30 127.0.0.1", None, Duration::from_millis(600)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5), "returned after {:?}", start.elapsed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_grandchild_holding_the_pipe_never_hangs_a_finished_run() {
+        // `start /B` leaves ping running with the inherited stderr pipe open
+        let start = Instant::now();
+        let out = run_shell_portable("start /B ping -n 8 127.0.0.1 >NUL & echo kratos-done", None, Duration::from_secs(10)).unwrap();
+        assert!(out.contains("kratos-done"), "{out}");
+        assert!(start.elapsed() < Duration::from_secs(6), "readers were cancelled and joined, took {:?}", start.elapsed());
     }
 
     #[test]

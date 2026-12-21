@@ -1984,6 +1984,10 @@ mod tests {
         let (dir, e, _m) = mock_engine();
         let plain = dir.path().join("plain");
         std::fs::create_dir_all(&plain).unwrap();
+        // Hermetic: the temp folder may itself sit inside a repository (a
+        // dotfiles repo in the user profile), and git walks upwards. A `.git`
+        // file pointing nowhere stops that walk right here.
+        std::fs::write(plain.join(".git"), format!("gitdir: {}", dir.path().join("no-such-gitdir").display())).unwrap();
         let out = e.invoke("git_sentinel", &json!({"op": "status", "path": plain.to_string_lossy()}));
         assert!(!out.ok);
         assert!(out.summary.contains("not inside a git repository") || out.summary.contains("spawn failed"), "{}", out.summary);

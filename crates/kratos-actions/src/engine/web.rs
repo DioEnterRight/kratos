@@ -854,40 +854,6 @@ fn adb_path() -> Option<String> {
     p.is_file().then(|| p.to_string_lossy().to_string())
 }
 
-/// Run adb and return raw stdout bytes (screenshots), bounded by a timeout.
-fn adb_bytes(adb: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(adb);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd.spawn().map_err(|err| KratosError::Backend(format!("adb failed: {err}")))?;
-    let stdout = child.stdout.take();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout {
-            use std::io::Read;
-            let _ = s.by_ref().take(64 * 1024 * 1024).read_to_end(&mut buf);
-        }
-        let _ = tx.send(buf);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(buf) => {
-            let _ = child.wait();
-            Ok(buf)
-        }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(KratosError::Backend(format!("adb timed out after {}s", timeout.as_secs())))
-        }
-    }
-}
-
 pub fn android(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     let adb =
         adb_path().ok_or_else(|| KratosError::NotConfigured("install Android platform-tools (adb) and enable USB debugging".into()))?;
@@ -914,7 +880,8 @@ pub fn android(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "screenshot" | "screen" => {
-            let png = adb_bytes(&adb, &["exec-out", "screencap", "-p"], Duration::from_secs(20))?;
+            // supervised like every other adb call: job-bound, timeout on the whole tree, joined readers
+            let png = crate::host::run_program_bytes(&adb, &["exec-out", "screencap", "-p"], Duration::from_secs(20), 64 * 1024 * 1024)?;
             if png.len() < 100 || !png.starts_with(&[0x89, b'P', b'N', b'G']) {
                 return Err(KratosError::Backend("adb screencap returned no image (is the phone unlocked and authorised?)".into()));
             }

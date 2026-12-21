@@ -10,6 +10,7 @@ pub mod engine;
 pub mod enroll;
 pub mod lanes;
 pub mod realtime;
+pub mod ring;
 pub mod speaker;
 pub mod spectrum;
 pub mod speech;
