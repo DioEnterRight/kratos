@@ -117,6 +117,8 @@ pub(crate) fn ui_snapshot(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOu
     let started = Instant::now();
     let max = a.u64("max").or_else(|| a.u64("limit")).map(|m| m as usize).unwrap_or(DEFAULT_MAX_ITEMS).clamp(10, 300);
     let tree = e.ctx.hooks.ui_snapshot(&SnapshotRequest { hwnd: None, max_raw: MAX_RAW_ELEMENTS })?;
+    // the UI was looked at: a repeated input is a decision again
+    e.effects.observed();
     let snap = compact(&tree, max);
     let text = render(&snap);
     let key = MapKey::for_window(&snap.window).kv_key();

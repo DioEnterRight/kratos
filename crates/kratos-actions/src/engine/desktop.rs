@@ -241,6 +241,11 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
             return Ok(p);
         }
     }
+    // An input that showed no effect is not sent again until someone looked.
+    let checked = crate::effect::verifies(&action);
+    if checked {
+        e.effects.check_repeat(&action, target)?;
+    }
     // Bind this input to the epoch it was queued under (an outer turn's
     // fence wins). The motor re-checks it between chunks.
     let (_fence, _epoch) = kratos_core::fence::arm_now(&e.ctx.gate);
@@ -249,6 +254,8 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
     e.lead_pointer(&action, target);
     // Stop may have landed while the ghost was gliding: nothing runs after it.
     kratos_core::fence::check()?;
+    // the state the input should change, read after the glide, right before it
+    let before = checked.then(|| crate::effect::before(e.ctx.hooks.as_ref(), &action));
     let started = Instant::now();
     let summary = match &action {
         Action::OpenApp { app, args } => e.ctx.hooks.open_target(app, args)?,
@@ -293,9 +300,16 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
         }
         other => e.ctx.hooks.desktop_act(other)?,
     };
+    let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+    let Some(before) = before else {
+        return outcome(format!("{} ({elapsed_ms:.0} ms).", capitalize(&action.summary())), json!({ "action": action, "result": summary }));
+    };
+    // re-observe: UIA, then pixels, then OCR for typed text
+    let evidence = crate::effect::after(e.ctx.hooks.as_ref(), &action, &before);
+    e.effects.record(&action, target, &evidence);
     outcome(
-        format!("{} ({:.0} ms).", capitalize(&action.summary()), started.elapsed().as_secs_f32() * 1000.0),
-        json!({ "action": action, "result": summary }),
+        format!("{} ({elapsed_ms:.0} ms).{}", capitalize(&action.summary()), evidence.sentence()),
+        json!({ "action": action, "result": summary, "verify": evidence.to_json() }),
     )
 }
 
@@ -1411,6 +1425,15 @@ pub(crate) fn prune_captures(dir: &std::path::Path, keep: usize) {
 }
 
 pub fn screen(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    let out = look(e, a);
+    if out.as_ref().is_ok_and(|o| o.ok) {
+        // the screen was looked at: a repeated input is a decision again
+        e.effects.observed();
+    }
+    out
+}
+
+fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     let hooks = &e.ctx.hooks;
     match a.op("describe").as_str() {
         "capture" | "screenshot" => {
@@ -1519,8 +1542,46 @@ pub(crate) fn downscale_png(png: &[u8], max_edge: u32) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{engine, mock_engine};
+    use super::super::test_support::{engine, engine_with, mock_engine};
     use super::*;
+
+    /// A desktop where clicks land but nothing ever visibly reacts.
+    #[derive(Default)]
+    struct DeadButton {
+        acts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::host::PlatformHooks for DeadButton {
+        fn system_control(&self, op: &str, arg: &Value) -> Result<Value> {
+            match op {
+                "act" => {
+                    self.acts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(json!({ "summary": "clicked" }))
+                }
+                "pixel_probe" => Ok(json!({ "rect": [arg["x"], arg["y"], arg["w"], arg["h"]], "grid": vec![180u8; 256] })),
+                "ocr" => Ok(json!({ "text": "Send" })),
+                _ => Err(KratosError::NotConfigured(format!("no {op}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn an_input_with_no_visible_effect_is_never_repeated_blind() {
+        let hooks = std::sync::Arc::new(DeadButton::default());
+        let (_d, e) = engine_with(hooks.clone());
+        let send = json!({"op": "click", "x": 900, "y": 640, "target": "Send"});
+        let first = e.invoke("desktop_control", &send);
+        assert!(first.ok, "{}", first.summary);
+        assert!(first.summary.contains("Unverified"), "{}", first.summary);
+        assert_eq!(first.data["verify"]["status"], "uncertain");
+        let again = e.invoke("desktop_control", &send);
+        assert!(!again.ok && again.summary.contains("saw no effect"), "{}", again.summary);
+        assert_eq!(hooks.acts.load(std::sync::atomic::Ordering::SeqCst), 1, "the second click was never sent");
+        // looking at the screen first makes the repeat a decision
+        assert!(e.invoke("screen_processor", &json!({"op": "ocr"})).ok);
+        assert!(e.invoke("desktop_control", &send).ok);
+        assert_eq!(hooks.acts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn clipboard_transforms() {

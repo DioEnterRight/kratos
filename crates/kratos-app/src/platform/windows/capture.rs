@@ -17,7 +17,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// One captured frame.
@@ -167,6 +168,60 @@ pub fn capture_area(area: Area, with_cursor: bool) -> Result<Frame> {
     })
 }
 
+/// Cells per side of a [`pixel_probe`] grid.
+pub const PROBE_GRID: usize = 16;
+
+/// Mean luma of each cell of an `n` x `n` grid over a top-down BGRA frame
+/// (BT.601 weights, 0..255). Pure, so the action verifier's fingerprint is
+/// testable without a display.
+pub fn luma_grid(bgra: &[u8], width: u32, height: u32, n: usize) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || n == 0 || bgra.len() < w * h * 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n * n);
+    for gy in 0..n {
+        let (y0, y1) = (gy * h / n, ((gy + 1) * h / n).max(gy * h / n + 1).min(h));
+        for gx in 0..n {
+            let (x0, x1) = (gx * w / n, ((gx + 1) * w / n).max(gx * w / n + 1).min(w));
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let row = &bgra[(y * w + x0) * 4..(y * w + x1) * 4];
+                for px in row.chunks_exact(4) {
+                    sum += u64::from(px[0]) * 114 + u64::from(px[1]) * 587 + u64::from(px[2]) * 299;
+                    count += 1;
+                }
+            }
+            out.push((sum / (count.max(1) * 1000)) as u8);
+        }
+    }
+    out
+}
+
+/// A cheap fingerprint of a screen rectangle for checking that an action did
+/// something: the rectangle (clipped to the virtual desktop) is captured
+/// without the cursor and reduced to a [`PROBE_GRID`]² luma grid.
+pub fn pixel_probe(x: i32, y: i32, w: i32, h: i32) -> Result<(Area, Vec<u8>)> {
+    // SAFETY: plain metric queries.
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    let (left, top) = (x.max(vx), y.max(vy));
+    let (right, bottom) = ((x + w).min(vx + vw), (y + h).min(vy + vh));
+    if right <= left || bottom <= top {
+        return Err(KratosError::Denied(format!("({x}, {y}, {w}x{h}) is off every display")));
+    }
+    let area = Area::new(left, top, right - left, bottom - top);
+    let frame = capture_area(area, false)?;
+    Ok((area, luma_grid(&frame.bgra, frame.width, frame.height, PROBE_GRID)))
+}
+
 /// Capture the primary monitor (its top-left is always (0, 0)).
 pub fn capture_primary(with_cursor: bool) -> Result<Frame> {
     // SAFETY: plain metric queries.
@@ -192,4 +247,38 @@ pub fn encode_png(frame: &Frame) -> Result<Vec<u8>> {
         .write_image(&rgb, frame.width, frame.height, image::ExtendedColorType::Rgb8)
         .map_err(|e| KratosError::Backend(format!("PNG encoding failed: {e}")))?;
     Ok(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> Vec<u8> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let [b, g, r] = f(x, y);
+                out.extend_from_slice(&[b, g, r, 255]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_luma_grid_averages_cells_and_sees_a_small_change() {
+        let white = frame(64, 64, |_, _| [255, 255, 255]);
+        let grid = luma_grid(&white, 64, 64, 4);
+        assert_eq!(grid, vec![255; 16]);
+        // a 16x16 dark square in the top-left cell only
+        let marked = frame(64, 64, |x, y| if x < 16 && y < 16 { [0, 0, 0] } else { [255, 255, 255] });
+        let g2 = luma_grid(&marked, 64, 64, 4);
+        assert_eq!(g2[0], 0);
+        assert!(g2[1..].iter().all(|v| *v == 255));
+        // green weighs most (BT.601)
+        let green = frame(8, 8, |_, _| [0, 255, 0]);
+        assert_eq!(luma_grid(&green, 8, 8, 1), vec![149]);
+        // frames smaller than the grid still give n*n cells
+        assert_eq!(luma_grid(&frame(3, 3, |_, _| [10, 10, 10]), 3, 3, 16).len(), 256);
+        assert!(luma_grid(&[], 0, 0, 16).is_empty());
+    }
 }

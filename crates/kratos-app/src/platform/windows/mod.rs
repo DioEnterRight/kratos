@@ -259,6 +259,12 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             other => Err(KratosError::Denied(format!("unknown clipboard op `{other}` (get, set)"))),
         },
         "capture_screen" => capture_json(arg),
+        "pixel_probe" => {
+            let (x, y) = (require_i32(arg, "x")?, require_i32(arg, "y")?);
+            let (w, h) = (require_i32(arg, "w")?, require_i32(arg, "h")?);
+            let (area, grid) = capture::pixel_probe(x, y, w, h)?;
+            Ok(json!({ "rect": [area.x, area.y, area.w, area.h], "grid": grid }))
+        }
         "ocr" => {
             // No cursor: it would hide the text under it.
             let frame = capture::capture_primary(false)?;

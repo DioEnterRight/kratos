@@ -7,6 +7,7 @@ pub mod agent;
 pub mod apppack;
 pub mod apps;
 pub mod brain;
+pub mod effect;
 pub mod engine;
 pub mod files;
 pub mod guard;

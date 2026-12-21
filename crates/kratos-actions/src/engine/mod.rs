@@ -111,6 +111,8 @@ pub struct CapabilityEngine {
     pub mind: Arc<kratos_memory::MemoryRouter>,
     /// UI Automation grounding: last snapshot, per-app UI maps, last focus.
     pub(crate) uia: uia::UiaState,
+    /// The last input whose effect could not be seen (blocks a blind repeat).
+    pub(crate) effects: crate::effect::EffectState,
     /// Routines, proactive alerts, sentinels and KRATOS do-not-disturb.
     pub proactive: crate::routines::ProactiveHub,
 }
@@ -332,6 +334,7 @@ impl CapabilityEngine {
             paths,
             guard: crate::guard::ActionGuard::new(),
             uia: uia::UiaState::default(),
+            effects: crate::effect::EffectState::default(),
         }
     }
 
