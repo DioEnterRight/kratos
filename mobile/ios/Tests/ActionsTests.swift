@@ -1,0 +1,57 @@
+import XCTest
+@testable import Kratos
+
+@MainActor
+final class ActionsTests: XCTestCase {
+    func testUrlValidation() {
+        XCTAssertNotNil(DeviceActions.validated("https://example.com/a?b=c"))
+        XCTAssertNotNil(DeviceActions.validated("http://example.com"))
+        XCTAssertNotNil(DeviceActions.validated("tel:+911234567"))
+        XCTAssertNotNil(DeviceActions.validated("mailto:a@b.com"))
+        XCTAssertNil(DeviceActions.validated("javascript:alert(1)"))
+        XCTAssertNil(DeviceActions.validated("file:///etc/passwd"))
+        XCTAssertNil(DeviceActions.validated("sms:123"))
+        XCTAssertNil(DeviceActions.validated("kratos://pair?x=1"))
+        XCTAssertNil(DeviceActions.validated("https://"))
+        XCTAssertEqual(DeviceActions.validated("geo:12.5,77.1")?.absoluteString, "https://maps.apple.com/?ll=12.5,77.1")
+        XCTAssertNil(DeviceActions.validated("geo:somewhere"))
+    }
+
+    func testDoGating() async {
+        let a = DeviceActions()
+        let none = await a.runDo(op: "battery", args: [:], allowed: [])
+        XCTAssertFalse(none.ok)
+        let unsupported = await a.runDo(op: "open_app", args: ["name": "chrome"], allowed: Set(DeviceActions.supportedOps))
+        XCTAssertFalse(unsupported.ok)
+        XCTAssertFalse(DeviceActions.supportedOps.contains("volume"))
+        let bad = await a.runDo(op: "open_url", args: ["url": "file:///x"], allowed: ["open_url"])
+        XCTAssertFalse(bad.ok)
+        let badTimer = await a.runDo(op: "timer", args: ["seconds": 0], allowed: ["timer"])
+        XCTAssertFalse(badTimer.ok)
+        let badAlarm = await a.runDo(op: "alarm", args: ["hour": 25, "minute": 0], allowed: ["alarm"])
+        XCTAssertFalse(badAlarm.ok)
+    }
+
+    func testPretty() {
+        XCTAssertEqual(DeviceActions.pretty(300), "5 min")
+        XCTAssertEqual(DeviceActions.pretty(45), "45 s")
+        XCTAssertEqual(DeviceActions.pretty(7200), "2 h")
+        XCTAssertEqual(DeviceActions.pretty(90), "1 min 30 s")
+    }
+
+    func testSettingsPersistAndKey() {
+        let d = UserDefaults(suiteName: "kratos.test.\(UUID().uuidString)")!
+        let store = MemoryStore()
+        let s = Settings(defaults: d, store: store)
+        XCTAssertFalse(s.hasGeminiKey)
+        s.setGeminiKey("  abc ")
+        XCTAssertEqual(s.geminiKey, "abc")
+        XCTAssertTrue(s.hasGeminiKey)
+        s.setAllowed("torch", false)
+        let s2 = Settings(defaults: d, store: store)
+        XCTAssertFalse(s2.isAllowed("torch"))
+        XCTAssertTrue(s2.isAllowed("timer"))
+        s2.setGeminiKey("")
+        XCTAssertNil(s2.geminiKey)
+    }
+}

@@ -1,0 +1,105 @@
+import CryptoKit
+import XCTest
+@testable import Kratos
+
+@MainActor
+final class LinkFlowTests: XCTestCase {
+    func testHandshakeAndSealedMessages() async throws {
+        let pc = FakePC()
+        pc.devices["d-1"] = randomBytes(32)
+        let (a, b) = MemoryTransport.pair()
+        async let server: (SealedConnection, String)? = pc.handshake(b)
+        let ch = try await Handshake.client(a, mode: "device", id: "d-1", psk: pc.devices["d-1"]!)
+        let (srv, mode) = try XCTUnwrap(try await server)
+        XCTAssertEqual(mode, "device")
+        let phone = SealedConnection(a, channel: ch)
+        try phone.send(["t": "ping"])
+        let got = try await srv.receive()
+        XCTAssertEqual(got["t"] as? String, "ping")
+        try srv.send(["t": "pong"])
+        let back = try await phone.receive()
+        XCTAssertEqual(back["t"] as? String, "pong")
+    }
+
+    func testWrongKeyFailsClosed() async throws {
+        let pc = FakePC()
+        pc.devices["d-1"] = randomBytes(32)
+        let (a, b) = MemoryTransport.pair()
+        Task { _ = try? await pc.handshake(b) }
+        do {
+            _ = try await Handshake.client(a, mode: "device", id: "d-1", psk: randomBytes(32))
+            XCTFail("handshake must fail with another key")
+        } catch {
+            XCTAssertEqual(error as? LinkError, .badMac)
+        }
+    }
+
+    func testUnknownDeviceKeepsNothing() async throws {
+        let pc = FakePC()
+        let (a, b) = MemoryTransport.pair()
+        Task { _ = try? await pc.handshake(b) }
+        do {
+            _ = try await Handshake.client(a, mode: "device", id: "d-nope", psk: randomBytes(32))
+            XCTFail()
+        } catch {
+            XCTAssertEqual(error as? LinkError, .server("unknown"))
+        }
+    }
+
+    func testTamperedFrameClosesConnection() async throws {
+        let k = LinkCrypto.Keys(phoneToPC: randomBytes(32), pcToPhone: randomBytes(32), macPC: Data(), macPhone: Data())
+        let (a, b) = MemoryTransport.pair()
+        let phone = SealedConnection(a, channel: SealedChannel(sendKey: k.phoneToPC, recvKey: k.pcToPhone))
+        var pcChan = SealedChannel(sendKey: k.pcToPhone, recvKey: k.phoneToPC)
+        var frame = try pcChan.seal(Data(#"{"t":"pong"}"#.utf8))
+        frame[frame.startIndex + 2] ^= 0x80
+        try await b.send(data: frame)
+        do {
+            _ = try await phone.receive()
+            XCTFail("tampered frame accepted")
+        } catch {
+            XCTAssertEqual(error as? LinkError, .frame)
+        }
+    }
+
+    func testPairReconnectAskAndDo() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "Test iPhone", appVersion: "t", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        mgr.capabilities = { ["notify", "battery"] }
+        mgr.onDo = { op, _ in ActionResult(ok: true, text: "did \(op)", data: ["level": 80]) }
+        let link = PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["127.0.0.1"], name: "Fake")
+        try await mgr.pair(link)
+        XCTAssertEqual(mgr.pc?.deviceId, "d-test")
+        XCTAssertEqual(mgr.pc?.name, "TEST-PC")
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        XCTAssertEqual(pc.hiCaps, ["notify", "battery"])
+        XCTAssertEqual(mgr.state?.name, "TEST-PC")
+        XCTAssertEqual(mgr.state?.cpu, 3)
+        XCTAssertNil(mgr.state?.pending)
+        let r = try await mgr.ask("hello ✓")
+        XCTAssertEqual(r, "echo: hello ✓")
+        try await waitFor(5, "did") { pc.didReceived.count == 1 }
+        XCTAssertEqual(pc.didReceived[0]["id"] as? Int, 7)
+        XCTAssertEqual(pc.didReceived[0]["ok"] as? Bool, true)
+        mgr.stop()
+        mgr.unpair()
+        XCTAssertNil(mgr.pc)
+        XCTAssertEqual(mgr.status, .unpaired)
+    }
+
+    func testPairFailsWithWrongSecret() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        let link = PairingLink(id: pc.pairingId, key: randomBytes(32), port: 1, hosts: ["h"], name: "Fake")
+        do { try await mgr.pair(link); XCTFail() } catch {}
+        XCTAssertNil(mgr.pc)
+    }
+}
