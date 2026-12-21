@@ -44,6 +44,19 @@ impl Source {
     pub fn is_local_keyboard(self) -> bool {
         matches!(self, Source::Hud | Source::Cli)
     }
+
+    /// The origin Autopilot and the settings tool judge ([`kratos_core::autopilot`]).
+    pub fn origin(self) -> kratos_core::autopilot::Origin {
+        use kratos_core::autopilot::Origin;
+        match self {
+            Source::Hud => Origin::Hud,
+            Source::Voice => Origin::Voice,
+            Source::Cli => Origin::Cli,
+            Source::Relay => Origin::Relay,
+            Source::Mcp => Origin::Mcp,
+            Source::Routine => Origin::Routine,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -162,6 +175,19 @@ pub fn tools() -> Vec<ToolSpec> {
                     "action": { "type": "string", "enum": crate::uia::UiAction::ALL.iter().map(|a| a.as_str()).collect::<Vec<_>>(), "description": "Default click" },
                     "text": { "type": "string", "description": "Text for type/set_value; up or down for scroll" }
                 }
+            }),
+        },
+        ToolSpec {
+            name: "kratos_settings".into(),
+            description: "Read or change KRATOS's own settings. op=get lists them (never secret values). op=set {key, value}: orb_color (a colour name or #RRGGBB), voice (a name, or \"next\" to cycle), tts_voice, gemini_voice, voice_mode, speak_replies, style, tts_rate, tts_pitch, ptt_hotkey, agent_cursor, patience_ms, memory_mode (on/off/short_term/long_term), autopilot, confirm_destructive. API keys, the voice lock and the brain endpoint are not settable. Turning autopilot on or confirm_destructive off waits for the user's hold on the HUD.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "enum": ["get", "set"] },
+                    "key": { "type": "string", "enum": crate::engine::SETTABLE },
+                    "value": { "type": "string", "description": "New value as text: on/off, a colour, a voice name or next, a number" }
+                },
+                "required": ["op"]
             }),
         },
     ]
@@ -666,6 +692,7 @@ How you work:\n\
                 // `<server>__<tool>`: a connector tool, run through the `connectors` capability.
                 ("connectors".to_string(), json!({ "op": "call", "tool": other, "args": call.arguments.clone() }))
             }
+            "kratos_settings" => ("kratos_settings".to_string(), call.arguments.clone()),
             "ui_snapshot" | "ui_act" => {
                 let mut args = match &call.arguments {
                     Value::Object(map) => Value::Object(map.clone()),
@@ -731,6 +758,9 @@ How you work:\n\
     }
 
     fn phrase(&self, out: &CapabilityOutcome) -> String {
+        if crate::engine::is_captcha_pause(out) {
+            return out.summary.clone();
+        }
         if out.needs_confirmation {
             let summary = out.data.get("summary").and_then(Value::as_str).unwrap_or(&out.summary);
             format!("Needs confirmation: {}. Hold CONFIRM on HUD.", summary.trim_end_matches('.'))
@@ -830,6 +860,8 @@ How you work:\n\
         if intent == Intent::Stop {
             return self.stop(text, source);
         }
+        // Every call this directive makes is judged by where it came from.
+        let _origin = kratos_core::autopilot::enter(source.origin());
         kratos_core::latency::begin(text);
         kratos_core::latency::mark(kratos_core::latency::Stage::Intent);
         let _turn = if matches!(intent, Intent::Halt | Intent::Resume) {
@@ -1083,12 +1115,17 @@ How you work:\n\
             }
         }
         let lanes: Vec<_> = todo.iter().map(|&i| self.lane_of(&calls[i])).collect();
+        // parallel reads run on worker threads: they carry this directive's origin
+        let origin = kratos_core::autopilot::current();
         let results = crate::parallel::run(
             &lanes,
             crate::parallel::MAX_PARALLEL,
             &|| gate.run_allowed(epoch),
-            &|j| self.execute_tool(&calls[todo[j]]),
-            &|r: &(String, CapabilityOutcome)| r.1.needs_confirmation,
+            &|j| {
+                let _origin = kratos_core::autopilot::enter(origin);
+                self.execute_tool(&calls[todo[j]])
+            },
+            &|r: &(String, CapabilityOutcome)| r.1.needs_confirmation || crate::engine::is_captcha_pause(&r.1),
         );
         let mut ran: HashMap<usize, (String, CapabilityOutcome)> =
             todo.iter().zip(results).filter_map(|(&i, r)| r.map(|r| (i, r))).collect();
@@ -1100,8 +1137,8 @@ How you work:\n\
                 actions.push(json!({ "tool": call.name, "arguments": call.arguments, "ok": out.ok, "summary": out.summary }));
                 executed.insert(key, (out.ok || out.needs_confirmation, out.summary.clone()));
                 messages.push(ChatMessage::tool(call, result));
-                if out.needs_confirmation {
-                    // Nothing after a held step may run before the user decides.
+                if out.needs_confirmation || crate::engine::is_captcha_pause(&out) {
+                    // Nothing after a held step (or a CAPTCHA) may run before the user decides.
                     return (fresh, Some(out));
                 }
             } else if let Some((ok, summary)) = executed.get(&key) {
@@ -1186,7 +1223,7 @@ mod tests {
             "scripted".into()
         }
         fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
-            assert_eq!(tools.len(), 7);
+            assert_eq!(tools.len(), 8);
             assert!(messages[0].content.contains("Capability manual"));
             let mut step = self.step.lock().unwrap();
             *step += 1;

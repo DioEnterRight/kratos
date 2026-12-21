@@ -4,6 +4,7 @@
 //! Win32, DXGI, X11, audio devices and GPU code live in the platform crates.
 
 pub mod agent_pointer;
+pub mod autopilot;
 pub mod config;
 pub mod connectors;
 pub mod events;

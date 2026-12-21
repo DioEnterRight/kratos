@@ -68,6 +68,8 @@ pub struct SafetyGate {
     /// only do lock-free work (release inputs via a pre-armed platform handle).
     kill_armed: AtomicBool,
     last_kill_ms: AtomicU64,
+    /// Autopilot ([`crate::autopilot`]): off at every start, memory only.
+    autopilot: AtomicBool,
 }
 
 impl Default for SafetyGate {
@@ -86,7 +88,20 @@ impl SafetyGate {
             epoch: AtomicU64::new(1),
             kill_armed: AtomicBool::new(false),
             last_kill_ms: AtomicU64::new(0),
+            autopilot: AtomicBool::new(false),
         }
+    }
+
+    /// Autopilot is on (see [`crate::autopilot`]).
+    pub fn autopilot(&self) -> bool {
+        self.autopilot.load(Ordering::SeqCst)
+    }
+
+    /// Switch Autopilot. Callers turn it on only after the local hold
+    /// (the settings tool files that confirmation); off is always allowed.
+    /// Returns the previous state.
+    pub fn set_autopilot(&self, on: bool) -> bool {
+        self.autopilot.swap(on, Ordering::SeqCst)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -200,6 +215,7 @@ impl SafetyGate {
         if double && matches!(g.mode, SafetyMode::Running | SafetyMode::PausedPhysical | SafetyMode::AwaitingConfirmation) {
             g.mode = SafetyMode::Stopped;
             g.pending = None;
+            self.autopilot.store(false, Ordering::SeqCst);
             self.epoch.fetch_add(1, Ordering::SeqCst);
             self.kill_armed.store(true, Ordering::SeqCst);
             self.last_kill_ms.store(now_ms(), Ordering::SeqCst);
@@ -215,6 +231,8 @@ impl SafetyGate {
             g.pending = None;
             g.last_esc = None;
         }
+        // A hard stop also drops Autopilot: it must be re-armed locally.
+        self.autopilot.store(false, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.kill_armed.store(true, Ordering::SeqCst);
         self.last_kill_ms.store(now_ms(), Ordering::SeqCst);
@@ -739,6 +757,23 @@ fn is_bot_token(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autopilot_starts_off_and_any_stop_drops_it() {
+        let gate = SafetyGate::default();
+        assert!(!gate.autopilot(), "off at every start");
+        assert!(!gate.set_autopilot(true));
+        assert!(gate.autopilot());
+        gate.hard_stop();
+        assert!(!gate.autopilot(), "a hard stop drops Autopilot");
+        gate.clear_stop_locally();
+        gate.set_autopilot(true);
+        gate.begin_run();
+        let t = Instant::now();
+        gate.on_escape(t);
+        assert!(gate.on_escape(t + Duration::from_millis(50)));
+        assert!(!gate.autopilot(), "double Esc drops Autopilot");
+    }
 
     #[test]
     fn physical_activity_pauses_but_does_not_kill_confirmation() {

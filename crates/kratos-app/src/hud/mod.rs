@@ -540,6 +540,7 @@ impl App {
                         // the kill switch latches locally first; the runtime is told second
                         self.gate.hard_stop();
                         self.state.sync_gate(self.gate.mode());
+                        self.state.autopilot = self.gate.autopilot();
                     }
                     if command == HudCommand::OpenSettings {
                         // from the gear chip, typed "settings" or the orb menu: show at once,
@@ -781,6 +782,7 @@ impl App {
         let dt = (now - self.state.now).clamp(0.0, 0.25) as f32;
         self.guard_hold();
         self.state.sync_gate(self.gate.mode());
+        self.state.autopilot = self.gate.autopilot();
         self.state.tick(now, &AudioFrame::read(&self.bus.levels));
 
         let wall = Instant::now();
@@ -835,6 +837,7 @@ impl App {
         if !hud_drawing {
             let now = self.now();
             self.state.sync_gate(self.gate.mode());
+            self.state.autopilot = self.gate.autopilot();
             self.state.tick(now, &AudioFrame::read(&self.bus.levels));
         }
         let dt = self.last_orb_frame.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0).min(0.25);
@@ -1164,6 +1167,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let received = self.drain_events();
         self.state.sync_gate(self.gate.mode());
+        self.state.autopilot = self.gate.autopilot();
         self.apply_effects(event_loop);
         self.poll_battery();
         self.sync_orb_visibility();

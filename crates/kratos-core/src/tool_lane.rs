@@ -63,6 +63,7 @@ const READ_ONLY: &[(&str, &[&str])] = &[
     ("game_updater", &["scan"]),
     ("purge_protocol", &["scan"]),
     ("system_utility", &["*"]),
+    ("kratos_settings", &["get", "list"]),
 ];
 
 fn op_of(args: &Value) -> String {
@@ -134,6 +135,8 @@ mod tests {
             assert_eq!(cap(id, op), Lane::Effect, "{op}");
         }
         assert_eq!(lane("ui_snapshot", &json!({})), Lane::Read);
+        assert_eq!(lane("kratos_settings", &json!({ "op": "get" })), Lane::Read);
+        assert_eq!(lane("kratos_settings", &json!({ "op": "set", "key": "orb_color", "value": "blue" })), Lane::Effect);
         assert_eq!(lane("ui_act", &json!({ "name": "Save" })), Lane::Effect);
         assert_eq!(lane("memory_save", &json!({ "content": "x" })), Lane::Effect);
         assert_eq!(lane("memory_forget", &json!({ "query": "x" })), Lane::Effect);

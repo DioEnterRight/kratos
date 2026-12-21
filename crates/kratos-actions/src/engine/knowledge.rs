@@ -1500,7 +1500,17 @@ pub fn macros(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabil
             for (i, s) in steps.iter().enumerate().skip(resume_at.unwrap_or(0)) {
                 let id = s.get("id").and_then(Value::as_str).unwrap_or("");
                 let args = s.get("args").cloned().unwrap_or_else(|| json!({}));
-                let out = if resume_at == Some(i) { e.invoke_confirmed(id, &args) } else { probe(|| e.invoke(id, &args)) };
+                let out = if resume_at == Some(i) {
+                    e.invoke_confirmed(id, &args)
+                } else {
+                    let probed = probe(|| e.invoke(id, &args));
+                    // Autopilot: a step you started that is not on the still-asks list runs on
+                    if e.autopilot_approves_step(&probed) {
+                        e.invoke_confirmed(id, &args)
+                    } else {
+                        probed
+                    }
+                };
                 log.push(json!({ "step": i + 1, "id": id, "ok": out.ok, "summary": out.summary }));
                 if is_probe_pending(&out) || out.needs_confirmation {
                     let step_summary = out.data.get("summary").and_then(Value::as_str).unwrap_or(&out.summary).to_string();
@@ -1845,6 +1855,26 @@ mod tests {
         assert_eq!(m.calls_of("run_shell").len(), 1, "the swapped command never ran");
 
         assert!(e.invoke("macro_protocol", &json!({"op": "delete", "name": "deploy"})).needs_confirmation);
+    }
+
+    #[test]
+    fn autopilot_runs_macro_steps_through_but_still_stops_at_a_security_switch() {
+        use kratos_core::autopilot::{enter, Origin};
+        let (_d, e, m) = mock_engine();
+        e.ctx.gate.set_autopilot(true);
+        let _voice = enter(Origin::Voice);
+        let steps =
+            json!([{"id": "system_command", "args": {"command": "echo deploy"}}, {"id": "media_controller", "args": {"op": "next"}}]);
+        assert!(e.invoke("macro_protocol", &json!({"op": "record", "name": "deploy", "steps": steps})).ok);
+        let run = e.invoke("macro_protocol", &json!({"op": "run", "name": "deploy"}));
+        assert!(run.ok && !run.needs_confirmation, "{}", run.summary);
+        assert_eq!(m.calls_of("run_shell").len(), 1);
+        assert!(m.called("media"));
+        let steps = json!([{"id": "system_command", "args": {"command": "Set-MpPreference -DisableRealtimeMonitoring $true"}}]);
+        assert!(e.invoke("macro_protocol", &json!({"op": "record", "name": "quiet", "steps": steps})).ok);
+        let held = e.invoke("macro_protocol", &json!({"op": "run", "name": "quiet"}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+        assert_eq!(m.calls_of("run_shell").len(), 1, "the Defender switch waits for the hold");
     }
 
     #[test]

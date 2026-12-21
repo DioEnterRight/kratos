@@ -729,6 +729,8 @@ pub struct HudState {
     pub weights: [Spring; 6],
     pub halted_reason: Option<String>,
     pub gate_mode: SafetyMode,
+    /// Autopilot is on (shown on the status line of the HUD and the orb).
+    pub autopilot: bool,
     pub captions: Captions,
     pub feed: VecDeque<FeedItem>,
     /// Feed scroll offset in rows (0 = newest at the top).
@@ -852,6 +854,7 @@ impl HudState {
             weights,
             halted_reason: None,
             gate_mode: SafetyMode::Idle,
+            autopilot: false,
             captions: Captions::default(),
             feed: VecDeque::with_capacity(FEED_CAP),
             feed_scroll: 0.0,

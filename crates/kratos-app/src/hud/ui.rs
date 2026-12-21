@@ -527,7 +527,7 @@ fn skey(tag: u32, text: &str, parts: &[u64]) -> u64 {
 /// Memo key of the status line: every input it reads.
 fn status_key(st: &HudState) -> u64 {
     let mut h = DefaultHasher::new();
-    (st.mode as u8, st.halted(), st.confirm_pending(), st.sealed).hash(&mut h);
+    (st.mode as u8, st.halted(), st.confirm_pending(), st.sealed, st.autopilot).hash(&mut h);
     st.halted_reason.hash(&mut h);
     st.prefs.hotkey.hash(&mut h);
     st.prefs.honorific.hash(&mut h);
@@ -1084,8 +1084,18 @@ pub fn clock_hms(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
-/// The status line under the mode word (always live state).
+/// The status line under the mode word (always live state). While
+/// Autopilot is on it leads with `AUTOPILOT ·` (a stop or a pending hold
+/// speaks for itself).
 pub fn status_line(state: &HudState) -> String {
+    let line = status_text(state);
+    if state.autopilot && !state.halted() && !state.confirm_pending() {
+        return format!("AUTOPILOT · {line}");
+    }
+    line
+}
+
+fn status_text(state: &HudState) -> String {
     if state.halted() {
         let reason = state.halted_reason.clone().unwrap_or_else(|| "Hard stop engaged".into());
         return format!("{reason} — press RESUME to re-arm");
@@ -3321,10 +3331,16 @@ mod tests {
             },
         });
         assert_eq!(status_line(&s), "Last · volume — set to 40%");
+        let key = status_key(&s);
+        s.autopilot = true;
+        assert_eq!(status_line(&s), "AUTOPILOT · Last · volume — set to 40%");
+        assert_ne!(status_key(&s), key, "the memo sees Autopilot change");
+        s.autopilot = false;
         s.lock();
         assert!(status_line(&s).contains("Alt+Space"), "{}", status_line(&s));
         s.apply(KratosEvent::Halted { reason: "Double Esc".into() });
-        assert!(status_line(&s).starts_with("Double Esc"));
+        s.autopilot = true;
+        assert!(status_line(&s).starts_with("Double Esc"), "a stop is not dressed as Autopilot");
     }
 
     #[test]

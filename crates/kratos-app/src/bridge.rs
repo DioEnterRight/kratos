@@ -328,6 +328,8 @@ impl DesktopBridge for RuntimeBridge {
     fn capability(&self, id: &str, args: Value) -> Result<CapabilityOutcome> {
         self.refuse_when_stopped()?;
         let call = ToolCall { id: "mcp".into(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) };
+        // MCP directives never get Autopilot's skip and can never lower a confirmation
+        let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Mcp);
         let (_, out) = self.agent.execute_tool(&call);
         self.bump();
         if !self.shared_gate && out.needs_confirmation {
