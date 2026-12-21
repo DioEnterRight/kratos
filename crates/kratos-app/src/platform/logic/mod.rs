@@ -15,6 +15,7 @@ pub mod motion;
 pub mod power;
 pub mod secretname;
 pub mod shellargs;
+pub mod zorder;
 
 /// UTF-16 with a terminating NUL, ready for a `PCWSTR` parameter.
 pub fn wide(text: &str) -> Vec<u16> {

@@ -8,9 +8,11 @@
 //! are physical virtual-desktop pixels (the process is per-monitor-v2 DPI aware).
 
 use crate::platform::logic::wide;
+use crate::platform::logic::zorder::TopmostGuard;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
@@ -18,10 +20,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, RegisterClassExW, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, UpdateLayeredWindow, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -101,6 +103,9 @@ pub struct LayeredWindow {
     hwnd: HWND,
     surface: Option<Surface>,
     visible: bool,
+    /// Paces the z-order re-check (other topmost windows can slide above).
+    guard: TopmostGuard,
+    born: Instant,
 }
 
 impl LayeredWindow {
@@ -156,7 +161,7 @@ impl LayeredWindow {
         if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) } == 0 {
             tracing::debug!("ghost cursor: capture exclusion unavailable on this Windows build");
         }
-        Some(Self { hwnd, surface: None, visible: false })
+        Some(Self { hwnd, surface: None, visible: false, guard: TopmostGuard::new(), born: Instant::now() })
     }
 
     /// Shows `bgra` (premultiplied, top-down, `width × height`) at `origin`.
@@ -184,8 +189,22 @@ impl LayeredWindow {
                 SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             self.visible = true;
+            self.guard.nudge();
+        }
+        if ok {
+            self.keep_on_top();
         }
         ok
+    }
+
+    /// Re-lifts the window when a foreign window slid above it (paced, never activates).
+    fn keep_on_top(&mut self) {
+        let now = self.born.elapsed().as_secs_f64();
+        // SAFETY: no arguments.
+        let foreground = unsafe { GetForegroundWindow() } as isize;
+        if self.guard.due(now, (foreground != 0).then_some(foreground)) && super::windows::zorder::keep_topmost(self.hwnd as isize) {
+            self.guard.raised(now);
+        }
     }
 
     pub fn hide(&mut self) {

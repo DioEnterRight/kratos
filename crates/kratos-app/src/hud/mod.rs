@@ -640,6 +640,20 @@ impl App {
             }
             OrbAction::Quit => self.quit(event_loop),
             OrbAction::ColorChanged(color) => self.apply_orb_color(color, event_loop),
+            // a full physical hold on the orb: the same local approval as the card's hold
+            OrbAction::ApproveConfirm(id) => {
+                if self.state.authorize_confirm(&id) {
+                    self.apply_effects(event_loop);
+                    self.request_redraw();
+                }
+            }
+            OrbAction::DenyConfirm(id) => {
+                if self.state.deny_confirm(&id) {
+                    self.apply_effects(event_loop);
+                    self.request_redraw();
+                }
+            }
+            OrbAction::ConfirmRefused => self.reject_injected_confirm(),
         }
     }
 
@@ -840,6 +854,7 @@ impl App {
     fn render_orb(&mut self, hud_drawing: bool) {
         if !hud_drawing {
             let now = self.now();
+            self.guard_hold();
             self.state.sync_gate(self.gate.mode());
             self.state.tick(now, &AudioFrame::read(&self.bus.levels));
         }
@@ -852,6 +867,11 @@ impl App {
             caption: (!caption.is_empty()).then(|| caption.to_string()),
             status: (!status.trim().is_empty()).then_some(status),
             user: (!user.is_empty()).then(|| user.to_string()),
+            pending: self.state.confirm.as_ref().filter(|c| c.actionable()).map(|c| orb::OrbPending {
+                id: c.view.id.clone(),
+                summary: c.view.summary.clone(),
+                armed: c.armed(self.state.now),
+            }),
         };
         let (Some(orb), Some(gfx)) = (self.orb.as_mut(), self.gfx.as_ref()) else { return };
         orb.set_panel_info(info);
@@ -948,13 +968,18 @@ impl App {
     /// Refuse a confirm gesture that did not come from the physical device (C3/G1).
     fn reject_injected_confirm(&mut self) {
         self.release_holds();
+        if let Some(orb) = self.orb.as_mut() {
+            orb.abort_confirm_hold();
+        }
         self.state.push_toast(ToastLevel::Warning, "Confirmation needs a physical press");
         self.request_redraw();
     }
 
     /// An injected press while a hold is in progress aborts the hold.
     fn guard_hold(&mut self) {
-        let holding = self.state.confirm.as_ref().is_some_and(|c| c.holding()) || self.state.settings.memory.holding();
+        let holding = self.state.confirm.as_ref().is_some_and(|c| c.holding())
+            || self.state.settings.memory.holding()
+            || self.orb.as_ref().is_some_and(OrbOverlay::confirm_holding);
         if holding && crate::platform::last_press_injected() {
             self.reject_injected_confirm();
         }

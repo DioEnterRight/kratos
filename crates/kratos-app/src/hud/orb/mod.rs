@@ -22,8 +22,10 @@
 //! Submodules: `render` (GPU orb), `stage` (overlay HDR/bloom/present chain),
 //! `overlay` (window + interaction), `panel` (radial menu geometry, bloom
 //! choreography, caption), `paint` (glyphs, curved text, caption text),
-//! `gesture`, `store` (orb.json and placement math).
+//! `gesture`, `confirm` (hold-to-confirm a pending action on the orb), `store`
+//! (orb.json and placement math).
 
+mod confirm;
 mod gesture;
 mod overlay;
 pub(crate) mod paint;
@@ -35,6 +37,7 @@ mod store;
 #[cfg(test)]
 mod gallery;
 
+pub use confirm::OrbPending;
 #[cfg(target_os = "windows")]
 pub use overlay::window_icons;
 pub use overlay::OrbOverlay;
@@ -127,10 +130,12 @@ pub struct OrbPanelInfo {
     pub status: Option<String>,
     /// What the user is saying right now (live partial), shown under the orb while listening.
     pub user: Option<String>,
+    /// The confirmation waiting for the local user (hold the orb to approve it).
+    pub pending: Option<OrbPending>,
 }
 
 /// What the user asked the orb for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum OrbAction {
     /// Panel "Open HUD": open / focus the HUD.
     OpenHud,
@@ -145,6 +150,12 @@ pub enum OrbAction {
     /// A colour was picked on the panel (sRGB 0..1); already applied to the
     /// orb, its cursors and orb.json — re-tint the HUD heart with it.
     ColorChanged([f32; 3]),
+    /// A full physical hold on the orb: approve exactly this pending id.
+    ApproveConfirm(String),
+    /// Right-click, Esc or a flick on the orb: deny exactly this pending id.
+    DenyConfirm(String),
+    /// An injected (`SendInput`) press tried to hold the orb: refused.
+    ConfirmRefused,
 }
 
 /// Orb settings resolved from `[orb]` in kratos.toml.

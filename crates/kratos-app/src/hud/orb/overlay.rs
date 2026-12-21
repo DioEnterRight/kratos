@@ -10,6 +10,7 @@
 //! [`OrbAction::Listen`]. Hover makes the particles lean toward the cursor, a
 //! press squeezes the orb and flashes its rim, dragging leaves an ember trail.
 
+use super::confirm::{ConfirmConfig, ConfirmVerdict, OrbConfirm};
 use super::gesture::{Gesture, GestureConfig, GestureEvent};
 use super::paint::{Painter, PanelContent};
 use super::panel::{self, CaptionGeom, MenuShape, PanelAnim, PanelItem, PanelLayout, WindowShape, PETALS};
@@ -18,6 +19,7 @@ use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
 use super::store::{self, Corner, OrbStore};
 use super::{OrbAction, OrbInput, OrbPanelInfo, OrbSettings};
 use crate::hud::cursor::{cursor_image, working_cursor_image, CursorKind};
+use crate::platform::logic::zorder::TopmostGuard;
 use anyhow::{anyhow, Context};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -156,6 +158,12 @@ pub struct OrbOverlay {
     cap_geom: Option<CaptionGeom>,
     /// A size change reported by the window system, applied on the next frame.
     resized: bool,
+    /// Hold-to-confirm for the pending safety-gate confirmation.
+    confirm: OrbConfirm,
+    /// The caption currently shows the pending action's "Hold: …" label (pinned, no fade-out).
+    confirm_caption: bool,
+    /// Paces the topmost re-check of the orb (and its glass panel).
+    topmost: TopmostGuard,
 }
 
 /// Win32 handle of a winit window (`None` elsewhere).
@@ -639,6 +647,9 @@ impl OrbOverlay {
             caption_seen: String::new(),
             cap_geom: None,
             resized: false,
+            confirm: OrbConfirm::new(ConfirmConfig::for_scale(scale as f32)),
+            confirm_caption: false,
+            topmost: TopmostGuard::new(),
         };
         overlay.apply_native_style();
         if overlay.settings.system_cursor {
@@ -673,9 +684,21 @@ impl OrbOverlay {
             self.snap = None;
             self.hover_target = 0.0;
             self.cursor = None;
+            self.confirm.abort_hold();
         }
+        let before = crate::platform::foreground_window();
         self.window.set_visible(visible);
         if visible {
+            // showing must never take the focus from the user's app
+            let ours = native_handle(&self.window);
+            if ours.is_some() && crate::platform::foreground_window() == ours && before != ours {
+                if let Some(prev) = before {
+                    if !crate::platform::bring_to_front(prev) {
+                        tracing::debug!("orb: could not hand the focus back after showing");
+                    }
+                }
+            }
+            self.topmost.nudge();
             self.appear = 0.0;
             self.last_frame = None;
             self.apply_native_style();
@@ -712,13 +735,46 @@ impl OrbOverlay {
             .map(panel::live_tail)
             .filter(|t| !t.is_empty())
             .or_else(|| info.caption.as_deref().map(panel::caveman_summary).filter(|t| !t.is_empty()));
+        self.confirm.sync(info.pending.clone());
+        let label = self.confirm.label();
         if let Some(text) = text {
             if text != self.caption_seen {
                 self.caption_seen = text.clone();
-                self.caption = Some((text, Instant::now()));
+                if label.is_none() {
+                    self.caption = Some((text, Instant::now()));
+                }
             }
         }
+        match label {
+            Some(label) => {
+                if !self.confirm_caption {
+                    // a confirmation just arrived: the orb is about it now, fold the menu away
+                    self.close_panel();
+                    self.gesture.cancel();
+                }
+                if !self.confirm_caption || self.caption.as_ref().is_none_or(|(t, _)| *t != label) {
+                    self.caption = Some((label, Instant::now()));
+                }
+                self.confirm_caption = true;
+            }
+            None if self.confirm_caption => {
+                // approved, denied, expired or withdrawn: the pinned label goes
+                self.confirm_caption = false;
+                self.caption = None;
+            }
+            None => {}
+        }
         self.info = info;
+    }
+
+    /// A physical hold on the orb is filling (the host aborts it on injected input).
+    pub fn confirm_holding(&self) -> bool {
+        self.confirm.holding()
+    }
+
+    /// Drop the orb's hold in progress without a verdict.
+    pub fn abort_confirm_hold(&mut self) {
+        self.confirm.abort_hold();
     }
 
     /// The glass panel is out (opening, open or closing).
@@ -933,6 +989,7 @@ impl OrbOverlay {
             self.set_window_rect(rect);
         }
         self.anim.open = true;
+        self.topmost.nudge();
         // the orb contracts as the menu blooms out of it
         self.press = 1.0;
         self.opened_at = Some(Instant::now());
@@ -976,6 +1033,7 @@ impl OrbOverlay {
         self.hover_item = None;
         self.pressed_item = None;
         self.opened_at = None;
+        self.topmost.nudge();
         let o = layout.collapsed_origin;
         let side = self.side as i32;
         self.set_window_rect([o[0], o[1], o[0] + side, o[1] + side]);
@@ -1055,6 +1113,7 @@ impl OrbOverlay {
                 }
             }
             GestureEvent::DragEnd => {
+                self.topmost.nudge();
                 self.drag_grab = None;
                 self.settle();
             }
@@ -1108,6 +1167,8 @@ impl OrbOverlay {
                 }
                 self.gesture.rescale(ratio);
                 self.gesture.config = GestureConfig::for_scale(self.scale as f32, crate::platform::double_click_ms());
+                self.confirm.config = ConfirmConfig::for_scale(self.scale as f32);
+                self.confirm.abort_hold();
                 self.painted = None;
             }
             WindowEvent::Moved(pos) => {
@@ -1140,7 +1201,9 @@ impl OrbOverlay {
                     // slid off Quit: the hold is cancelled
                     self.quit_hold = None;
                 }
-                if let Some(grab) = self.drag_grab {
+                if self.confirm.tracking() {
+                    self.confirm.moved(pos);
+                } else if let Some(grab) = self.drag_grab {
                     if let Some(screen) = crate::platform::cursor_screen_position() {
                         self.move_window([screen[0] - grab[0], screen[1] - grab[1]]);
                     }
@@ -1157,7 +1220,12 @@ impl OrbOverlay {
             WindowEvent::MouseInput { state, button, .. } => self.mouse_input(*state, *button, t),
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) {
-                    self.close_panel();
+                    if self.layout.is_none() && self.confirm.active() {
+                        let verdict = self.confirm.deny();
+                        self.confirm_verdict(verdict);
+                    } else {
+                        self.close_panel();
+                    }
                 }
             }
             WindowEvent::Focused(true) => self.focused = true,
@@ -1187,11 +1255,38 @@ impl OrbOverlay {
     }
 
     fn mouse_input(&mut self, state: ElementState, button: MouseButton, t: f64) {
+        // every click is a moment another window may have slid above: re-check next frame
+        self.topmost.nudge();
         let pos = self.cursor.unwrap_or_else(|| self.center());
         let on_orb = match &self.layout {
             Some(l) => l.on_orb(pos),
             None => true,
         };
+        if on_orb && self.confirm.active() {
+            // a pending confirmation owns the orb: hold approves, right-click / flick denies
+            match (button, state) {
+                (MouseButton::Right, ElementState::Pressed) => {
+                    let verdict = self.confirm.deny();
+                    self.confirm_verdict(verdict);
+                    return;
+                }
+                (MouseButton::Left, ElementState::Pressed) if self.pressed_item.is_none() => {
+                    let injected = crate::hud::press_injected();
+                    let verdict = self.confirm.press(pos, t, injected);
+                    if verdict.is_none() {
+                        self.press = 1.0;
+                    }
+                    self.confirm_verdict(verdict);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.confirm.tracking() && (button, state) == (MouseButton::Left, ElementState::Released) {
+            let verdict = self.confirm.release(pos, t);
+            self.confirm_verdict(verdict);
+            return;
+        }
         match (button, state) {
             (MouseButton::Right, ElementState::Pressed) => {
                 self.gesture.cancel();
@@ -1236,6 +1331,29 @@ impl OrbOverlay {
         }
     }
 
+    /// Lifts the orb (and its open glass panel, the same window) back above
+    /// foreign windows that slid over it, without activating it.
+    fn keep_on_top(&mut self, now: Instant) {
+        let Some(hwnd) = native_handle(&self.window) else { return };
+        let t = self.secs(now);
+        if self.topmost.due(t, crate::platform::foreground_window()) && crate::platform::keep_overlay_topmost(hwnd) {
+            self.topmost.raised(t);
+            tracing::debug!("orb: lifted back above a covering window");
+        }
+    }
+
+    /// Hands a hold-to-confirm verdict to the host.
+    fn confirm_verdict(&mut self, verdict: Option<ConfirmVerdict>) {
+        let action = match verdict {
+            Some(ConfirmVerdict::Approve(id)) => OrbAction::ApproveConfirm(id),
+            Some(ConfirmVerdict::Deny(id)) => OrbAction::DenyConfirm(id),
+            Some(ConfirmVerdict::Refused) => OrbAction::ConfirmRefused,
+            None => return,
+        };
+        self.queue_action(action);
+        self.window.request_redraw();
+    }
+
     /// Animates and draws one frame (no-op while hidden).
     ///
     /// The orb draws with its own [`OrbGpu`] handles (the HUD's device, or its
@@ -1253,6 +1371,8 @@ impl OrbOverlay {
         }
         let dt = self.last_frame.map(|l| now.duration_since(l).as_secs_f32()).unwrap_or(1.0 / 60.0).clamp(0.0, 0.1);
         self.last_frame = Some(now);
+        let verdict = self.confirm.tick(self.secs(now), dt);
+        self.confirm_verdict(verdict);
         if !self.queued.is_empty() {
             // handed over by window_event(RedrawRequested)
             self.window.request_redraw();
@@ -1282,6 +1402,7 @@ impl OrbOverlay {
             self.reconfigure();
         }
         self.update_cursor_icon();
+        self.keep_on_top(now);
         if self.occluded {
             return Ok(());
         }
@@ -1350,10 +1471,11 @@ impl OrbOverlay {
     /// Grows the collapsed window for the caption, re-fits it when its text
     /// changes and shrinks it back once the caption has faded out.
     fn update_caption(&mut self, now: Instant) {
-        if self
-            .caption
-            .as_ref()
-            .is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > panel::CAPTION_SECS + panel::CAPTION_FADE_OUT)
+        if !self.confirm_caption
+            && self
+                .caption
+                .as_ref()
+                .is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > panel::CAPTION_SECS + panel::CAPTION_FADE_OUT)
         {
             self.caption = None;
         }
@@ -1500,7 +1622,10 @@ impl OrbOverlay {
         let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let rho = self.glow_radius();
         let orb_r = self.orb_radius();
-        self.stage.renderer.set_extras(overlay_extras(self.lean, self.hover, self.press, self.trail, self.appear, rho / orb_r.max(1.0)));
+        let mut extras = overlay_extras(self.lean, self.hover, self.press, self.trail, self.appear, rho / orb_r.max(1.0));
+        // a pending confirmation shows the hold ring (warning tint) around the orb
+        extras.ornaments = self.confirm.weight();
+        self.stage.renderer.set_extras(extras);
         let selected = self.selected_swatch();
         let shape = self.menu_shape();
         let hold = self.quit_hold_progress();
@@ -1516,10 +1641,20 @@ impl OrbOverlay {
             hold,
         });
         let caption = match (&self.cap_geom, &self.caption) {
-            (Some(g), Some((_, at))) if self.layout.is_none() => Some((g.pill, panel::caption_alpha(at.elapsed().as_secs_f32()))),
+            (Some(g), Some((_, at))) if self.layout.is_none() => {
+                let age = at.elapsed().as_secs_f32();
+                // the "Hold: …" label stays until the confirmation is decided
+                let age = if self.confirm_caption { age.min(panel::CAPTION_SECS) } else { age };
+                Some((g.pill, panel::caption_alpha(age)))
+            }
             _ => None,
         };
-        let input = self.last_input;
+        let mut input = self.last_input;
+        if self.confirm.showing() {
+            let w = self.confirm.weight();
+            input.alert = input.alert.max(w);
+            input.confirm_progress = self.confirm.progress(self.secs(Instant::now()));
+        }
         let frame = StageFrame {
             center: self.center(),
             orb_radius: orb_r,
