@@ -93,6 +93,75 @@ pub fn clean(text: &str) -> String {
     t.trim().to_string()
 }
 
+/// "change your voice", "make the orb blue", "autopilot on": the settings tool.
+fn settings_intent(t: &str) -> Option<Intent> {
+    let set = |key: &str, value: Value| Some(cap("kratos_settings", json!({ "op": "set", "key": key, "value": value })));
+    // voice: cycle, or pick one by name ("change your voice to zira")
+    const VOICE: &[&str] = &[
+        "change your voice",
+        "change voice",
+        "change the voice",
+        "switch your voice",
+        "switch voice",
+        "switch the voice",
+        "next voice",
+        "use a different voice",
+        "use another voice",
+        "try a different voice",
+        "try another voice",
+        "different voice",
+        "awaaz badlo",
+        "awaz badlo",
+    ];
+    for v in VOICE {
+        if t == *v {
+            return set("voice", json!("next"));
+        }
+        if let Some(rest) = t.strip_prefix(v).and_then(|r| r.strip_prefix(" to ")) {
+            let name = rest.trim_start_matches("the ").trim_end_matches(" voice").trim();
+            return set("voice", json!(if name.is_empty() { "next" } else { name }));
+        }
+    }
+    // orb colour
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.contains(&"orb") {
+        let colour = words
+            .iter()
+            .rev()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '#'))
+            .find(|w| crate::engine::colour_hex(w).is_some() && (w.starts_with('#') || crate::engine::colour_names().any(|c| c == *w)));
+        let verb = matches!(words[0], "make" | "turn" | "set" | "change" | "paint" | "color" | "colour" | "orb") || t.contains("orb colo");
+        if let (Some(colour), true) = (colour, verb) {
+            return set("orb_color", json!(colour));
+        }
+    }
+    // Autopilot (turning it on still waits for the HUD hold)
+    let on = matches!(
+        t,
+        "autopilot on"
+            | "turn on autopilot"
+            | "turn autopilot on"
+            | "enable autopilot"
+            | "engage autopilot"
+            | "switch on autopilot"
+            | "start autopilot"
+    );
+    let off = matches!(
+        t,
+        "autopilot off"
+            | "turn off autopilot"
+            | "turn autopilot off"
+            | "disable autopilot"
+            | "disengage autopilot"
+            | "switch off autopilot"
+            | "stop autopilot"
+    );
+    if on || off {
+        return set("autopilot", json!(on));
+    }
+    None
+}
+
 fn cap(id: &'static str, args: Value) -> Intent {
     Intent::Capability { id, args }
 }
@@ -486,6 +555,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     // ---- memory commands (local: recall, remember, forget, mode) --------------
     if let Some(memory) = crate::memory_pipeline::command_intent(&t) {
         return memory;
+    }
+    // ---- KRATOS's own settings: voice, orb colour, Autopilot ------------------
+    if let Some(intent) = settings_intent(&t) {
+        return intent;
     }
     // ---- routines, alerts and system controls (fast local path) -------------
     if let Some(intent) = crate::routines::nl::intent_for(&t).or_else(|| crate::sysctl::parse(&t)) {
@@ -1006,6 +1079,47 @@ mod tests {
         match intent {
             Intent::Capability { id, args } => (id, args.get("op").and_then(Value::as_str).unwrap_or("").to_string()),
             other => panic!("expected capability, got {other:?}"),
+        }
+    }
+
+    fn setting(intent: &Intent) -> (String, Value) {
+        match intent {
+            Intent::Capability { id: "kratos_settings", args } => (args["key"].as_str().unwrap_or("").to_string(), args["value"].clone()),
+            other => panic!("expected kratos_settings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_fast_paths() {
+        for text in ["change your voice", "Kratos, change your voice please", "next voice", "use a different voice"] {
+            assert_eq!(setting(&p(text)), ("voice".into(), json!("next")), "{text}");
+        }
+        assert_eq!(setting(&p("change your voice to Zira")), ("voice".into(), json!("zira")));
+        for (text, colour) in [
+            ("make orb blue", "blue"),
+            ("make the orb red", "red"),
+            ("set orb colour to green", "green"),
+            ("turn the orb purple", "purple"),
+            ("orb #00e5ff", "#00e5ff"),
+        ] {
+            assert_eq!(setting(&p(text)), ("orb_color".into(), json!(colour)), "{text}");
+            assert!(is_reflex(&p(text)), "{text}");
+        }
+        assert_eq!(setting(&p("autopilot on")), ("autopilot".into(), json!(true)));
+        assert_eq!(setting(&p("turn off autopilot")), ("autopilot".into(), json!(false)));
+        assert!(!matches!(p("what colour is the orb"), Intent::Capability { id: "kratos_settings", .. }));
+    }
+
+    #[test]
+    fn memory_on_and_off_are_fast_paths() {
+        for (text, mode) in [("memory off", "off"), ("memory on", "long_term"), ("turn memory off", "off")] {
+            match p(text) {
+                Intent::Capability { id: "cerebro_memory", args } => {
+                    assert_eq!(args["op"], "mode", "{text}");
+                    assert_eq!(args["mode"].as_str().map(|m| m.replace('-', "_")), Some(mode.to_string()), "{text}: {args}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
         }
     }
 

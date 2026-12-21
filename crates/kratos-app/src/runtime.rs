@@ -225,7 +225,7 @@ impl KratosRuntime {
         };
         tracing::info!(brain = %brain.labels().join(" → "), voice = voice.is_some(), pruned, "runtime ready");
 
-        Ok(Arc::new(Self {
+        let runtime = Arc::new(Self {
             speak_replies: AtomicBool::new(config.voice.enabled && config.voice.speak_replies),
             live_config: Mutex::new(config.clone()),
             config,
@@ -247,7 +247,10 @@ impl KratosRuntime {
             last_stats: Mutex::new(None),
             last_brain: Mutex::new(String::new()),
             lock,
-        }))
+        });
+        // `kratos_settings` saves through the SETTINGS panel's own path
+        runtime.engine.set_settings_port(Some(Arc::new(RuntimeSettings(Arc::downgrade(&runtime)))));
+        Ok(runtime)
     }
 
     /// The voice engine, when this runtime was built with voice.
@@ -1346,6 +1349,45 @@ fn open_memory(cfg: &KratosConfig, config_path: &Path) -> anyhow::Result<Arc<Cer
 /// Route engine speech (timers, reminders, voice_matrix tests) through the
 /// voice engine. The closure holds a weak handle so the engine ↔ voice
 /// reference cycle never keeps the voice thread alive.
+/// The SETTINGS panel's save path, lent to the `kratos_settings` tool:
+/// validate, kratos.toml in place, hot reload, then a fresh panel snapshot.
+struct RuntimeSettings(Weak<KratosRuntime>);
+
+impl RuntimeSettings {
+    fn runtime(&self) -> Result<Arc<KratosRuntime>, String> {
+        self.0.upgrade().ok_or_else(|| "KRATOS is shutting down".to_string())
+    }
+}
+
+impl kratos_actions::engine::SettingsPort for RuntimeSettings {
+    fn snapshot(&self) -> SettingsSnapshot {
+        match self.0.upgrade() {
+            Some(rt) => rt.settings_snapshot(),
+            None => SettingsSnapshot::default(),
+        }
+    }
+
+    fn apply(&self, update: SettingsUpdate) -> Result<String, String> {
+        let rt = self.runtime()?;
+        if !update.keys.is_empty() {
+            return Err("keys are entered only in the SETTINGS panel".into());
+        }
+        let route = {
+            let _serial = rt.reload.lock();
+            rt.apply_settings(update)?
+        };
+        rt.publish_settings(false);
+        Ok(route)
+    }
+
+    fn edit_config(&self, edit: &dyn Fn(Option<&str>) -> Result<String, String>) -> Result<(), String> {
+        let rt = self.runtime()?;
+        rt.save_config_with(edit)?;
+        rt.publish_settings(false);
+        Ok(())
+    }
+}
+
 fn install_speaker(engine: &CapabilityEngine, voice: Weak<VoiceEngine>) {
     engine.set_speaker(Some(Arc::new(move |text: &str| match voice.upgrade() {
         Some(v) => {
@@ -1516,7 +1558,11 @@ impl VoiceHost for AppVoiceHost {
         let (name, args) = (name.as_str(), &args);
         let call = ToolCall { id: "gemini-live".into(), name: name.to_string(), arguments: args.clone() };
         let traced = kratos_core::latency::LatencyLog::global().begin_if_idle(&format!("live {name}"));
-        let (result, out) = self.agent.execute_tool(&call);
+        // the realtime voice model acts on what the user just said
+        let (result, out) = {
+            let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
+            self.agent.execute_tool(&call)
+        };
         if traced {
             kratos_core::latency::finish();
         }
@@ -2415,6 +2461,7 @@ mod tests {
                 "ui_act",
                 "kratos_help",
                 "self_learn",
+                "kratos_settings",
                 "memory_recall",
                 "memory_save",
                 "memory_forget"

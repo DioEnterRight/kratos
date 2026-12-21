@@ -348,7 +348,57 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
             super::desktop::prune_captures(&dir, 60);
             outcome(format!("Page screenshot saved to {}.", path.display()), json!({ "path": path }))
         }
-        other => Err(unknown_op("web_autopilot", other, "launch | navigate | click | type | read | eval | screenshot | title")),
+        "login" | "sign_in" | "signin" | "log_in" | "type_login" => type_saved_login(e, a, confirmed),
+        other => Err(unknown_op("web_autopilot", other, "launch | navigate | click | type | read | eval | screenshot | title | login")),
+    }
+}
+
+/// Type the saved login for the page that is open, and only there.
+///
+/// The login is looked up by the page's own origin (`login:<site>` in the
+/// DPAPI vault), so it can never land on another site; a `site` the user
+/// named must match the page too. The final script re-checks
+/// `location.origin` before it touches a field. No verifiable https origin,
+/// no typing. The values never reach the model, the feed or the logs.
+fn type_saved_login(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    use kratos_core::autopilot::{login_script, login_vault_name, parse_saved_login, site_matches, web_origin};
+    let cdp = ensure_cdp(e)?;
+    let here = network::browser_eval(&cdp, "location.href")?;
+    let url = here["value"].as_str().unwrap_or("").to_string();
+    let page = web_origin(&url).map_err(|why| KratosError::Denied(format!("cannot verify the page's site ({why}); nothing typed")))?;
+    let site = page.site();
+    if let Some(wanted) = a.any_str(&["site", "url", "domain"]) {
+        if !site_matches(&wanted, &page) {
+            return Err(KratosError::Denied(format!("the page is on {site}, not {wanted}; nothing typed")));
+        }
+    }
+    let name = login_vault_name(&site);
+    let Some(raw) = e.secret(&name) else {
+        return Err(KratosError::Denied(format!(
+            "no saved login for {site}. Save one with: kratos secret set {name}  (as username:password)"
+        )));
+    };
+    let login = parse_saved_login(&raw).map_err(KratosError::Denied)?;
+    let pinned = json!({ "op": "login", "site": site });
+    if let Some(p) = e.confirm_always(
+        confirmed,
+        "web_autopilot",
+        &pinned,
+        format!("Type your saved {site} login into this page"),
+        format!("Fills the username and password saved for {site}; only on {} itself.", page.serialize()),
+    ) {
+        return Ok(p);
+    }
+    let script = login_script(&page, &login, a.raw_str("user_selector").as_deref(), a.raw_str("pass_selector").as_deref());
+    let v = network::browser_eval(&cdp, &script)?;
+    match v["value"]["status"].as_str() {
+        Some("typed") => outcome(
+            format!("Typed your saved {site} login. Press the sign-in button when you're ready."),
+            json!({ "site": site, "username_typed": v["value"]["user"] }),
+        ),
+        Some("origin-mismatch") => Err(KratosError::Denied(format!("the page left {site} before I could type; nothing typed"))),
+        Some("no-field") => Err(KratosError::Denied("this page has no password field".into())),
+        _ => Err(KratosError::Backend("the login script gave no answer".into())),
     }
 }
 
@@ -1032,7 +1082,7 @@ pub fn games(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{engine, mock_engine};
+    use super::super::test_support::{engine, mock_engine, mock_engine_with};
     use super::*;
 
     #[test]
@@ -1050,6 +1100,16 @@ mod tests {
         std::fs::write(apps.join("appmanifest_570.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"570\"\n\t\"name\"\t\t\"Dota 2\"\n}\n").unwrap();
         let games = steam_games(dir.path());
         assert_eq!(games, vec![("570".to_string(), "Dota 2".to_string())]);
+    }
+
+    #[test]
+    fn a_saved_login_is_never_loaded_without_a_verified_page() {
+        // a DevTools endpoint that is not on this machine is refused before any request
+        let (_d, e, m) = mock_engine_with(|c| c.browser.cdp_url = "http://203.0.113.7:9222".into());
+        let out = e.invoke("web_autopilot", &json!({"op": "login", "site": "github.com"}));
+        assert!(!out.ok && !out.needs_confirmation, "{}", out.summary);
+        assert!(!m.called("secret_load"), "the vault is not touched");
+        assert!(e.ctx.gate.pending().is_none());
     }
 
     #[test]

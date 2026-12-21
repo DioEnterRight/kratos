@@ -205,6 +205,20 @@ fn capture_json(arg: &Value) -> Result<Value> {
     }))
 }
 
+/// The system alert sound ("attention": exclamation, "notice": asterisk),
+/// e.g. when a CAPTCHA needs the user.
+fn beep(arg: &Value) -> Result<Value> {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_ICONEXCLAMATION};
+    let kind = arg.get("kind").and_then(Value::as_str).unwrap_or("attention");
+    let style = if kind == "notice" { MB_ICONASTERISK } else { MB_ICONEXCLAMATION };
+    // SAFETY: MessageBeep takes a plain flag and only queues the sound.
+    if unsafe { MessageBeep(style) } == 0 {
+        return Err(KratosError::Backend(format!("MessageBeep failed: {}", std::io::Error::last_os_error())));
+    }
+    Ok(json!({ "summary": "beeped" }))
+}
+
 /// JSON dispatcher behind `NativeHooks::system_control` (Contract B).
 pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Value> {
     system::ensure_dpi_awareness();
@@ -223,6 +237,7 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             Ok(json!({ "summary": "speech stopped" }))
         }
         "voices" => Ok(json!(tts::voices()?)),
+        "beep" => beep(arg),
         "media" => {
             let action = keys::parse_media_action(arg).ok_or_else(|| KratosError::Denied(format!("invalid media action: {arg}")))?;
             Ok(json!({ "summary": input::media_key(action)? }))

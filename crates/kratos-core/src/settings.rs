@@ -524,6 +524,45 @@ pub fn set_instructions_in_toml(existing: Option<&str>, text: &str) -> Result<St
     Ok(out)
 }
 
+/// Switch `[safety].confirm_destructive` in a kratos.toml document, keeping everything else.
+pub fn set_confirm_destructive_in_toml(existing: Option<&str>, on: bool) -> Result<String, String> {
+    use toml_edit::{value, DocumentMut};
+    let mut doc: DocumentMut = match existing {
+        Some(text) => text.parse().map_err(|e| format!("kratos.toml does not parse: {e}"))?,
+        None => DocumentMut::new(),
+    };
+    let table = doc.entry("safety").or_insert(toml_edit::table());
+    let table = table.as_table_like_mut().ok_or_else(|| "[safety] in kratos.toml is not a table".to_string())?;
+    table.insert("confirm_destructive", value(on));
+    let text = doc.to_string();
+    KratosConfig::from_toml(&text).map_err(|e| format!("the new settings do not validate: {e}"))?;
+    Ok(text)
+}
+
+impl SettingsUpdate {
+    /// An update that saves exactly what `snap` shows (no keys, voice lock and
+    /// patience left as they are): the base for changing one setting.
+    pub fn from_snapshot(snap: &SettingsSnapshot) -> Self {
+        Self {
+            keys: Vec::new(),
+            voice_mode: snap.voice_mode.clone(),
+            speak_replies: snap.speak_replies,
+            gemini_voice: snap.gemini_voice.clone(),
+            ollama_url: snap.ollama_url.clone(),
+            orb_color: snap.orb_color.clone(),
+            style: snap.style.clone(),
+            tts_voice: snap.tts_voice.clone(),
+            tts_rate: snap.tts_rate,
+            tts_pitch: snap.tts_pitch,
+            ptt_hotkey: snap.ptt_hotkey.clone(),
+            agent_cursor: snap.agent_cursor,
+            voice_lock: None,
+            patience_ms: None,
+            instructions: None,
+        }
+    }
+}
+
 /// Switch `[voice].voice_lock` in a kratos.toml document (enrollment finished
 /// or the voiceprint was reset), keeping everything else.
 pub fn set_voice_lock_in_toml(existing: Option<&str>, enabled: bool) -> Result<String, String> {
@@ -543,6 +582,21 @@ pub fn set_voice_lock_in_toml(existing: Option<&str>, enabled: bool) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirm_destructive_toggles_in_place_and_updates_round_trip_a_snapshot() {
+        let text = "# mine\n[safety]\ndeadband_px = 30.0\n";
+        let off = set_confirm_destructive_in_toml(Some(text), false).unwrap();
+        assert!(off.contains("# mine") && off.contains("deadband_px = 30.0"));
+        assert!(!KratosConfig::from_toml(&off).unwrap().safety.confirm_destructive);
+        assert!(KratosConfig::from_toml(&set_confirm_destructive_in_toml(Some(&off), true).unwrap()).unwrap().safety.confirm_destructive);
+        let cfg = KratosConfig::default();
+        let snap = SettingsSnapshot::from_config(&cfg, |_| false, "offline", "off", true, "kratos.toml");
+        let mut update = SettingsUpdate::from_snapshot(&snap);
+        assert!(update.keys.is_empty() && update.voice_lock.is_none());
+        validate_update(&mut update).expect("a snapshot saves back as is");
+        assert_eq!(update.orb_color.to_ascii_uppercase(), cfg.orb.color.to_ascii_uppercase());
+    }
 
     fn update() -> SettingsUpdate {
         SettingsUpdate {

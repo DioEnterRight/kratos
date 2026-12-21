@@ -649,7 +649,13 @@ pub fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capability
                     if approve_all || resume_at == Some(i) {
                         e.invoke_confirmed(id, &args)
                     } else {
-                        probe(|| e.invoke(id, &args))
+                        let probed = probe(|| e.invoke(id, &args));
+                        // Autopilot: a step you started that is not on the still-asks list runs on
+                        if e.autopilot_approves_step(&probed) {
+                            e.invoke_confirmed(id, &args)
+                        } else {
+                            probed
+                        }
                     }
                 }
                 None => CapabilityOutcome::error("step has nothing to run"),

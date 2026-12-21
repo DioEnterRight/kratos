@@ -22,6 +22,7 @@ mod desktop;
 mod knowledge;
 mod pointer;
 mod security;
+mod settings;
 mod uia;
 mod web;
 
@@ -45,6 +46,7 @@ pub use autonomy::ChronosState;
 pub use connectors::{connector_host, CREDENTIAL_NAMES};
 pub(crate) use desktop::run_action_for;
 pub use security::SentryHandle;
+pub use settings::{colour_hex, colour_names, SettingsPort, SETTABLE};
 
 /// Shared services every capability may use.
 #[derive(Clone)]
@@ -115,6 +117,10 @@ pub struct CapabilityEngine {
     pub(crate) effects: crate::effect::EffectState,
     /// Routines, proactive alerts, sentinels and KRATOS do-not-disturb.
     pub proactive: crate::routines::ProactiveHub,
+    /// The app's SETTINGS save path for the `kratos_settings` tool.
+    pub(crate) settings_port: RwLock<Option<Arc<dyn settings::SettingsPort>>>,
+    /// Live `[safety].confirm_destructive` (the settings tool changes it).
+    pub(crate) confirm_destructive: AtomicBool,
 }
 
 /// Typed access to a JSON argument object.
@@ -304,6 +310,7 @@ impl CapabilityEngine {
             }
         }
         let relay = ctx.config.alerts.relay_enabled;
+        let confirm_destructive = AtomicBool::new(ctx.config.safety.confirm_destructive);
         let paths = EnginePaths {
             documents: crate::host::documents_dir(),
             temp: knowledge::temp_dirs(),
@@ -335,6 +342,8 @@ impl CapabilityEngine {
             guard: crate::guard::ActionGuard::new(),
             uia: uia::UiaState::default(),
             effects: crate::effect::EffectState::default(),
+            settings_port: RwLock::new(None),
+            confirm_destructive,
         }
     }
 
@@ -398,7 +407,7 @@ impl CapabilityEngine {
     /// unless this call already carries one. Honours
     /// `[safety].confirm_destructive`.
     pub(crate) fn confirm(&self, confirmed: bool, id: &str, args: &Value, summary: String, reason: String) -> Option<CapabilityOutcome> {
-        if confirmed || !self.ctx.config.safety.confirm_destructive {
+        if confirmed || !self.confirm_destructive() || self.autopilot_approves(id, args, &summary, &reason) {
             return None;
         }
         Some(self.file_confirmation(id, args, summary, reason))
@@ -414,13 +423,51 @@ impl CapabilityEngine {
         summary: String,
         reason: String,
     ) -> Option<CapabilityOutcome> {
-        if confirmed {
+        if confirmed || self.autopilot_approves(id, args, &summary, &reason) {
             return None;
         }
         Some(self.file_confirmation(id, args, summary, reason))
     }
 
-    fn file_confirmation(&self, id: &str, args: &Value, summary: String, reason: String) -> CapabilityOutcome {
+    /// Autopilot's verdict ([`kratos_core::autopilot::decide`]) for one
+    /// confirmation. A skipped hold is still shown in the feed; a hold that
+    /// Autopilot keeps says why on the card.
+    fn autopilot_approves(&self, id: &str, args: &Value, summary: &str, reason: &str) -> bool {
+        use kratos_core::autopilot::{self, Decision};
+        let enabled = self.ctx.gate.autopilot();
+        // A probe only asks whether a step would need the hold, and a macro's
+        // own pause card is judged step by step ([`Self::autopilot_approves_step`]).
+        if !enabled || PROBE.with(Cell::get) || id == "macro_protocol" {
+            return false;
+        }
+        match autopilot::decide(enabled, autopilot::current(), id, args, summary, reason) {
+            Decision::Skip => {
+                let shown = kratos_core::safety::display_for_confirmation(summary, 200);
+                self.ctx.bus.feed(FeedKind::Safety, "Autopilot", format!("Went ahead without the hold: {shown}"), Some(true), None);
+                tracing::info!(id, "autopilot skipped the hold");
+                true
+            }
+            Decision::Ask(Some(kind)) => {
+                self.ctx.bus.feed(FeedKind::Safety, "Autopilot still asks", kind.reason(), None, None);
+                false
+            }
+            Decision::Ask(None) => false,
+        }
+    }
+
+    /// A macro or skill step that probed as needing the hold: Autopilot's
+    /// verdict on that step itself (its own id, arguments and card text).
+    pub(crate) fn autopilot_approves_step(&self, probed: &CapabilityOutcome) -> bool {
+        if !is_probe_pending(probed) || !self.ctx.gate.autopilot() {
+            return false;
+        }
+        let d = &probed.data;
+        let id = d.get("id").and_then(Value::as_str).unwrap_or("");
+        let text = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        self.autopilot_approves(id, d.get("args").unwrap_or(&Value::Null), &text("summary"), &text("reason"))
+    }
+
+    pub(crate) fn file_confirmation(&self, id: &str, args: &Value, summary: String, reason: String) -> CapabilityOutcome {
         // Head *and* tail survive (a padded payload cannot hide past a cut),
         // and bidi / zero-width tricks are stripped before the card renders.
         let summary = kratos_core::safety::display_for_confirmation(&summary, 600);
@@ -453,6 +500,9 @@ impl CapabilityEngine {
         let args = normalize_args(args);
         if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped {
             return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+        }
+        if id.trim() == kratos_core::autopilot::SETTINGS_TOOL {
+            return self.kratos_settings(&args, confirmed);
         }
         let Some(cap) = crate::registry::find(id.trim()) else {
             return CapabilityOutcome::error(format!("Unknown capability `{id}`. Known ids: {}", crate::registry::ids().join(", ")));
@@ -520,6 +570,9 @@ impl CapabilityEngine {
                 needs_confirmation: false,
             },
         };
+        if captcha_check(cap.id, &args) && kratos_core::autopilot::captcha_in(&observed_text(&out)) {
+            self.pause_for_captcha(&mut out);
+        }
         if out.summary.chars().count() > MAX_SUMMARY_CHARS {
             out.summary = crate::host::truncate(&out.summary, MAX_SUMMARY_CHARS);
         }
@@ -739,6 +792,55 @@ impl CapabilityEngine {
     }
 }
 
+/// Calls whose result shows what is on screen or on a page (OCR, UI
+/// Automation, page text): where a CAPTCHA would show up.
+fn captcha_check(id: &str, args: &Value) -> bool {
+    let op = Args(args).op("");
+    match id {
+        "screen_processor" | "web_autopilot" => true,
+        "desktop_control" => {
+            matches!(op.as_str(), "ui_snapshot" | "ui_act" | "ui_click" | "read" | "ocr" | "screen" | "do_it" | "ui_target")
+        }
+        _ => false,
+    }
+}
+
+/// The text an outcome carries, bounded (a page can be large).
+fn observed_text(out: &CapabilityOutcome) -> String {
+    let mut text = out.summary.clone();
+    text.push(' ');
+    let data = out.data.to_string();
+    let mut end = data.len().min(64 * 1024);
+    while !data.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.push_str(&data[..end]);
+    text
+}
+
+impl CapabilityEngine {
+    /// A CAPTCHA is on screen: beep, say so and hand over. KRATOS never
+    /// solves or works around one; the turn ends here (see
+    /// [`is_captcha_pause`]) and the user continues when it is done.
+    fn pause_for_captcha(&self, out: &mut CapabilityOutcome) {
+        let bus = &self.ctx.bus;
+        if let Err(e) = self.ctx.hooks.system_control("beep", &json!({ "kind": "attention" })) {
+            tracing::debug!("no beep: {e}");
+        }
+        bus.toast(ToastLevel::Warning, "CAPTCHA on screen — over to you.");
+        bus.feed(FeedKind::Safety, "CAPTCHA", "Paused: I don't solve CAPTCHAs. Complete it, then tell me to continue.", None, None);
+        bus.emit(kratos_core::KratosEvent::Summon);
+        let observed = std::mem::take(&mut out.data);
+        out.data = json!({ "captcha": true, "paused": true, "observed": observed });
+        out.summary = kratos_core::autopilot::CAPTCHA_PAUSE.to_string();
+    }
+}
+
+/// True for an outcome that stopped at a CAPTCHA: the turn ends and the user takes over.
+pub fn is_captcha_pause(out: &CapabilityOutcome) -> bool {
+    out.data.get("captcha").and_then(Value::as_bool) == Some(true) && out.data.get("paused").and_then(Value::as_bool) == Some(true)
+}
+
 /// Make an error message read as a sentence: capitalised, one final period.
 fn sentence(msg: &str) -> String {
     let trimmed = msg.trim().trim_end_matches(['.', ';', ':']);
@@ -857,5 +959,73 @@ mod tests {
         // High-stakes: shell commands still need the local confirmation.
         let shell = e.invoke("system_command", &json!({"command": "echo hi"}));
         assert!(shell.needs_confirmation);
+    }
+
+    #[test]
+    fn autopilot_skips_holds_only_for_local_tasks_and_never_for_the_still_asks_list() {
+        use kratos_core::autopilot::{enter, Origin};
+        let (_d, e, _m) = super::test_support::mock_engine();
+        let note = || e.ctx.memory.remember("temporary note", "note", "test", 0.5).unwrap();
+        // off: the local hold as always
+        let _voice = enter(Origin::Voice);
+        assert!(e.invoke("cerebro_memory", &json!({"op": "forget", "id": note()})).needs_confirmation);
+        e.ctx.gate.cancel_local(None);
+        e.ctx.gate.set_autopilot(true);
+        let forget = e.invoke("cerebro_memory", &json!({"op": "forget", "id": note()}));
+        assert!(forget.ok && !forget.needs_confirmation, "{}", forget.summary);
+        // still asks: money, permanent deletion, security off
+        for (summary, args) in [
+            ("Click \"Pay now\"", json!({"op": "ui_act", "name": "Pay now"})),
+            ("Permanently delete C:/x", json!({"op": "act", "action": {"type": "file_delete", "path": "C:/x", "permanent": true}})),
+            ("Run: netsh advfirewall set allprofiles state off", json!({"command": "netsh advfirewall set allprofiles state off"})),
+        ] {
+            let held = e.confirm_always(false, "desktop_control", &args, summary.into(), "test".into());
+            assert!(held.is_some_and(|h| h.needs_confirmation), "{summary}");
+            e.ctx.gate.cancel_local(None);
+        }
+        // not a local directive: the hold stays
+        for origin in [Origin::Mcp, Origin::Relay, Origin::Routine, Origin::Unknown] {
+            let _o = enter(origin);
+            assert!(e.invoke("cerebro_memory", &json!({"op": "forget", "id": note()})).needs_confirmation, "{origin:?}");
+            e.ctx.gate.cancel_local(None);
+        }
+        // a hard stop drops Autopilot
+        e.ctx.gate.hard_stop();
+        assert!(!e.ctx.gate.autopilot());
+    }
+
+    /// A screen that shows a CAPTCHA; records beeps.
+    #[derive(Default)]
+    struct CaptchaScreen {
+        beeps: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::host::PlatformHooks for CaptchaScreen {
+        fn system_control(&self, op: &str, _arg: &Value) -> Result<Value> {
+            match op {
+                "ocr" => Ok(json!({ "text": "Before you continue: I'm not a robot", "lines": [] })),
+                "beep" => {
+                    self.beeps.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({ "summary": "beeped" }))
+                }
+                _ => Err(KratosError::NotConfigured(format!("no {op}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn a_captcha_on_screen_beeps_and_hands_over() {
+        let hooks = Arc::new(CaptchaScreen::default());
+        let (_d, e) = super::test_support::engine_with(hooks.clone());
+        e.ctx.gate.set_autopilot(true);
+        let _voice = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
+        let out = e.invoke("screen_processor", &json!({"op": "ocr"}));
+        assert!(is_captcha_pause(&out), "{}", out.data);
+        assert!(out.summary.contains("don't solve"), "{}", out.summary);
+        assert_eq!(hooks.beeps.load(Ordering::SeqCst), 1, "the user hears it");
+        assert_eq!(out.data["observed"]["text"], "Before you continue: I'm not a robot");
+        // a read that shows no CAPTCHA is left alone
+        let (_d2, plain, _m) = super::test_support::mock_engine();
+        assert!(!is_captcha_pause(&plain.invoke("screen_processor", &json!({"op": "ocr"}))));
     }
 }

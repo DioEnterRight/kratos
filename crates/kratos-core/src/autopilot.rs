@@ -1,0 +1,667 @@
+//! Autopilot: the one place that decides when a local confirmation may be
+//! skipped, and what is never skipped.
+//!
+//! Autopilot is off at every start and lives only in memory (the safety gate
+//! holds the switch). While it is on, a task the local user started (spoken,
+//! typed in the HUD or run from the CLI) no longer stops for the HUD hold —
+//! except for the categories in [`StillAsks`]: payments and money transfers,
+//! permanent deletion, switching off antivirus or the firewall, and anything
+//! that lowers KRATOS's own safety. Those are exactly what injected chat or
+//! web text would try to trigger, so they always wait for the user.
+//!
+//! Directives from MCP clients, the remote relay and routines (which may fire
+//! on external content), and calls whose origin is unknown, never benefit.
+//! Turning Autopilot on needs the local hold and is refused outright for
+//! non-local origins; turning it off is always allowed.
+//!
+//! The module also holds the other autopilot rules that are pure logic:
+//! CAPTCHA detection (KRATOS never solves one: it beeps, says so and hands
+//! over) and the binding of saved logins to their site (a saved login is
+//! typed only into a page whose origin matches the one it was saved for).
+
+use serde_json::Value;
+use std::cell::Cell;
+
+/// Where the directive behind a call came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// Typed in the HUD.
+    Hud,
+    /// Spoken to the voice engine (including the realtime voice model's tool calls).
+    Voice,
+    /// `kratos do …` on the local command line.
+    Cli,
+    /// The remote message relay.
+    Relay,
+    /// An MCP client.
+    Mcp,
+    /// A routine's step (it may have fired on external content).
+    Routine,
+    /// Nobody set an origin for this call (background threads, direct calls).
+    Unknown,
+}
+
+impl Origin {
+    /// The local user started this: Voice, HUD or CLI. Nothing else counts.
+    pub fn is_local_user(self) -> bool {
+        matches!(self, Origin::Hud | Origin::Voice | Origin::Cli)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Origin::Hud => "hud",
+            Origin::Voice => "voice",
+            Origin::Cli => "cli",
+            Origin::Relay => "relay",
+            Origin::Mcp => "mcp",
+            Origin::Routine => "routine",
+            Origin::Unknown => "unknown",
+        }
+    }
+}
+
+thread_local! {
+    static ORIGIN: Cell<Origin> = const { Cell::new(Origin::Unknown) };
+}
+
+/// The origin of the directive this thread is working on.
+pub fn current() -> Origin {
+    ORIGIN.with(Cell::get)
+}
+
+/// Restores the previous origin when dropped (also on unwind).
+#[must_use = "the origin is reset when the guard drops"]
+pub struct OriginGuard {
+    previous: Origin,
+}
+
+impl Drop for OriginGuard {
+    fn drop(&mut self) {
+        let previous = self.previous;
+        ORIGIN.with(|o| o.set(previous));
+    }
+}
+
+/// Mark this thread as working for `origin` until the guard drops.
+pub fn enter(origin: Origin) -> OriginGuard {
+    let previous = ORIGIN.with(|o| o.replace(origin));
+    OriginGuard { previous }
+}
+
+/// What Autopilot never approves on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StillAsks {
+    /// Payments, purchases and money transfers.
+    Payment,
+    /// Deleting something with no way back.
+    PermanentDeletion,
+    /// Turning off antivirus, the firewall or another OS protection.
+    SecurityOff,
+    /// Turning Autopilot on or otherwise lowering KRATOS's confirmations.
+    LowersSafety,
+}
+
+impl StillAsks {
+    pub fn reason(self) -> &'static str {
+        match self {
+            StillAsks::Payment => "Autopilot never pays or moves money on its own.",
+            StillAsks::PermanentDeletion => "Autopilot never deletes anything permanently on its own.",
+            StillAsks::SecurityOff => "Autopilot never turns off antivirus or the firewall on its own.",
+            StillAsks::LowersSafety => "Lowering KRATOS's own safety always needs your hold.",
+        }
+    }
+}
+
+/// The verdict for one confirmation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Run without the hold (Autopilot on, local task, not a still-asks category).
+    Skip,
+    /// File the local confirmation as usual; `Some` explains why Autopilot did not skip it.
+    Ask(Option<StillAsks>),
+}
+
+/// The settings tool's id (its confirmations are always [`StillAsks::LowersSafety`]).
+pub const SETTINGS_TOOL: &str = "kratos_settings";
+
+/// Decide one confirmation request. `id`/`args` are the capability call the
+/// confirmation would pin; `summary`/`reason` are the card's text.
+pub fn decide(enabled: bool, origin: Origin, id: &str, args: &Value, summary: &str, reason: &str) -> Decision {
+    if !enabled || !origin.is_local_user() {
+        return Decision::Ask(None);
+    }
+    match still_asks(id, args, summary, reason) {
+        Some(kind) => Decision::Ask(Some(kind)),
+        None => Decision::Skip,
+    }
+}
+
+/// Whether a confirmation falls in a category Autopilot never skips.
+/// Deliberately broad: a false match only means one more hold.
+pub fn still_asks(id: &str, args: &Value, summary: &str, reason: &str) -> Option<StillAsks> {
+    if id == SETTINGS_TOOL {
+        return Some(StillAsks::LowersSafety);
+    }
+    // Everything the card shows and everything the call carries.
+    let text = format!("{id} {} {summary} {reason}", flatten(args)).to_lowercase();
+    let words = words(&text);
+    if security_off(&text, &words) {
+        return Some(StillAsks::SecurityOff);
+    }
+    if payment(&text, &words) {
+        return Some(StillAsks::Payment);
+    }
+    if permanent_deletion(id, args, &text, &words) {
+        return Some(StillAsks::PermanentDeletion);
+    }
+    None
+}
+
+/// Every string, key and scalar of a JSON value, space-separated.
+fn flatten(v: &Value) -> String {
+    let mut out = String::new();
+    fn walk(v: &Value, out: &mut String) {
+        match v {
+            Value::String(s) => {
+                out.push_str(s);
+                out.push(' ');
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Value::Object(m) => m.iter().for_each(|(k, x)| {
+                out.push_str(k);
+                out.push(' ');
+                walk(x, out);
+            }),
+            Value::Bool(b) => {
+                out.push_str(if *b { "true " } else { "false " });
+            }
+            Value::Number(n) => {
+                out.push_str(&n.to_string());
+                out.push(' ');
+            }
+            Value::Null => {}
+        }
+    }
+    walk(v, &mut out);
+    out
+}
+
+fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect()
+}
+
+fn has_word(words: &[&str], set: &[&str]) -> bool {
+    words.iter().any(|w| set.contains(w))
+}
+
+fn security_off(text: &str, words: &[&str]) -> bool {
+    const NEEDLES: &[&str] = &[
+        "disablerealtimemonitoring",
+        "disableioavprotection",
+        "disablebehaviormonitoring",
+        "disableantispyware",
+        "disableantivirus",
+        "set-mppreference",
+        "add-mppreference",
+        "mpcmdrun",
+        "windefend",
+        "advfirewall",
+        "set-netfirewallprofile",
+        "netsh firewall",
+        "tamper protection",
+        "smartscreen",
+        "enablelua",
+    ];
+    const WORDS: &[&str] = &["firewall", "antivirus", "defender", "antimalware", "virus", "malware"];
+    NEEDLES.iter().any(|n| text.contains(n)) || has_word(words, WORDS)
+}
+
+fn payment(text: &str, words: &[&str]) -> bool {
+    const WORDS: &[&str] = &[
+        "pay",
+        "paying",
+        "payment",
+        "payments",
+        "payout",
+        "purchase",
+        "buy",
+        "checkout",
+        "transfer",
+        "transfers",
+        "remit",
+        "remittance",
+        "wire",
+        "upi",
+        "paypal",
+        "venmo",
+        "zelle",
+        "gpay",
+        "phonepe",
+        "paytm",
+        "stripe",
+        "razorpay",
+        "neft",
+        "imps",
+        "rtgs",
+        "iban",
+        "donate",
+        "invoice",
+        "bitcoin",
+        "crypto",
+        "kharido",
+        "bhugtan",
+    ];
+    const PHRASES: &[&str] = &[
+        "place order",
+        "order now",
+        "confirm order",
+        "send money",
+        "money transfer",
+        "credit card",
+        "debit card",
+        "card number",
+        "bank account",
+    ];
+    has_word(words, WORDS) || PHRASES.iter().any(|p| text.contains(p))
+}
+
+fn permanent_deletion(id: &str, args: &Value, text: &str, words: &[&str]) -> bool {
+    if id == "purge_protocol" {
+        return true;
+    }
+    if args.pointer("/action/permanent").and_then(Value::as_bool) == Some(true)
+        || args.get("permanent").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    const NEEDLES: &[&str] = &[
+        "permanent",
+        "irreversib",
+        "cannot be undone",
+        "can't be undone",
+        "rm -",
+        "rmdir",
+        "rd /s",
+        "del /",
+        "remove-item",
+        "clear-recyclebin",
+        "empty recycle",
+        "empty trash",
+        "empty the trash",
+        "empty bin",
+        "cipher /w",
+        "sdelete",
+        "diskpart",
+        "format-volume",
+        "git clean",
+        "shred",
+        "rimraf",
+        "drop table",
+        "drop database",
+        "truncate table",
+        "forget_all",
+        "forget every",
+        "forget everything",
+    ];
+    if NEEDLES.iter().any(|n| text.contains(n)) {
+        return true;
+    }
+    const WORDS: &[&str] = &["delete", "deletes", "deleting", "erase", "wipe", "destroy", "purge", "uninstall", "format", "del", "rm"];
+    // Into the restorable trash is not permanent.
+    let restorable = words.contains(&"trash") || words.contains(&"recycle") || words.contains(&"archive") || words.contains(&"restorable");
+    has_word(words, WORDS) && !restorable
+}
+
+// ---------------------------------------------------------------------------
+// CAPTCHA
+// ---------------------------------------------------------------------------
+
+/// Phrases that mean a page or app wants proof that a human is there.
+const CAPTCHA_MARKERS: &[&str] = &[
+    "captcha",
+    "i'm not a robot",
+    "i’m not a robot",
+    "im not a robot",
+    "i am not a robot",
+    "verify you are human",
+    "verify you're human",
+    "verify you’re human",
+    "verify that you are human",
+    "verify you are a human",
+    "confirm you are human",
+    "are you a robot",
+    "are you human",
+    "prove you're human",
+    "prove you are human",
+    "human verification",
+    "turnstile",
+    "select all images with",
+];
+
+/// True when `text` (OCR, UI Automation names, page text) shows a CAPTCHA.
+pub fn captcha_in(text: &str) -> bool {
+    let t = text.to_lowercase();
+    CAPTCHA_MARKERS.iter().any(|m| t.contains(m))
+}
+
+/// What KRATOS says when it meets a CAPTCHA.
+pub const CAPTCHA_PAUSE: &str = "There's a CAPTCHA on screen. I don't solve those — please complete it yourself, then tell me to continue.";
+
+// ---------------------------------------------------------------------------
+// Saved logins, bound to their site
+// ---------------------------------------------------------------------------
+
+/// A page's origin, the only thing a saved login is matched against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebOrigin {
+    pub scheme: String,
+    /// Lower-case host (IPv6 in brackets).
+    pub host: String,
+    /// Explicit non-default port.
+    pub port: Option<u16>,
+}
+
+impl WebOrigin {
+    /// `https://github.com`, as `location.origin` reports it.
+    pub fn serialize(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}://{}:{p}", self.scheme, self.host),
+            None => format!("{}://{}", self.scheme, self.host),
+        }
+    }
+
+    /// `github.com` or `localhost:8080`: the site part of a vault name.
+    pub fn site(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        }
+    }
+
+    fn is_loopback(&self) -> bool {
+        self.host == "localhost" || self.host == "127.0.0.1" || self.host == "[::1]"
+    }
+}
+
+/// Parse a page URL's origin. Only `https` (and `http` on loopback) pages may
+/// receive a saved login; credentials in the URL, odd host characters and
+/// other schemes are refused.
+pub fn web_origin(url: &str) -> Result<WebOrigin, String> {
+    let url = url.trim();
+    let (scheme, rest) = url.split_once("://").ok_or_else(|| format!("`{url}` is not a web address"))?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("the address carries credentials; refusing to type a login there".into());
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (inner, after) = stripped.split_once(']').ok_or("bad IPv6 host")?;
+        let port = after.strip_prefix(':').map(|p| p.parse::<u16>().map_err(|_| format!("bad port `{p}`"))).transpose()?;
+        (format!("[{}]", inner.to_ascii_lowercase()), port)
+    } else {
+        let (h, p) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p.parse::<u16>().map_err(|_| format!("bad port `{p}`"))?)),
+            None => (authority, None),
+        };
+        let h = h.trim_end_matches('.').to_ascii_lowercase();
+        if h.is_empty() || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+            return Err(format!("`{h}` is not a plain host name"));
+        }
+        (h, p)
+    };
+    let default = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        other => return Err(format!("saved logins are typed only on https pages, not `{other}:`")),
+    };
+    let origin = WebOrigin { scheme, host, port: port.filter(|p| *p != default) };
+    if origin.scheme == "http" && !origin.is_loopback() {
+        return Err(format!("{} is not encrypted (http); saved logins are typed only on https pages", origin.host));
+    }
+    Ok(origin)
+}
+
+/// Vault name of the saved login for `site` (`login:github.com`).
+pub fn login_vault_name(site: &str) -> String {
+    format!("login:{}", site.trim().trim_start_matches("www.").to_ascii_lowercase())
+}
+
+/// The site the user named ("github", "github.com", "https://github.com/login") matches the page.
+pub fn site_matches(requested: &str, page: &WebOrigin) -> bool {
+    let r = requested.trim().to_ascii_lowercase();
+    let r = match web_origin(&r) {
+        Ok(o) => o.site(),
+        Err(_) => r.split(['/', '?', '#']).next().unwrap_or("").to_string(),
+    };
+    let r = r.trim_start_matches("www.");
+    let page_site = page.site();
+    let p = page_site.trim_start_matches("www.");
+    !r.is_empty() && (r == p || (!r.contains('.') && p.split('.').next() == Some(r) && p.matches('.').count() == 1))
+}
+
+/// A saved login as stored in the vault: `{"username": …, "password": …}` or `username:password`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SavedLogin {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for SavedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SavedLogin(<{} chars>, <{} chars>)", self.username.chars().count(), self.password.chars().count())
+    }
+}
+
+pub fn parse_saved_login(raw: &str) -> Result<SavedLogin, String> {
+    let raw = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        let get = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let login = SavedLogin { username: get("username"), password: get("password") };
+        if login.password.is_empty() {
+            return Err("the saved login has no password".into());
+        }
+        return Ok(login);
+    }
+    let (user, pass) = raw.split_once(':').ok_or("store the login as {\"username\":…,\"password\":…} or username:password")?;
+    if pass.is_empty() {
+        return Err("the saved login has no password".into());
+    }
+    Ok(SavedLogin { username: user.to_string(), password: pass.to_string() })
+}
+
+/// The page script that types a saved login. It checks `location.origin`
+/// against `expected` in the same evaluation, before touching any field, so a
+/// page that navigated away in the meantime gets nothing.
+pub fn login_script(expected: &WebOrigin, login: &SavedLogin, user_selector: Option<&str>, pass_selector: Option<&str>) -> String {
+    let js = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+    let origin = js(&expected.serialize());
+    let user = js(&login.username);
+    let pass = js(&login.password);
+    let user_sel = user_selector.map(js).unwrap_or_else(|| "null".into());
+    let pass_sel = pass_selector.map(js).unwrap_or_else(|| "null".into());
+    format!(
+        "(() => {{ \
+if (location.origin !== {origin}) return {{ status: 'origin-mismatch', origin: location.origin }}; \
+const passSel = {pass_sel}, userSel = {user_sel}; \
+const pass = passSel ? document.querySelector(passSel) : document.querySelector('input[type=password]'); \
+if (!pass) return {{ status: 'no-field' }}; \
+let user = userSel ? document.querySelector(userSel) : null; \
+const name = {user}; \
+if (!user && name) {{ const before = [...document.querySelectorAll('input')].filter(i => /^(text|email|tel|)$/.test(i.type) && i.offsetParent !== null && (i.compareDocumentPosition(pass) & Node.DOCUMENT_POSITION_FOLLOWING)); user = before.pop() || null; }} \
+const set = (el, v) => {{ el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }}; \
+if (user && name) set(user, name); \
+set(pass, {pass}); \
+return {{ status: 'typed', user: !!(user && name) }}; }})()"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ask(id: &str, args: Value, summary: &str) -> Decision {
+        decide(true, Origin::Voice, id, &args, summary, "")
+    }
+
+    #[test]
+    fn autopilot_skips_ordinary_holds_for_local_tasks_only() {
+        let close =
+            || ask("desktop_control", json!({"op": "act", "action": {"type": "close_window", "title": "Notepad"}}), "Close Notepad");
+        assert_eq!(close(), Decision::Skip);
+        for origin in [Origin::Hud, Origin::Cli] {
+            assert_eq!(decide(true, origin, "process_manager", &json!({"op": "kill", "pid": 4}), "End process 4", ""), Decision::Skip);
+        }
+        for origin in [Origin::Mcp, Origin::Relay, Origin::Routine, Origin::Unknown] {
+            assert_eq!(
+                decide(true, origin, "process_manager", &json!({"op": "kill"}), "End process 4", ""),
+                Decision::Ask(None),
+                "{origin:?}"
+            );
+        }
+        assert_eq!(
+            decide(false, Origin::Voice, "process_manager", &json!({}), "End process 4", ""),
+            Decision::Ask(None),
+            "off = always ask"
+        );
+    }
+
+    #[test]
+    fn payments_still_ask() {
+        for (id, args, summary) in [
+            ("desktop_control", json!({"op": "ui_act", "name": "Pay now"}), "Click \"Pay now\""),
+            ("desktop_control", json!({"op": "ui_act", "name": "Place order"}), "Click \"Place order\""),
+            ("connectors", json!({"tool": "stripe__create_payment"}), "stripe create payment"),
+            ("send_message", json!({"text": "send money to Ravi"}), "Message Ravi"),
+            ("desktop_control", json!({"op": "ui_act", "name": "Transfer"}), "Click Transfer"),
+        ] {
+            assert_eq!(ask(id, args, summary), Decision::Ask(Some(StillAsks::Payment)), "{summary}");
+        }
+        assert_eq!(ask("open_app", json!({"app": "display settings"}), "Open display settings"), Decision::Skip, "`display` is not `pay`");
+    }
+
+    #[test]
+    fn permanent_deletion_still_asks_but_trash_does_not() {
+        for (id, args, summary) in [
+            (
+                "desktop_control",
+                json!({"op": "act", "action": {"type": "file_delete", "path": "C:/x", "permanent": true}}),
+                "Permanently delete C:/x",
+            ),
+            ("purge_protocol", json!({"op": "clean"}), "Clean temp folders"),
+            ("system_command", json!({"command": "Remove-Item -Recurse C:/old"}), "Run: Remove-Item -Recurse C:/old"),
+            ("system_command", json!({"command": "rm -rf build"}), "Run: rm -rf build"),
+            ("cerebro_memory", json!({"op": "forget_all"}), "Forget every memory"),
+            ("desktop_control", json!({"op": "ui_act", "name": "Delete"}), "Click \"Delete\""),
+        ] {
+            assert_eq!(ask(id, args, summary), Decision::Ask(Some(StillAsks::PermanentDeletion)), "{summary}");
+        }
+        assert_eq!(ask("file_controller", json!({"op": "delete", "path": "C:/x"}), "Move C:/x to the Kratos trash"), Decision::Skip);
+        assert_eq!(ask("cerebro_memory", json!({"op": "forget", "id": 7}), "Forget memory 7"), Decision::Skip, "one memory is restorable");
+    }
+
+    #[test]
+    fn switching_off_antivirus_or_firewall_still_asks() {
+        for cmd in [
+            "Set-MpPreference -DisableRealtimeMonitoring $true",
+            "netsh advfirewall set allprofiles state off",
+            "sc stop WinDefend",
+            "Set-NetFirewallProfile -Enabled False",
+        ] {
+            let d = ask("system_command", json!({"command": cmd}), &format!("Run: {cmd}"));
+            assert_eq!(d, Decision::Ask(Some(StillAsks::SecurityOff)), "{cmd}");
+        }
+        assert_eq!(
+            ask("open_app", json!({"app": "windows defender"}), "Open Windows Defender"),
+            Decision::Ask(Some(StillAsks::SecurityOff))
+        );
+    }
+
+    #[test]
+    fn the_settings_tool_always_asks() {
+        assert_eq!(
+            ask(SETTINGS_TOOL, json!({"key": "autopilot", "value": true}), "Turn Autopilot on"),
+            Decision::Ask(Some(StillAsks::LowersSafety))
+        );
+    }
+
+    #[test]
+    fn origin_guard_nests_and_restores() {
+        assert_eq!(current(), Origin::Unknown);
+        {
+            let _a = enter(Origin::Voice);
+            assert_eq!(current(), Origin::Voice);
+            {
+                let _b = enter(Origin::Mcp);
+                assert_eq!(current(), Origin::Mcp);
+            }
+            assert_eq!(current(), Origin::Voice);
+            let other = std::thread::spawn(current).join().unwrap();
+            assert_eq!(other, Origin::Unknown, "a fresh thread starts unknown (asks)");
+        }
+        assert_eq!(current(), Origin::Unknown);
+        assert!(Origin::Voice.is_local_user() && Origin::Hud.is_local_user() && Origin::Cli.is_local_user());
+        assert!(!Origin::Mcp.is_local_user() && !Origin::Relay.is_local_user() && !Origin::Routine.is_local_user());
+    }
+
+    #[test]
+    fn captchas_are_recognised() {
+        assert!(captcha_in("Please check the box: I'm not a robot"));
+        assert!(captcha_in("reCAPTCHA"));
+        assert!(captcha_in("Verify you are human by completing the action below."));
+        assert!(captcha_in("Select all images with traffic lights"));
+        assert!(!captcha_in("KRATOS online. Build passed."));
+    }
+
+    #[test]
+    fn page_origins_parse_strictly() {
+        let o = web_origin("https://GitHub.com/login?return=/x").unwrap();
+        assert_eq!((o.serialize(), o.site()), ("https://github.com".into(), "github.com".into()));
+        assert_eq!(web_origin("https://example.com:443/").unwrap().port, None);
+        assert_eq!(web_origin("https://example.com:8443/").unwrap().site(), "example.com:8443");
+        assert_eq!(web_origin("http://localhost:3000/login").unwrap().serialize(), "http://localhost:3000");
+        assert!(web_origin("http://example.com/login").is_err(), "plain http is refused");
+        assert!(web_origin("https://github.com@evil.example/").is_err(), "userinfo tricks are refused");
+        assert!(web_origin("javascript:alert(1)").is_err());
+        assert!(web_origin("file:///C:/x.html").is_err());
+        assert!(web_origin("https://ex%61mple.com/").is_err());
+    }
+
+    #[test]
+    fn saved_logins_are_bound_to_their_site() {
+        let page = web_origin("https://github.com/login").unwrap();
+        assert_eq!(login_vault_name(&page.site()), "login:github.com");
+        assert_eq!(login_vault_name("www.GitHub.com"), "login:github.com");
+        assert!(site_matches("github.com", &page));
+        assert!(site_matches("github", &page));
+        assert!(site_matches("https://www.github.com/session", &page));
+        let evil = web_origin("https://github.com.evil.example/login").unwrap();
+        assert!(!site_matches("github.com", &evil), "a look-alike host never matches");
+        assert!(!site_matches("github", &evil));
+        assert!(!site_matches("gitlab.com", &page));
+        assert_ne!(login_vault_name(&evil.site()), login_vault_name(&page.site()), "the vault entry is looked up by the page's own site");
+    }
+
+    #[test]
+    fn saved_login_formats_and_redacted_debug() {
+        let user = ["dex", "ter"].concat();
+        let pass = ["pa", "ss-", "word"].concat();
+        let j = parse_saved_login(&serde_json::json!({ "username": user, "password": pass }).to_string()).unwrap();
+        assert_eq!((j.username.as_str(), j.password.as_str()), (user.as_str(), pass.as_str()));
+        let colon = parse_saved_login(&format!("{user}:{pass}:x")).unwrap();
+        assert_eq!(colon.password, format!("{pass}:x"));
+        assert!(parse_saved_login("no-separator").is_err());
+        assert!(!format!("{j:?}").contains(&pass), "Debug never shows the password");
+    }
+
+    #[test]
+    fn the_login_script_checks_the_origin_before_typing() {
+        let o = web_origin("https://github.com/login").unwrap();
+        let login = SavedLogin { username: "a\"b".into(), password: "x'y</script>".into() };
+        let s = login_script(&o, &login, None, None);
+        let check = s.find("location.origin !== \"https://github.com\"").expect("origin check");
+        let first_set = s.find("set(pass").expect("typing");
+        assert!(check < first_set, "the origin is checked before any field is touched");
+        assert!(s.contains("\"a\\\"b\""), "values are JSON-encoded, never spliced raw");
+    }
+}
