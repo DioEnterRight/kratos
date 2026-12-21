@@ -483,6 +483,7 @@ impl KratosRuntime {
         self.agent.set_style(&cfg.persona.style);
         self.agent.memory.configure(&cfg.memory);
         self.engine.proactive.reconfigure(&cfg);
+        self.engine.set_auto_draw(cfg.hud.auto_draw);
         self.speak_replies.store(cfg.voice.enabled && cfg.voice.speak_replies, Ordering::SeqCst);
         let cfg = Arc::new(cfg);
         if let Ok(mut live) = self.live_config.lock() {
@@ -2217,12 +2218,15 @@ mod tests {
             tts_pitch: 0.9,
             ptt_hotkey: "Ctrl+Space".into(),
             agent_cursor: true,
+            auto_draw: Some(false),
             voice_lock: None,
             patience_ms: Some(1200),
             instructions: Some("Call me Boss.\nAlways answer in Hindi.".into()),
             effects: None,
         };
+        assert!(rt.engine.auto_draw());
         rt.apply_settings(update).unwrap();
+        assert!(!rt.engine.auto_draw(), "the auto-draw switch applies live");
         assert!(hooks.calls().iter().any(|c| c == "sys:secret_store"));
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("AIza"), "keys never reach kratos.toml");

@@ -20,6 +20,7 @@ mod autonomy;
 mod connectors;
 mod custom_api;
 mod desktop;
+mod draw;
 mod knowledge;
 mod pointer;
 mod security;
@@ -124,6 +125,8 @@ pub struct CapabilityEngine {
     pub(crate) confirm_destructive: AtomicBool,
     /// Long tasks: durable plans the runtime's plan worker drives.
     pub plans: crate::plans::PlanHub,
+    /// Screen drawing: `[hud] auto_draw` and the last automatic mark.
+    pub(crate) draw: draw::DrawState,
 }
 
 /// Typed access to a JSON argument object.
@@ -327,6 +330,7 @@ impl CapabilityEngine {
         let mind = Arc::new(kratos_memory::MemoryRouter::new(ctx.memory.clone(), mode));
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));
         let plans = crate::plans::PlanHub::new(ctx.config.resolved_memory_db(&ctx.config_path));
+        let draw = draw::DrawState::new(&ctx.config.hud);
         Self {
             mind,
             plans,
@@ -351,6 +355,7 @@ impl CapabilityEngine {
             effects: crate::effect::EffectState::default(),
             settings_port: RwLock::new(None),
             confirm_destructive,
+            draw,
         }
     }
 

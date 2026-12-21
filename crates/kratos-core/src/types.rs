@@ -306,13 +306,122 @@ pub struct ConfirmView {
     pub reason: String,
 }
 
+/// One mark on the click-through overlay, in physical virtual-desktop px.
+/// `color` is `#RRGGBB`, `#RGB` or a colour name ([`crate::ink::parse_color`]);
+/// left out, the orb's accent is used. Every field added after the first
+/// three shapes is optional, so older JSON keeps deserializing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "snake_case")]
 pub enum OverlayShape {
-    Box { x: i32, y: i32, width: i32, height: i32, label: Option<String> },
-    Circle { x: i32, y: i32, radius: i32, label: Option<String> },
-    Arrow { from_x: i32, from_y: i32, to_x: i32, to_y: i32, label: Option<String> },
+    Box {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    /// A ring around `(x, y)`; `ry` (vertical radius) makes it an ellipse.
+    Circle {
+        x: i32,
+        y: i32,
+        radius: i32,
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ry: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    Arrow {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    /// A freehand pen stroke through `points`; `width` is the pen in px (default 4).
+    Stroke {
+        points: Vec<[i32; 2]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    /// Handwritten text; `(x, y)` is the top-left of the line, `size` its height in px (default 26).
+    Text {
+        x: i32,
+        y: i32,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    /// A translucent marker-pen swipe over a rectangle.
+    Highlight {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
+    /// A pen line under something, from `(x, y)` rightwards over `width`.
+    Underline {
+        x: i32,
+        y: i32,
+        width: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<String>,
+    },
     Clear,
+}
+
+impl OverlayShape {
+    /// The shape's colour as written (`None` = the orb accent).
+    pub fn color(&self) -> Option<&str> {
+        match self {
+            Self::Box { color, .. }
+            | Self::Circle { color, .. }
+            | Self::Arrow { color, .. }
+            | Self::Stroke { color, .. }
+            | Self::Text { color, .. }
+            | Self::Highlight { color, .. }
+            | Self::Underline { color, .. } => color.as_deref(),
+            Self::Clear => None,
+        }
+    }
+
+    /// The label drawn next to the shape, if any.
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Box { label, .. }
+            | Self::Circle { label, .. }
+            | Self::Arrow { label, .. }
+            | Self::Highlight { label, .. }
+            | Self::Underline { label, .. } => label.as_deref(),
+            Self::Stroke { .. } | Self::Text { .. } | Self::Clear => None,
+        }
+    }
+
+    /// The point the shape is about (where its label and monitor are chosen).
+    pub fn anchor(&self) -> [i32; 2] {
+        match self {
+            Self::Box { x, y, width, height, .. } | Self::Highlight { x, y, width, height, .. } => [x + width / 2, y + height / 2],
+            Self::Circle { x, y, .. } | Self::Text { x, y, .. } => [*x, *y],
+            Self::Arrow { to_x, to_y, .. } => [*to_x, *to_y],
+            Self::Stroke { points, .. } => points.first().copied().unwrap_or([0, 0]),
+            Self::Underline { x, y, width, .. } => [x + width / 2, *y],
+            Self::Clear => [0, 0],
+        }
+    }
 }
 
 /// The shapes that stay on screen: `Clear` drops everything before it, and
@@ -449,7 +558,7 @@ mod tests {
 
     #[test]
     fn marks_after_the_last_clear_stay_and_are_capped() {
-        let dot = |x: i32| OverlayShape::Circle { x, y: 0, radius: 4, label: None };
+        let dot = |x: i32| OverlayShape::Circle { x, y: 0, radius: 4, label: None, ry: None, color: None };
         assert!(visible_marks(vec![]).is_empty());
         assert!(visible_marks(vec![dot(1), OverlayShape::Clear]).is_empty());
         assert_eq!(visible_marks(vec![dot(1), OverlayShape::Clear, dot(2)]), vec![dot(2)]);
@@ -457,6 +566,38 @@ mod tests {
         let kept = visible_marks(many);
         assert_eq!(kept.len(), MAX_MARKS);
         assert_eq!(kept[0], dot(8), "the newest marks win");
+    }
+
+    #[test]
+    fn older_marks_json_still_deserializes_and_new_shapes_round_trip() {
+        let old: Vec<OverlayShape> = serde_json::from_value(serde_json::json!([
+            {"shape": "box", "x": 1, "y": 2, "width": 3, "height": 4, "label": "hi"},
+            {"shape": "circle", "x": 5, "y": 6, "radius": 7, "label": null},
+            {"shape": "arrow", "from_x": 0, "from_y": 0, "to_x": 9, "to_y": 9},
+            {"shape": "clear"}
+        ]))
+        .unwrap();
+        assert_eq!(old[0], OverlayShape::Box { x: 1, y: 2, width: 3, height: 4, label: Some("hi".into()), color: None });
+        assert_eq!(old[1], OverlayShape::Circle { x: 5, y: 6, radius: 7, label: None, ry: None, color: None });
+        assert!(matches!(old[2], OverlayShape::Arrow { to_x: 9, label: None, color: None, .. }));
+        assert_eq!(old[3], OverlayShape::Clear);
+        // an uncoloured shape writes exactly the old fields (old readers keep working)
+        let wire = serde_json::to_value(&old[0]).unwrap();
+        assert!(wire.get("color").is_none(), "{wire}");
+        let new: Vec<OverlayShape> = serde_json::from_value(serde_json::json!([
+            {"shape": "stroke", "points": [[1, 2], [3, 4]], "color": "red"},
+            {"shape": "text", "x": 10, "y": 20, "text": "look", "size": 30.0},
+            {"shape": "highlight", "x": 0, "y": 0, "width": 50, "height": 12, "color": "#ff0"},
+            {"shape": "underline", "x": 0, "y": 14, "width": 50}
+        ]))
+        .unwrap();
+        assert_eq!(new[0].color(), Some("red"));
+        assert_eq!(new[1].anchor(), [10, 20]);
+        assert_eq!(new[3].anchor(), [25, 14]);
+        for s in &new {
+            let back: OverlayShape = serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+            assert_eq!(&back, s);
+        }
     }
 
     #[test]

@@ -412,6 +412,23 @@ impl Moments {
                 self.marks_on = !marks.is_empty();
                 true
             }
+            // an explicit drawing (not KRATOS's own click marks, which the
+            // energy line already covers) sweeps ink from the orb once
+            KratosEvent::Draw { shapes, auto, .. } => {
+                let marks = kratos_core::types::visible_marks(shapes.clone());
+                let cleared = shapes.iter().any(|s| matches!(s, OverlayShape::Clear));
+                match marks.first() {
+                    Some(first) if !*auto => {
+                        if !self.marks_on {
+                            self.start_beam(BeamKind::Ink, mark_point(first), t);
+                        }
+                        self.marks_on = true;
+                    }
+                    None if cleared => self.marks_on = false,
+                    _ => {}
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -560,12 +577,8 @@ impl Moments {
 
 /// Where the ink goes for a mark: its centre, or an arrow's head.
 pub fn mark_point(shape: &OverlayShape) -> [f32; 2] {
-    match shape {
-        OverlayShape::Box { x, y, width, height, .. } => [*x as f32 + *width as f32 * 0.5, *y as f32 + *height as f32 * 0.5],
-        OverlayShape::Circle { x, y, .. } => [*x as f32, *y as f32],
-        OverlayShape::Arrow { to_x, to_y, .. } => [*to_x as f32, *to_y as f32],
-        OverlayShape::Clear => [0.0, 0.0],
-    }
+    let [x, y] = shape.anchor();
+    [x as f32, y as f32]
 }
 
 /// Everything visible at one instant (intensities 0..1).
@@ -1827,15 +1840,15 @@ mod tests {
         run(&mut m, 0.1, 0.6, 0.0);
         assert!(m.scene(0.6).beam.is_none());
         let marks = |v: Vec<OverlayShape>| KratosEvent::Overlay { shapes: v };
-        let circle = OverlayShape::Circle { x: 300, y: 200, radius: 30, label: None };
+        let circle = OverlayShape::Circle { x: 300, y: 200, radius: 30, label: None, ry: None, color: None };
         m.observe(&marks(vec![circle.clone()]), 1.0);
         let b = m.scene(1.0).beam.unwrap();
         assert_eq!((b.0, b.1), (BeamKind::Ink, [300.0, 200.0]));
         run(&mut m, 1.0, 2.0, 0.0);
-        m.observe(&marks(vec![circle.clone(), OverlayShape::Box { x: 0, y: 0, width: 10, height: 10, label: None }]), 2.0);
+        m.observe(&marks(vec![circle.clone(), OverlayShape::Box { x: 0, y: 0, width: 10, height: 10, label: None, color: None }]), 2.0);
         assert!(m.scene(2.0).beam.is_none(), "only the drawing start sweeps");
         m.observe(&marks(vec![]), 3.0);
-        m.observe(&marks(vec![OverlayShape::Arrow { from_x: 0, from_y: 0, to_x: 50, to_y: 60, label: None }]), 3.1);
+        m.observe(&marks(vec![OverlayShape::Arrow { from_x: 0, from_y: 0, to_x: 50, to_y: 60, label: None, color: None }]), 3.1);
         assert_eq!(m.scene(3.1).beam.unwrap().1, [50.0, 60.0]);
         // reduced motion drops travelling beams
         m.set_reduced(true);

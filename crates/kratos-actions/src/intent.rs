@@ -568,6 +568,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     ) {
         return Intent::Resume;
     }
+    // ---- screen drawing: "circle the send button in red", "clear the screen" ----
+    if let Some(intent) = draw_intent(&t) {
+        return intent;
+    }
     // ---- memory commands (local: recall, remember, forget, mode) --------------
     if let Some(memory) = crate::memory_pipeline::command_intent(&t) {
         return memory;
@@ -1057,6 +1061,87 @@ fn looks_like_app_name(target: &str) -> bool {
     !target.is_empty() && target.len() <= 48 && target.split_whitespace().count() <= 4 && !GLUE.iter().any(|g| padded.contains(g))
 }
 
+/// Phrases that wipe the screen drawing.
+const CLEAR_DRAWING: &[&str] = &[
+    "clear the screen",
+    "clear screen",
+    "clear the drawing",
+    "clear the drawings",
+    "clear drawing",
+    "clear drawings",
+    "clear your drawing",
+    "clear your drawings",
+    "clear the marks",
+    "clear marks",
+    "clear the annotations",
+    "clear annotations",
+    "erase the drawing",
+    "erase the drawings",
+    "erase drawings",
+    "erase that",
+    "remove the drawing",
+    "remove the drawings",
+    "wipe the screen",
+    "wipe the drawing",
+];
+
+/// Drawing verbs at the start of a sentence → the shape they draw.
+const DRAW_VERBS: &[(&str, &str)] = &[
+    ("draw a circle around ", "circle"),
+    ("draw a circle on ", "circle"),
+    ("put a circle around ", "circle"),
+    ("circle ", "circle"),
+    ("draw a box around ", "box"),
+    ("draw an arrow to ", "arrow"),
+    ("draw an arrow at ", "arrow"),
+    ("point at ", "arrow"),
+    ("point to ", "arrow"),
+    ("point out ", "arrow"),
+    ("underline ", "underline"),
+    ("highlight ", "highlight"),
+];
+
+/// Generic role words a person adds after an element's name ("the send button").
+const ROLE_WORDS: &[&str] = &[" button", " icon", " field", " text box", " box", " link", " tab", " menu", " option", " checkbox"];
+
+/// `"send button in red"` → (`"send button"`, `Some("red")`).
+fn split_colour(rest: &str) -> (&str, Option<String>) {
+    for sep in [" in ", " with "] {
+        if let Some(pos) = rest.rfind(sep) {
+            let tail = rest[pos + sep.len()..].trim();
+            let word = ["ink", "pen", "marker", "colour", "color"].iter().fold(tail, |w, s| w.strip_suffix(s).unwrap_or(w).trim());
+            if kratos_core::ink::parse_color(word).is_some() {
+                return (rest[..pos].trim(), Some(word.to_string()));
+            }
+        }
+    }
+    (rest, None)
+}
+
+/// "circle the send button in red" → draw a red oval around "send"; "clear
+/// the screen" → wipe. Names that cannot be found fail and the model takes over.
+fn draw_intent(t: &str) -> Option<Intent> {
+    if CLEAR_DRAWING.contains(&t) {
+        return Some(cap("desktop_control", json!({"op": "clear_drawing"})));
+    }
+    let (rest, shape) = DRAW_VERBS.iter().find_map(|(verb, shape)| t.strip_prefix(verb).map(|r| (r.trim(), *shape)))?;
+    let (name, colour) = split_colour(rest);
+    let name = ["the ", "that ", "this ", "my "].iter().find_map(|p| name.strip_prefix(p)).unwrap_or(name).trim();
+    let name = ROLE_WORDS.iter().find_map(|r| name.strip_suffix(r).filter(|n| !n.trim().is_empty())).unwrap_or(name).trim();
+    // "circle it", "point at 500 300" and long requests go to the model
+    if matches!(name, "" | "it" | "that" | "this" | "here" | "there" | "them")
+        || name.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || c == ',')
+        || !looks_like_app_name(name)
+    {
+        return None;
+    }
+    let mut args = json!({"op": "draw", "shape": shape, "target": name});
+    if let Some(c) = colour {
+        args["color"] = json!(c);
+    }
+    Some(cap("desktop_control", args))
+}
+
 /// True when the intent is a direct, low-ambiguity command that is safe to
 /// run as a reflex before (or instead of) asking the language model.
 /// "Do it" after a step was marked on screen (show-then-do). Exact short
@@ -1089,6 +1174,37 @@ mod tests {
 
     fn p(text: &str) -> Intent {
         parse(text, &IntentContext::default())
+    }
+
+    #[test]
+    fn drawing_commands_take_the_fast_path() {
+        let draw = |text: &str| match p(text) {
+            Intent::Capability { id: "desktop_control", args } => Some(args),
+            _ => None,
+        };
+        for clear in ["clear the screen", "Kratos, clear the drawings.", "erase the drawing please"] {
+            let args = draw(clear).unwrap_or_else(|| panic!("{clear}"));
+            assert_eq!(args["op"], "clear_drawing", "{clear}");
+        }
+        let a = draw("circle the send button in red").unwrap();
+        assert_eq!((a["op"].as_str(), a["shape"].as_str(), a["target"].as_str()), (Some("draw"), Some("circle"), Some("send")));
+        assert_eq!(a["color"], "red");
+        let a = draw("point at the search box").unwrap();
+        assert_eq!((a["shape"].as_str(), a["target"].as_str()), (Some("arrow"), Some("search")));
+        assert!(a.get("color").is_none());
+        let a = draw("underline subject in blue ink").unwrap();
+        assert_eq!((a["shape"].as_str(), a["target"].as_str(), a["color"].as_str()), (Some("underline"), Some("subject"), Some("blue")));
+        let a = draw("highlight the File menu with #ffcc00").unwrap();
+        assert_eq!((a["shape"].as_str(), a["target"].as_str(), a["color"].as_str()), (Some("highlight"), Some("file"), Some("#ffcc00")));
+        let a = draw("draw a circle around the save draft button").unwrap();
+        assert_eq!(a["target"], "save draft");
+        assert!(draw("circle save as pdf").is_none(), "phrases that read like a sentence go to the model");
+        assert!(is_reflex(&p("circle the send button")), "no model round trip");
+        // a colour word that is part of the name stays in it ("in" without a colour)
+        assert_eq!(draw("circle sign in").unwrap()["target"], "sign in");
+        for not_drawing in ["circle it", "point at 500 300", "circle back to me after lunch", "highlight", "underline"] {
+            assert!(draw(not_drawing).is_none_or(|a| a["op"] != "draw"), "{not_drawing}: {:?}", p(not_drawing));
+        }
     }
 
     fn id_op(intent: &Intent) -> (&str, String) {

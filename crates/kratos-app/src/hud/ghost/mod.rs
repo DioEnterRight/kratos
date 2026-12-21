@@ -15,6 +15,7 @@
 //! [`GhostOverlay`] puts its frames on a click-through, capture-excluded
 //! layered window (Windows) and registers it as the board's presenter.
 
+mod ink;
 mod marks;
 pub use marks::MarksOverlay;
 

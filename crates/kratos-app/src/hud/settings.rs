@@ -85,6 +85,8 @@ pub enum SettingsHit {
     Effects,
     /// One moment effect's switch (index into [`MomentKind::ALL`]).
     Effect(u8),
+    /// `[hud].auto_draw` (KRATOS draws on screen by itself).
+    AutoDraw,
     /// Gemini voice stepper: `true` = next.
     GeminiVoice(bool),
     /// Windows voice stepper: `true` = next.
@@ -155,6 +157,8 @@ pub struct SettingsPanel {
     pub agent_cursor: bool,
     /// Moment effect switches (`[hud].effects`, `[hud].effect_*`).
     pub effects: MomentToggles,
+    /// KRATOS circles what it is about to click and sketches while it explains.
+    pub auto_draw: bool,
     pub gemini_voice: usize,
     /// `None` = automatic (best installed voice).
     pub tts_voice: Option<usize>,
@@ -200,6 +204,7 @@ impl Default for SettingsPanel {
             speak: true,
             agent_cursor: true,
             effects: MomentToggles::default(),
+            auto_draw: true,
             gemini_voice: 0,
             tts_voice: None,
             tts_rate: 1.05,
@@ -244,6 +249,7 @@ impl SettingsPanel {
         self.speak = snap.speak_replies;
         self.agent_cursor = snap.agent_cursor;
         self.effects = snap.effects;
+        self.auto_draw = snap.auto_draw;
         self.gemini_voice = index_of(&GEMINI_VOICES, &snap.gemini_voice).unwrap_or(0);
         let wanted = snap.tts_voice.trim().to_ascii_lowercase();
         self.tts_voice = (!wanted.is_empty()).then(|| snap.voices.iter().position(|v| v.to_ascii_lowercase().contains(&wanted))).flatten();
@@ -450,6 +456,7 @@ impl SettingsPanel {
             ptt_hotkey: self.ptt.clone(),
             agent_cursor: self.agent_cursor,
             effects: Some(self.effects),
+            auto_draw: Some(self.auto_draw),
             patience_ms: Some(self.patience_ms),
             // the INSTRUCTIONS sheet saves its own text
             instructions: None,
@@ -527,6 +534,10 @@ impl SettingsPanel {
                     let on = self.effects.get(*kind);
                     self.effects.set(*kind, !on);
                 }
+                None
+            }
+            SettingsHit::AutoDraw => {
+                self.auto_draw = !self.auto_draw;
                 None
             }
             SettingsHit::GeminiVoice(next) => {

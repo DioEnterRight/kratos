@@ -559,7 +559,7 @@ mod tests {
     fn annotations_are_tracked_and_observe_marks_the_monitor() {
         let dir = tempfile::tempdir().unwrap();
         let (_rt, b, _) = bridge(dir.path());
-        b.annotate(vec![OverlayShape::Circle { x: 1, y: 2, radius: 3, label: Some("t".into()) }]).unwrap();
+        b.annotate(vec![OverlayShape::Circle { x: 1, y: 2, radius: 3, label: Some("t".into()), ry: None, color: None }]).unwrap();
         assert_eq!(b.overlays().len(), 1);
         b.annotate(vec![]).unwrap();
         assert!(b.overlays().is_empty());

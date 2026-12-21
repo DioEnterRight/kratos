@@ -224,7 +224,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "overlay_annotate",
             title: "Annotate overlay",
-            description: "Draw box, circle or arrow annotations (with optional labels) on the click-through overlay. An empty list or a `clear` shape erases it.",
+            description: "Draw box, circle or arrow annotations (with optional labels), hand-drawn underlines, marker highlights, handwritten text or freehand strokes, in any colour, on the click-through overlay. An empty list or a `clear` shape erases it.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -234,7 +234,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "shape": { "type": "string", "enum": ["box", "circle", "arrow", "clear"] },
+                                "shape": { "type": "string", "enum": ["box", "circle", "arrow", "underline", "highlight", "text", "stroke", "clear"] },
                                 "x": { "type": "integer" },
                                 "y": { "type": "integer" },
                                 "width": { "type": "integer" },
@@ -244,6 +244,11 @@ pub fn catalog() -> Vec<ToolSpec> {
                                 "from_y": { "type": "integer" },
                                 "to_x": { "type": "integer" },
                                 "to_y": { "type": "integer" },
+                                "ry": { "type": "integer" },
+                                "points": { "type": "array", "maxItems": 2000, "items": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2 } },
+                                "text": { "type": "string", "maxLength": 120 },
+                                "size": { "type": "number" },
+                                "color": { "type": "string", "maxLength": 24 },
                                 "label": { "type": "string", "maxLength": 120 }
                             },
                             "required": ["shape"]
