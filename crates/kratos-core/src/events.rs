@@ -164,6 +164,14 @@ pub enum KratosEvent {
     Overlay {
         shapes: Vec<crate::types::OverlayShape>,
     },
+    /// Hand-drawn ink on the same overlay. Shapes add to what is drawn (a
+    /// `Clear` first wipes everything); `auto` marks are KRATOS's own and
+    /// replace its previous ones. Each fades after `hold_secs`.
+    Draw {
+        shapes: Vec<crate::types::OverlayShape>,
+        auto: bool,
+        hold_secs: f32,
+    },
     /// Voice lock enrollment progress for the HUD's enrollment sheet.
     VoiceLock {
         view: crate::voicelock::VoiceLockView,

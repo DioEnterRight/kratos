@@ -19,6 +19,7 @@
 mod autonomy;
 mod connectors;
 mod desktop;
+mod draw;
 mod knowledge;
 mod pointer;
 mod security;
@@ -115,6 +116,8 @@ pub struct CapabilityEngine {
     pub(crate) effects: crate::effect::EffectState,
     /// Routines, proactive alerts, sentinels and KRATOS do-not-disturb.
     pub proactive: crate::routines::ProactiveHub,
+    /// Screen drawing: `[hud] auto_draw` and the last automatic mark.
+    pub(crate) draw: draw::DrawState,
 }
 
 /// Typed access to a JSON argument object.
@@ -314,6 +317,7 @@ impl CapabilityEngine {
         let mode = kratos_memory::MemoryMode::parse(&ctx.config.memory.mode).unwrap_or_default();
         let mind = Arc::new(kratos_memory::MemoryRouter::new(ctx.memory.clone(), mode));
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));
+        let draw = draw::DrawState::new(&ctx.config.hud);
         Self {
             mind,
             ctx,
@@ -335,6 +339,7 @@ impl CapabilityEngine {
             guard: crate::guard::ActionGuard::new(),
             uia: uia::UiaState::default(),
             effects: crate::effect::EffectState::default(),
+            draw,
         }
     }
 

@@ -118,6 +118,9 @@ pub struct SettingsSnapshot {
     /// `[hud].agent_cursor`: the ghost cursor that leads KRATOS's input.
     #[serde(default)]
     pub agent_cursor: bool,
+    /// `[hud].auto_draw`: KRATOS draws on screen by itself (rings before clicks).
+    #[serde(default = "default_true")]
+    pub auto_draw: bool,
     /// `[voice].voice_lock`.
     pub voice_lock: bool,
     /// `[voice].voice_lock_sensitivity`.
@@ -132,6 +135,10 @@ pub struct SettingsSnapshot {
     /// `[voice].patience_ms`: the pause that ends a spoken sentence.
     #[serde(default = "default_patience")]
     pub patience_ms: u32,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_patience() -> u32 {
@@ -173,6 +180,7 @@ impl SettingsSnapshot {
             voices: Vec::new(),
             ptt_hotkey: cfg.voice.ptt_hotkey.clone(),
             agent_cursor: cfg.hud.agent_cursor,
+            auto_draw: cfg.hud.auto_draw,
             voice_lock: cfg.voice.voice_lock,
             voice_lock_sensitivity: cfg.voice.voice_lock_sensitivity.clone(),
             voice_lock_ptt: cfg.voice.voice_lock_ptt,
@@ -204,6 +212,8 @@ pub struct SettingsUpdate {
     pub ptt_hotkey: String,
     /// `[hud].agent_cursor`.
     pub agent_cursor: bool,
+    /// `[hud].auto_draw` (`None` = leave kratos.toml as it is).
+    pub auto_draw: Option<bool>,
     /// Voice lock switches (`None` = leave kratos.toml as it is; boxed to keep
     /// `HudCommand::SaveSettings` small).
     pub voice_lock: Option<Box<VoiceLockUpdate>>,
@@ -429,6 +439,9 @@ pub fn apply_to_toml(existing: Option<&str>, update: &SettingsUpdate) -> Result<
     set("voice", "tts_pitch", value(f64::from(update.tts_pitch)))?;
     set("voice", "ptt_hotkey", value(update.ptt_hotkey.as_str()))?;
     set("hud", "agent_cursor", value(update.agent_cursor))?;
+    if let Some(on) = update.auto_draw {
+        set("hud", "auto_draw", value(on))?;
+    }
     if let Some(ms) = update.patience_ms {
         set("voice", "patience_ms", value(i64::from(ms)))?;
     }
@@ -476,6 +489,7 @@ mod tests {
             tts_pitch: 0.9,
             ptt_hotkey: "space + ctrl".into(),
             agent_cursor: false,
+            auto_draw: Some(false),
             voice_lock: Some(Box::new(VoiceLockUpdate { enabled: true, sensitivity: " Strict ".into(), push_to_talk: true })),
             patience_ms: Some(1200),
         }
@@ -504,6 +518,29 @@ mod tests {
         assert!(validate_update(&mut bad).is_err());
         let snap = SettingsSnapshot::from_config(&cfg, |_| false, "", "", true, "");
         assert!(!snap.voice_lock && !snap.voiceprint);
+    }
+
+    #[test]
+    fn auto_draw_switch_round_trips_and_none_keeps_the_file() {
+        let mut u = update();
+        validate_update(&mut u).unwrap();
+        let text = apply_to_toml(None, &u).unwrap();
+        let cfg = KratosConfig::from_toml(&text).unwrap();
+        assert!(!cfg.hud.auto_draw);
+        assert!(!SettingsSnapshot::from_config(&cfg, |_| false, "", "", true, "").auto_draw);
+        let mut keep = update();
+        keep.auto_draw = None;
+        validate_update(&mut keep).unwrap();
+        let cfg = KratosConfig::from_toml(&apply_to_toml(Some(&text), &keep).unwrap()).unwrap();
+        assert!(!cfg.hud.auto_draw, "None leaves the saved switch alone");
+        let mut on = update();
+        on.auto_draw = Some(true);
+        validate_update(&mut on).unwrap();
+        assert!(KratosConfig::from_toml(&apply_to_toml(Some(&text), &on).unwrap()).unwrap().hud.auto_draw);
+        // an older snapshot without the field reads as on
+        let mut v = serde_json::to_value(SettingsSnapshot::default()).unwrap();
+        v.as_object_mut().unwrap().remove("auto_draw");
+        assert!(serde_json::from_value::<SettingsSnapshot>(v).unwrap().auto_draw);
     }
 
     #[test]

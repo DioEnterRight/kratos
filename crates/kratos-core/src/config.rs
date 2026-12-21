@@ -500,6 +500,11 @@ pub struct HudConfig {
     pub wake_animation: bool,
     /// Calmer wake sequence (a short fade). Windows' "Show animations" off implies it.
     pub reduce_motion: bool,
+    /// KRATOS draws on screen by itself when it helps (a hand-drawn ring and
+    /// label on what it is about to click). Explicit drawings work either way.
+    pub auto_draw: bool,
+    /// Seconds those automatic marks stay before they fade.
+    pub auto_draw_secs: f32,
 }
 
 impl Default for HudConfig {
@@ -518,6 +523,8 @@ impl Default for HudConfig {
             agent_cursor: true,
             wake_animation: true,
             reduce_motion: false,
+            auto_draw: true,
+            auto_draw_secs: crate::ink::AUTO_HOLD_SECS,
         }
     }
 }
@@ -843,6 +850,14 @@ impl KratosConfig {
         if !(500..=60_000).contains(&self.orb.particles) || !(64..=512).contains(&self.orb.size) {
             return Err(crate::KratosError::Config("orb.particles must be 500..=60000 and orb.size 64..=512".into()));
         }
+        if !(crate::ink::HOLD_MIN_SECS..=crate::ink::HOLD_MAX_SECS).contains(&self.hud.auto_draw_secs) {
+            return Err(crate::KratosError::Config(format!(
+                "hud.auto_draw_secs must be {}..={} seconds, not {}",
+                crate::ink::HOLD_MIN_SECS,
+                crate::ink::HOLD_MAX_SECS,
+                self.hud.auto_draw_secs
+            )));
+        }
         if self.hud.idle_fps == 0 || self.hud.idle_fps > 240 {
             return Err(crate::KratosError::Config("hud.idle_fps must be 1..=240".into()));
         }
@@ -1035,6 +1050,19 @@ mod tests {
         assert_eq!(parsed.voice.voice_lock_sensitivity, "strict");
         let mut bad = KratosConfig::default();
         bad.voice.voice_lock_sensitivity = "paranoid".into();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn auto_draw_defaults_on_and_its_hold_is_checked() {
+        let cfg = KratosConfig::default();
+        assert!(cfg.hud.auto_draw);
+        assert_eq!(cfg.hud.auto_draw_secs, crate::ink::AUTO_HOLD_SECS);
+        let off = KratosConfig::from_toml("[hud]\nauto_draw = false\nauto_draw_secs = 10.0\n").unwrap();
+        assert!(!off.hud.auto_draw);
+        assert_eq!(off.hud.auto_draw_secs, 10.0);
+        let mut bad = KratosConfig::default();
+        bad.hud.auto_draw_secs = 0.0;
         assert!(bad.validate().is_err());
     }
 

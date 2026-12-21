@@ -491,6 +491,17 @@ impl App {
                 }
                 continue;
             }
+            if let KratosEvent::Draw { shapes, auto, hold_secs } = event {
+                let draws = shapes.iter().any(|s| !matches!(s, kratos_core::OverlayShape::Clear));
+                if self.marks.is_none() && !self.marks_refused && draws {
+                    self.marks = ghost::MarksOverlay::new(self.orb_color);
+                    self.marks_refused = self.marks.is_none();
+                }
+                if let Some(m) = self.marks.as_mut() {
+                    m.draw(shapes, auto, hold_secs);
+                }
+                continue;
+            }
             match &event {
                 KratosEvent::Wake { .. } => self.wake_pending = true,
                 // summoned while hidden: the energy flies in too

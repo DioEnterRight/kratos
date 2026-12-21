@@ -379,6 +379,12 @@ agent_cursor = true
 wake_animation = true
 # A calm, short fade instead (also used when Windows "Animation effects" is off).
 reduce_motion = false
+# Screen drawing: KRATOS circles what it is about to click and sketches while it
+# explains (hand-drawn ink on a click-through overlay, hidden from screen capture).
+# Off = only drawings you or the model ask for ("circle the Send button").
+auto_draw = true
+# Seconds those automatic marks stay before they fade (explicit drawings hold longer).
+auto_draw_secs = 6.0
 
 # The particle orb overlay: an always-on-top orb of GPU particles that takes over
 # from the HUD while you work in other apps. Click it to open the HUD, right-click

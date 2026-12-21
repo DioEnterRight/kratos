@@ -141,7 +141,14 @@ pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcom
     let label =
         a.str("label").unwrap_or_else(|| format!("Next: {} \"{}\"", action.as_str().replace('_', " "), crate::host::truncate(&name, 32)));
     e.ctx.bus.emit(KratosEvent::Overlay {
-        shapes: vec![OverlayShape::Box { x: rect[0], y: rect[1], width: rect[2], height: rect[3], label: Some(label.clone()) }],
+        shapes: vec![OverlayShape::Box {
+            x: rect[0],
+            y: rect[1],
+            width: rect[2],
+            height: rect[3],
+            label: Some(label.clone()),
+            color: None,
+        }],
     });
     let app = app_label(&target.window);
     if let Ok(mut s) = e.uia.shown.lock() {
@@ -151,6 +158,20 @@ pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcom
         format!("Marked \"{name}\" in {app}. Say \"do it\" and I will find it again and {} it.", action.as_str().replace('_', " ")),
         json!({ "element": name, "action": action.as_str(), "rect": rect, "label": label, "window": target.window.title }),
     ))
+}
+
+/// The element named `name` in the active window and its on-screen
+/// `[x, y, w, h]`, found the same way `ui_show` finds it (for drawing on it).
+pub(crate) fn locate(e: &CapabilityEngine, name: &str) -> Result<(String, [i32; 4])> {
+    let args = json!({ "name": name });
+    let a = Args(&args);
+    let target = resolve_target(e, &a, UiAction::Click)?;
+    let (target, probe) = probe_target(e, &a, UiAction::Click, target)?;
+    let found = if probe.name.trim().is_empty() { target.name } else { probe.name };
+    if probe.rect[2] <= 0 || probe.rect[3] <= 0 {
+        return Err(KratosError::Denied(format!("\"{found}\" has no on-screen area to draw on")));
+    }
+    Ok((found, probe.rect))
 }
 
 /// `desktop_control do_it`: act on the shown step. The element is found
@@ -479,6 +500,9 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
     }
 
     check_stop(e, generation, "acting")?;
+    if matches!(action, UiAction::Click | UiAction::Invoke | UiAction::Toggle | UiAction::Select | UiAction::Expand | UiAction::Collapse) {
+        e.auto_mark_rect(before.rect, &format!("{} {}", action.as_str(), crate::host::truncate(&live_name, 24)));
+    }
     let req = target.request();
     let mut act_req = req.clone();
     act_req.action = Some(action);
@@ -718,7 +742,7 @@ mod tests {
             .collect();
         let [shapes] = marks.as_slice() else { panic!("one marks event: {marks:?}") };
         assert!(
-            matches!(&shapes[0], kratos_core::OverlayShape::Box { x: 200, y: 40, width: 80, height: 24, label: Some(l) } if l.contains("Attach")),
+            matches!(&shapes[0], kratos_core::OverlayShape::Box { x: 200, y: 40, width: 80, height: 24, label: Some(l), .. } if l.contains("Attach")),
             "{shapes:?}"
         );
         assert!(mock.acted.lock().unwrap().is_empty(), "showing never acts");

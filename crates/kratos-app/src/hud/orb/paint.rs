@@ -410,6 +410,54 @@ impl Painter {
     pub fn caption_width(&self, text: &str, scale: f32) -> f32 {
         self.measure_face(Face::Body, text, super::panel::CAPTION_PX * scale.max(0.25), 0.0)
     }
+
+    /// Width (px) of handwritten `text` at `px` (as [`Painter::hand_text`] sets it).
+    pub fn hand_width(&self, text: &str, px: f32) -> f32 {
+        self.measure_face(Face::Body, text, px, 0.02)
+    }
+
+    /// `text` set by hand: each glyph slightly turned, lifted and resized
+    /// (stable for a `seed`), only the first `shown` glyphs (the pen is still
+    /// writing). A soft dark shadow keeps it legible on light and dark screens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hand_text(
+        &self,
+        canvas: &mut Canvas,
+        text: &str,
+        px: f32,
+        x: f32,
+        baseline: f32,
+        color: [f32; 3],
+        alpha: f32,
+        seed: u64,
+        shown: usize,
+    ) {
+        let Some(font) = self.font(Face::Body) else { return };
+        let mut pen = x;
+        let mut state = seed | 1;
+        let mut rand = move || {
+            // xorshift: a fixed wobble per glyph for this seed
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+        };
+        let shadow = 0.9_f32.max(px * 0.05);
+        for (i, ch) in text.chars().enumerate() {
+            let (turn, lift, grow) = (rand() * 0.075, rand() * px * 0.045, 1.0 + rand() * 0.05);
+            let adv = font.metrics(ch, px).advance_width + 0.02 * px;
+            if i >= shown {
+                break;
+            }
+            if !ch.is_whitespace() {
+                let size = px * grow;
+                let at = [pen + adv * 0.5, baseline - px * 0.36 + lift];
+                self.rotated_glyph(canvas, Face::Body, ch, size, [at[0] + shadow, at[1] + shadow], turn, [0.01, 0.01, 0.015], alpha * 0.55);
+                self.rotated_glyph(canvas, Face::Body, ch, size, at, turn, color, alpha);
+            }
+            pen += adv;
+        }
+    }
 }
 
 #[cfg(test)]

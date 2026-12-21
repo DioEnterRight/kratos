@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-const DESKTOP_USAGE: &str = "act | move | click | double_click | right_click | type | key | hotkey | scroll | windows | focus | minimize | maximize | restore | close | tile | cursor | ui_snapshot | ui_act | app_action | app_type | app_actions";
+const DESKTOP_USAGE: &str = "act | move | click | double_click | right_click | type | key | hotkey | scroll | windows | focus | minimize | maximize | restore | close | tile | cursor | ui_snapshot | ui_act | ui_show | do_it | draw | clear_drawing | app_action | app_type | app_actions";
 const TILE_ZONES: &[&str] = &["left", "right", "top", "bottom", "center", "top_left", "top_right", "bottom_left", "bottom_right"];
 /// Longest text the motor will type; longer text belongs on the clipboard.
 const MAX_TYPED_CHARS: usize = 10_000;
@@ -175,6 +175,8 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
         "ui_act" | "ui_click" => super::uia::ui_act(e, a, confirmed),
         "ui_show" | "show" | "point" => super::uia::ui_show(e, a),
         "do_it" | "do_shown" => super::uia::ui_do_shown(e, confirmed),
+        "draw" | "annotate" | "sketch" => super::draw::draw(e, a),
+        "clear_drawing" | "clear_drawings" | "clear_marks" | "undraw" | "erase" => super::draw::clear(e),
         other => Err(unknown_op("desktop_control", other, DESKTOP_USAGE)),
     }
 }
@@ -252,10 +254,12 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
     // fence wins). The motor re-checks it between chunks.
     let (_fence, _epoch) = kratos_core::fence::arm_now(&e.ctx.gate);
     kratos_core::fence::check()?;
-    // the ghost cursor glides to the spot first (no-op without the overlay)
+    // the ghost cursor glides there
     e.lead_pointer(&action, target);
     // Stop may have landed while the ghost was gliding: nothing runs after it.
     kratos_core::fence::check()?;
+    // a hand-drawn ring on the spot (`[hud] auto_draw`) as the click lands
+    e.auto_mark_action(&action, target);
     // the state the input should change, read after the glide, right before it
     let before = checked.then(|| crate::effect::before(e.ctx.hooks.as_ref(), &action));
     let started = Instant::now();

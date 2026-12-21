@@ -164,6 +164,27 @@ pub fn tools() -> Vec<ToolSpec> {
                 }
             }),
         },
+        ToolSpec {
+            name: "draw".into(),
+            description: "Draw by hand on the user's screen to show or explain (click-through, fades by itself): circle, box, arrow, underline, highlight, handwritten text or a freehand stroke, in any colour. Aim at a UI element by its visible `target` name (\"circle the Send button\") or give physical screen pixels. `clear: true` wipes the drawing first (alone: just wipe).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "shape": { "type": "string", "enum": ["circle", "box", "arrow", "underline", "highlight", "text", "stroke"] },
+                    "target": { "type": "string", "description": "Visible name of the element to draw on, e.g. \"Send\"" },
+                    "x": { "type": "integer" }, "y": { "type": "integer" },
+                    "width": { "type": "integer" }, "height": { "type": "integer" }, "radius": { "type": "integer" },
+                    "from_x": { "type": "integer" }, "from_y": { "type": "integer" }, "to_x": { "type": "integer" }, "to_y": { "type": "integer" },
+                    "points": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } }, "description": "Stroke points [[x, y], ...]" },
+                    "text": { "type": "string", "description": "What to write (text shape)" },
+                    "label": { "type": "string", "description": "Short handwritten note beside the shape" },
+                    "color": { "type": "string", "description": "red, blue, yellow, green... or #RRGGBB; default the orb colour" },
+                    "shapes": { "type": "array", "items": { "type": "object" }, "description": "Several shapes at once, each with the fields above" },
+                    "hold": { "type": "number", "description": "Seconds to keep it (default 30)" },
+                    "clear": { "type": "boolean" }
+                }
+            }),
+        },
     ]
 }
 
@@ -510,6 +531,7 @@ How you work:\n\
 - A result marked duplicate means that exact step already ran in this request; do not ask for it again.\n\
 - Every click, keypress and typing result says \"Checked:\" (the screen reacted) or \"Unverified:\" (nothing visibly changed). After Unverified, look first (screen OCR or `ui_snapshot`) and decide from what is there; never resend a click, Enter or Send blind.\n\
 - Show-then-do: when {address} wants to see first (\"show me\", \"where\", \"which one\") or a step is risky, call desktop_control ui_show with the element's name; it is marked on screen and runs when they say \"do it\".\n\
+- To explain or point something out on screen, `draw` on it (circle, arrow, underline, highlight, handwritten note; any colour; aim by element name).
 - Small talk and questions you can answer from knowledge need no tools.\n\
 - Replies are spoken aloud: one to three short sentences of plain words. No Markdown, lists, tables or code unless {address} asks for them; never read raw JSON or long URLs aloud; say numbers the way a person would.\n\
 {memory_rule}\n\
@@ -666,6 +688,14 @@ How you work:\n\
                 // `<server>__<tool>`: a connector tool, run through the `connectors` capability.
                 ("connectors".to_string(), json!({ "op": "call", "tool": other, "args": call.arguments.clone() }))
             }
+            "draw" => {
+                let mut args = match &call.arguments {
+                    Value::Object(map) => Value::Object(map.clone()),
+                    _ => json!({}),
+                };
+                args["op"] = json!("draw");
+                ("desktop_control".to_string(), args)
+            }
             "ui_snapshot" | "ui_act" => {
                 let mut args = match &call.arguments {
                     Value::Object(map) => Value::Object(map.clone()),
@@ -679,7 +709,7 @@ How you work:\n\
                 Some(id) => (id.to_string(), call.arguments.clone()),
                 None => {
                     let out = CapabilityOutcome::error(format!(
-                        "unknown tool `{other}`; use `capability`, `app_action`, `app_list_actions`, `skill` or `desktop_action`"
+                        "unknown tool `{other}`; use `capability`, `app_action`, `app_list_actions`, `skill`, `draw` or `desktop_action`"
                     ));
                     return (json!({ "ok": false, "summary": out.summary }).to_string(), out);
                 }
@@ -1186,7 +1216,7 @@ mod tests {
             "scripted".into()
         }
         fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
-            assert_eq!(tools.len(), 7);
+            assert_eq!(tools.len(), 8);
             assert!(messages[0].content.contains("Capability manual"));
             let mut step = self.step.lock().unwrap();
             *step += 1;

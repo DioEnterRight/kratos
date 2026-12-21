@@ -1,122 +1,261 @@
-//! Show-then-do marks: the boxes, rings, arrows and labels KRATOS (or an MCP
-//! client through `overlay_annotate`) puts on screen to say "this one" before
-//! acting. They draw in, hold still (no repaint while static, so a mark
-//! costs nothing after its intro), and fade after [`HOLD_SECS`] or on clear.
+//! The marks overlay: show-then-do marks (the boxes, rings, arrows and
+//! labels KRATOS or an MCP client through `overlay_annotate` puts on screen
+//! to say "this one" before acting) and hand-drawn ink (`desktop_control
+//! draw`, the voice fast paths, KRATOS's own rings before a click).
 //!
-//! [`Marks`] is the pure state machine and CPU painter; [`MarksOverlay`]
-//! puts it on its own click-through, capture-excluded layered window.
+//! Every mark draws in (ink is revealed along its length like a pen moving),
+//! holds still (no repaint while static, so a mark costs nothing after its
+//! intro), and fades when its hold runs out or on clear. [`Marks`] is the
+//! pure state machine and CPU painter; [`MarksOverlay`] puts it on its own
+//! click-through, capture-excluded layered window.
 
+use super::ink::{self, Sketch};
 use super::{desktop_bounds, intersect, mix, monitor_for, paint_chip, round_box, seg_dist, soft_fill, union, Monitor};
 use crate::hud::orb::paint::{Canvas, Painter};
 use crate::hud::orb::render::srgb_to_linear;
+use kratos_core::ink::MAX_INK;
 use kratos_core::OverlayShape;
 use std::time::{Duration, Instant};
 
-/// Intro animation (draw-in) length.
+/// Intro animation (draw-in) length of a show-then-do mark.
 pub const INTRO_SECS: f32 = 0.42;
-/// A mark stays this long without a new one or a clear.
+/// A show-then-do mark stays this long without a new one or a clear.
 pub const HOLD_SECS: f32 = 45.0;
 const FADE_SECS: f32 = 0.3;
+/// Ink fades a little slower, like it dries away.
+const INK_FADE_SECS: f32 = 0.5;
+/// Shapes drawn together start one after another, like a hand moving on.
+const STAGGER_SECS: f32 = 0.14;
 /// Largest bitmap side (px): marks beyond it are clipped, never a giant render.
 const MAX_SIDE: i32 = 4096;
 const FRAME: Duration = Duration::from_micros(16_667);
 
-/// What is on screen and how far its animation is.
+/// Who put a mark up (decides what replaces and what clears it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// `KratosEvent::Overlay`: show-then-do and MCP annotations (replace each other).
+    Overlay,
+    /// An explicit drawing (adds up until cleared or faded).
+    Drawn,
+    /// KRATOS's own mark (replaces its previous one).
+    Auto,
+}
+
+/// One mark and its timeline (seconds on the [`Marks`] clock).
+#[derive(Debug, Clone)]
+struct Item {
+    shape: OverlayShape,
+    source: Source,
+    /// Hand-drawn (pen) rather than the HUD frame look.
+    ink: bool,
+    /// The draw-in starts.
+    born: f32,
+    /// Draw-in length.
+    intro: f32,
+    /// The hold ends and the fade starts.
+    expires: f32,
+    /// Fading since.
+    fade_at: Option<f32>,
+}
+
+impl Item {
+    fn fade_secs(&self) -> f32 {
+        if self.ink {
+            INK_FADE_SECS
+        } else {
+            FADE_SECS
+        }
+    }
+
+    fn fade(&mut self, now: f32) {
+        if self.fade_at.is_none() {
+            self.fade_at = Some(now);
+        }
+    }
+
+    /// Draw-in progress 0..1.
+    fn progress(&self, clock: f32) -> f32 {
+        ((clock - self.born) / self.intro.max(1e-3)).clamp(0.0, 1.0)
+    }
+
+    fn alpha(&self, clock: f32) -> f32 {
+        self.fade_at.map_or(1.0, |f| (1.0 - (clock - f) / self.fade_secs()).clamp(0.0, 1.0))
+    }
+
+    fn moving(&self, clock: f32) -> bool {
+        clock < self.born + self.intro || self.fade_at.is_some()
+    }
+}
+
+/// The HUD look is kept for show-then-do frames, rings and arrows; ink for the rest.
+fn hud_look(shape: &OverlayShape) -> bool {
+    matches!(shape, OverlayShape::Box { .. } | OverlayShape::Circle { .. } | OverlayShape::Arrow { .. })
+}
+
+/// Rough draw-in length of an ink shape without laying it out (px of pen travel → seconds).
+fn ink_secs(shape: &OverlayShape) -> f32 {
+    let travel = match shape {
+        OverlayShape::Circle { radius, ry, .. } => std::f32::consts::PI * (*radius + ry.unwrap_or(*radius)) as f32 * 1.08,
+        OverlayShape::Box { width, height, .. } => 2.0 * (*width + *height) as f32,
+        OverlayShape::Arrow { from_x, from_y, to_x, to_y, .. } => (((to_x - from_x).pow(2) + (to_y - from_y).pow(2)) as f32).sqrt() + 40.0,
+        OverlayShape::Underline { width, .. } => *width as f32,
+        OverlayShape::Highlight { width, height, .. } => *width as f32 * (*height as f32 / 34.0).ceil().max(1.0),
+        OverlayShape::Stroke { points, .. } => {
+            points.windows(2).map(|w| (((w[1][0] - w[0][0]).pow(2) + (w[1][1] - w[0][1]).pow(2)) as f32).sqrt()).sum()
+        }
+        OverlayShape::Text { text, .. } => text.chars().count() as f32 * 60.0,
+        OverlayShape::Clear => 0.0,
+    };
+    let label = shape.label().map_or(0, |l| l.chars().count()) as f32;
+    (0.4 + travel / 3000.0 + label * 0.025).clamp(0.4, 0.8)
+}
+
+/// What is on screen and how far each mark's animation is.
 #[derive(Debug, Default)]
 pub struct Marks {
-    shapes: Vec<OverlayShape>,
-    /// Seconds since these shapes arrived.
-    age: f32,
-    /// Fading out (cleared, or held long enough).
-    fading: bool,
-    alpha: f32,
+    items: Vec<Item>,
+    /// Seconds since the overlay started.
+    clock: f32,
 }
 
 impl Marks {
-    /// Replace the marks (`[]` clears them with a fade).
+    /// Show-then-do / MCP marks (`KratosEvent::Overlay`): they replace the
+    /// previous ones; `[]` (or a trailing clear) fades them. Ink is untouched.
     pub fn set(&mut self, shapes: Vec<OverlayShape>) {
         let shapes = kratos_core::types::visible_marks(shapes);
+        let now = self.clock;
         if shapes.is_empty() {
-            self.fading = !self.shapes.is_empty();
+            self.items.iter_mut().filter(|i| i.source == Source::Overlay).for_each(|i| i.fade(now));
             return;
         }
-        self.shapes = shapes;
-        self.age = 0.0;
-        self.fading = false;
-        self.alpha = 1.0;
+        self.items.retain(|i| i.source != Source::Overlay);
+        for shape in shapes {
+            let ink = !hud_look(&shape);
+            let intro = if ink { ink_secs(&shape) } else { INTRO_SECS };
+            self.items.push(Item { shape, source: Source::Overlay, ink, born: now, intro, expires: now + HOLD_SECS, fade_at: None });
+        }
+        self.cap();
+    }
+
+    /// Hand-drawn ink (`KratosEvent::Draw`): a `Clear` fades everything drawn
+    /// so far; `auto` marks replace KRATOS's previous ones; the rest add up.
+    pub fn draw(&mut self, shapes: Vec<OverlayShape>, auto: bool, hold_secs: f32) {
+        let now = self.clock;
+        let start = match shapes.iter().rposition(|s| matches!(s, OverlayShape::Clear)) {
+            Some(i) => {
+                self.items.iter_mut().for_each(|it| it.fade(now));
+                i + 1
+            }
+            None => 0,
+        };
+        let source = if auto { Source::Auto } else { Source::Drawn };
+        if auto {
+            self.items.iter_mut().filter(|i| i.source == Source::Auto).for_each(|i| i.fade(now));
+        }
+        let hold = if hold_secs.is_finite() && hold_secs > 0.0 { hold_secs } else { kratos_core::ink::DRAW_HOLD_SECS };
+        for (n, shape) in shapes.into_iter().skip(start).enumerate() {
+            let born = now + n as f32 * STAGGER_SECS;
+            let intro = ink_secs(&shape);
+            self.items.push(Item { shape, source, ink: true, born, intro, expires: born + intro + hold, fade_at: None });
+        }
+        self.cap();
+    }
+
+    /// At most [`MAX_INK`] marks: the oldest still-standing ones go first.
+    fn cap(&mut self) {
+        let standing = self.items.iter().filter(|i| i.fade_at.is_none()).count();
+        let mut extra = standing.saturating_sub(MAX_INK);
+        self.items.retain(|i| {
+            if extra > 0 && i.fade_at.is_none() {
+                extra -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub fn visible(&self) -> bool {
-        !self.shapes.is_empty() && self.alpha > 0.0
+        !self.items.is_empty()
     }
 
     /// Still moving (needs frames), as opposed to holding still.
     pub fn animating(&self) -> bool {
-        self.visible() && (self.age < INTRO_SECS || self.fading)
+        self.items.iter().any(|i| i.moving(self.clock))
     }
 
-    /// Seconds until the hold ends (when static).
+    /// Seconds until the next hold ends (when static).
     pub fn hold_left(&self) -> f32 {
-        (HOLD_SECS - self.age).max(0.0)
+        self.items.iter().filter(|i| i.fade_at.is_none()).map(|i| i.expires - self.clock).fold(f32::INFINITY, f32::min).max(0.0)
     }
 
     pub fn step(&mut self, dt: f32) {
-        if self.shapes.is_empty() {
+        if self.items.is_empty() {
             return;
         }
-        self.age += dt.max(0.0);
-        if self.age >= HOLD_SECS {
-            self.fading = true;
-        }
-        if self.fading {
-            self.alpha -= dt.max(0.0) / FADE_SECS;
-            if self.alpha <= 0.0 {
-                self.alpha = 0.0;
-                self.shapes.clear();
-                self.fading = false;
+        self.clock += dt.max(0.0);
+        let now = self.clock;
+        for i in &mut self.items {
+            if i.fade_at.is_none() && now >= i.expires {
+                i.fade_at = Some(i.expires);
             }
         }
+        self.items.retain(|i| i.fade_at.is_none_or(|f| now < f + i.fade_secs()));
     }
 
     /// Paint every mark: the bitmap and its screen origin (`None` when nothing shows).
     pub fn paint(&self, painter: &Painter, accent: [f32; 3], monitors: &[Monitor]) -> Option<(Canvas, [i32; 2])> {
-        if !self.visible() {
-            return None;
+        let clock = self.clock;
+        enum Laying {
+            Hud(Laid, f32),
+            Ink(Sketch, f32),
         }
-        let t = (self.age / INTRO_SECS).clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(3);
-        let a = self.alpha * ease.max(0.05);
-        let first = anchor(&self.shapes[0]);
-        let mon = monitor_for(monitors, [first[0] as i32, first[1] as i32]);
-        // each shape in virtual px, plus its label chip
-        let laid: Vec<Laid> = self.shapes.iter().filter_map(|s| lay(s, painter, monitor_for(monitors, anchor_i(s)), ease)).collect();
-        let bbox = laid.iter().map(|l| l.bounds).reduce(union)?;
+        let mut laid = Vec::new();
+        for it in &self.items {
+            let t = it.progress(clock);
+            let a = it.alpha(clock);
+            if (t <= 0.0 && it.ink) || a <= 0.0 {
+                continue;
+            }
+            let mon = monitor_for(monitors, it.shape.anchor());
+            let color = it.shape.color().and_then(kratos_core::ink::parse_color).map(|c| c.map(|v| f32::from(v) / 255.0)).unwrap_or(accent);
+            if it.ink {
+                if let Some(sk) = ink::sketch(&it.shape, painter, mon) {
+                    laid.push((Laying::Ink(sk, t), a, color));
+                }
+            } else {
+                let ease = 1.0 - (1.0 - t).powi(3);
+                if let Some(l) = lay(&it.shape, painter, mon, ease) {
+                    laid.push((Laying::Hud(l, ease), a, color));
+                }
+            }
+        }
+        let bounds = |l: &Laying| match l {
+            Laying::Hud(l, _) => l.bounds,
+            Laying::Ink(sk, _) => sk.bounds,
+        };
+        let bbox = laid.iter().map(|(l, _, _)| bounds(l)).reduce(union)?;
+        let first = self.items.first().map(|i| i.shape.anchor()).unwrap_or([0, 0]);
+        let mon = monitor_for(monitors, first);
         let want = [bbox[0].floor() as i32 - 2, bbox[1].floor() as i32 - 2, bbox[2].ceil() as i32 + 2, bbox[3].ceil() as i32 + 2];
         let around = [want[0], want[1], want[0] + MAX_SIDE, want[1] + MAX_SIDE];
         let rect = intersect(want, around).and_then(|r| intersect(r, desktop_bounds(monitors, mon.rect)))?;
         let origin = [rect[0], rect[1]];
         let mut c = Canvas::new((rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32);
         let o = [origin[0] as f32, origin[1] as f32];
-        let acc = accent.map(srgb_to_linear);
-        for l in &laid {
-            l.paint(&mut c, painter, o, acc, a);
+        for (l, a, color) in &laid {
+            let lin = color.map(srgb_to_linear);
+            match l {
+                Laying::Hud(l, ease) => l.paint(&mut c, painter, o, lin, a * ease.max(0.05)),
+                Laying::Ink(sk, t) => {
+                    // the pen accelerates and settles
+                    let reveal = t * t * (3.0 - 2.0 * t);
+                    sk.paint(&mut c, painter, o, lin, *a, reveal);
+                }
+            }
         }
         Some((c, origin))
     }
-}
-
-fn anchor(s: &OverlayShape) -> [f32; 2] {
-    match s {
-        OverlayShape::Box { x, y, width, height, .. } => [*x as f32 + *width as f32 * 0.5, *y as f32 + *height as f32 * 0.5],
-        OverlayShape::Circle { x, y, .. } => [*x as f32, *y as f32],
-        OverlayShape::Arrow { to_x, to_y, .. } => [*to_x as f32, *to_y as f32],
-        OverlayShape::Clear => [0.0; 2],
-    }
-}
-
-fn anchor_i(s: &OverlayShape) -> [i32; 2] {
-    let p = anchor(s);
-    [p[0].round() as i32, p[1].round() as i32]
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,7 +285,7 @@ fn lay(shape: &OverlayShape, painter: &Painter, mon: Monitor, ease: f32) -> Opti
     let s = mon.scale;
     let grow = 1.0 + 0.18 * (1.0 - ease);
     let (geom, label, near) = match shape {
-        OverlayShape::Box { x, y, width, height, label } => {
+        OverlayShape::Box { x, y, width, height, label, .. } => {
             let (w, h) = ((*width).max(4) as f32, (*height).max(4) as f32);
             let c = [*x as f32 + w * 0.5, *y as f32 + h * 0.5];
             let pad = 4.0 * s;
@@ -154,18 +293,18 @@ fn lay(shape: &OverlayShape, painter: &Painter, mon: Monitor, ease: f32) -> Opti
             let r = [c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh];
             (Geom::Frame(r), label, [r[0], r[1]])
         }
-        OverlayShape::Circle { x, y, radius, label } => {
+        OverlayShape::Circle { x, y, radius, label, .. } => {
             let rad = ((*radius).max(6) as f32) * grow;
             let c = [*x as f32, *y as f32];
             (Geom::Ring(c, rad), label, [c[0] + rad * 0.7, c[1] - rad * 0.7])
         }
-        OverlayShape::Arrow { from_x, from_y, to_x, to_y, label } => {
+        OverlayShape::Arrow { from_x, from_y, to_x, to_y, label, .. } => {
             let from = [*from_x as f32, *from_y as f32];
             let to = [*to_x as f32, *to_y as f32];
             let tip = [from[0] + (to[0] - from[0]) * ease, from[1] + (to[1] - from[1]) * ease];
             (Geom::Arrow(from, tip), label, from)
         }
-        OverlayShape::Clear => return None,
+        _ => return None,
     };
     let mut bounds = match &geom {
         Geom::Frame(r) => [r[0], r[1], r[2], r[3]],
@@ -304,12 +443,27 @@ impl MarksOverlay {
         self.stale_monitors
     }
 
-    /// New marks from the engine or an MCP client (`[]` clears).
-    pub fn set(&mut self, shapes: Vec<OverlayShape>) {
-        self.marks.set(shapes);
+    /// Bring the clock up to now before marks change (a static overlay ticks rarely).
+    fn catch_up(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last {
+            self.marks.step(now.duration_since(last).as_secs_f32());
+        }
+        self.last = Some(now);
         self.painted = false;
-        self.last = None;
         self.stale_monitors = true;
+    }
+
+    /// Show-then-do marks from the engine or an MCP client (`[]` clears them).
+    pub fn set(&mut self, shapes: Vec<OverlayShape>) {
+        self.catch_up();
+        self.marks.set(shapes);
+    }
+
+    /// Hand-drawn ink (`KratosEvent::Draw`).
+    pub fn draw(&mut self, shapes: Vec<OverlayShape>, auto: bool, hold_secs: f32) {
+        self.catch_up();
+        self.marks.draw(shapes, auto, hold_secs);
     }
 
     /// Animates and presents; returns when it next needs a tick.
@@ -344,7 +498,7 @@ impl MarksOverlay {
             Some(now + FRAME)
         } else {
             // static: wake only when the hold runs out
-            Some(now + Duration::from_secs_f32(self.marks.hold_left().max(0.05)))
+            Some(now + Duration::from_secs_f32(self.marks.hold_left().clamp(0.05, 3600.0)))
         }
     }
 }
@@ -364,7 +518,7 @@ mod tests {
     }
 
     fn send() -> OverlayShape {
-        OverlayShape::Box { x: 1500, y: 900, width: 90, height: 32, label: Some("Next: click Send".into()) }
+        OverlayShape::Box { x: 1500, y: 900, width: 90, height: 32, label: Some("Next: click Send".into()), color: None }
     }
 
     #[test]
@@ -386,7 +540,7 @@ mod tests {
     #[test]
     fn a_clear_fades_and_new_marks_replace_old_ones() {
         let mut m = Marks::default();
-        m.set(vec![send(), OverlayShape::Circle { x: 10, y: 10, radius: 20, label: None }]);
+        m.set(vec![send(), OverlayShape::Circle { x: 10, y: 10, radius: 20, label: None, ry: None, color: None }]);
         m.step(1.0);
         m.set(vec![OverlayShape::Clear]);
         assert!(m.animating());
@@ -402,8 +556,8 @@ mod tests {
         let mut m = Marks::default();
         m.set(vec![
             send(),
-            OverlayShape::Circle { x: 5, y: 5, radius: 30, label: Some("here".into()) },
-            OverlayShape::Arrow { from_x: 200, from_y: 200, to_x: 600, to_y: 420, label: Some("drag".into()) },
+            OverlayShape::Circle { x: 5, y: 5, radius: 30, label: Some("here".into()), ry: None, color: None },
+            OverlayShape::Arrow { from_x: 200, from_y: 200, to_x: 600, to_y: 420, label: Some("drag".into()), color: None },
         ]);
         m.step(INTRO_SECS);
         let (canvas, origin) = m.paint(&painter, [0.9, 0.1, 0.15], &mon()).expect("a frame");
@@ -416,10 +570,123 @@ mod tests {
         assert!(!lit(1545, 916), "the target itself stays visible through the frame");
     }
 
+    fn ring(x: i32, label: &str) -> OverlayShape {
+        OverlayShape::Circle { x, y: 300, radius: 22, ry: None, label: Some(label.into()), color: None }
+    }
+
+    #[test]
+    fn auto_marks_clear_after_their_hold_and_replace_each_other() {
+        let mut m = Marks::default();
+        let hold = kratos_core::ink::AUTO_HOLD_SECS;
+        m.draw(vec![ring(100, "click Send")], true, hold);
+        assert!(m.animating(), "the pen is drawing");
+        m.step(0.85);
+        assert!(m.visible() && !m.animating(), "drawn: static, no frames");
+        assert!((m.hold_left() - (hold + ink_secs(&ring(100, "click Send")) - 0.85)).abs() < 1e-3, "wakes when the hold ends");
+        // a new automatic mark replaces the old one (it fades)
+        m.draw(vec![ring(500, "click Save")], true, hold);
+        m.step(INK_FADE_SECS + 0.01);
+        assert_eq!(m.items.len(), 1);
+        assert!(matches!(m.items[0].shape, OverlayShape::Circle { x: 500, .. }));
+        m.step(hold + 0.8 - INK_FADE_SECS);
+        assert!(m.animating(), "hold over: fading");
+        m.step(INK_FADE_SECS + 0.01);
+        assert!(!m.visible(), "auto-cleared");
+    }
+
+    #[test]
+    fn explicit_ink_adds_up_outlives_auto_marks_and_clears_with_clear() {
+        let mut m = Marks::default();
+        m.set(vec![send()]);
+        m.draw(vec![ring(100, "a")], false, 30.0);
+        m.draw(vec![ring(200, "b"), ring(300, "c")], false, 30.0);
+        m.draw(vec![ring(400, "auto")], true, kratos_core::ink::AUTO_HOLD_SECS);
+        assert_eq!(m.items.len(), 5, "drawings add up");
+        m.step(8.0);
+        assert_eq!(m.items.len(), 4, "the automatic mark went first");
+        // the second shape of a batch starts after the first, like a hand moving on
+        assert!(m.items[3].born > m.items[2].born);
+        // the show-then-do mark clears alone; the drawings stay
+        m.set(vec![]);
+        m.step(FADE_SECS + 0.01);
+        assert_eq!(m.items.len(), 3);
+        m.draw(vec![OverlayShape::Clear], false, 30.0);
+        m.step(INK_FADE_SECS + 0.01);
+        assert!(!m.visible(), "clear wipes every drawing");
+        // a clear followed by shapes: the old go, the new are drawn
+        m.draw(vec![ring(1, "x")], false, 30.0);
+        m.draw(vec![OverlayShape::Clear, ring(2, "y")], false, 30.0);
+        m.step(INK_FADE_SECS + 0.01);
+        assert_eq!(m.items.len(), 1);
+        assert!(matches!(m.items[0].shape, OverlayShape::Circle { x: 2, .. }));
+    }
+
+    #[test]
+    fn ink_is_capped_oldest_first() {
+        let mut m = Marks::default();
+        for i in 0..(MAX_INK as i32 + 5) {
+            m.draw(vec![ring(i * 10, "")], false, 30.0);
+        }
+        assert_eq!(m.items.len(), MAX_INK);
+        assert!(matches!(m.items[0].shape, OverlayShape::Circle { x: 50, .. }));
+    }
+
+    #[test]
+    fn ink_paints_coloured_clipped_and_reveals_over_time() {
+        let painter = Painter::new();
+        let mut m = Marks::default();
+        let shapes = vec![
+            OverlayShape::Circle { x: 10, y: 10, radius: 60, ry: Some(30), label: Some("look".into()), color: Some("red".into()) },
+            OverlayShape::Underline { x: 300, y: 500, width: 240, label: None, color: Some("#00ff00".into()) },
+            OverlayShape::Text { x: 1700, y: 1040, text: "over the edge".into(), size: Some(30.0), color: None },
+            OverlayShape::Highlight { x: 600, y: 600, width: 200, height: 24, label: None, color: Some("yellow".into()) },
+            OverlayShape::Stroke { points: vec![[900, 100], [950, 160], [1010, 120]], width: None, color: None },
+        ];
+        m.draw(shapes, false, 30.0);
+        assert!(m.paint(&painter, [0.0, 0.9, 1.0], &mon()).is_none(), "nothing before the pen touches the screen");
+        m.step(0.2);
+        let (early, _) = m.paint(&painter, [0.0, 0.9, 1.0], &mon()).expect("the first stroke is under way");
+        m.step(3.0);
+        let (canvas, origin) = m.paint(&painter, [0.0, 0.9, 1.0], &mon()).expect("a frame");
+        assert!(origin[0] >= 0 && origin[1] >= 0, "clipped to the desktop: {origin:?}");
+        assert!(
+            origin[0] + canvas.width as i32 <= 1920 && origin[1] + canvas.height as i32 <= 1080,
+            "{origin:?} {}x{}",
+            canvas.width,
+            canvas.height
+        );
+        let ink =
+            |c: &Canvas| (0..c.width).flat_map(|x| (0..c.height).map(move |y| (x, y))).filter(|&(x, y)| c.alpha_at(x, y) > 0.3).count();
+        assert!(ink(&canvas) > ink(&early) * 2, "the drawing grew");
+        // the underline is green ink: its pixels carry the colour
+        let rgba = canvas.to_rgba8();
+        let at = |x: i32, y: i32| {
+            let i = (((y - origin[1]) as u32 * canvas.width + (x - origin[0]) as u32) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let green =
+            (480..520).flat_map(|x| (495..506).map(move |y| (x, y))).map(|(x, y)| at(x, y)).find(|p| p[3] > 200).expect("underline ink");
+        let [r, g, b, _] = green.map(u32::from);
+        assert!(g > r * 3 && g > b * 3, "{green:?}");
+        // the highlight lets the word under it show through
+        let hl = at(700, 612);
+        assert!(hl[3] > 40 && hl[3] < 160, "translucent marker: {hl:?}");
+    }
+
+    #[test]
+    fn a_static_overlay_needs_no_frames_until_its_hold_ends() {
+        let mut m = Marks::default();
+        m.draw(vec![ring(100, "x")], false, 12.0);
+        m.step(0.9);
+        assert!(!m.animating());
+        let left = m.hold_left();
+        assert!(left > 11.0 && left <= 12.0, "{left}");
+    }
+
     #[test]
     fn an_arrow_draws_from_its_tail_during_the_intro() {
         let painter = Painter::new();
-        let arrow = OverlayShape::Arrow { from_x: 100, from_y: 100, to_x: 900, to_y: 100, label: None };
+        let arrow = OverlayShape::Arrow { from_x: 100, from_y: 100, to_x: 900, to_y: 100, label: None, color: None };
         let early = lay(&arrow, &painter, mon()[0], 0.25).unwrap();
         let done = lay(&arrow, &painter, mon()[0], 1.0).unwrap();
         assert!(early.bounds[2] < done.bounds[2], "{:?} vs {:?}", early.bounds, done.bounds);

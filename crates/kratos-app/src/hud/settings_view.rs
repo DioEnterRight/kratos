@@ -531,6 +531,9 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let tst = ink.st(FontFace::Body, 12.0, rgba(c.text, a));
     let fitted = ink.fit("Ghost cursor shows KRATOS clicks", &tst, (col.x + col.w - r.right() - 10.0 * k).max(0.0));
     ink.put(&fitted, r.right() + 10.0 * k, r.cy() - ink.lh(&tst) * 0.5, &tst);
+    let r = toggle(c, p, out, col.x, r.bottom() + 10.0 * k, panel.auto_draw, SettingsHit::AutoDraw, a);
+    let fitted = ink.fit("KRATOS draws on screen to show", &tst, (col.x + col.w - r.right() - 10.0 * k).max(0.0));
+    ink.put(&fitted, r.right() + 10.0 * k, r.cy() - ink.lh(&tst) * 0.5, &tst);
     let rb = Rect::new(col.x, r.bottom() + 16.0 * k, col.w, 26.0 * k);
     super::routines_view::open_button(c, p, ink, out, rb, a);
 
