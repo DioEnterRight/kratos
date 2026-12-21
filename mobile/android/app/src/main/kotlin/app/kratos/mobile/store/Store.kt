@@ -1,0 +1,134 @@
+package app.kratos.mobile.store
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import app.kratos.mobile.link.ALL_DO_OPS
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Wraps secrets at rest. The Android implementation keeps an AES-GCM key inside the Keystore. */
+interface SecureBox {
+    fun seal(plain: ByteArray): ByteArray
+    fun open(blob: ByteArray): ByteArray
+}
+
+class KeystoreBox(private val alias: String = "kratos_box_v1") : SecureBox {
+    private fun key(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
+        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        g.init(
+            KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return g.generateKey()
+    }
+
+    override fun seal(plain: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.ENCRYPT_MODE, key())
+        return c.iv + c.doFinal(plain)
+    }
+
+    override fun open(blob: ByteArray): ByteArray {
+        val c = Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, blob, 0, 12))
+        return c.doFinal(blob, 12, blob.size - 12)
+    }
+}
+
+data class Paired(val id: String, val key: ByteArray, val hosts: List<String>, val port: Int, val pcName: String)
+
+data class Settings(
+    val accent: Int = 0,
+    val spoken: Boolean = true,
+    val lang: String = "system", // system | en | hi
+    val background: Boolean = false,
+    val allowedOps: Set<String> = ALL_DO_OPS.toSet(),
+)
+
+object Accents {
+    val names = listOf("Ice", "Mint", "Amber", "Violet", "Rose")
+    val colors = listOf(0xFF7DD3FC, 0xFF6EE7B7, 0xFFFBBF24, 0xFFC4B5FD, 0xFFFDA4AF)
+}
+
+class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
+    private val sp = ctx.applicationContext.getSharedPreferences("kratos", Context.MODE_PRIVATE)
+
+    private val _settings = MutableStateFlow(loadSettings())
+    val settings: StateFlow<Settings> = _settings
+
+    private val _paired = MutableStateFlow(loadPaired())
+    val paired: StateFlow<Paired?> = _paired
+
+    private val _hasGeminiKey = MutableStateFlow(geminiKey() != null)
+    val hasGeminiKey: StateFlow<Boolean> = _hasGeminiKey
+
+    private fun loadSettings(): Settings {
+        val ops = sp.getString("ops", null)?.split(',')?.filter { it in ALL_DO_OPS }?.toSet() ?: ALL_DO_OPS.toSet()
+        return Settings(
+            accent = sp.getInt("accent", 0).coerceIn(0, Accents.colors.size - 1),
+            spoken = sp.getBoolean("spoken", true),
+            lang = sp.getString("lang", "system") ?: "system",
+            background = sp.getBoolean("background", false),
+            allowedOps = ops,
+        )
+    }
+
+    fun update(f: (Settings) -> Settings) {
+        val s = f(_settings.value)
+        sp.edit()
+            .putInt("accent", s.accent).putBoolean("spoken", s.spoken).putString("lang", s.lang)
+            .putBoolean("background", s.background).putString("ops", s.allowedOps.joinToString(","))
+            .apply()
+        _settings.value = s
+    }
+
+    private fun readSecret(name: String): ByteArray? {
+        val raw = sp.getString(name, null) ?: return null
+        return try { box.open(Base64.decode(raw, Base64.NO_WRAP)) } catch (e: Exception) { null }
+    }
+
+    private fun writeSecret(name: String, bytes: ByteArray?) {
+        if (bytes == null) sp.edit().remove(name).apply()
+        else sp.edit().putString(name, Base64.encodeToString(box.seal(bytes), Base64.NO_WRAP)).apply()
+    }
+
+    private fun loadPaired(): Paired? {
+        val b = readSecret("paired") ?: return null
+        return try {
+            val j = JSONObject(String(b, Charsets.UTF_8))
+            val hosts = j.getJSONArray("hosts").let { a -> (0 until a.length()).map { a.getString(it) } }
+            Paired(j.getString("id"), app.kratos.mobile.link.B64.dec(j.getString("key")), hosts, j.getInt("port"), j.optString("name", "PC"))
+        } catch (e: Exception) { null }
+    }
+
+    fun savePaired(p: Paired) {
+        val j = JSONObject().put("id", p.id).put("key", app.kratos.mobile.link.B64.enc(p.key))
+            .put("hosts", JSONArray(p.hosts)).put("port", p.port).put("name", p.pcName)
+        writeSecret("paired", j.toString().toByteArray(Charsets.UTF_8))
+        _paired.value = p
+    }
+
+    fun forgetPaired() { writeSecret("paired", null); _paired.value = null }
+
+    fun geminiKey(): String? = readSecret("gemini")?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }
+
+    fun setGeminiKey(k: String?) {
+        val t = k?.trim().orEmpty()
+        writeSecret("gemini", if (t.isEmpty()) null else t.toByteArray(Charsets.UTF_8))
+        _hasGeminiKey.value = t.isNotEmpty()
+    }
+}

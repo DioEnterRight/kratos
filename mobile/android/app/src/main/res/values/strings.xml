@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">KRATOS</string>
+    <string name="ch_alerts">Alerts from your PC</string>
+    <string name="ch_link">PC link</string>
+    <string name="svc_title">KRATOS is linked</string>
+    <string name="svc_text">Keeping the PC link alive</string>
+    <string name="svc_stop">Stop</string>
+</resources>

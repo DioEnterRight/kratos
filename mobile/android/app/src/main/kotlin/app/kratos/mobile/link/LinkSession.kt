@@ -1,0 +1,152 @@
+package app.kratos.mobile.link
+
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+import org.json.JSONException
+import org.json.JSONObject
+
+fun newLinkHttp(): OkHttpClient = OkHttpClient.Builder()
+    .connectTimeout(4, TimeUnit.SECONDS)
+    .readTimeout(0, TimeUnit.MILLISECONDS)
+    .writeTimeout(10, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(false)
+    .build()
+
+fun linkUrl(host: String, port: Int): String = "ws://${if (host.contains(':') && !host.startsWith("[")) "[$host]" else host}:$port/link"
+
+/** One WebSocket connection: handshake, then sealed JSON frames. Pure JVM (OkHttp + org.json) so it is testable. */
+class LinkSession(
+    private val http: OkHttpClient,
+    private val url: String,
+    private val hs: PhoneHandshake,
+    private val handler: (JSONObject) -> Unit = {},
+) {
+    /** Completes after the PC's mac verified and our auth was sent. Fails with [LinkException]. */
+    val ready = CompletableDeferred<Unit>()
+    /** Completes when the socket is gone (null = normal close). */
+    val closed = CompletableDeferred<LinkException?>()
+
+    @Volatile var lastRx: Long = System.nanoTime()
+        private set
+    @Volatile private var ch: Channel? = null
+    @Volatile private var ws: WebSocket? = null
+    private val sendLock = Any()
+
+    fun start() {
+        ws = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                lastRx = System.nanoTime()
+                webSocket.send(hs.helloJson())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                lastRx = System.nanoTime()
+                if (ch != null) return // text frames after the handshake are ignored
+                try {
+                    val j = try { JSONObject(text) } catch (e: JSONException) { throw LinkException("version", "bad handshake") }
+                    val c = hs.complete(j)
+                    ch = c
+                    webSocket.send(hs.authJson(c))
+                    ready.complete(Unit)
+                } catch (e: LinkException) {
+                    fail(e)
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                lastRx = System.nanoTime()
+                val c = ch ?: return fail(LinkException("auth", "frame before handshake"))
+                if (bytes.size > MAX_FRAME) return fail(LinkException("auth", "frame too large"))
+                try {
+                    val j = JSONObject(c.recv.openText(bytes.toByteArray()))
+                    handler(j)
+                } catch (e: LinkException) {
+                    fail(e)
+                } catch (e: JSONException) {
+                    fail(LinkException("auth", "bad frame"))
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+                finish(null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = finish(null)
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                fail(LinkException("net", t.message ?: "network error"))
+            }
+        })
+    }
+
+    private fun finish(e: LinkException?) {
+        if (!ready.isCompleted) ready.completeExceptionally(e ?: LinkException("closed", "closed before ready"))
+        closed.complete(e)
+    }
+
+    private fun fail(e: LinkException) {
+        try { ws?.close(1008, "x") } catch (_: Exception) {}
+        ws?.cancel()
+        finish(e)
+    }
+
+    /** Seals and sends one plain JSON message. Returns false when the link is not ready. */
+    fun send(plain: String): Boolean {
+        val c = ch ?: return false
+        val w = ws ?: return false
+        synchronized(sendLock) {
+            val frame = c.send.seal(plain.toByteArray(Charsets.UTF_8))
+            if (frame.size > MAX_FRAME) return false
+            return w.send(frame.toByteString(0, frame.size))
+        }
+    }
+
+    fun close() {
+        try { ws?.close(1000, null) } catch (_: Exception) {}
+        finish(null)
+    }
+
+    fun silentForMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastRx)
+}
+
+class PairResult(val id: String, val key: ByteArray, val name: String, val host: String)
+
+object LinkOps {
+    /** Pairs with the PC from a pairing link, trying each host in order. Throws [LinkException]. */
+    suspend fun pair(http: OkHttpClient, link: PairingLink, deviceName: String, appVersion: String): PairResult {
+        var last: LinkException = LinkException("net", "PC not reachable")
+        for (host in link.hosts) {
+            val got = CompletableDeferred<JSONObject>()
+            val s = LinkSession(http, linkUrl(host, link.port), PhoneHandshake("pair", link.id, link.key)) { m ->
+                if (m.optString("t") == "paired" || m.optString("t") == "error") got.complete(m)
+            }
+            s.start()
+            try {
+                withTimeout(10_000) { s.ready.await() }
+                s.send(Msg.pair(deviceName, "android", appVersion))
+                val m = withTimeout(10_000) { got.await() }
+                if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text", "pairing refused"))
+                val key = B64.dec(m.getString("key"))
+                if (key.size != 32) throw LinkException("auth", "bad device key")
+                return PairResult(m.getString("id"), key, m.optString("name").ifBlank { link.name }, host)
+            } catch (e: LinkException) {
+                last = e
+                if (e.code in setOf("expired", "auth", "unknown", "busy")) throw e
+            } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                last = LinkException("net", "timed out")
+            } finally {
+                s.close()
+            }
+        }
+        throw last
+    }
+}

@@ -1,0 +1,218 @@
+package app.kratos.mobile.link
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import app.kratos.mobile.BuildConfig
+import app.kratos.mobile.brain.Device
+import app.kratos.mobile.store.Paired
+import app.kratos.mobile.store.Store
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel as KChannel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+
+sealed interface LinkStatus {
+    data object Unpaired : LinkStatus
+    data object Connecting : LinkStatus
+    data class Online(val host: String) : LinkStatus
+    data class Offline(val reason: String) : LinkStatus
+}
+
+data class PcEvent(val kind: String, val title: String, val text: String)
+
+class LinkManager(
+    private val ctx: Context,
+    private val store: Store,
+    private val device: Device,
+    private val scope: CoroutineScope,
+) {
+    private val http: OkHttpClient = newLinkHttp()
+    private val _status = MutableStateFlow<LinkStatus>(if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("not connected yet"))
+    val status: StateFlow<LinkStatus> = _status
+    private val _pc = MutableStateFlow<PcState?>(null)
+    val pc: StateFlow<PcState?> = _pc
+    private val _events = MutableSharedFlow<PcEvent>(extraBufferCapacity = 16)
+    val events: SharedFlow<PcEvent> = _events
+
+    @Volatile private var session: LinkSession? = null
+    private var loop: Job? = null
+    private var settingsJob: Job? = null
+    private val wake = KChannel<Unit>(KChannel.CONFLATED)
+    private val ids = AtomicInteger(1)
+    private val pending = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
+    private var netRegistered = false
+
+    private val deviceName: String get() = (Build.MODEL ?: "Android").take(40)
+
+    fun start() {
+        registerNetwork()
+        if (store.paired.value == null || loop?.isActive == true) return
+        loop = scope.launch(Dispatchers.IO) { runLoop() }
+        if (settingsJob == null) settingsJob = scope.launch { store.settings.collect { if (_status.value is LinkStatus.Online) sendHi() } }
+    }
+
+    fun stop() {
+        loop?.cancel(); loop = null
+        session?.close(); session = null
+        _pc.value = null
+        _status.value = if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("stopped")
+    }
+
+    fun unpair() {
+        stop()
+        store.forgetPaired()
+        _status.value = LinkStatus.Unpaired
+    }
+
+    private fun registerNetwork() {
+        if (netRegistered) return
+        netRegistered = true
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        try {
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) { wake.trySend(Unit) }
+            })
+        } catch (e: SecurityException) { /* reconnect still works on backoff */ }
+    }
+
+    private suspend fun runLoop() {
+        var backoff = 1_000L
+        while (true) {
+            val p = store.paired.value ?: return
+            _status.value = LinkStatus.Connecting
+            var connected = false
+            var lastReason = "PC not reachable"
+            for (host in p.hosts) {
+                val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) { handle(it) }
+                s.start()
+                try {
+                    withTimeout(10_000) { s.ready.await() }
+                    session = s
+                    connected = true
+                    backoff = 1_000L
+                    _status.value = LinkStatus.Online(host)
+                    sendHi()
+                    watch(s)
+                    lastReason = s.closed.await()?.message ?: "link closed"
+                    break
+                } catch (e: LinkException) {
+                    lastReason = e.message ?: e.code
+                    s.close()
+                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    lastReason = "handshake timed out"
+                    s.close()
+                } finally {
+                    if (session === s) session = null
+                    failPending()
+                }
+                if (store.paired.value == null) return
+            }
+            if (store.paired.value == null) return
+            _status.value = LinkStatus.Offline(lastReason)
+            withTimeoutOrNull(backoff) { wake.receive() }
+            if (!connected) backoff = (backoff * 2).coerceAtMost(30_000L)
+        }
+    }
+
+    /** Pings every 20 s; drops the link after 60 s of silence. */
+    private fun watch(s: LinkSession) {
+        scope.launch(Dispatchers.IO) {
+            while (!s.closed.isCompleted) {
+                delay(20_000)
+                if (s.closed.isCompleted) break
+                if (s.silentForMs() > 60_000) { s.close(); break }
+                s.send(Msg.ping())
+            }
+        }
+    }
+
+    private fun failPending() {
+        pending.values.forEach { it.completeExceptionally(LinkException("net", "link lost")) }
+        pending.clear()
+    }
+
+    private fun sendHi() {
+        val can = ALL_DO_OPS.filter { it in store.settings.value.allowedOps }
+        session?.send(Msg.hi(deviceName, "android", BuildConfig.VERSION_NAME, can))
+    }
+
+    private fun handle(m: JSONObject) {
+        when (m.optString("t")) {
+            "state" -> _pc.value = PcState.from(m)
+            "event" -> {
+                val e = PcEvent(m.optString("kind", "info"), m.optString("title", "KRATOS"), m.optString("text"))
+                _events.tryEmit(e)
+                scope.launch(Dispatchers.Default) { device.notify(e.title, e.text) }
+            }
+            "unpaired" -> scope.launch(Dispatchers.Main) { unpair() }
+            "do" -> scope.launch(Dispatchers.Default) {
+                val id = m.optInt("id")
+                val r = try {
+                    device.doOp(m.optString("op"), m.optJSONObject("args") ?: JSONObject(), store.settings.value.allowedOps)
+                } catch (e: Exception) {
+                    app.kratos.mobile.brain.Outcome(false, "Failed.")
+                }
+                session?.send(Msg.did(id, r.ok, r.text, r.data))
+            }
+            "pong" -> {}
+            else -> if (m.has("id")) pending.remove(m.optInt("id"))?.complete(m)
+        }
+    }
+
+    /** Sends a request and waits for the reply with the same id. */
+    private suspend fun request(build: (Int) -> String, timeoutMs: Long = 60_000): JSONObject {
+        val s = session ?: throw LinkException("net", "PC not linked right now")
+        val id = ids.getAndIncrement()
+        val d = CompletableDeferred<JSONObject>()
+        pending[id] = d
+        if (!s.send(build(id))) { pending.remove(id); throw LinkException("net", "PC not linked right now") }
+        return try { withTimeout(timeoutMs) { d.await() } } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            pending.remove(id); throw LinkException("net", "PC did not answer in time")
+        }
+    }
+
+    private fun check(m: JSONObject): JSONObject {
+        if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").ifBlank { "PC refused" })
+        return m
+    }
+
+    suspend fun ask(text: String): String = check(request({ Msg.ask(it, text) }, 120_000)).optString("text", "Done.")
+    suspend fun clipSet(text: String) { check(request({ Msg.clipSet(it, text) })) }
+    suspend fun clipGet(): String = check(request({ Msg.clipGet(it) })).optString("text")
+    suspend fun screen(): ByteArray = check(request({ Msg.screen(it) }, 30_000)).let {
+        if (it.optString("t") != "screen") throw LinkException("screen_off", "Screen capture is off on the PC")
+        B64.stdDec(it.getString("jpeg"))
+    }
+    fun cancel(): Boolean = session?.send(Msg.cancel()) ?: false
+    fun hardStop(): Boolean = session?.send(Msg.hardStop()) ?: false
+    fun isOnline(): Boolean = _status.value is LinkStatus.Online
+
+    /** Pairs from a confirmed link, stores the device key, starts the device link. */
+    suspend fun pair(link: PairingLink): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val r = LinkOps.pair(http, link, deviceName, BuildConfig.VERSION_NAME)
+            store.savePaired(Paired(r.id, r.key, link.hosts, link.port, r.name))
+            withContext(Dispatchers.Main) { start() }
+            Result.success(r.name)
+        } catch (e: LinkException) {
+            Result.failure(e)
+        }
+    }
+}
