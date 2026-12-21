@@ -1579,6 +1579,30 @@ mod tests {
     }
 
     #[test]
+    fn zz_tmp_timing_probe() {
+        let (_d, agent, _hooks) = mock_agent(Arc::new(Busy { rounds: Mutex::new(0) }));
+        for _ in 0..2 {
+            let t = Instant::now();
+            let _ = agent.engine.snapshot();
+            eprintln!("PROBE snapshot {} ms", t.elapsed().as_millis());
+            let t = Instant::now();
+            let _ = agent.system_prompt("do the thing we discussed earlier");
+            eprintln!("PROBE system_prompt {} ms", t.elapsed().as_millis());
+            let t = Instant::now();
+            let call = ToolCall { id: "p".into(), name: "capability".into(), arguments: json!({ "id": "audio_matrix", "args": {"op": "set", "percent": 5} }) };
+            let _ = agent.execute_tool(&call);
+            eprintln!("PROBE audio {} ms", t.elapsed().as_millis());
+            let t = Instant::now();
+            let _ = agent.intent_ctx();
+            let _ = intent::parse("do the thing we discussed earlier", &agent.intent_ctx());
+            eprintln!("PROBE intent {} ms", t.elapsed().as_millis());
+            let t = Instant::now();
+            agent.ensure_seeded();
+            eprintln!("PROBE seeded {} ms", t.elapsed().as_millis());
+        }
+    }
+
+    #[test]
     fn stop_during_a_running_turn_returns_at_once_and_nothing_runs_after_it() {
         let (_d, agent, hooks) = mock_agent(Arc::new(Busy { rounds: Mutex::new(0) }));
         let agent = Arc::new(agent);

@@ -581,8 +581,11 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
         return intent;
     }
     // ---- UI connectors: "learn <app>" files the confirmation card, never explores by itself ----
-    if let Some(args) = crate::uiconn::connector_intent(&t) {
-        return cap("desktop_control", args);
+    // A domain ("make a connector for notion.so") is an API connector build, handled below.
+    if build_connector_site(&t).is_none() {
+        if let Some(args) = crate::uiconn::connector_intent(&t) {
+            return cap("desktop_control", args);
+        }
     }
     // ---- routines, alerts and system controls (fast local path) -------------
     if let Some(intent) = crate::routines::nl::intent_for(&t).or_else(|| crate::sysctl::parse(&t)) {

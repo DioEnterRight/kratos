@@ -197,7 +197,7 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                     "cerebro_memory",
                     a.0,
                     format!("Forget memory #{id}"),
-                    "Forgetting removes the memory permanently.".into(),
+                    "Forgetting removes this memory from Cerebro.".into(),
                 ) {
                     return Ok(p);
                 }

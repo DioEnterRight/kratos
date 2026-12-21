@@ -191,13 +191,15 @@ impl GraphApp {
             enabled: true,
             ..Default::default()
         }];
-        let mut x = 10;
-        for ctl in def.ctls.iter().filter(|c| !st.hidden.iter().any(|h| h == c.name)) {
+        // a grid of 10 columns: a long row would run past the 1000 px window and the
+        // controls beyond it would be dropped as invisible
+        for (n, ctl) in def.ctls.iter().filter(|c| !st.hidden.iter().any(|h| h == c.name)).enumerate() {
+            let (x, y) = (10 + 90 * (n % 10) as i32, 40 + 30 * (n / 10) as i32);
             let mut el = RawElement {
                 index: out.len() as u32,
                 role: ctl.role.into(),
                 name: ctl.name.into(),
-                rect: [x, 40, 80, 24],
+                rect: [x, y, 80, 24],
                 enabled: true,
                 patterns: match ctl.role {
                     "edit" => pat::VALUE,
@@ -217,7 +219,6 @@ impl GraphApp {
                 el.selected = Some(true);
             }
             out.push(el);
-            x += 90;
         }
         out
     }

@@ -779,9 +779,11 @@ mod tests {
         assert!(learn(&e).ok);
         app.goto_view(0);
         app.hide("Settings");
+        // learning itself pressed Privacy while exploring: only presses made by the replay count
+        let learned = app.pressed().len();
         let out = e.invoke("desktop_control", &json!({"op": "app_action", "app": "Notes", "action": "open_privacy"}));
         assert!(!out.ok && out.summary.contains("learn it again"), "{}", out.summary);
-        assert!(!app.pressed().iter().any(|p| p == "Privacy"));
+        assert!(!app.pressed()[learned..].iter().any(|p| p == "Privacy"), "{:?}", &app.pressed()[learned..]);
         // not on any known view: it steps back a little, then gives up with advice
         let before = app.st.lock().unwrap().pressed.len();
         app.st.lock().unwrap().cur = 0;

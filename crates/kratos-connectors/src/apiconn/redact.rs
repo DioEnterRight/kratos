@@ -39,6 +39,7 @@ const SECRET_FRAGMENTS: &[&str] = &[
     "api_key",
     "api-key",
     "session",
+    "sessid",
     "cookie",
     "csrf",
     "xsrf",

@@ -480,6 +480,11 @@ pub fn apply_to_toml(existing: Option<&str>, update: &SettingsUpdate) -> Result<
     let mut set = |section: &str, key: &str, item: toml_edit::Item| -> Result<(), String> {
         let table = doc.entry(section).or_insert(toml_edit::table());
         let table = table.as_table_like_mut().ok_or_else(|| format!("[{section}] in kratos.toml is not a table"))?;
+        let mut item = item;
+        // keep the owner's trailing comment on a key we rewrite in place
+        if let (Some(old), Some(new)) = (table.get(key).and_then(|o| o.as_value()), item.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
+        }
         table.insert(key, item);
         Ok(())
     };

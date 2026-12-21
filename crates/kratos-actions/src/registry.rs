@@ -205,7 +205,8 @@ mod tests {
     /// Regenerate it with `kratos capabilities --preview-js`.
     #[test]
     fn preview_registry_is_in_sync() {
-        let app_js = include_str!("../../../preview/app.js");
+        // git autocrlf checks the file out with CRLF on Windows; the content is what matters
+        let app_js = include_str!("../../../preview/app.js").replace("\r\n", "\n");
         let expected = preview_js();
         assert!(
             app_js.contains(&expected),

@@ -26,14 +26,15 @@ const TRAIL_MAX: usize = 12;
 const TRAIL_TTL_SECS: i64 = 15 * 60;
 
 /// Text made safe to store and to quote: secrets redacted, one line, no
-/// quote or angle-bracket characters that could break out of the quoted frame.
+/// quote or `<` characters that could break out of the quoted frame.
 pub fn sanitize(text: &str, max: usize) -> String {
     let redacted = redact_secrets(text);
     let plain: String = redacted
         .chars()
         .map(|c| match c {
             '"' | '“' | '”' | '`' => '\'',
-            '<' | '>' => ' ',
+            // no '<', so no tag can open; a lone '>' is harmless and is the step separator of a navigation path
+            '<' => ' ',
             other => other,
         })
         .collect();

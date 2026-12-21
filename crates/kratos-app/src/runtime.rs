@@ -2468,6 +2468,7 @@ mod tests {
                 "kratos_help",
                 "self_learn",
                 "kratos_settings",
+                "draw",
                 "memory_recall",
                 "memory_save",
                 "memory_forget"

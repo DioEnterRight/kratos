@@ -348,6 +348,8 @@ impl PlanHub {
             if nodes[i].step.is_watch() {
                 self.arm(e, store, &plan, &mut nodes[i], now);
                 moved += 1;
+                // Armed: the step now watches, so nothing is ready to start.
+                ready = None;
             } else if !blocked {
                 let Node { row, step } = &nodes[i];
                 self.execute(e, store, &plan, row.clone(), step, false);
