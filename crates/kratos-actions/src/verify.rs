@@ -24,6 +24,8 @@ pub struct WindowExpect {
     pub images: Vec<String>,
     /// Lower-case words of the app name, matched against window titles.
     pub words: Vec<String>,
+    /// The executable is known for sure: only that process counts.
+    pub strict: bool,
 }
 
 const NOISE: &[&str] = &["the", "app", "and", "for", "new", "open", "microsoft", "windows", "exe"];
@@ -48,14 +50,20 @@ impl WindowExpect {
         let mut words: Vec<String> =
             pretty.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3 && !NOISE.contains(w)).map(str::to_string).collect();
         words.dedup();
-        Self { images, words }
+        Self { images, words, strict: apps::knows_process_image(name) }
     }
 
-    /// Whether a window of process `image` titled `title` is the app.
+    /// Whether a window of process `image` titled `title` is the app. When
+    /// the executable is known for sure only that process counts: an Edge
+    /// window on a "Download Chrome" page is not Chrome. Title words are the
+    /// fallback for apps whose executable is only guessed (Store apps).
     pub fn matches(&self, image: &str, title: &str) -> bool {
         let image = stem(image);
         if !image.is_empty() && self.images.contains(&image) {
             return true;
+        }
+        if self.strict {
+            return false;
         }
         let title = title.to_lowercase();
         !title.is_empty() && self.words.iter().any(|w| title.contains(w.as_str()))
@@ -104,6 +112,11 @@ impl<F: Fn() -> Vec<(String, String)> + Send> WindowWatch for PollWatch<F> {
 pub enum Verdict {
     Done { ms: f32 },
     Failed { ms: f32 },
+}
+
+/// What the orb shows while a launch is in flight: "Opening Chrome…".
+pub fn opening_line(app: &str) -> String {
+    format!("Opening {}…", apps::display_name(app))
 }
 
 /// Fold the watch result into a successful launch outcome.
@@ -162,8 +175,13 @@ mod tests {
     fn expectations_match_by_image_or_title() {
         let e = WindowExpect::for_app("chrome");
         assert!(e.images.contains(&"chrome".to_string()), "{e:?}");
+        assert!(e.strict, "chrome.exe is known: only that process verifies the launch");
         assert!(e.matches("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", ""));
-        assert!(e.matches("other.exe", "New Tab - Google Chrome"));
+        assert!(!e.matches("msedge.exe", "Download Chrome - Microsoft Edge"), "Edge is never verified as Chrome");
+        assert!(!e.matches("other.exe", "New Tab - Google Chrome"), "a known executable must match, not a title");
+        let by_title = WindowExpect { images: vec!["guessedname".into()], words: vec!["settings".into()], strict: false };
+        assert!(by_title.matches("ApplicationFrameHost.exe", "Settings"), "unknown executables fall back to the title");
+        assert_eq!(opening_line("chrome"), format!("Opening {}…", apps::display_name("chrome")));
         assert!(!e.matches("notepad.exe", "Untitled - Notepad"));
         assert!(!WindowExpect::for_app("notepad").matches("explorer.exe", ""));
     }

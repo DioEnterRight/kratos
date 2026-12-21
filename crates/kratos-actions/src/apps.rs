@@ -186,6 +186,21 @@ pub fn process_image(name: &str) -> String {
     format!("{}.exe", target.trim_end_matches(':').replace(' ', ""))
 }
 
+/// Whether [`process_image`] knows the app's executable for sure rather than
+/// guessing it from a spoken name: an `.exe` name, a built-in alias to a
+/// classic program (`chrome` → `chrome.exe`, resolved through App Paths), or
+/// the image table of protocol and Store apps.
+pub fn knows_process_image(name: &str) -> bool {
+    let n = normalize(name);
+    if n.ends_with(".exe") {
+        return true;
+    }
+    match alias_for(&n) {
+        Some(target) => !target.contains(':') || PROCESS_IMAGES.iter().any(|(t, _)| *t == target),
+        None => PROCESS_IMAGES.iter().any(|(t, _)| *t == n),
+    }
+}
+
 /// One launchable entry from the Start Menu.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AppEntry {
@@ -342,6 +357,9 @@ mod tests {
         assert_eq!(process_image("calculator"), "CalculatorApp.exe");
         assert_eq!(process_image("spotify"), "Spotify.exe");
         assert_eq!(process_image("chrome.exe"), "chrome.exe");
+        assert!(knows_process_image("Google Chrome") && knows_process_image("chrome.exe"));
+        assert!(knows_process_image("calc"), "the image table counts");
+        assert!(!knows_process_image("some unknown tool"), "a guessed image is not proof");
         assert_eq!(process_image("some tool"), "sometool.exe");
     }
 

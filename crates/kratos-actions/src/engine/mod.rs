@@ -474,7 +474,12 @@ impl CapabilityEngine {
         DEPTH.with(|d| d.set(depth + 1));
         let _restore = Restore { key: &DEPTH, value: depth };
         // Launch check: watch for the window before the launch so a fast one is not missed.
-        let watch = crate::verify::is_launch(cap.id, &args).and_then(|app| {
+        let launching = crate::verify::is_launch(cap.id, &args);
+        if let Some(app) = &launching {
+            // visible right away by the orb: what KRATOS is opening
+            self.ctx.bus.caption(kratos_core::Speaker::System, crate::verify::opening_line(app), true);
+        }
+        let watch = launching.and_then(|app| {
             self.ctx.hooks.watch_window(crate::verify::WindowExpect::for_app(&app), crate::verify::LAUNCH_DEADLINE).map(|w| (app, w))
         });
         kratos_core::latency::mark(kratos_core::latency::Stage::ActionStart);
@@ -529,6 +534,12 @@ impl CapabilityEngine {
             if let (Some((app, watch)), false) = (watch, out.needs_confirmation) {
                 let verdict = crate::verify::apply(&mut out, &app, watch.wait());
                 tracing::info!("open_app verify: {verdict:?}");
+                if let crate::verify::Verdict::Failed { .. } = verdict {
+                    // loud, not silent: the orb, a toast and the feed all say it
+                    self.ctx.bus.caption(kratos_core::Speaker::System, out.summary.clone(), false);
+                    self.ctx.bus.toast(ToastLevel::Warning, out.summary.clone());
+                    self.ctx.bus.feed(FeedKind::Error, "Launch not verified", out.summary.clone(), Some(false), None);
+                }
             }
         }
         out
