@@ -230,6 +230,23 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
                 return true;
             }
         }
+        // the INSTRUCTIONS sheet is modal: typing edits, Enter adds a line, Ctrl+Enter saves, Esc leaves
+        if state.settings.instructions.open {
+            if matches!(key, Key::Named(NamedKey::F11)) || (ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"))) {
+                // fullscreen and quit still work
+            } else {
+                if ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+                    state.settings.instructions.focus = true;
+                    state.push_effect(Effect::Paste);
+                    return true;
+                }
+                if !repeat || !matches!(key, Key::Named(NamedKey::Escape)) {
+                    let action = state.settings.instructions.key(key, text, ctrl && !alt);
+                    panel_action(state, action);
+                }
+                return true;
+            }
+        }
         // the voice lock enrollment sheet is modal: Enter/Space record or stop, Esc cancels
         if state.settings.enroll.open {
             let action = match key {
@@ -375,6 +392,12 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
                         state.open_settings();
                         let action = state.settings.memory.show();
                         panel_action(state, action);
+                        return true;
+                    }
+                    if super::instructions::opens_instructions(&directive) {
+                        // "instructions" opens the owner-instructions sheet; it never goes to the brain
+                        state.open_settings();
+                        state.settings.instructions.show();
                         return true;
                     }
                     if opens_settings(&directive) {

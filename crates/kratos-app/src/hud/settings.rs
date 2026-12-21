@@ -20,6 +20,7 @@
 //! Everything here is pure state (unit-tested); drawing lives in
 //! `ui/settings_view.rs`, keyboard and pointer routing in `input.rs`.
 
+use super::instructions::{InstrHit, InstructionsSheet};
 use super::memory::{MemHit, MemorySheet};
 use super::routines::{RoutinesHit, RoutinesSheet};
 use super::state::Spring;
@@ -115,6 +116,8 @@ pub enum SettingsHit {
     Memory(MemHit),
     /// Something on the ROUTINES & ALERTS sheet.
     Routines(RoutinesHit),
+    /// Something on the INSTRUCTIONS sheet (its open button included).
+    Instructions(InstrHit),
 }
 
 /// What a panel interaction asks the HUD shell to do.
@@ -167,6 +170,8 @@ pub struct SettingsPanel {
     pub memory: MemorySheet,
     /// The ROUTINES & ALERTS sheet (opened from SETTINGS).
     pub routines: RoutinesSheet,
+    /// The INSTRUCTIONS sheet (opened from SETTINGS; also by typing `instructions`).
+    pub instructions: InstructionsSheet,
 }
 
 impl Default for SettingsPanel {
@@ -199,6 +204,7 @@ impl Default for SettingsPanel {
             wake: WakeSheet::default(),
             memory: MemorySheet::default(),
             routines: RoutinesSheet::default(),
+            instructions: InstructionsSheet::default(),
         };
         panel.load(&SettingsSnapshot::default());
         panel
@@ -271,6 +277,7 @@ impl SettingsPanel {
             self.status = Some(("Saved ✓".into(), true));
         }
         self.wake.sync(&snapshot.wake);
+        self.instructions.sync(&snapshot.instructions);
         if reload {
             self.load(&snapshot);
         } else if self.tts_voice.is_none() && !snapshot.tts_voice.trim().is_empty() {
@@ -298,6 +305,7 @@ impl SettingsPanel {
         self.wipe_keys();
         self.appear.set(0.0);
         self.routines.hide();
+        self.instructions.hide();
     }
 
     fn wipe_keys(&mut self) {
@@ -425,6 +433,8 @@ impl SettingsPanel {
             ptt_hotkey: self.ptt.clone(),
             agent_cursor: self.agent_cursor,
             patience_ms: Some(self.patience_ms),
+            // the INSTRUCTIONS sheet saves its own text
+            instructions: None,
             // never switched on without a voiceprint (enrollment turns it on itself)
             voice_lock: Some(Box::new(VoiceLockUpdate {
                 enabled: self.voice_lock && self.snapshot.voiceprint,
@@ -460,6 +470,7 @@ impl SettingsPanel {
         }
         match hit {
             SettingsHit::Routines(h) => self.routines.click(h),
+            SettingsHit::Instructions(h) => self.instructions.click(h),
             SettingsHit::Sheet => {
                 self.focus = None;
                 None

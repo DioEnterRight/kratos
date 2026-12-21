@@ -24,6 +24,7 @@ mod fx;
 mod ghost;
 mod gpu;
 mod input;
+mod instructions;
 mod memory;
 pub mod orb;
 mod routines;
@@ -580,7 +581,10 @@ impl App {
                     if let Some(text) = clipboard_get() {
                         let now = self.state.now;
                         let single_line: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-                        if self.state.connectors.open {
+                        if self.state.settings.instructions.open {
+                            // multi-line paste keeps its line breaks
+                            self.state.settings.instructions.insert(&text);
+                        } else if self.state.connectors.open {
                             // pasted credentials go to the focused CONNECTORS field
                             self.state.connectors.insert(&single_line);
                         } else if self.state.settings.wake.open {
