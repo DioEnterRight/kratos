@@ -1365,6 +1365,8 @@ pub struct SnapshotStyle {
     pub unlock_after: Option<f32>,
     /// Capture with the SETTINGS panel open.
     pub settings: bool,
+    /// Also open one sheet over it: wake, routines, connectors, memory, instructions or learned.
+    pub sheet: Option<String>,
 }
 
 /// Render one frame offscreen (software adapters work) to a PNG with an explicit config
@@ -1413,6 +1415,24 @@ pub fn snapshot_with(
     }
     if style.settings {
         state.open_settings();
+        step(&mut state, &mut t, 1.2);
+    }
+    match style.sheet.as_deref() {
+        Some("wake") => {
+            let prefs = state.settings.snapshot.wake.clone();
+            let _ = state.settings.wake.show(&prefs);
+        }
+        Some("routines") => state.settings.routines.show(),
+        Some("connectors") => state.open_connectors(),
+        Some("memory") => {
+            let _ = state.settings.memory.show();
+        }
+        Some("instructions") => state.settings.instructions.show(),
+        Some("learned") => state.settings.learned.show(),
+        Some(other) => anyhow::bail!("unknown sheet `{other}`"),
+        None => {}
+    }
+    if style.sheet.is_some() {
         step(&mut state, &mut t, 1.2);
     }
 

@@ -641,7 +641,12 @@ fn snapshot(args: &SnapshotArgs, config: Option<&Path>) -> Result<ExitCode> {
     if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let style = hud::SnapshotStyle { settings: args.settings, ..hud::SnapshotStyle::default() };
+    let style = hud::SnapshotStyle {
+        settings: args.settings,
+        sheet: args.sheet.clone(),
+        transparent_preview: args.transparent,
+        ..hud::SnapshotStyle::default()
+    };
     hud::snapshot_with(&args.out, args.width, args.height, args.mode, &cfg, &config_path, &style)
         .with_context(|| format!("rendering the HUD snapshot to {}", args.out.display()))?;
     out!("wrote {} ({}×{}, {})", args.out.display(), args.width, args.height, args.mode.label());

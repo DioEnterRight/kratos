@@ -2206,20 +2206,28 @@ fn link_section(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, y: f32, w: f32)
 
 /// How far any Settings sheet is open (0 closed .. 1 fully shown).
 fn sheet_alpha(st: &HudState) -> f32 {
+    sheet_alphas(st).into_iter().fold(0.0_f32, f32::max).clamp(0.0, 1.0)
+}
+
+/// Every sheet's open amount, in paint order (later sheets stack above earlier ones).
+fn sheet_alphas(st: &HudState) -> [f32; 8] {
     let s = &st.settings;
     [
         s.appear.value,
         s.wake.appear.value,
         s.routines.appear.value,
         s.enroll.appear.value,
+        st.connectors.appear.value,
         s.memory.appear.value,
         s.instructions.appear.value,
         s.learned.appear.value,
-        st.connectors.appear.value,
     ]
-    .into_iter()
-    .fold(0.0_f32, f32::max)
-    .clamp(0.0, 1.0)
+}
+
+/// A sheet's text and controls paint only while no sheet above it is open, so a sub-sheet
+/// (instructions, memory, wake...) never shows the main Settings ink through its glass.
+fn sheet_on_top(st: &HudState, index: usize) -> bool {
+    sheet_alphas(st).iter().skip(index + 1).all(|a| *a < 0.01)
 }
 
 fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut BuildOutput, glass: &mut GlassList) {
@@ -2264,14 +2272,28 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
         kinetic_words(c, p, ink);
     }
     capsule(c, p, ink, out);
-    settings_view::draw(c, p, ink, out);
-    wake_view::draw(c, p, ink, out);
-    routines_view::draw(c, p, ink, out);
+    if sheet_on_top(st, 0) {
+        settings_view::draw(c, p, ink, out);
+    }
+    if sheet_on_top(st, 1) {
+        wake_view::draw(c, p, ink, out);
+    }
+    if sheet_on_top(st, 2) {
+        routines_view::draw(c, p, ink, out);
+    }
     voicelock_view::denied(c, p, ink);
-    voicelock_view::draw(c, p, ink, out);
-    connectors_view::draw(c, p, ink, out);
-    memory_view::draw(c, p, ink, out);
-    instructions_view::draw(c, p, ink, out);
+    if sheet_on_top(st, 3) {
+        voicelock_view::draw(c, p, ink, out);
+    }
+    if sheet_on_top(st, 4) {
+        connectors_view::draw(c, p, ink, out);
+    }
+    if sheet_on_top(st, 5) {
+        memory_view::draw(c, p, ink, out);
+    }
+    if sheet_on_top(st, 6) {
+        instructions_view::draw(c, p, ink, out);
+    }
     learned_view::draw(c, p, ink, out);
     toasts(c, p, ink, out);
     if clear {

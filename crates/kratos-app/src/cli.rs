@@ -309,6 +309,12 @@ pub struct SnapshotArgs {
     /// Capture with the SETTINGS panel open
     #[arg(long)]
     pub settings: bool,
+    /// Also open one Settings sheet: wake, routines, connectors, memory, instructions or learned
+    #[arg(long, value_name = "NAME")]
+    pub sheet: Option<String>,
+    /// Render with a transparent window over a neutral wallpaper (shows what bleeds through)
+    #[arg(long)]
+    pub transparent: bool,
 }
 
 /// Parse a HUD mode name (`idle`, `listening`, `thinking`, `executing`, `speaking`, `halted`).
