@@ -479,7 +479,7 @@ impl SettingsPanel {
                 self.saving = true;
                 self.capturing_ptt = false;
                 self.status = Some(("Saving…".into(), true));
-                Some(PanelAction::Command(HudCommand::SaveSettings(update)))
+                Some(PanelAction::Command(HudCommand::SaveSettings(Box::new(update))))
             }
             Err(e) => {
                 self.status = Some((e, false));
@@ -678,7 +678,9 @@ mod tests {
         p.insert("AIzaSy-test 0123456789\n");
         assert_eq!(p.key_chars(0), 21, "pasted whitespace is dropped");
         assert_eq!(p.field_text(Field::Key(0)), "•".repeat(18) + " 21");
-        let Some(PanelAction::Command(HudCommand::SaveSettings(update))) = p.save() else { panic!("save failed: {:?}", p.status) };
+        let Some(PanelAction::Command(HudCommand::SaveSettings(update))) = p.save() else {
+            panic!("save failed: {:?}", p.status)
+        };
         assert_eq!(update.keys.len(), 1);
         assert_eq!(update.keys[0].0, "GEMINI_API_KEY");
         assert_eq!(update.keys[0].1.expose(), "AIzaSy-test0123456789");

@@ -36,7 +36,7 @@ pub enum HudCommand {
     OpenSettings,
     /// Apply the SETTINGS panel: keys to the DPAPI vault, the rest to kratos.toml,
     /// then hot-reload secrets, the brain chain and the voice engine.
-    SaveSettings(SettingsUpdate),
+    SaveSettings(Box<SettingsUpdate>),
     /// Speak a short sample with the configured voice (Settings › Voice › Test voice).
     TestVoice,
     /// Voice lock enrollment sheet: begin, record, stop or cancel (audio stays on this PC).

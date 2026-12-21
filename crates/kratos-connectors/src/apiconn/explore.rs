@@ -624,10 +624,13 @@ pub(crate) mod tests {
         assert_eq!(Limits::new(None, None, Some(9999)).signin, Duration::from_secs(300));
     }
 
+    /// A fake page: its links (label, href) and its button labels.
+    pub(crate) type FakePage = (Vec<(String, String)>, Vec<String>);
+
     /// A scripted site: pages with links and buttons; each page load fires
     /// one API call; clicking "Load more" fires a POST that must be blocked.
     pub(crate) struct FakeSite {
-        pub pages: HashMap<String, (Vec<(String, String)>, Vec<String>)>,
+        pub pages: HashMap<String, FakePage>,
         pub current: String,
         pub events: VecDeque<Value>,
         pub calls: Vec<(String, Value)>,

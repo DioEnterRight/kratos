@@ -520,6 +520,8 @@ fn run_action(
     let budget = c.edges.len() + 6;
     let mut nudges = 0usize;
     let mut last: Option<(usize, String)> = None;
+    // `nudges` counts only the step-backs, not the rounds
+    #[allow(clippy::explicit_counter_loop)]
     for _ in 0..budget {
         let obs = d.observe().map_err(|err| drv_err(c, err))?;
         let ocr = if obs.items.iter().filter(|i| !i.name.trim().is_empty()).count() < 3 { d.ocr() } else { None };

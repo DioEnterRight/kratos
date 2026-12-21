@@ -75,7 +75,7 @@ fn words(text: &str) -> Vec<String> {
     let flush = |cur: &mut String, out: &mut Vec<String>| {
         if !cur.is_empty() {
             let w = std::mem::take(cur);
-            let keep = w.chars().count() >= 3 || w.chars().any(|c| !c.is_ascii());
+            let keep = w.chars().count() >= 3 || !w.is_ascii();
             if keep && !STOP.contains(&w.as_str()) && !out.contains(&w) {
                 out.push(w);
             }

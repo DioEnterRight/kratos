@@ -38,6 +38,9 @@ use std::f32::consts::{PI, TAU};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+/// The badge's text sprite: accent it was made for, scale, BGRA pixels, width, height.
+type LabelSprite = ([f32; 3], f32, Vec<u8>, u32, u32);
+
 /// Energy line from the orb to an action target (s).
 pub const BEAM_SECS: f32 = 0.42;
 /// Ink sweep from the orb toward the first mark (s).
@@ -1407,7 +1410,7 @@ pub struct MomentsOverlay {
     badge: Layer,
     edges: Vec<Layer>,
     /// "AUTOPILOT" text sprite: accent it was made for, scale, BGRA, size.
-    label: Option<([f32; 3], f32, Vec<u8>, u32, u32)>,
+    label: Option<LabelSprite>,
     painter: Option<super::orb::paint::Painter>,
 }
 
@@ -1916,7 +1919,7 @@ mod tests {
         assert!(plans.iter().all(|p| p.monitor == 0), "the error flashes on the orb's monitor");
         let top = plans.iter().find(|p| p.side == Side::Top).unwrap();
         let f = paint_edge(top, &error, &stage, [0.2, 0.8, 1.0]).unwrap();
-        assert!(f.raster.alpha(960, 0) > 0.9 && f.raster.alpha(960, (f.raster.h - 1) as u32) < 0.2);
+        assert!(f.raster.alpha(960, 0) > 0.9 && f.raster.alpha(960, f.raster.h - 1) < 0.2);
         assert!(f.raster.w == 1920, "full width, inside the monitor");
     }
 

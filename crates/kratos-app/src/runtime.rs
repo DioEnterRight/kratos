@@ -962,7 +962,7 @@ impl KratosRuntime {
             HudCommand::Memory(req) => self.spawn("memory", move |rt| crate::memory::request(&rt, req)),
             HudCommand::OpenConnectors => self.spawn("connectors", |rt| crate::connectors_ui::handle(&rt, ConnectorRequest::Refresh, true)),
             HudCommand::Connector(req) => self.spawn("connectors", move |rt| crate::connectors_ui::handle(&rt, req, false)),
-            HudCommand::SaveSettings(update) => self.save_settings(update),
+            HudCommand::SaveSettings(update) => self.save_settings(*update),
             HudCommand::Learn(req) => self.spawn("learn", move |rt| crate::memory::learn_request(&rt, req)),
             HudCommand::SaveInstructions(text) => self.spawn("instructions", move |rt| {
                 match rt.save_config_with(|existing| kratos_core::settings::set_instructions_in_toml(existing, &text)) {
