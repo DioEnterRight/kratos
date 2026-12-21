@@ -4,7 +4,7 @@
 //! CUSTOM — rows with glowing status chips and glass pill actions.
 //! Model: [`crate::hud::connectors`].
 
-use super::super::connectors::{row_action, CField, ConnectorsHit, RowAction};
+use super::super::connectors::{is_custom, removable, row_action, CField, ConnectorsHit, RowAction};
 use super::{rgba, Ctx, GlassList, Icon, Ink, Painter, Rect, WHITE};
 use crate::hud::frame::{glass_kind, GlassShape};
 use crate::hud::input::Region;
@@ -142,12 +142,22 @@ fn row(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput, r: Rect, 
     }
     // a light edge in the state colour
     p.fill(Rect::new(r.x, r.y + 6.0 * k, 2.0 * k, r.h - 12.0 * k), 1.0 * k, rgba(col, 0.75 * a));
-    let removable = matches!(item.kind.as_str(), "stdio" | "http");
+    let removable = removable(item);
     let action = row_action(item);
     let bw = 78.0 * k;
     let rx = if removable { r.right() - 22.0 * k } else { r.right() };
     let br = Rect::new(rx - bw, r.cy() - 11.0 * k, bw, 22.0 * k);
-    button(c, p, ink, out, br, action.label(), hit, matches!(action, RowAction::SignIn | RowAction::Connect | RowAction::Setup(_)), a);
+    button(
+        c,
+        p,
+        ink,
+        out,
+        br,
+        action.label(),
+        hit,
+        matches!(action, RowAction::SignIn | RowAction::Connect | RowAction::Setup(_) | RowAction::TurnOn),
+        a,
+    );
     if removable {
         let xr = Rect::centered(r.right() - 9.0 * k, r.cy(), 16.0 * k, 16.0 * k);
         let rh = ConnectorsHit::Remove(i as u8);
@@ -272,7 +282,22 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let col = cols[0];
     let mut y = heading(c, p, ink, col.x, col.y, col.w, "01", "ACTIVE", a);
     let mut hidden = 0;
-    for (i, item) in panel.snapshot.items.iter().enumerate().filter(|(_, it)| it.kind != "catalog") {
+    for (i, item) in panel.snapshot.items.iter().enumerate().filter(|(_, it)| it.kind != "catalog" && !is_custom(it)) {
+        if y + row_h > col.bottom() {
+            hidden += 1;
+            continue;
+        }
+        row(c, p, ink, out, Rect::new(col.x, y, col.w, row_h), i, item, a);
+        y += row_h + 4.0 * k;
+    }
+    // CUSTOM: connectors built from websites ("make a connector for X"); off until turned on.
+    let custom: Vec<(usize, &ConnectorStatus)> = panel.snapshot.items.iter().enumerate().filter(|(_, it)| is_custom(it)).collect();
+    if !custom.is_empty() && y + 18.0 * k + row_h <= col.bottom() {
+        let sst = ink.st(FontFace::Display, 9.5, rgba(mix(c.acc, WHITE, 0.45), a)).tracking(0.28);
+        ink.put("CUSTOM · BUILT FROM SITES", col.x, y + 4.0 * k, &sst);
+        y += ink.lh(&sst) + 10.0 * k;
+    }
+    for (i, item) in custom {
         if y + row_h > col.bottom() {
             hidden += 1;
             continue;

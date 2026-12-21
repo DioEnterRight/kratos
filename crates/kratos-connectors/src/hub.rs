@@ -2,6 +2,7 @@
 //! connectors behind one tool registry (`<server>__<tool>`), with status for
 //! the HUD and doctor, per-server rate limits and untrusted-result wrapping.
 
+use crate::apiconn::{self, ConnectorSpec, CustomStore};
 use crate::catalog::{self, CatalogKind};
 use crate::client::{McpClient, RemoteTool};
 use crate::host::ConnectorHost;
@@ -90,6 +91,9 @@ struct Server {
     www_authenticate: Option<String>,
 }
 
+/// `ConnectorStatus::kind` of auto-built API connectors.
+pub const CUSTOM_KIND: &str = "custom-api";
+
 /// Calls allowed per server per minute.
 const RATE_PER_MINUTE: usize = 30;
 /// Most connector tools offered to a model at once.
@@ -106,7 +110,14 @@ pub struct Hub {
     /// Built-in states were read from the vault at least once.
     refreshed: AtomicBool,
     message: Mutex<Option<(String, bool)>>,
+    /// Where custom (auto-built API) connectors live; `None` = none offered.
+    custom_store: RwLock<Option<CustomStore>>,
+    /// Loaded custom specs; `None` until first needed (lazy, no disk at start).
+    custom: RwLock<Option<Vec<Arc<ConnectorSpec>>>>,
 }
+
+/// Timeout of one custom connector call.
+const CUSTOM_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Hub {
     pub fn new(host: Arc<dyn ConnectorHost>, configs: &[ConnectorConfig]) -> Arc<Self> {
@@ -132,6 +143,8 @@ impl Hub {
             started: AtomicBool::new(false),
             refreshed: AtomicBool::new(false),
             message: Mutex::new(None),
+            custom_store: RwLock::new(None),
+            custom: RwLock::new(None),
         });
         hub.set_configs(configs);
         hub
@@ -174,6 +187,72 @@ impl Hub {
         if !self.refreshed.load(Ordering::SeqCst) {
             self.refresh_builtins();
         }
+        let loaded = self.custom.read().map(|c| c.is_some()).unwrap_or(true);
+        if !loaded {
+            self.reload_custom();
+        }
+    }
+
+    /// Offer the custom connectors kept in `dir` (read lazily, on first use).
+    pub fn set_custom_dir(&self, dir: impl Into<std::path::PathBuf>) {
+        if let Ok(mut s) = self.custom_store.write() {
+            *s = Some(CustomStore::new(dir));
+        }
+        if let Ok(mut c) = self.custom.write() {
+            *c = None;
+        }
+    }
+
+    /// The custom connector store, if one is set.
+    pub fn custom_store(&self) -> Option<CustomStore> {
+        self.custom_store.read().ok().and_then(|s| s.clone())
+    }
+
+    /// Re-read every custom connector spec from disk.
+    pub fn reload_custom(&self) {
+        let specs: Vec<Arc<ConnectorSpec>> = self.custom_store().map(|s| s.list().into_iter().map(Arc::new).collect()).unwrap_or_default();
+        if let Ok(mut c) = self.custom.write() {
+            *c = Some(specs);
+        }
+        self.rebuild_index();
+    }
+
+    /// Every custom connector (enabled or not).
+    pub fn custom_specs(&self) -> Vec<Arc<ConnectorSpec>> {
+        self.ensure_refreshed();
+        self.custom.read().ok().and_then(|c| c.clone()).unwrap_or_default()
+    }
+
+    pub fn custom_spec(&self, name: &str) -> Option<Arc<ConnectorSpec>> {
+        self.custom_specs().into_iter().find(|s| s.name == name)
+    }
+
+    /// Turn a custom connector on or off (persisted in its spec).
+    pub fn set_custom_enabled(&self, name: &str, enabled: bool) -> CResult<ConnectorSpec> {
+        let store = self.custom_store().ok_or_else(|| ConnError::NotConfigured("custom connectors are not available here".into()))?;
+        let spec = store.set_enabled(name, enabled)?;
+        self.reload_custom();
+        Ok(spec)
+    }
+
+    /// Delete a custom connector: its spec, its capture log and its vault sign-in.
+    pub fn remove_custom(&self, name: &str) -> CResult<()> {
+        let store = self.custom_store().ok_or_else(|| ConnError::NotConfigured("custom connectors are not available here".into()))?;
+        if !store.exists(name) {
+            return Err(ConnError::Denied(format!("there is no custom connector named {name}")));
+        }
+        self.host.remove_secret(&apiconn::spec::secret_name(name))?;
+        store.remove(name)?;
+        self.reload_custom();
+        Ok(())
+    }
+
+    /// True when `name` is used by a built-in, configured or custom connector.
+    pub fn name_taken(&self, name: &str) -> bool {
+        self.builtins.iter().any(|b| b.id() == name)
+            || catalog::find(name).is_some()
+            || self.servers.lock().map(|s| s.iter().any(|s| s.cfg.name == name)).unwrap_or(true)
+            || self.custom_store().is_some_and(|s| s.exists(name))
     }
 
     /// Connect every enabled server on a background thread (once).
@@ -417,6 +496,24 @@ impl Hub {
                 }
             }
         }
+        let custom = self.custom.read().ok().and_then(|c| c.clone()).unwrap_or_default();
+        for spec in custom.iter().filter(|s| s.enabled) {
+            for ep in &spec.endpoints {
+                let lane = if ep.read { "reads" } else { "changes data; needs local confirmation" };
+                entries.push(ToolEntry {
+                    name: safety::tool_name(&spec.name, &ep.name),
+                    server: spec.name.clone(),
+                    remote: ep.name.clone(),
+                    description: safety::clip(
+                        &format!("[custom connector for {}, {lane}] {} {} — {}", spec.site, ep.method, ep.path, ep.description),
+                        600,
+                    ),
+                    schema: crate::schema::sanitize(&apiconn::runtime::tool_schema(ep)),
+                    write: !ep.read,
+                    builtin: false,
+                });
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         entries.retain(|e| seen.insert(e.name.clone()));
         entries.truncate(MAX_EXPOSED_TOOLS);
@@ -493,6 +590,14 @@ impl Hub {
                 self.refresh_builtins();
             }
             return out;
+        }
+        let custom = self.custom.read().ok().and_then(|c| c.as_ref().and_then(|c| c.iter().find(|s| s.name == entry.server).cloned()));
+        if let Some(spec) = custom {
+            let ep = spec.endpoint(&entry.remote).ok_or_else(|| ConnError::Denied(format!("no endpoint `{}`", entry.remote)))?;
+            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(ConnError::Cancelled);
+            }
+            return apiconn::runtime::call(&spec, ep, args, self.host.as_ref(), CUSTOM_TIMEOUT);
         }
         let (client, timeout) = self
             .servers
@@ -596,6 +701,22 @@ impl Hub {
         } else {
             Vec::new()
         };
+        for spec in self.custom.read().ok().and_then(|c| c.clone()).unwrap_or_default() {
+            let n = spec.endpoints.len();
+            let reads = spec.reads();
+            items.push(ConnectorStatus {
+                id: spec.name.clone(),
+                name: spec.name.clone(),
+                kind: CUSTOM_KIND.into(),
+                state: if spec.enabled { ConnState::Connected } else { ConnState::Disabled },
+                detail: format!("{n} endpoints ({reads} read, {} change data) · {}", n - reads, spec.site),
+                needs: match spec.auth.style {
+                    apiconn::spec::AuthStyle::None => "no sign-in".into(),
+                    style => format!("{} sign-in in the vault", style.label()),
+                },
+                tools: if spec.enabled { n } else { 0 },
+            });
+        }
         for e in catalog::CATALOG.iter().filter(|e| matches!(e.kind, CatalogKind::Http | CatalogKind::Stdio)) {
             if configured.iter().any(|c| c == e.id) {
                 continue;
@@ -645,6 +766,10 @@ impl Hub {
             if probe {
                 self.disconnect(&name);
             }
+        }
+        for spec in self.custom_specs() {
+            let detail = if spec.enabled { format!("on · {} endpoints · {}", spec.endpoints.len(), spec.site) } else { "off".into() };
+            lines.push((true, format!("connector {} (custom)", spec.name), detail));
         }
         lines
     }

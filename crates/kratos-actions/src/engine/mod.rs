@@ -18,6 +18,7 @@
 
 mod autonomy;
 mod connectors;
+mod custom_api;
 mod desktop;
 mod knowledge;
 mod pointer;
@@ -311,6 +312,8 @@ impl CapabilityEngine {
         };
         let vault = Arc::new(connectors::EngineVault { secrets: ctx.secrets.clone(), hooks: ctx.hooks.clone() });
         let connectors = kratos_connectors::Hub::new(vault, &ctx.config.connectors);
+        // Custom API connectors are read from disk lazily, on first use.
+        connectors.set_custom_dir(custom_api::custom_dir(&data_dir));
         let mode = kratos_memory::MemoryMode::parse(&ctx.config.memory.mode).unwrap_or_default();
         let mind = Arc::new(kratos_memory::MemoryRouter::new(ctx.memory.clone(), mode));
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));

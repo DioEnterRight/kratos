@@ -35,6 +35,7 @@ pub fn engine_with_config(hooks: Arc<dyn PlatformHooks>, tweak: impl FnOnce(&mut
     };
     let mut engine = CapabilityEngine::new(ctx);
     engine.data_dir = dir.path().join("data");
+    engine.connectors.set_custom_dir(super::custom_api::custom_dir(&engine.data_dir));
     let mk = |name: &str| {
         let p = dir.path().join(name);
         let _ = std::fs::create_dir_all(&p);

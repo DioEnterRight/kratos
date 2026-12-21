@@ -389,8 +389,24 @@ pub fn is_feedback(cleaned: &str) -> bool {
 
 /// Parse one utterance.
 /// "any new mail", "what's on my calendar today", "mera aaj ka schedule".
+/// "make a connector for notion.so" → the site ("notion.so"). The build
+/// itself always waits for the local confirmation card.
+fn build_connector_site(t: &str) -> Option<String> {
+    let verbs = ["make", "build", "create", "generate", "set up", "setup"];
+    let rest = verbs.iter().find_map(|v| t.strip_prefix(v))?.trim_start();
+    let rest = ["an ", "a ", "me a ", "me an ", "me "].iter().find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
+    let rest = ["api connector", "connector"].iter().find_map(|p| rest.strip_prefix(p))?;
+    let site = ["for ", "to ", "from ", "of "].iter().find_map(|p| rest.trim_start().strip_prefix(p))?;
+    let site = site.trim().trim_start_matches("the ").trim_end_matches(" website").trim_end_matches(" site").trim();
+    let site = site.replace(" dot ", ".");
+    (!site.is_empty() && site.contains('.') && !site.contains(char::is_whitespace)).then_some(site)
+}
+
 fn connector_intent(t: &str) -> Option<Value> {
     let t = t.trim_end_matches(['?', '.', '!']).trim();
+    if let Some(site) = build_connector_site(t) {
+        return Some(json!({ "op": "build", "site": site }));
+    }
     let mail = [
         "any new mail",
         "any new mails",
@@ -1027,6 +1043,11 @@ mod tests {
         assert!(args("open my calendar app").is_none());
         assert!(args("my calendar is full, cancel the 3pm").is_none());
         assert!(args("send a gmail to priya").is_none());
+        // "make a connector for X" files the build (its confirmation card).
+        assert_eq!(args("make a connector for notion.so").unwrap(), json!({"op": "build", "site": "notion.so"}));
+        assert_eq!(args("KRATOS, build an API connector for example dot com").unwrap()["site"], "example.com");
+        assert_eq!(args("create a connector for the shop.example.com website").unwrap()["site"], "shop.example.com");
+        assert!(args("make a connector for my notes").is_none(), "no domain: left to the model");
     }
 
     #[test]

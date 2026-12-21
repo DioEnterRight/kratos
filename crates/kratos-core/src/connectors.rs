@@ -322,6 +322,9 @@ pub enum ConnectorRequest {
     AddCustom { name: String, target: String },
     /// Store credentials (vault name, value) in the DPAPI vault.
     SaveCredentials(Vec<(String, SecretValue)>),
+    /// Turn an auto-built (custom API) connector on or off. Sent only by the
+    /// local HUD sheet, so the click is the user's own confirmation.
+    SetCustomEnabled { name: String, enabled: bool },
 }
 
 #[cfg(test)]
