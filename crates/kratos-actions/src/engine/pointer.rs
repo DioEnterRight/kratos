@@ -179,6 +179,77 @@ mod tests {
         assert_eq!(hooks.calls_of("act").len(), 1, "then the click is injected");
     }
 
+    /// A fake presenter holds the ghost's arrival, `stop` lands during the
+    /// glide, then the ghost arrives. Returns the outcome and the clicks sent.
+    fn stop_while_the_ghost_glides(stop: fn(&kratos_core::safety::SafetyGate)) -> (kratos_core::CapabilityOutcome, usize) {
+        let board: &'static ArrivalBoard = Box::leak(Box::new(ArrivalBoard::new()));
+        use_test_board(board);
+        let _presenter = board.register();
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, mut e) = engine_with(hooks.clone());
+        let (bus, rx) = EventBus::channel();
+        e.ctx.bus = bus;
+        let gate = e.ctx.gate.clone();
+        gate.begin_run().expect("a run starts");
+        let overlay = std::thread::spawn(move || {
+            let ev = rx.recv_timeout(Duration::from_secs(5)).expect("pointer event");
+            let KratosEvent::AgentPointer { seq, .. } = ev else { panic!("expected AgentPointer, got {ev:?}") };
+            stop(&gate);
+            board.mark_arrived(seq);
+        });
+        let out = e.invoke("desktop_control", &json!({"op": "click", "x": 300, "y": 200}));
+        overlay.join().expect("overlay thread");
+        (out, hooks.calls_of("act").len())
+    }
+
+    #[test]
+    fn a_soft_stop_during_the_glide_sends_zero_clicks() {
+        let (out, clicks) = stop_while_the_ghost_glides(|g| {
+            g.cancel_run();
+        });
+        assert!(!out.ok, "{}", out.summary);
+        assert_eq!(clicks, 0, "nothing reaches SendInput after Stop");
+    }
+
+    #[test]
+    fn a_hard_stop_during_the_glide_sends_zero_clicks() {
+        let (out, clicks) = stop_while_the_ghost_glides(|g| g.hard_stop());
+        assert!(!out.ok, "{}", out.summary);
+        assert_eq!(clicks, 0);
+    }
+
+    #[test]
+    fn a_physical_takeover_during_the_glide_sends_zero_clicks() {
+        let (out, clicks) = stop_while_the_ghost_glides(|g| {
+            g.on_physical_activity();
+        });
+        assert!(!out.ok, "{}", out.summary);
+        assert_eq!(clicks, 0);
+    }
+
+    #[test]
+    fn a_late_callback_from_a_stopped_turn_never_clicks_and_never_resumes() {
+        let board: &'static ArrivalBoard = Box::leak(Box::new(ArrivalBoard::new()));
+        use_test_board(board);
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, e) = engine_with(hooks.clone());
+        let gate = e.ctx.gate.clone();
+        let epoch = gate.begin_run().expect("run");
+        let fence = kratos_core::fence::arm(&gate, epoch);
+        gate.cancel_run();
+        // the voice tool call of the stopped turn arrives late
+        let out = e.invoke("desktop_control", &json!({"op": "click", "x": 1, "y": 2}));
+        assert!(!out.ok && out.summary.contains("cancelled"), "{}", out.summary);
+        let again = e.invoke("desktop_control", &json!({"op": "type", "text": "hello"}));
+        assert!(!again.ok, "the cancelled task does not resume: {}", again.summary);
+        assert_eq!(hooks.calls_of("act").len(), 0);
+        drop(fence);
+        // a new directive (new epoch, no stale fence) runs normally
+        let fresh = e.invoke("desktop_control", &json!({"op": "click", "x": 1, "y": 2}));
+        assert!(fresh.ok, "{}", fresh.summary);
+        assert_eq!(hooks.calls_of("act").len(), 1);
+    }
+
     #[test]
     fn keyboard_steps_appear_at_the_pointer_and_never_wait() {
         static BOARD: ArrivalBoard = ArrivalBoard::new();

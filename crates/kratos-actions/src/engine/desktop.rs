@@ -241,8 +241,14 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
             return Ok(p);
         }
     }
+    // Bind this input to the epoch it was queued under (an outer turn's
+    // fence wins). The motor re-checks it between chunks.
+    let (_fence, _epoch) = kratos_core::fence::arm_now(&e.ctx.gate);
+    kratos_core::fence::check()?;
     // the ghost cursor glides to the spot first (no-op without the overlay)
     e.lead_pointer(&action, target);
+    // Stop may have landed while the ghost was gliding: nothing runs after it.
+    kratos_core::fence::check()?;
     let started = Instant::now();
     let summary = match &action {
         Action::OpenApp { app, args } => e.ctx.hooks.open_target(app, args)?,
@@ -1408,7 +1414,11 @@ pub fn screen(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     let hooks = &e.ctx.hooks;
     match a.op("describe").as_str() {
         "capture" | "screenshot" => {
-            let obs = hooks.capture_screen()?;
+            // a named display is captured itself (never the primary relabelled)
+            let obs = match a.u64("monitor") {
+                Some(i) => hooks.capture_monitor(i as usize)?,
+                None => hooks.capture_screen()?,
+            };
             if obs.png.is_empty() {
                 return Err(KratosError::Backend("the capture returned no image".into()));
             }
@@ -1440,7 +1450,11 @@ pub fn screen(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 .unwrap_or_else(|| "What is on this screen? Mention the active app and anything that needs attention.".into());
             let vision = e.vision.read().ok().and_then(|v| v.clone());
             if let Some(brain) = vision {
-                if let Ok(obs) = hooks.capture_screen() {
+                let obs = match a.u64("monitor") {
+                    Some(i) => hooks.capture_monitor(i as usize),
+                    None => hooks.capture_screen(),
+                };
+                if let Ok(obs) = obs {
                     let png = downscale_png(&obs.png, 1600).unwrap_or(obs.png);
                     if let Ok(text) = crate::brain::describe_image(brain.as_ref(), png, &prompt) {
                         return outcome(text, json!({ "via": brain.label(), "width": obs.width, "height": obs.height }));

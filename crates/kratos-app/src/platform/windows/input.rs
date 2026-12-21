@@ -39,12 +39,20 @@ fn halted() -> KratosError {
     )
 }
 
+/// The motor's gate, checked before and between every injected step: the
+/// hard-stop / takeover latch, then the stop fence of the work in flight
+/// (soft Stop, a newer directive, a late callback). A cancelled step also
+/// lets go of every button KRATOS holds, so nothing stays pressed.
 fn check() -> Result<()> {
     if hotkeys::input_blocked() {
-        Err(halted())
-    } else {
-        Ok(())
+        release_held();
+        return Err(halted());
     }
+    if let Err(cancelled) = kratos_core::fence::check() {
+        release_held();
+        return Err(cancelled);
+    }
+    Ok(())
 }
 
 /// Origin and size of the virtual desktop (all monitors).
@@ -132,9 +140,7 @@ fn follow(path: &[(i32, i32)], duration: Duration) -> Result<()> {
     let started = Instant::now();
     let step = duration / path.len().max(1) as u32;
     for (i, &(x, y)) in path.iter().enumerate() {
-        if hotkeys::input_blocked() {
-            return Err(halted());
-        }
+        check()?;
         hotkeys::note_synthetic_pointer(x, y);
         send(&[move_event(x, y, vd)])?;
         let due = started + step * (i as u32 + 1);
@@ -353,14 +359,17 @@ pub fn hotkey(names: &[String]) -> Result<()> {
     let chord = keys::order_chord(&vks);
     let downs: Vec<INPUT> =
         chord.iter().map(|&vk| key_input(vk, scan_code(vk), if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 })).collect();
-    send(&downs)?;
-    std::thread::sleep(Duration::from_millis(if chord.len() > 1 { 25 } else { 8 }));
     let ups: Vec<INPUT> = chord
         .iter()
         .rev()
         .map(|&vk| key_input(vk, scan_code(vk), KEYEVENTF_KEYUP | if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 }))
         .collect();
-    send(&ups)
+    let pressed = send(&downs);
+    std::thread::sleep(Duration::from_millis(if chord.len() > 1 { 25 } else { 8 }));
+    // Keys are always released, even if the press was only partly accepted
+    // or a Stop landed meanwhile: a chord never stays held.
+    let released = send(&ups);
+    pressed.and(released)
 }
 
 /// Send a media or volume key.

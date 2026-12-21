@@ -880,6 +880,9 @@ How you work:\n\
             let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);
         };
+        // Every input this turn injects is bound to its epoch: after a Stop,
+        // queued or in-flight input from this turn never reaches SendInput.
+        let _fence = kratos_core::fence::arm(&gate, epoch);
         bus.mode(AssistantMode::Thinking);
 
         let mut actions = Vec::new();

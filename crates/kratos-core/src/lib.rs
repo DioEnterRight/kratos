@@ -7,6 +7,7 @@ pub mod agent_pointer;
 pub mod config;
 pub mod connectors;
 pub mod events;
+pub mod fence;
 pub mod latency;
 pub mod memview;
 pub mod persona;
