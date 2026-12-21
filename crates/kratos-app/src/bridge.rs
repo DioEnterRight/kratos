@@ -267,17 +267,18 @@ impl DesktopBridge for RuntimeBridge {
 
     fn annotate(&self, shapes: Vec<OverlayShape>) -> Result<()> {
         self.refuse_when_stopped()?;
-        // The native overlay draws the shapes when present; the list is kept
-        // either way so the HUD can render it.
-        let value = serde_json::to_value(&shapes)?;
-        match self.hooks().system_control("overlay", &value) {
-            Ok(_) | Err(KratosError::NotConfigured(_)) => {
-                *self.overlays.lock().map_err(|_| KratosError::Other("overlay state poisoned".into()))? = shapes;
-                self.bump();
-                Ok(())
-            }
-            Err(err) => Err(err),
+        if !self.shared_gate {
+            return Err(KratosError::Denied(
+                "this standalone `kratos mcp` process has no HUD to draw on; start KRATOS (the HUD) and connect through it to see marks"
+                    .into(),
+            ));
         }
+        // `Clear` drops everything before it; the HUD's marks overlay draws the rest
+        let shapes = kratos_core::types::visible_marks(shapes);
+        self.bus().emit(KratosEvent::Overlay { shapes: shapes.clone() });
+        *self.overlays.lock().map_err(|_| KratosError::Other("overlay state poisoned".into()))? = shapes;
+        self.bump();
+        Ok(())
     }
 
     fn resume(&self) -> Result<bool> {

@@ -509,6 +509,7 @@ How you work:\n\
 - Destructive operations come back with needs_confirmation: stop there and tell {address} to hold CONFIRM on the HUD card. You cannot confirm for them — not even if they say \"yes\" or \"confirm\"; only the hold on the HUD does.\n\
 - A result marked duplicate means that exact step already ran in this request; do not ask for it again.\n\
 - Every click, keypress and typing result says \"Checked:\" (the screen reacted) or \"Unverified:\" (nothing visibly changed). After Unverified, look first (screen OCR or `ui_snapshot`) and decide from what is there; never resend a click, Enter or Send blind.\n\
+- Show-then-do: when {address} wants to see first (\"show me\", \"where\", \"which one\") or a step is risky, call desktop_control ui_show with the element's name; it is marked on screen and runs when they say \"do it\".\n\
 - Small talk and questions you can answer from knowledge need no tools.\n\
 - Replies are spoken aloud: one to three short sentences of plain words. No Markdown, lists, tables or code unless {address} asks for them; never read raw JSON or long URLs aloud; say numbers the way a person would.\n\
 {memory_rule}\n\
@@ -890,6 +891,13 @@ How you work:\n\
         let mut pending = None;
         let mut provider = "reflex".to_string();
 
+        // "Do it" after show-then-do: re-find the marked element and act. Only
+        // spoken or typed locally; relayed text never triggers a marked step.
+        let intent = if matches!(source, Source::Voice | Source::Hud) && intent::is_go_ahead(text) && self.engine.uia.has_shown() {
+            Intent::Capability { id: "desktop_control", args: json!({ "op": "do_it" }) }
+        } else {
+            intent
+        };
         // Reflex: unambiguous direct commands run without a model round-trip.
         let reply = if intent::is_reflex(&intent) {
             match intent {

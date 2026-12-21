@@ -753,7 +753,14 @@ pub fn last_press_injected() -> bool {
 /// automatically; only a local resume may clear it. Returns false when the
 /// latch is unavailable (non-Windows).
 pub fn set_global_stop(active: bool) -> bool {
-    #[cfg(target_os = "windows")]
+    // Test builds never touch the session-wide kernel event: a test must not
+    // halt the user's running KRATOS, nor a test running beside it.
+    #[cfg(all(test, target_os = "windows"))]
+    {
+        TEST_STOP.with(|s| s.set(active));
+        true
+    }
+    #[cfg(all(not(test), target_os = "windows"))]
     {
         windows::set_global_stop(active)
     }
@@ -764,11 +771,21 @@ pub fn set_global_stop(active: bool) -> bool {
     }
 }
 
+#[cfg(all(test, target_os = "windows"))]
+thread_local! {
+    /// The shared stop latch of a test build: one per test thread.
+    static TEST_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether any KRATOS process of this session latched a hard stop that was not
 /// cleared locally yet. Check it before executing actions in processes that
 /// have no hooks of their own (`kratos mcp`).
 pub fn global_stop_active() -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(test, target_os = "windows"))]
+    {
+        TEST_STOP.with(std::cell::Cell::get)
+    }
+    #[cfg(all(not(test), target_os = "windows"))]
     {
         windows::global_stop_active()
     }

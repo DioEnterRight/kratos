@@ -253,6 +253,9 @@ struct App {
     ghost: Option<ghost::GhostOverlay>,
     /// The ghost cursor window could not be created here (never retried).
     ghost_refused: bool,
+    /// Show-then-do marks (`KratosEvent::Overlay`), opened on the first marks.
+    marks: Option<ghost::MarksOverlay>,
+    marks_refused: bool,
     /// Orb colour (straight sRGB): the heart, the `orb` theme and the cursors.
     orb_color: [f32; 3],
     orb_hidden_by_user: bool,
@@ -311,6 +314,8 @@ impl App {
             orb: None,
             ghost: None,
             ghost_refused: false,
+            marks: None,
+            marks_refused: false,
             orb_color,
             orb_hidden_by_user: false,
             layout: Layout::compute(1600.0, 900.0, 1.0),
@@ -473,6 +478,16 @@ impl App {
                     Some(g) => g.push(&ghost::PointerEvent { seq, at: [x, y], kind, label }),
                     // nobody draws it: never hold the input back
                     None => kratos_core::agent_pointer::ArrivalBoard::global().mark_arrived(seq),
+                }
+                continue;
+            }
+            if let KratosEvent::Overlay { shapes } = event {
+                if self.marks.is_none() && !self.marks_refused && !shapes.is_empty() {
+                    self.marks = ghost::MarksOverlay::new(self.orb_color);
+                    self.marks_refused = self.marks.is_none();
+                }
+                if let Some(m) = self.marks.as_mut() {
+                    m.set(shapes);
                 }
                 continue;
             }
@@ -1193,6 +1208,15 @@ impl ApplicationHandler<UserEvent> for App {
                 next = next.min(due);
             }
         }
+        if let Some(m) = self.marks.as_mut() {
+            if m.wants_monitors() {
+                m.set_monitors(ghost_monitors(event_loop));
+            }
+            m.set_accent(self.orb_color);
+            if let Some(due) = m.tick(now) {
+                next = next.min(due);
+            }
+        }
         if !hud_drawing && !self.orb.as_ref().is_some_and(OrbOverlay::is_visible) {
             // nothing visible: keep draining events and mirroring the gate cheaply
             self.state.tick(self.now(), &AudioFrame::SILENT);
@@ -1204,6 +1228,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // unregisters the ghost presenter (no engine thread waits on it any more)
         self.ghost = None;
+        self.marks = None;
         self.wakefx = None;
         self.send(HudCommand::Quit);
         self.bus.set_waker(Arc::new(|| {}));

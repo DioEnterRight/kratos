@@ -15,6 +15,9 @@
 //! [`GhostOverlay`] puts its frames on a click-through, capture-excluded
 //! layered window (Windows) and registers it as the board's presenter.
 
+mod marks;
+pub use marks::MarksOverlay;
+
 use super::orb::paint::{Canvas, Painter};
 use super::orb::render::srgb_to_linear;
 use kratos_core::agent_pointer::{ArrivalBoard, PointerKind, PresenterGuard};

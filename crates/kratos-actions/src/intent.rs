@@ -970,6 +970,16 @@ fn looks_like_app_name(target: &str) -> bool {
 
 /// True when the intent is a direct, low-ambiguity command that is safe to
 /// run as a reflex before (or instead of) asking the language model.
+/// "Do it" after a step was marked on screen (show-then-do). Exact short
+/// phrases only: "do it faster next time" stays feedback.
+pub fn is_go_ahead(text: &str) -> bool {
+    let t: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == ' ' { c } else { ' ' }).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = t.strip_prefix("kratos ").unwrap_or(&t);
+    let t = ["yes ", "ok ", "okay ", "yeah ", "sure "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
+    matches!(t, "do it" | "do that" | "go ahead" | "go" | "proceed" | "yes" | "click it" | "press it" | "kar do" | "haan kar do")
+}
+
 pub fn is_reflex(intent: &Intent) -> bool {
     match intent {
         Intent::Halt | Intent::Stop | Intent::Feedback | Intent::Resume | Intent::Reply(_) => true,

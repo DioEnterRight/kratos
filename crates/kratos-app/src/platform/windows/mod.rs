@@ -42,9 +42,10 @@ mod wlan;
 
 pub(crate) use crate::platform::logic::wide;
 pub use shell::shell_open;
-pub use system::{
-    activate_existing_hud, claim_hud_instance, exclude_from_capture, global_stop_active, message_box, set_global_stop, set_startup,
-};
+pub use system::{activate_existing_hud, claim_hud_instance, exclude_from_capture, message_box, set_startup};
+// test builds keep the stop latch per thread (platform::TEST_STOP)
+#[cfg(not(test))]
+pub use system::{global_stop_active, set_global_stop};
 pub use winwatch::watch_window;
 
 use crate::platform::logic::{keys, layout, power as power_logic};
@@ -289,7 +290,6 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             Ok(json!({ "name": name, "value": secrets::load(name)? }))
         }
         "secret_remove" => Ok(json!({ "summary": secrets::remove(require_str(arg, "name")?)? })),
-        "overlay" => Ok(json!({ "shapes": arg, "summary": "overlay handed to the HUD renderer" })),
         "ui_target" => uia::ui_target(),
         "ui_snapshot" => uia::ui_snapshot(arg),
         "ui_act" => uia::ui_act(arg),

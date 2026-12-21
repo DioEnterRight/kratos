@@ -173,6 +173,8 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
         "app_actions" | "app_list" | "apps" => crate::apppack::exec::list_actions(a),
         "ui_snapshot" | "ui_tree" | "ui_dump" => super::uia::ui_snapshot(e, a),
         "ui_act" | "ui_click" => super::uia::ui_act(e, a, confirmed),
+        "ui_show" | "show" | "point" => super::uia::ui_show(e, a),
+        "do_it" | "do_shown" => super::uia::ui_do_shown(e, confirmed),
         other => Err(unknown_op("desktop_control", other, DESKTOP_USAGE)),
     }
 }

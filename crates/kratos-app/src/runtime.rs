@@ -1979,7 +1979,6 @@ pub(crate) mod testkit {
                 ),
                 "media" => Ok(json!({ "summary": "media key sent" })),
                 "speak" => Ok(json!({ "summary": "spoken" })),
-                "overlay" => Ok(json!({ "shapes": arg })),
                 "capture_screen" => {
                     // three side-by-side 64x32 displays; the payload says where it came from
                     let index = arg.get("monitor").and_then(Value::as_u64).unwrap_or(0);

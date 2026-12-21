@@ -196,6 +196,7 @@ pub fn set_global_stop(active: bool) -> bool {
 
 /// Whether any KRATOS process of this session latched a hard stop that has
 /// not been cleared locally yet.
+#[cfg_attr(test, allow(dead_code))]
 pub fn global_stop_active() -> bool {
     let Some(handle) = hard_stop_event() else {
         return false;

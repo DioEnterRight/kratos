@@ -159,6 +159,11 @@ pub enum KratosEvent {
         kind: crate::agent_pointer::PointerKind,
         label: String,
     },
+    /// Show-then-do marks for the overlay (circles, boxes, arrows with
+    /// labels, physical virtual-desktop px). An empty list clears them.
+    Overlay {
+        shapes: Vec<crate::types::OverlayShape>,
+    },
     /// Voice lock enrollment progress for the HUD's enrollment sheet.
     VoiceLock {
         view: crate::voicelock::VoiceLockView,

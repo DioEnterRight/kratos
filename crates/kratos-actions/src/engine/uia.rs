@@ -23,7 +23,7 @@ use crate::uia::{
     center, compact, destructive_label, ranked_matches, render, resolve, ActReply, ElementRequest, Locator, MapKey, Probe, SnapshotRequest,
     UiAction, UiMap, UiSnapshot, UiWindow, Verdict, Verifier, DEFAULT_MAX_ITEMS, MATCH_THRESHOLD, MAX_RAW_ELEMENTS,
 };
-use kratos_core::{Action, Button, CapabilityOutcome, KratosError, Result};
+use kratos_core::{Action, Button, CapabilityOutcome, KratosError, KratosEvent, OverlayShape, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -33,6 +33,19 @@ use std::time::{Duration, Instant};
 const PROBE_EVERY: Duration = Duration::from_millis(25);
 /// Longest text `ui_act` types or sets.
 const MAX_TEXT_CHARS: usize = 10_000;
+/// A shown step waits this long for "do it".
+const SHOWN_TTL: Duration = Duration::from_secs(300);
+
+/// A step marked on screen ("show-then-do") that waits for "do it". Only
+/// its name is kept: "do it" finds the element again in the live UI.
+#[derive(Debug, Clone)]
+pub(crate) struct Shown {
+    name: String,
+    action: UiAction,
+    text: Option<String>,
+    app: String,
+    at: Instant,
+}
 
 /// Engine-side UIA state: the last snapshot, loaded app maps, last focus.
 #[derive(Default)]
@@ -40,6 +53,7 @@ pub(crate) struct UiaState {
     last: Mutex<Option<UiSnapshot>>,
     maps: Mutex<HashMap<String, UiMap>>,
     last_focus: Mutex<Option<[i32; 4]>>,
+    shown: Mutex<Option<Shown>>,
 }
 
 /// The element an action targets and how it was found.
@@ -86,6 +100,71 @@ impl UiaState {
     fn last(&self) -> Option<UiSnapshot> {
         self.last.lock().ok().and_then(|l| l.clone())
     }
+
+    /// A step is marked on screen and still waiting for "do it".
+    pub(crate) fn has_shown(&self) -> bool {
+        self.shown.lock().map(|s| s.as_ref().is_some_and(|s| s.at.elapsed() < SHOWN_TTL)).unwrap_or(false)
+    }
+
+    fn take_shown(&self) -> Option<Shown> {
+        self.shown.lock().ok().and_then(|mut s| s.take()).filter(|s| s.at.elapsed() < SHOWN_TTL)
+    }
+}
+
+fn parse_ui_action(a: &Args) -> Result<UiAction> {
+    match a.any_str(&["do", "verb", "ui_action", "act"]).or_else(|| a.0.get("action").and_then(Value::as_str).map(str::to_string)) {
+        Some(raw) => UiAction::parse(&raw).ok_or_else(|| {
+            KratosError::Denied(format!(
+                "unknown UI action `{raw}` ({})",
+                UiAction::ALL.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
+            ))
+        }),
+        None => Ok(UiAction::Click),
+    }
+}
+
+/// `desktop_control ui_show {id | name, action?, text?, label?}`: find the
+/// element, mark it on screen with a labelled frame and wait for "do it".
+pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
+    let action = parse_ui_action(a)?;
+    let text = a.raw_str("text").or_else(|| a.raw_str("value"));
+    if action.needs_text() && text.is_none() {
+        return Err(KratosError::Denied(format!("`text` is required for {}", action.as_str())));
+    }
+    let target = resolve_target(e, a, action)?;
+    let (target, probe) = probe_target(e, a, action, target)?;
+    let name = if probe.name.trim().is_empty() { target.name.clone() } else { probe.name.clone() };
+    let rect = probe.rect;
+    if rect[2] <= 0 || rect[3] <= 0 {
+        return Err(KratosError::Denied(format!("\"{name}\" has no on-screen area to point at")));
+    }
+    let label =
+        a.str("label").unwrap_or_else(|| format!("Next: {} \"{}\"", action.as_str().replace('_', " "), crate::host::truncate(&name, 32)));
+    e.ctx.bus.emit(KratosEvent::Overlay {
+        shapes: vec![OverlayShape::Box { x: rect[0], y: rect[1], width: rect[2], height: rect[3], label: Some(label.clone()) }],
+    });
+    let app = app_label(&target.window);
+    if let Ok(mut s) = e.uia.shown.lock() {
+        *s = Some(Shown { name: name.clone(), action, text, app: app.clone(), at: Instant::now() });
+    }
+    Ok(CapabilityOutcome::with_data(
+        format!("Marked \"{name}\" in {app}. Say \"do it\" and I will find it again and {} it.", action.as_str().replace('_', " ")),
+        json!({ "element": name, "action": action.as_str(), "rect": rect, "label": label, "window": target.window.title }),
+    ))
+}
+
+/// `desktop_control do_it`: act on the shown step. The element is found
+/// again by name in the live UI first (it may have moved or gone).
+pub(crate) fn ui_do_shown(e: &CapabilityEngine, confirmed: bool) -> Result<CapabilityOutcome> {
+    let shown = e.uia.take_shown().ok_or_else(|| KratosError::Denied("nothing is marked on screen to do; show a step first".into()))?;
+    e.ctx.bus.emit(KratosEvent::Overlay { shapes: Vec::new() });
+    let args = json!({ "op": "ui_act", "name": shown.name, "action": shown.action.as_str(), "text": shown.text });
+    let mut out = ui_act(e, &Args(&args), confirmed)
+        .map_err(|err| KratosError::Denied(format!("I could not find \"{}\" in {} again: {err}", shown.name, shown.app)))?;
+    if !out.needs_confirmation {
+        out.summary = format!("Found \"{}\" again. {}", shown.name, out.summary);
+    }
+    Ok(out)
 }
 
 /// Run `f` on the app map stored under `key`, loading it from Cerebro on
@@ -359,16 +438,7 @@ fn past_tense(action: UiAction) -> &'static str {
 pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let started = Instant::now();
     let generation = e.guard.stop_generation();
-    let action =
-        match a.any_str(&["do", "verb", "ui_action", "act"]).or_else(|| a.0.get("action").and_then(Value::as_str).map(str::to_string)) {
-            Some(raw) => UiAction::parse(&raw).ok_or_else(|| {
-                KratosError::Denied(format!(
-                    "unknown UI action `{raw}` ({})",
-                    UiAction::ALL.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ")
-                ))
-            })?,
-            None => UiAction::Click,
-        };
+    let action = parse_ui_action(a)?;
     let text = a.raw_str("text").or_else(|| a.raw_str("value"));
     if action.needs_text() && text.is_none() {
         return Err(KratosError::Denied(format!("`text` is required for {}", action.as_str())));
@@ -630,6 +700,51 @@ mod tests {
         let mock = UiMock::new();
         let (dir, e) = engine_with(mock.clone());
         (dir, e, mock)
+    }
+
+    #[test]
+    fn show_then_do_marks_the_element_and_finds_it_again_before_acting() {
+        let mock = UiMock::new();
+        let (_d, mut e) = engine_with(mock.clone());
+        let (bus, rx) = kratos_core::EventBus::channel();
+        e.ctx.bus = bus;
+        assert!(!e.uia.has_shown());
+        let shown = e.invoke("desktop_control", &json!({"op": "ui_show", "name": "attach"}));
+        assert!(shown.ok, "{}", shown.summary);
+        assert!(shown.summary.contains("do it"), "{}", shown.summary);
+        let marks: Vec<_> = rx
+            .try_iter()
+            .filter_map(|ev| if let kratos_core::KratosEvent::Overlay { shapes } = ev { Some(shapes) } else { None })
+            .collect();
+        let [shapes] = marks.as_slice() else { panic!("one marks event: {marks:?}") };
+        assert!(
+            matches!(&shapes[0], kratos_core::OverlayShape::Box { x: 200, y: 40, width: 80, height: 24, label: Some(l) } if l.contains("Attach")),
+            "{shapes:?}"
+        );
+        assert!(mock.acted.lock().unwrap().is_empty(), "showing never acts");
+        assert!(e.uia.has_shown());
+        // the button moves before "do it": the click goes where it is now
+        mock.elements.lock().unwrap().iter_mut().find(|el| el.name == "Attach").unwrap().rect = [600, 300, 80, 24];
+        mock.structure.fetch_add(1, Ordering::SeqCst);
+        let done = e.invoke("desktop_control", &json!({"op": "do_it"}));
+        assert!(done.ok, "{}", done.summary);
+        assert!(done.summary.starts_with("Found \"Attach\" again"), "{}", done.summary);
+        let clicks: Vec<Value> = mock.acted.lock().unwrap().iter().filter(|a| a["type"] == "click").cloned().collect();
+        assert_eq!(clicks.len(), 1, "{clicks:?}");
+        assert_eq!((clicks[0]["x"].as_i64(), clicks[0]["y"].as_i64()), (Some(640), Some(312)));
+        assert!(rx.try_iter().any(|ev| matches!(ev, kratos_core::KratosEvent::Overlay { shapes } if shapes.is_empty())), "marks cleared");
+        let again = e.invoke("desktop_control", &json!({"op": "do_it"}));
+        assert!(!again.ok && again.summary.to_lowercase().contains("nothing is marked"), "{}", again.summary);
+    }
+
+    #[test]
+    fn go_ahead_phrases_are_exact() {
+        for p in ["do it", "Kratos, do it.", "yes, go ahead", "OK do that", "proceed"] {
+            assert!(crate::intent::is_go_ahead(p), "{p}");
+        }
+        for p in ["do it faster next time", "do it later", "go home", "what do I do"] {
+            assert!(!crate::intent::is_go_ahead(p), "{p}");
+        }
     }
 
     #[test]

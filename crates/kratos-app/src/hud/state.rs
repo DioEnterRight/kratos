@@ -395,8 +395,8 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         | KratosEvent::Memory { .. }
         | KratosEvent::Routines { .. }
         | KratosEvent::Wake { .. } => 0xF,
-        // the ghost cursor overlay consumes these before the HUD state does
-        KratosEvent::AgentPointer { .. } => 0x0,
+        // the ghost cursor and marks overlays consume these before the HUD state does
+        KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } => 0x0,
     }
 }
 
@@ -1259,8 +1259,8 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
-            // drawn by the ghost cursor overlay (hud::ghost), not the HUD
-            KratosEvent::AgentPointer { .. } => {}
+            // drawn by the ghost cursor / marks overlays (hud::ghost), not the HUD
+            KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } => {}
             KratosEvent::VoiceLock { view } => {
                 if self.settings.apply_voice_lock(view) {
                     self.unlock();

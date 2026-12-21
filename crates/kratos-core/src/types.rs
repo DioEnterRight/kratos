@@ -306,7 +306,7 @@ pub struct ConfirmView {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "snake_case")]
 pub enum OverlayShape {
     Box { x: i32, y: i32, width: i32, height: i32, label: Option<String> },
@@ -314,6 +314,18 @@ pub enum OverlayShape {
     Arrow { from_x: i32, from_y: i32, to_x: i32, to_y: i32, label: Option<String> },
     Clear,
 }
+
+/// The shapes that stay on screen: `Clear` drops everything before it, and
+/// only the last [`MAX_MARKS`] shapes are kept.
+pub fn visible_marks(shapes: Vec<OverlayShape>) -> Vec<OverlayShape> {
+    let start = shapes.iter().rposition(|s| matches!(s, OverlayShape::Clear)).map_or(0, |i| i + 1);
+    let kept: Vec<OverlayShape> = shapes.into_iter().skip(start).collect();
+    let skip = kept.len().saturating_sub(MAX_MARKS);
+    kept.into_iter().skip(skip).collect()
+}
+
+/// Most marks on screen at once (more is noise, not guidance).
+pub const MAX_MARKS: usize = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct SystemSnapshot {
@@ -434,6 +446,18 @@ pub struct SessionStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_after_the_last_clear_stay_and_are_capped() {
+        let dot = |x: i32| OverlayShape::Circle { x, y: 0, radius: 4, label: None };
+        assert!(visible_marks(vec![]).is_empty());
+        assert!(visible_marks(vec![dot(1), OverlayShape::Clear]).is_empty());
+        assert_eq!(visible_marks(vec![dot(1), OverlayShape::Clear, dot(2)]), vec![dot(2)]);
+        let many: Vec<OverlayShape> = (0..20).map(dot).collect();
+        let kept = visible_marks(many);
+        assert_eq!(kept.len(), MAX_MARKS);
+        assert_eq!(kept[0], dot(8), "the newest marks win");
+    }
 
     #[test]
     fn assistant_modes_parse_and_map_to_shader_codes() {
