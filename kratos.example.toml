@@ -557,3 +557,27 @@ max_runs_per_minute = 6
 max_chain_depth = 2
 missed_grace_minutes = 120
 idle_minutes = 5
+
+# Live eyes: while a voice session is open KRATOS sees your screen as a picture
+# stream (at most one frame a second, only when something changed), so it can act
+# without asking for screenshots. Frames stay in memory and go only to the voice
+# model; on a free Gemini API tier Google may use them to improve its products.
+# Say "don't look" to pause and "you can look" to resume.
+[eyes]
+enabled = true
+# Open or focus an app or a site while you are still saying the rest.
+early_start = true
+# "active" (the display with the focused window) or a display number (0 = primary).
+monitor = "active"
+# Longer edge and JPEG quality of the picture sent.
+max_edge = 1280
+jpeg_quality = 65
+# high | medium | low | "" (server default)
+media_resolution = "high"
+all_video_turns = true
+# Program names or window title fragments that are never shown. Password
+# managers, Windows sign-in prompts, private windows and bank pages are
+# already hidden.
+excluded = []
+hide_private = true
+hide_banking = true

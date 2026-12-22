@@ -192,6 +192,26 @@ pub enum KratosEvent {
     Routines {
         view: Box<crate::proactive::RoutinesView>,
     },
+    /// What KRATOS can see right now, for the "seeing" mark in the HUD.
+    Eyes {
+        state: EyesState,
+        /// Why, in words the HUD can show (empty while simply seeing).
+        note: String,
+    },
+}
+
+/// Live screen vision ([`KratosEvent::Eyes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EyesState {
+    /// No session: nothing is captured.
+    Off,
+    /// The screen is being watched.
+    Seeing,
+    /// Not watching: the owner said so, the PC is locked or KRATOS is stopped.
+    Paused,
+    /// The window in front is private and is not shown.
+    Hidden,
 }
 
 /// What woke KRATOS ([`KratosEvent::Wake`]).

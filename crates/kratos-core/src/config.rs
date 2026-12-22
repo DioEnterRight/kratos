@@ -24,6 +24,8 @@ pub struct KratosConfig {
     pub hud: HudConfig,
     pub orb: OrbConfig,
     pub persona: PersonaConfig,
+    /// Live screen vision during a voice session.
+    pub eyes: EyesConfig,
     /// Proactive alerts, quiet hours and the heartbeat.
     pub proactive: crate::proactive::ProactiveConfig,
     /// Scheduled and event-triggered routines.
@@ -710,6 +712,50 @@ pub fn default_workspaces() -> BTreeMap<String, WorkspacePreset> {
     map
 }
 
+/// `[eyes]`: what KRATOS sees of the screen while it listens or works, and how
+/// early it may start. Frames stay in memory and go only to the voice model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EyesConfig {
+    /// Stream the screen into the voice session.
+    pub enabled: bool,
+    /// Open or focus an app or site while the sentence is still being spoken.
+    pub early_start: bool,
+    /// `active` (the display with the focused window) or a display number (0 = primary).
+    pub monitor: String,
+    /// Longer edge of the picture sent, in pixels.
+    pub max_edge: u32,
+    /// JPEG quality 1..=100.
+    pub jpeg_quality: u8,
+    /// `high` (reads small text), `medium`, `low` or empty for the server default.
+    pub media_resolution: String,
+    /// Ask the model to keep frames sent while nobody is speaking.
+    pub all_video_turns: bool,
+    /// Program names or window title fragments that are never shown.
+    pub excluded: Vec<String>,
+    /// Hide private and incognito browser windows.
+    pub hide_private: bool,
+    /// Hide windows whose title names a bank or a payment service.
+    pub hide_banking: bool,
+}
+
+impl Default for EyesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            early_start: true,
+            monitor: "active".into(),
+            max_edge: 1280,
+            jpeg_quality: 65,
+            media_resolution: "high".into(),
+            all_video_turns: true,
+            excluded: Vec::new(),
+            hide_private: true,
+            hide_banking: true,
+        }
+    }
+}
+
 impl Default for KratosConfig {
     fn default() -> Self {
         Self {
@@ -729,6 +775,7 @@ impl Default for KratosConfig {
             hud: HudConfig::default(),
             orb: OrbConfig::default(),
             persona: PersonaConfig::default(),
+            eyes: EyesConfig::default(),
             proactive: crate::proactive::ProactiveConfig::default(),
             routines: crate::proactive::RoutinesConfig::default(),
             workspaces: default_workspaces(),
