@@ -335,6 +335,7 @@ impl CapabilityEngine {
         let plans = crate::plans::PlanHub::new(ctx.config.resolved_memory_db(&ctx.config_path));
         let draw = draw::DrawState::new(&ctx.config.hud);
         let signature = crate::signature::Signature::new(ctx.config.history);
+        crate::signature::pointing::attach(&signature.ears, &ctx.bus);
         Self {
             mind,
             plans,
@@ -664,6 +665,9 @@ impl CapabilityEngine {
             "iot_overlord" => web::iot(self, &a),
             "voice_matrix" => autonomy::voice_matrix(self, &a),
             "screen_processor" => desktop::screen(self, &a),
+            "macro_protocol" | "desktop_control" | "workspace_matrix" if crate::signature::is_op(id, &a) => {
+                crate::signature::run(self, id, &a, confirmed)
+            }
             "desktop_control" => desktop::desktop_control(self, &a, confirmed),
             "clipboard_control" => desktop::clipboard(self, &a),
             "file_controller" => knowledge::file_controller(self, &a, confirmed),
@@ -688,7 +692,6 @@ impl CapabilityEngine {
             "workspace_recall" => knowledge::workspace_recall(self, &a),
             "workspace_matrix" => knowledge::workspace_matrix(self, &a),
             "war_room" => desktop::war_room(self, &a),
-            "macro_protocol" if crate::signature::is_op(id, &a) => crate::signature::run(self, id, &a, confirmed),
             "macro_protocol" if crate::routines::hub::is_routine_op(&a) => crate::routines::hub::macro_routines(self, &a, confirmed),
             "macro_protocol" if crate::plans::hub::is_plan_op(&a) => crate::plans::hub::macro_plans(self, &a, confirmed),
             "macro_protocol" => knowledge::macros(self, &a, confirmed),

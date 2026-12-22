@@ -4,6 +4,7 @@
 //! call, whatever route it came by (typed, spoken, live voice, routine, MCP).
 
 pub mod nl;
+pub mod pointing;
 pub mod rewind;
 pub mod world;
 
@@ -20,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A request older than this no longer collects changes.
 const TASK_GAP_MS: u64 = 90_000;
@@ -37,6 +38,8 @@ pub struct Signature {
     rewind_on: AtomicBool,
     receipts_on: AtomicBool,
     pointer_on: AtomicBool,
+    /// The pointer trail behind "this" and "there".
+    pub ears: Arc<pointing::Ears>,
     journal: Mutex<Option<Journal>>,
     /// Earlier clipboard texts, in RAM only (they may be passwords), keyed by
     /// a hash of the text that replaced them.
@@ -64,6 +67,7 @@ impl Signature {
             rewind_on: AtomicBool::new(history.rewind),
             receipts_on: AtomicBool::new(history.receipts),
             pointer_on: AtomicBool::new(history.pointer),
+            ears: Arc::new(pointing::Ears::new(history.pointer)),
             journal: Mutex::new(None),
             clips: Mutex::default(),
             task: Mutex::default(),
@@ -215,11 +219,19 @@ pub(crate) fn is_op(cap: &str, a: &Args) -> bool {
     let op = a.op("");
     match cap {
         "macro_protocol" => matches!(op.as_str(), "rewind" | "changes" | "history_clear"),
+        "desktop_control" => {
+            op == "this"
+                || (matches!(op.as_str(), "focus" | "minimize" | "maximize" | "restore" | "close")
+                    && a.str("title").is_some_and(|t| matches!(t.trim().to_lowercase().as_str(), "this" | "that")))
+        }
         _ => false,
     }
 }
 
-pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, _confirmed: bool) -> Result<CapabilityOutcome> {
+pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    if cap == "desktop_control" {
+        return pointing::run(e, a, confirmed);
+    }
     match a.op("").as_str() {
         "rewind" => {
             let n = a.u64("n").unwrap_or(1).max(1);
@@ -250,6 +262,7 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, _confirmed: bool) -
         "history_clear" => {
             with_journal(e, |j| j.entries.clear());
             lock(&e.signature.clips).clear();
+            e.signature.ears.clear();
             outcome("History cleared. What I did before can no longer be undone or recalled.", json!({ "cleared": true }))
         }
         _ => Err(unknown_op(cap, &a.op(""), "rewind {scope?, n?} | changes | history_clear")),
@@ -267,6 +280,9 @@ impl CapabilityEngine {
         };
         self.edit_config(&|existing| kratos_core::history::set_history_in_toml(existing, field, on))?;
         slot.store(on, Ordering::Relaxed);
+        if field == "pointer" {
+            self.signature.ears.set_on(on);
+        }
         Ok(format!("{name} {}.", if on { "on" } else { "off" }))
     }
 }

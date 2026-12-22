@@ -97,9 +97,62 @@ fn rewind(t: &str) -> Option<Intent> {
     None
 }
 
+/// Short commands about whatever the pointer is on.
+fn pointed(t: &str) -> Option<Intent> {
+    let verb = match t {
+        "what's this"
+        | "what is this"
+        | "what's that"
+        | "what is that"
+        | "what am i pointing at"
+        | "ye kya hai"
+        | "yeh kya hai"
+        | "wo kya hai"
+        | "woh kya hai" => "what",
+        "close this" | "close that" | "isko band karo" | "ise band karo" | "isko band kar do" | "ye band karo" | "yeh band karo"
+        | "usko band karo" | "wo band karo" => "close",
+        "minimize this" | "minimise this" | "minimize that" | "minimise that" | "isko minimize karo" | "ise minimize karo"
+        | "isko chhota karo" | "isko niche karo" => "minimize",
+        "maximize this" | "maximise this" | "maximize that" | "maximise that" | "isko maximize karo" | "isko bada karo" => "maximize",
+        "restore this" | "restore that" => "restore",
+        "focus this" | "bring this to the front" | "bring this to front" | "isko aage lao" => "focus",
+        "open this" | "open that" | "open this one" | "open that one" | "isko kholo" | "ise kholo" | "ye kholo" | "yeh kholo"
+        | "wo kholo" | "usko kholo" => "open",
+        "copy this" | "copy that" | "isko copy karo" | "ye copy karo" => "copy",
+        "delete this" | "delete that" | "trash this" | "isko delete karo" | "ise delete karo" | "ye delete karo" => "delete",
+        "move this there"
+        | "move this over there"
+        | "move that there"
+        | "move that over there"
+        | "move this here"
+        | "move that here"
+        | "put this there"
+        | "put this over there"
+        | "put this here"
+        | "isko wahan rakho"
+        | "isko wahan le jao"
+        | "ise wahan le jao"
+        | "isko udhar le jao"
+        | "ise udhar rakho"
+        | "ye wahan rakho"
+        | "isko yahan rakho"
+        | "isko yahan le aao" => "move",
+        "move this to the other screen"
+        | "move this to the other monitor"
+        | "send this to the other screen"
+        | "send this to the other monitor"
+        | "isko dusri screen pe bhejo"
+        | "isko doosri screen par bhejo" => {
+            return Some(cap("desktop_control", json!({ "op": "this", "verb": "move", "to": "other_screen" })))
+        }
+        _ => return None,
+    };
+    Some(cap("desktop_control", json!({ "op": "this", "verb": verb })))
+}
+
 /// A local intent for one of the signature features, if `t` asks for one.
 pub fn intent_for(t: &str) -> Option<Intent> {
-    if let Some(intent) = rewind(t) {
+    if let Some(intent) = rewind(t).or_else(|| pointed(t)) {
         return Some(intent);
     }
     let op = |op: &str| Some(cap("macro_protocol", json!({ "op": op })));
@@ -135,6 +188,23 @@ mod tests {
             Intent::Capability { id, args } => (id, args),
             other => panic!("{t}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn pointing_phrases_in_english_and_hinglish() {
+        for (t, verb) in [
+            ("what's this?", "what"),
+            ("Kratos, close this", "close"),
+            ("isko band karo", "close"),
+            ("open that", "open"),
+            ("move this over there", "move"),
+            ("isko wahan rakho", "move"),
+        ] {
+            let (id, args) = route(t);
+            assert_eq!((id, args["op"].as_str(), args["verb"].as_str()), ("desktop_control", Some("this"), Some(verb)), "{t}");
+        }
+        assert_eq!(route("move this to the other screen").1["to"], "other_screen");
+        assert!(intent_for("what is this song").is_none());
     }
 
     #[test]

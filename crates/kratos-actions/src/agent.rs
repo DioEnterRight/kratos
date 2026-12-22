@@ -1222,7 +1222,9 @@ How you work:\n\
         if let Ok(h) = self.history.lock() {
             messages.extend(h.iter().cloned());
         }
-        messages.push(ChatMessage::user(text));
+        let pointed = crate::signature::pointing::grounding(&self.engine, text);
+        let said = pointed.map_or_else(|| text.to_string(), |note| format!("{text}\n{note}"));
+        messages.push(ChatMessage::user(&said));
         // Results of calls already made this directive, by canonical call.
         let mut executed: HashMap<String, (bool, String)> = HashMap::new();
         if let Some((call, result)) = prior {
