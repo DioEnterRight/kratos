@@ -303,6 +303,7 @@ impl History {
         self.len == 0
     }
 
+    #[allow(dead_code)]
     /// Sample `i` counted from the oldest kept one.
     pub fn get(&self, i: usize) -> f32 {
         if i >= self.len {
@@ -350,14 +351,17 @@ impl DataColumn {
         self.lag = (self.lag + 1.0).min(8.0);
     }
 
+    #[allow(dead_code)] // the margin columns that read it are gone from the calm HUD
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[allow(dead_code)] // the margin columns that read it are gone from the calm HUD
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    #[allow(dead_code)] // the margin columns that read it are gone from the calm HUD
     /// Word `i` counted from the newest (0).
     pub fn newest(&self, i: usize) -> Option<u16> {
         (i < self.len).then(|| self.buf[(self.head + DATA_COL_LEN - 1 - i) % DATA_COL_LEN])

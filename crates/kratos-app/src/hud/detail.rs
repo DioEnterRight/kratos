@@ -128,16 +128,6 @@ fn layer_alpha(c: &Ctx) -> f32 {
     c.boot * (1.0 - 0.55 * c.seal) * (1.0 - 0.5 * c.gate)
 }
 
-/// 16-bit FNV-1a fold of a string (target ids, contact bearings).
-pub fn id16(text: &str) -> u16 {
-    let mut h: u32 = 0x811C_9DC5;
-    for b in text.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    ((h >> 16) ^ (h & 0xFFFF)) as u16
-}
-
 fn ease_out_back(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     let c1 = 1.70158;
@@ -257,7 +247,8 @@ fn scope(c: &Ctx, p: &mut Painter, ink: &mut Ink, z: Rect, a: f32) {
             continue;
         }
         contacts += 1;
-        let bearing = f32::from(id16(&item.entry.title)) / 65_535.0 * TAU;
+        // bearing: the second of the minute it happened at, like a clock face
+        let bearing = (item.born.rem_euclid(60.0) / 60.0) as f32 * TAU;
         let pos = polar(cx, cy, r * (0.12 + 0.85 * age / RANGE_SECS), bearing);
         let since = (sweep - bearing).rem_euclid(TAU);
         let lit = (-since * 1.4).exp();
@@ -421,7 +412,7 @@ pub(super) fn target_lock(c: &Ctx, p: &mut Painter, ink: &mut Ink, r: Rect, app:
         let scan = if st.motion { (c.t * 1.5).fract() } else { 0.5 };
         let y = r.y + r.h * scan;
         p.rule(r.x + 4.0 * s, y, r.right() - 4.0 * s, y, 0.6 * s, rgba(c.acc, 0.35), 2.0 * s);
-        ink.put_right("TGT ---- · SCAN", r.right() - 8.0 * s, r.bottom() - lh - 3.0 * s, &tst);
+        ink.put_right("NO WINDOW", r.right() - 8.0 * s, r.bottom() - lh - 3.0 * s, &tst);
         return;
     }
     let since = st.context_switched_at.map(|at| (st.now - at).max(0.0) as f32).unwrap_or(10.0);
@@ -434,7 +425,8 @@ pub(super) fn target_lock(c: &Ctx, p: &mut Painter, ink: &mut Ink, r: Rect, app:
         p.glow_wide(rr.cx(), rr.cy(), rr.w * 0.4, 0.3, rgba(c.acc, 0.12 * flash));
     }
     reticle(p, rr.right(), rr.y, 4.5 * s, c.spin() * 4.0, c.acc2, 0.9);
-    ink.put_fmt(format_args!("TGT {:04X} · LOCK", id16(app)), rr.right() - 8.0 * s, rr.bottom() - lh - 3.0 * s, &tst, 2);
+    let name: String = app.trim().chars().take(18).collect();
+    ink.put_fmt(format_args!("{name} · LOCK"), rr.right() - 8.0 * s, rr.bottom() - lh - 3.0 * s, &tst, 2);
 }
 
 /// Thin vertical sweep across the left wing on every telemetry sample (wing-local px).
@@ -585,9 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_stable_and_spread() {
-        assert_eq!(id16("Code"), id16("Code"));
-        assert_ne!(id16("Code"), id16("Chrome"));
+    fn the_entrance_overshoots() {
         assert!((ease_out_back(1.0) - 1.0).abs() < 1e-5 && ease_out_back(0.0).abs() < 1e-5);
         // the overshoot is what makes the brackets "snap"
         assert!((0..100).map(|i| ease_out_back(i as f32 / 100.0)).any(|v| v > 1.0));
