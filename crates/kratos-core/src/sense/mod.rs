@@ -5,6 +5,7 @@
 //! platform; the engine and the app only feed it.
 
 pub mod cue;
+pub mod eta;
 pub mod pause;
 
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,6 @@ impl Default for SenseConfig {
     }
 }
 
-/// The keys the settings tool accepts (the `kratos.toml` names).
 /// Something a sense feature wants the HUD (and the sounds) to know about,
 /// carried by [`crate::KratosEvent::Sense`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,8 +57,11 @@ impl Default for SenseConfig {
 pub enum SenseNote {
     /// A phone or other device has just linked.
     Linked { device: String },
+    /// A task that usually takes a while has started: "about 40 s, usually".
+    Eta { task: String, text: String, seconds: u32 },
 }
 
+/// The keys the settings tool accepts (the `kratos.toml` names).
 pub const KEYS: &[&str] =
     &["natural_pause", "sounds", "sound_volume", "etas", "habit_offers", "away_card", "away_after_mins", "clipboard_guard", "throw_window"];
 

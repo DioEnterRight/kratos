@@ -294,6 +294,16 @@ impl<T: Copy + 'static> Drop for Restore<T> {
     }
 }
 
+/// Only asking what a call would do: nothing runs.
+pub(crate) fn probing() -> bool {
+    PROBE.with(Cell::get)
+}
+
+/// How many capability calls this thread is inside of.
+pub(crate) fn depth() -> u32 {
+    DEPTH.with(Cell::get)
+}
+
 /// Run `f` in probe mode: capabilities that would file a confirmation return
 /// a `needs_confirmation` outcome describing it instead of filing it. Used to
 /// pause macros at a destructive step with one macro-level confirmation.
@@ -505,12 +515,12 @@ impl CapabilityEngine {
 
     /// Invoke a capability. Destructive operations return a pending confirmation.
     pub fn invoke(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.invoke_inner(id, args, false)
+        self.sense.timed(self, id, args, false, || self.invoke_inner(id, args, false))
     }
 
     /// Invoke after the local, hardware-gated confirmation.
     pub fn invoke_confirmed(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.invoke_inner(id, args, true)
+        self.sense.timed(self, id, args, true, || self.invoke_inner(id, args, true))
     }
 
     fn invoke_inner(&self, id: &str, args: &Value, confirmed: bool) -> CapabilityOutcome {

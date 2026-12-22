@@ -5,6 +5,7 @@
 //! thread or a timer: the proactive worker's existing one second tick pumps it,
 //! and only looks at the machine while something is actually waiting.
 
+mod eta;
 mod settings;
 
 use crate::engine::CapabilityEngine;
@@ -27,6 +28,7 @@ pub struct Sense {
     gating: AtomicBool,
     focus_seq: AtomicU64,
     gate: Mutex<PauseGate>,
+    timings: Mutex<std::collections::HashMap<String, Vec<u64>>>,
     started: Instant,
 }
 
@@ -37,6 +39,7 @@ impl Sense {
             gating: AtomicBool::new(false),
             focus_seq: AtomicU64::new(0),
             gate: Mutex::new(PauseGate::default()),
+            timings: Mutex::default(),
             started: Instant::now(),
         }
     }
