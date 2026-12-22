@@ -690,6 +690,7 @@ fn snapshot(args: &SnapshotArgs, config: Option<&Path>) -> Result<ExitCode> {
 
 fn voice(cfg: KratosConfig, config_path: PathBuf, action: VoiceAction) -> Result<ExitCode> {
     match action {
+        VoiceAction::Probe(args) => crate::liveprobe::run(&cfg, &load_secrets(&cfg, &config_path, &platform::NativeHooks::new()), args),
         VoiceAction::Devices => {
             print_devices("INPUT", kratos_voice::audio::list_input_devices());
             print_devices("OUTPUT", kratos_voice::audio::list_output_devices());

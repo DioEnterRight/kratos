@@ -33,6 +33,7 @@ mod hud;
 mod link;
 #[allow(dead_code)] // called by hud::snapshot once the Mark II HUD lands
 mod live;
+mod liveprobe;
 mod logging;
 mod memory;
 mod platform;
