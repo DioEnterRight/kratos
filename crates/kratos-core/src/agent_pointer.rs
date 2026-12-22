@@ -146,6 +146,8 @@ struct BoardState {
 pub struct ArrivalBoard {
     state: Mutex<BoardState>,
     cv: Condvar,
+    /// Leads the input did not wait out: the ghost was too slow.
+    late: std::sync::atomic::AtomicU64,
 }
 
 impl Default for ArrivalBoard {
@@ -156,7 +158,21 @@ impl Default for ArrivalBoard {
 
 impl ArrivalBoard {
     pub const fn new() -> Self {
-        Self { state: Mutex::new(BoardState { next: 0, arrived: 0, presenters: 0 }), cv: Condvar::new() }
+        Self {
+            state: Mutex::new(BoardState { next: 0, arrived: 0, presenters: 0 }),
+            cv: Condvar::new(),
+            late: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Record a lead that timed out; returns how many there have been.
+    pub fn note_late(&self) -> u64 {
+        self.late.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Leads that timed out since start.
+    pub fn late_count(&self) -> u64 {
+        self.late.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The board the engine and the HUD share.

@@ -5,7 +5,7 @@
 
 use super::CapabilityEngine;
 use kratos_core::agent_pointer::{caveman_label, mask_typed, ArrivalBoard, PointerKind, LEAD_MAX};
-use kratos_core::{Action, Button, KratosEvent};
+use kratos_core::{Action, Button, FeedKind, KratosEvent};
 use serde_json::Value;
 
 /// One ghost step: what, where (`None` = where the pointer is now) and
@@ -89,9 +89,20 @@ impl CapabilityEngine {
             let label = caveman_label(&lead.kind, target);
             self.ctx.bus.emit(KratosEvent::AgentPointer { seq, x, y, kind: lead.kind, label });
             if lead.wait && !board.wait_arrival(seq, LEAD_MAX) {
-                tracing::debug!(seq, "ghost cursor did not arrive in time; input goes ahead");
+                let late = board.note_late();
+                tracing::warn!(seq, late, "ghost cursor did not arrive in time; input goes ahead");
+                // once in the activity feed, not once per click
+                if late == 1 {
+                    let detail = format!("The ghost cursor was not there within {} ms; input went ahead.", LEAD_MAX.as_millis());
+                    self.ctx.bus.feed(FeedKind::Info, "Ghost cursor late", detail, Some(false), None);
+                }
             }
         }
+    }
+
+    /// True while a ghost overlay is on screen (so a lead is worth preparing).
+    pub(crate) fn ghost_on_screen(&self) -> bool {
+        board().presenter_active()
     }
 }
 
@@ -238,6 +249,7 @@ mod tests {
         overlay.join().expect("overlay thread");
         assert!(!out.ok, "{}", out.summary);
         assert_eq!(hooks.calls_of("act").len(), 0);
+        assert_eq!(board.late_count(), 1, "the missed arrival is recorded");
     }
 
     #[test]
