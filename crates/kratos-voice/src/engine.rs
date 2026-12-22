@@ -36,6 +36,7 @@
 use crate::audio::{self, CaptureHandle, StreamingPlayer};
 use crate::dsp::{self, Downsampler, JarvisFx, VadEvent, VoiceActivityDetector, VoicePreset, REPLY_RATE, STREAM_RATE};
 use crate::realtime::{self, LiveConfig, LiveEvent, LiveSink, TranscriptSource, VoiceRoute};
+use crate::vision::{self, LiveEyes, VideoFrame};
 use crate::speaker::Verdict;
 use crate::spectrum::{SpectrumAnalyzer, FFT_SIZE};
 use crate::speech;
@@ -163,6 +164,19 @@ pub trait VoiceHost: Send + Sync + 'static {
     fn speculate(&self, partial: &str) {
         let _ = partial;
     }
+    /// Live screen vision for a session that is about to open; dropping the
+    /// result ends it. `None` = this session has no pictures.
+    fn live_eyes(&self) -> Option<LiveEyes> {
+        None
+    }
+}
+
+/// One screen frame onto the wire.
+async fn send_frame(sink: &mut LiveSink, eyes: &LiveEyes, frame: &VideoFrame) -> Result<(), String> {
+    let started = Instant::now();
+    sink.send_json(vision::video_frame_message(&frame.jpeg)).await?;
+    eyes.session.sent(frame.id, started.elapsed());
+    Ok(())
 }
 
 /// What a local fast-path run covers: the capability and its arguments (as
@@ -1492,13 +1506,26 @@ async fn live_link_main(
     let mut pending_bytes = 0usize;
     let mut last_error = String::from("no live model answered");
     let mut session = None;
-    for model in realtime::live_model_candidates(plan.preferred_model.as_deref(), &plan.configured_model) {
+    let mut eyes = host.live_eyes();
+    // Each model with the video fields first, then without them: seeing must
+    // never cost the voice session.
+    let videos = vision::video_attempts(eyes.as_ref().map(|e| &e.setup));
+    let attempts: Vec<_> = realtime::live_model_candidates(plan.preferred_model.as_deref(), &plan.configured_model)
+        .into_iter()
+        .flat_map(|model| videos.iter().map(move |video| (model.clone(), video.clone())))
+        .collect();
+    let mut refused_model = String::new();
+    for (model, video) in attempts {
+        if model == refused_model {
+            continue;
+        }
         let mut cfg = LiveConfig::new(plan.key.clone(), model.clone(), plan.voice.clone());
         cfg.system_prompt = system_prompt.clone();
         cfg.tools = tools.clone();
         cfg.language = plan.language.clone();
         cfg.endpoint_base = plan.endpoint.clone();
         cfg.silence_ms = plan.silence_ms;
+        cfg.video = video;
 
         let connect = tokio::time::timeout(CONNECT_TIMEOUT, realtime::connect_split(&cfg));
         tokio::pin!(connect);
@@ -1516,6 +1543,7 @@ async fn live_link_main(
             Err(e) => {
                 last_error = realtime::redact_key(&e, &plan.key);
                 if realtime::setup_error_is_model_specific(&last_error) {
+                    refused_model.clone_from(&model);
                     send(LiveOut::Fallback { model, error: last_error.clone() });
                     continue;
                 }
@@ -1557,6 +1585,9 @@ async fn live_link_main(
                 sink.close().await;
                 last_error = realtime::redact_key(&e, &plan.key);
                 if realtime::setup_error_is_model_specific(&last_error) {
+                    if cfg.video.is_none() || !vision::rejects_video_setup(&last_error) {
+                        refused_model.clone_from(&model);
+                    }
                     send(LiveOut::Fallback { model, error: last_error.clone() });
                     continue;
                 }
@@ -1600,6 +1631,12 @@ async fn live_link_main(
                 Some(m) => forward(&mut sink, m).await?,
             },
             Some((call_id, name, response)) = tool_rx.recv() => {
+                // the picture of what the call did goes ahead of its result
+                if let Some(frame) = eyes.as_mut().and_then(LiveEyes::pending) {
+                    if let Some(e) = eyes.as_ref() {
+                        send_frame(&mut sink, e, &frame).await?;
+                    }
+                }
                 if running.remove(&call_id).is_some() {
                     let ok = response.get("error").is_none_or(Value::is_null) && response.get("ok").and_then(Value::as_bool) != Some(false);
                     if let Ok(mut s) = shared.lock() {
@@ -1609,8 +1646,22 @@ async fn live_link_main(
                     send(LiveOut::ToolFinished { name, ok });
                 }
             },
+            frame = async {
+                match eyes.as_mut() {
+                    Some(e) => e.next().await,
+                    None => std::future::pending().await,
+                }
+            } => match (frame, eyes.as_ref()) {
+                (Some(frame), Some(e)) => send_frame(&mut sink, e, &frame).await?,
+                _ => eyes = None,
+            },
             events = stream.next_events() => {
-                for event in events? {
+                let events = events.inspect_err(|error| {
+                    if let Some(e) = &eyes {
+                        e.session.failed(&realtime::redact_key(error, &plan.key));
+                    }
+                })?;
+                for event in events {
                     let rate = realtime::event_rate(&event);
                     match event {
                         LiveEvent::ToolCall { id: call_id, name, args } => {
@@ -3432,6 +3483,10 @@ impl Worker {
         self.voice_event("voice offline".into());
     }
 }
+
+#[cfg(test)]
+#[path = "engine_eyes_tests.rs"]
+mod eyes_tests;
 
 #[cfg(test)]
 mod tests {
