@@ -16,7 +16,6 @@
 //! The HUD never calls the brain directly: it renders [`KratosEvent`]s from the
 //! runtime and sends [`HudCommand`]s back.
 
-mod connectors;
 mod core;
 pub mod cursor;
 mod frame;
@@ -24,19 +23,14 @@ mod fx;
 mod ghost;
 mod gpu;
 mod input;
-mod instructions;
-mod learned;
-mod memory;
 mod moments;
 pub mod orb;
-mod routines;
 mod settings;
 mod state;
 pub mod text;
 mod theme;
 mod ui;
 mod voicelock;
-mod wake;
 mod wakefx;
 
 use crate::link::{HudCommand, HudLink};
@@ -605,19 +599,9 @@ impl App {
                     if let Some(text) = clipboard_get() {
                         let now = self.state.now;
                         let single_line: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-                        if self.state.settings.learned.open {
-                            self.state.settings.learned.insert(&single_line);
-                        } else if self.state.settings.instructions.open {
-                            // multi-line paste keeps its line breaks
-                            self.state.settings.instructions.insert(&text);
-                        } else if self.state.connectors.open {
-                            // pasted credentials go to the focused CONNECTORS field
-                            self.state.connectors.insert(&single_line);
-                        } else if self.state.settings.wake.open {
-                            self.state.settings.wake.insert(&single_line);
-                        } else if self.state.settings.open {
-                            // a pasted key goes into the focused SETTINGS field, never the command line
-                            self.state.settings.insert(&single_line);
+                        if self.state.settings.open || self.state.settings.enroll.open {
+                            // a pasted key goes into the field, never the command line
+                            self.state.settings.insert(&text);
                         } else {
                             self.state.line.insert(&single_line, now);
                         }
@@ -755,9 +739,8 @@ impl App {
         let choice = match self.cursor {
             None => None,
             Some((x, y)) => match (self.state.hover, self.edge_at(x, y)) {
-                (Some(Hit::Field), _)
-                | (Some(Hit::Settings(settings::SettingsHit::Field(_))), _)
-                | (Some(Hit::Connectors(connectors::ConnectorsHit::Field(_))), _) => Some(CursorChoice::Custom(CursorKind::Text)),
+                (Some(Hit::Field), _) => Some(CursorChoice::Custom(CursorKind::Text)),
+                (Some(Hit::Settings(h)), _) if self.state.settings.is_text(h) => Some(CursorChoice::Custom(CursorKind::Text)),
                 (Some(Hit::Feed), _) => Some(CursorChoice::Custom(CursorKind::Arrow)),
                 (Some(_), _) => Some(CursorChoice::Custom(CursorKind::Hand)),
                 (None, Some(dir)) => Some(CursorChoice::Resize(dir)),
@@ -1027,7 +1010,7 @@ impl App {
     /// An injected press while a hold is in progress aborts the hold.
     fn guard_hold(&mut self) {
         let holding = self.state.confirm.as_ref().is_some_and(|c| c.holding())
-            || self.state.settings.memory.holding()
+            || self.state.settings.holding()
             || self.orb.as_ref().is_some_and(OrbOverlay::confirm_holding);
         if holding && crate::platform::last_press_injected() {
             self.reject_injected_confirm();
@@ -1086,6 +1069,15 @@ impl App {
                 self.state.set_pointer(Some([position.x as f32, position.y as f32]), size);
                 let before = self.state.hover;
                 self.update_hover();
+                // dragging the Settings column, or sliding along a slider
+                if matches!(self.state.pressed, Some(Hit::Settings(_))) || self.state.settings.dragging() {
+                    let over = match self.state.hover {
+                        Some(Hit::Settings(h)) => Some(h),
+                        _ => None,
+                    };
+                    self.state.settings.drag_to(position.y as f32, over, self.state.now);
+                    self.request_redraw();
+                }
                 if before != self.state.hover || self.state.parallax_enabled() {
                     self.request_redraw();
                 }
@@ -1101,13 +1093,18 @@ impl App {
                 let hit = self.hit_under_cursor();
                 match button_state {
                     ElementState::Pressed => {
-                        let wipe = Some(Hit::Settings(settings::SettingsHit::Memory(memory::MemHit::Wipe)));
-                        if (hit == Some(Hit::ConfirmHold) || hit == wipe) && press_injected() {
+                        // anything that must be held refuses injected presses
+                        let held = matches!(hit, Some(Hit::Settings(h)) if self.state.settings.is_hold(h));
+                        if (hit == Some(Hit::ConfirmHold) || held) && press_injected() {
                             self.reject_injected_confirm();
                             return;
                         }
                         let edge = self.cursor.and_then(|(x, y)| self.edge_at(x, y));
                         input::pointer_down(&mut self.state, hit);
+                        if let Some(Hit::Settings(h)) = hit {
+                            let (y, now) = (self.cursor.map_or(0.0, |c| c.1), self.state.now);
+                            self.state.settings.press(h, y, now);
+                        }
                         if hit.is_none() {
                             if let Some(gfx) = &self.gfx {
                                 match edge {
@@ -1151,6 +1148,14 @@ impl App {
                 let pressed = event.state == ElementState::Pressed;
                 let confirm_key =
                     matches!(event.logical_key, Key::Named(NamedKey::Enter)) && self.mods.control_key() && self.state.confirm_pending();
+                if pressed
+                    && matches!(event.logical_key, Key::Named(NamedKey::Enter | NamedKey::Space))
+                    && self.state.settings.focus_is_hold()
+                    && press_injected()
+                {
+                    self.reject_injected_confirm();
+                    return;
+                }
                 if confirm_key && pressed && press_injected() {
                     self.reject_injected_confirm();
                     return;
@@ -1365,7 +1370,8 @@ pub struct SnapshotStyle {
     pub unlock_after: Option<f32>,
     /// Capture with the SETTINGS panel open.
     pub settings: bool,
-    /// Also open one sheet over it: wake, routines, connectors, memory, instructions or learned.
+    /// Open Settings on one section: general, voice, brain, accounts, connectors,
+    /// memory, routines, phone, privacy, appearance or about.
     pub sheet: Option<String>,
 }
 
@@ -1417,22 +1423,13 @@ pub fn snapshot_with(
         state.open_settings();
         step(&mut state, &mut t, 1.2);
     }
-    match style.sheet.as_deref() {
-        Some("wake") => {
-            let prefs = state.settings.snapshot.wake.clone();
-            let _ = state.settings.wake.show(&prefs);
-        }
-        Some("routines") => state.settings.routines.show(),
-        Some("connectors") => state.open_connectors(),
-        Some("memory") => {
-            let _ = state.settings.memory.show();
-        }
-        Some("instructions") => state.settings.instructions.show(),
-        Some("learned") => state.settings.learned.show(),
-        Some(other) => anyhow::bail!("unknown sheet `{other}`"),
-        None => {}
-    }
-    if style.sheet.is_some() {
+    if let Some(name) = style.sheet.as_deref() {
+        let Some(section) = settings::Section::from_id(name) else {
+            let names: Vec<&str> = settings::Section::ALL.iter().map(|s| s.id()).collect();
+            anyhow::bail!("unknown sheet `{name}`; one of {}", names.join(", "));
+        };
+        state.open_settings();
+        state.settings.go(section);
         step(&mut state, &mut t, 1.2);
     }
 
@@ -1743,5 +1740,46 @@ mod tests {
             snapshot_with(&path, 1600, 900, mode, &cfg, &config_path, &style).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert!(std::fs::metadata(&path).map(|m| m.len() > 10_000).unwrap_or(false), "{name} snapshot is empty");
         }
+    }
+
+    /// Settings with fixture data, for review: `KRATOS_SNAPSHOT_DIR=... cargo test
+    /// -p kratos-app render_settings -- --ignored`.
+    #[test]
+    #[ignore = "needs a GPU or software adapter (lavapipe/WARP)"]
+    fn render_settings() {
+        use settings::{tests as fx, Section};
+        let dir = snap_dir();
+        let cfg = KratosConfig::default();
+        let orb = kratos_core::config::parse_hex_color(&cfg.orb.color).unwrap_or(theme::DEFAULT_ORB_SRGB);
+        let shot = |name: String, size: (u32, u32), mut panel: settings::SettingsPanel, section: Section, more: bool, search: &str| {
+            let (device, queue, _) = gpu::headless_device().expect("adapter");
+            let (theme, _) = Theme::resolve("", orb);
+            let mut state = HudState::new(crate::link::HudInfo::default(), theme, true, AssistantMode::Idle);
+            panel.more = [more; 11];
+            panel.open = false;
+            state.settings = panel;
+            state.open_settings();
+            state.settings.go(section);
+            state.settings.search = search.into();
+            for i in 1..=200 {
+                state.tick(f64::from(i) / 60.0, &AudioFrame::SILENT);
+            }
+            let path = dir.join(format!("{name}.png"));
+            render_png(&path, size.0, size.1, &mut state, cfg.orb.particles, orb, false, (device, queue))
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        };
+        for section in Section::ALL {
+            shot(format!("settings-{}", section.id()), (1600, 900), fx::typical(), section, false, "");
+        }
+        for section in [Section::Accounts, Section::Connectors, Section::Memory, Section::Routines, Section::Phone, Section::Brain] {
+            shot(format!("empty-{}", section.id()), (1600, 900), fx::panel(), section, false, "");
+        }
+        for section in [Section::General, Section::Voice, Section::Brain, Section::Connectors] {
+            shot(format!("stress-{}", section.id()), (1280, 720), fx::stressed(), section, true, "");
+        }
+        for section in [Section::Voice, Section::Privacy, Section::Appearance] {
+            shot(format!("more-{}", section.id()), (2560, 1440), fx::typical(), section, true, "");
+        }
+        shot("search".into(), (1600, 900), fx::typical(), Section::General, false, "key");
     }
 }

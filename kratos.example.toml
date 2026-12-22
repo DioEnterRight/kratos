@@ -363,6 +363,8 @@ width = 1600
 height = 900
 # Show the frame rate in the status chrome.
 show_fps = true
+# "calm" shows what matters now; "full" adds the instruments (real data only).
+density = "calm"
 # Frame rate while nothing animates (1..=240); [general].max_fps applies while animating.
 idle_fps = 30
 # Frameless, per-pixel transparent HUD that floats over the desktop. When the GPU
@@ -419,8 +421,6 @@ auto_draw = true
 auto_draw_secs = 6.0
 # how fast KRATOS moves the pointer and types: calm | normal | fast
 pace = "normal"
-# instrument detail around the HUD: calm | full
-density = "calm"
 
 # The particle orb overlay: an always-on-top orb of GPU particles that takes over
 # from the HUD while you work in other apps. Click it to open the HUD, right-click

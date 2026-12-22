@@ -32,26 +32,12 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-#[path = "connectors_view.rs"]
-mod connectors_view;
 #[path = "detail.rs"]
 mod detail;
-#[path = "instructions_view.rs"]
-mod instructions_view;
-#[path = "learned_view.rs"]
-mod learned_view;
-#[path = "memory_view.rs"]
-mod memory_view;
-#[path = "moments_view.rs"]
-mod moments_view;
-#[path = "routines_view.rs"]
-mod routines_view;
 #[path = "settings_view.rs"]
 mod settings_view;
 #[path = "voicelock_view.rs"]
 mod voicelock_view;
-#[path = "wake_view.rs"]
-mod wake_view;
 pub use detail::DetailLayout;
 
 const WHITE: Rgb = [1.0, 1.0, 1.0];
@@ -2210,18 +2196,8 @@ fn sheet_alpha(st: &HudState) -> f32 {
 }
 
 /// Every sheet's open amount, in paint order (later sheets stack above earlier ones).
-fn sheet_alphas(st: &HudState) -> [f32; 8] {
-    let s = &st.settings;
-    [
-        s.appear.value,
-        s.wake.appear.value,
-        s.routines.appear.value,
-        s.enroll.appear.value,
-        st.connectors.appear.value,
-        s.memory.appear.value,
-        s.instructions.appear.value,
-        s.learned.appear.value,
-    ]
+fn sheet_alphas(st: &HudState) -> [f32; 2] {
+    [st.settings.appear.value, st.settings.enroll.appear.value]
 }
 
 /// A sheet's text and controls paint only while no sheet above it is open, so a sub-sheet
@@ -2243,13 +2219,7 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
         rim: [1.4 * l.k, (0.75 + 0.15 * focus + 0.3 * drop + 0.3 * st.cadence).min(1.2) * c.boot, rim_angle(c), 1.8 * l.k],
     });
     settings_view::glass(c, glass);
-    wake_view::glass(c, glass);
-    routines_view::glass(c, glass);
     voicelock_view::glass(c, glass);
-    connectors_view::glass(c, glass);
-    memory_view::glass(c, glass);
-    instructions_view::glass(c, glass);
-    learned_view::glass(c, glass);
     // an open sheet is solid frosted glass: HUD ink that would paint over it stays hidden
     let clear = sheet_alpha(st) < 0.01;
     if clear {
@@ -2275,26 +2245,10 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
     if sheet_on_top(st, 0) {
         settings_view::draw(c, p, ink, out);
     }
-    if sheet_on_top(st, 1) {
-        wake_view::draw(c, p, ink, out);
-    }
-    if sheet_on_top(st, 2) {
-        routines_view::draw(c, p, ink, out);
-    }
     voicelock_view::denied(c, p, ink);
-    if sheet_on_top(st, 3) {
+    if sheet_on_top(st, 1) {
         voicelock_view::draw(c, p, ink, out);
     }
-    if sheet_on_top(st, 4) {
-        connectors_view::draw(c, p, ink, out);
-    }
-    if sheet_on_top(st, 5) {
-        memory_view::draw(c, p, ink, out);
-    }
-    if sheet_on_top(st, 6) {
-        instructions_view::draw(c, p, ink, out);
-    }
-    learned_view::draw(c, p, ink, out);
     toasts(c, p, ink, out);
     if clear {
         shockwave(c, p);

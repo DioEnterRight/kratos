@@ -38,7 +38,6 @@ use kratos_actions::timeparse::format_duration;
 use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
-use kratos_core::connectors::ConnectorRequest;
 use kratos_core::settings::{
     account_env, apply_to_toml, engine_fingerprint, validate_key, validate_update, write_setting, Diagnostic, Place, SettingValue,
     ACCOUNT_SLOTS,
@@ -498,6 +497,13 @@ impl KratosRuntime {
                 if let Some(note) = note {
                     self.bus.toast(ToastLevel::Info, note);
                 }
+                if key.starts_with("brain.local") {
+                    let brain = self.live_config.lock().map(|c| c.brain.clone()).unwrap_or_default();
+                    if let Some(problem) = kratos_actions::brain::local_model_problem(&brain) {
+                        tracing::warn!("{}", problem.detail);
+                        self.bus.toast(ToastLevel::Warning, problem.plain);
+                    }
+                }
             }),
             HudCommand::Secret { name, value } => {
                 let removed = value.is_none();
@@ -611,31 +617,6 @@ impl KratosRuntime {
     /// Apply a SETTINGS panel save on its own thread (vault writes, the
     /// kratos.toml write, the Whisper probe and the voice restart never hold
     /// up the dispatcher), then report and refresh the panel.
-    fn save_settings(self: &Arc<Self>, update: SettingsUpdate) {
-        self.spawn("settings", move |rt| {
-            let outcome = {
-                let _serial = rt.reload.lock();
-                rt.apply_settings(update)
-            };
-            match outcome {
-                Ok(route) => {
-                    rt.bus.toast(ToastLevel::Info, format!("Saved. Voice: {route}."));
-                    rt.bus.feed(FeedKind::Info, "Settings saved", format!("voice {route} · brain {}", rt.brain_chain()), Some(true), None);
-                    let brain = rt.live_config.lock().map(|c| c.brain.clone()).unwrap_or_default();
-                    if let Some(problem) = kratos_actions::brain::local_model_problem(&brain) {
-                        tracing::warn!("{}", problem.detail);
-                        rt.bus.toast(ToastLevel::Warning, problem.plain);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("settings not saved: {e}");
-                    rt.bus.toast(ToastLevel::Warning, format!("Not saved: {e}"));
-                }
-            }
-            rt.publish_settings(false);
-        });
-    }
-
     /// Keys → DPAPI vault, everything else → kratos.toml, then hot reload.
     /// Returns the new voice route label.
     pub fn apply_settings(&self, mut update: SettingsUpdate) -> Result<String, String> {
@@ -1170,29 +1151,8 @@ impl KratosRuntime {
                 crate::memory::publish(&rt, String::new(), true, false);
             }),
             HudCommand::Memory(req) => self.spawn("memory", move |rt| crate::memory::request(&rt, req)),
-            HudCommand::OpenConnectors => self.spawn("connectors", |rt| crate::connectors_ui::handle(&rt, ConnectorRequest::Refresh, true)),
             HudCommand::Connector(req) => self.spawn("connectors", move |rt| crate::connectors_ui::handle(&rt, req, false)),
-            HudCommand::SaveSettings(update) => self.save_settings(*update),
             HudCommand::Learn(req) => self.spawn("learn", move |rt| crate::memory::learn_request(&rt, req)),
-            HudCommand::SaveInstructions(text) => self.spawn("instructions", move |rt| {
-                match rt.save_config_with(|existing| kratos_core::settings::set_instructions_in_toml(existing, &text)) {
-                    Ok(()) => {
-                        rt.bus.toast(ToastLevel::Info, "Instructions saved.");
-                        rt.bus.feed(
-                            FeedKind::Info,
-                            "Instructions saved",
-                            format!("{} characters", text.trim().chars().count()),
-                            Some(true),
-                            None,
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!("instructions not saved: {e}");
-                        rt.bus.toast(ToastLevel::Warning, format!("Instructions not saved: {e}"));
-                    }
-                }
-                rt.publish_settings(false);
-            }),
             HudCommand::TestVoice => match self.voice() {
                 Some(voice) => voice.speak(kratos_core::persona::voice_test_line(&self.live_style())),
                 None => self.bus.toast(ToastLevel::Warning, "Voice off. Enable in kratos.toml."),
@@ -1207,7 +1167,6 @@ impl KratosRuntime {
                 self.spawn("voicelock", move |rt| crate::voicelock::enroll(&rt, step));
             }
             HudCommand::VoiceLockReset => self.spawn("voicelock-reset", |rt| crate::voicelock::reset(&rt)),
-            HudCommand::SaveWake(prefs) => crate::startup::save(self, *prefs),
             HudCommand::WakeEnroll { step, phrase } => {
                 if step == kratos_core::voicelock::EnrollStep::Begin {
                     // enrollment audio never reaches a model, and the old spotter must not fire on the takes

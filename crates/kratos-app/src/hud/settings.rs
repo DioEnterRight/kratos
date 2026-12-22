@@ -1,653 +1,1231 @@
-//! The SETTINGS panel model: what the Liquid Glass sheet shows and edits.
+//! Settings: one place, a rail of light with eleven sections and one scrolling
+//! column. Opened by the gear, by typing `settings`, and by
+//! [`HudCommand::OpenSettings`].
 //!
-//! Opened by the gear chip in the command capsule, by typing `settings`, and
-//! by [`HudCommand::OpenSettings`] (the orb menu). Four sections:
+//! Changes apply at once: every control writes one `kratos.toml` key
+//! ([`HudCommand::SetSetting`]), so nothing changed by voice is ever reverted.
+//! Only secrets and Your instructions have an explicit Save. Anything that
+//! deletes is held for a second, with a physical press.
 //!
-//! * **Keys** — Gemini (with the "free at aistudio.google.com/apikey" hint),
-//!   OpenAI, Brave Search and Home Assistant. Typed or pasted values are kept
-//!   only until SAVE, drawn as bullets ([`mask`]) and sent once as
-//!   [`kratos_core::SecretValue`] for the DPAPI vault; the panel only ever
-//!   shows "set ✓" / "not set" for stored keys.
-//! * **Voice** — push-to-talk / auto, spoken replies, the Gemini Live voice,
-//!   the Windows voice with rate and pitch, the hold-to-talk keys (captured by
-//!   pressing them) and TEST VOICE, and the voice lock (owner-only voice:
-//!   switch, sensitivity, also-in-push-to-talk, RE-ENROLL, RESET; switching it
-//!   on without a voiceprint opens the enrollment sheet, [`super::voicelock`]).
-//! * **Brain** — reply style (caveman / brief / normal), the provider chain and
-//!   the Ollama URL.
-//! * **Appearance** — orb colour swatches (applied live).
-//!
-//! Everything here is pure state (unit-tested); drawing lives in
-//! `ui/settings_view.rs`, keyboard and pointer routing in `input.rs`.
+//! This file is the state and the input; [`rows`] says what a section shows,
+//! [`layout`] where it goes, and `ui/settings_view.rs` draws it. All pure.
 
-use super::instructions::{InstrHit, InstructionsSheet};
-use super::learned::{LearnHit, LearnedSheet};
-use super::memory::{MemHit, MemorySheet};
-use super::routines::{RoutinesHit, RoutinesSheet};
+#[path = "settings_layout.rs"]
+pub mod layout;
+#[path = "settings_rows.rs"]
+pub mod rows;
+
 use super::state::Spring;
 use super::voicelock::{EnrollHit, EnrollSheet};
-use super::wake::{WakeHit, WakeSheet};
 use crate::link::HudCommand;
-use kratos_core::config::{PATIENCE_DEFAULT_MS, PATIENCE_MAX_MS, PATIENCE_MIN_MS};
-use kratos_core::moments::{MomentKind, MomentToggles};
-use kratos_core::persona::STYLES;
+use kratos_core::connectors::{ConnectorRequest, ConnectorsSnapshot};
+use kratos_core::memview::{MemoryRequest, MemoryView};
+use kratos_core::phone::{PhoneCommand, PhoneView};
+use kratos_core::proactive::{RoutinesCommand, RoutinesView};
 use kratos_core::settings::{
-    mask, validate_update, SettingsSnapshot, SettingsUpdate, VoiceLockUpdate, GEMINI_VOICES, KEY_SLOTS, ORB_SWATCHES, VOICE_MODES,
+    check_setting, setting, validate_key, Apply, LearnRequest, SettingKind, SettingValue, SettingsSnapshot, INSTRUCTIONS_KEY,
 };
-use kratos_core::voicelock::{EnrollPhase, VoiceLockView, SENSITIVITIES};
+use kratos_core::voicelock::VoiceLockView;
 use kratos_core::SecretValue;
+use rows::{Act, Control, Do, Enrol, Row, Target, Tone};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use winit::keyboard::{Key, NamedKey};
 
-/// Number of key fields (Gemini, OpenAI, Brave, Home Assistant).
-pub const KEY_FIELDS: usize = KEY_SLOTS.len();
-/// The Patience slider's notches (ms of pause before a sentence counts as done).
-pub const PATIENCE_STOPS: [u32; 9] = [600, 750, 900, 1000, 1100, 1200, 1400, 1700, 2000];
-
-/// The notch nearest `ms` (the slider's knob).
-pub fn patience_notch(ms: u32) -> usize {
-    PATIENCE_STOPS.iter().enumerate().min_by_key(|(_, s)| s.abs_diff(ms)).map_or(0, |(i, _)| i)
-}
-
-/// Longest text accepted in one field.
+/// How long a destructive button must be held.
+pub const HOLD_SECS: f64 = 1.0;
+/// Sliders and steppers save this long after the last change.
+const SETTLE_SECS: f64 = 0.3;
+/// Longest text accepted in one single-line field.
 pub const FIELD_CAP: usize = 512;
+/// Reference px one wheel notch scrolls.
+const WHEEL_STEP: f32 = 72.0;
 
-/// Editable text fields, in Tab order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Field {
-    Key(u8),
-    Ollama,
-    Ptt,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Section {
+    #[default]
+    General,
+    Voice,
+    Brain,
+    Accounts,
+    Connectors,
+    Memory,
+    Routines,
+    Phone,
+    Privacy,
+    Appearance,
+    About,
 }
 
-impl Field {
-    pub const ORDER: [Field; KEY_FIELDS + 2] = [Field::Key(0), Field::Key(1), Field::Key(2), Field::Key(3), Field::Ollama, Field::Ptt];
+impl Section {
+    pub const ALL: [Section; 11] = [
+        Section::General,
+        Section::Voice,
+        Section::Brain,
+        Section::Accounts,
+        Section::Connectors,
+        Section::Memory,
+        Section::Routines,
+        Section::Phone,
+        Section::Privacy,
+        Section::Appearance,
+        Section::About,
+    ];
 
-    fn next(self, back: bool) -> Field {
-        let i = Self::ORDER.iter().position(|f| *f == self).unwrap_or(0);
-        let n = Self::ORDER.len();
-        Self::ORDER[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Voice => "Voice",
+            Section::Brain => "Brain",
+            Section::Accounts => "Accounts and keys",
+            Section::Connectors => "Connectors",
+            Section::Memory => "Memory",
+            Section::Routines => "Routines and alerts",
+            Section::Phone => "Phone",
+            Section::Privacy => "Privacy and safety",
+            Section::Appearance => "Appearance",
+            Section::About => "About",
+        }
+    }
+
+    /// The name `kratos snapshot --sheet` takes.
+    pub fn id(self) -> &'static str {
+        match self {
+            Section::General => "general",
+            Section::Voice => "voice",
+            Section::Brain => "brain",
+            Section::Accounts => "accounts",
+            Section::Connectors => "connectors",
+            Section::Memory => "memory",
+            Section::Routines => "routines",
+            Section::Phone => "phone",
+            Section::Privacy => "privacy",
+            Section::Appearance => "appearance",
+            Section::About => "about",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Section> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
     }
 }
 
-/// Clickable parts of the sheet.
+/// Clickable parts of the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsHit {
     /// The sheet itself (absorbs clicks between controls).
     Sheet,
+    /// The scrolling column between controls (drag to scroll).
+    Column,
     Close,
-    Save,
-    Field(Field),
-    /// Voice mode segment (index into [`VOICE_MODES`]).
-    Mode(u8),
-    Speak,
-    /// `[hud].agent_cursor` (the ghost cursor).
-    AgentCursor,
-    /// `[brain].local_model` (a model on this PC).
-    LocalModel,
-    /// `[hud].effects`: the moment effects master switch.
-    Effects,
-    /// One moment effect's switch (index into [`MomentKind::ALL`]).
-    Effect(u8),
-    /// `[hud].auto_draw` (KRATOS draws on screen by itself).
-    AutoDraw,
-    /// Full access: run KRATOS as administrator (applies at once, one UAC prompt).
-    FullAccess,
-    /// Gemini voice stepper: `true` = next.
-    GeminiVoice(bool),
-    /// Windows voice stepper: `true` = next.
-    TtsVoice(bool),
-    /// Rate: `true` = faster.
-    Rate(bool),
-    /// Pitch: `true` = higher.
-    Pitch(bool),
-    /// Patience slider notch (index into [`PATIENCE_STOPS`]).
-    Patience(u8),
-    TestVoice,
-    /// Reply style segment (index into [`STYLES`]).
-    Style(u8),
-    /// Orb colour swatch (index into [`ORB_SWATCHES`]).
-    Swatch(u8),
-    /// Voice lock switch.
-    VoiceLock,
-    /// Voice lock sensitivity segment (index into [`SENSITIVITIES`]).
-    LockSensitivity(u8),
-    /// Voice lock also in push-to-talk.
-    LockPtt,
-    ReEnroll,
-    ResetLock,
+    Rail(u8),
+    Search,
+    /// Control `.1` of the row with id `.0`.
+    Row(u32, u8),
     /// Something on the enrollment sheet.
     Enroll(EnrollHit),
-    /// Open the CONNECTORS sheet.
-    Connectors,
-    /// WAKE · STARTUP › (opens the wake & startup sheet).
-    OpenWake,
-    /// Something on the wake & startup sheet.
-    Wake(WakeHit),
-    /// The MEMORY button: opens the memory sheet.
-    OpenMemory,
-    /// Something on the memory sheet.
-    Memory(MemHit),
-    /// Something on the ROUTINES & ALERTS sheet.
-    Routines(RoutinesHit),
-    /// Something on the INSTRUCTIONS sheet (its open button included).
-    Instructions(InstrHit),
-    /// Something on the LEARNED sheet (its open button included).
-    Learned(LearnHit),
 }
 
-/// What a panel interaction asks the HUD shell to do.
-#[derive(Clone, Debug, PartialEq)]
+/// What an interaction asks the shell to do.
+#[derive(Debug, Clone, PartialEq)]
 pub enum PanelAction {
     Command(HudCommand),
-    /// Re-tint the HUD, the orb and the cursors right away (`#RRGGBB`).
+    /// Recolour the HUD now (the save follows).
     OrbColor(String),
+    /// Put a phrase into the command bar.
+    Fill(String),
     Close,
 }
 
-/// Panel state.
+/// One key press or release, already decoded by the shell.
+pub struct Press<'a> {
+    pub key: &'a Key,
+    pub text: Option<&'a str>,
+    pub pressed: bool,
+    pub repeat: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// [`combo_label`] of this press.
+    pub combo: Option<String>,
+}
+
+/// The text field being typed into.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Edit {
+    pub row: u32,
+    pub target: Target,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hold {
+    row: u32,
+    part: u8,
+    since: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Drag {
+    last_y: f32,
+    last_t: f64,
+    velocity: f32,
+    moved: f32,
+}
+
+/// Static facts for the About section.
+#[derive(Debug, Clone, Default)]
+pub struct About {
+    pub version: String,
+    pub abilities: usize,
+    pub plugins: usize,
+    pub host: String,
+}
+
 pub struct SettingsPanel {
     pub open: bool,
-    /// Sheet visibility 0..1 (spring).
     pub appear: Spring,
     pub snapshot: SettingsSnapshot,
-    /// Values typed into the key fields since the panel opened (sent on SAVE, then wiped).
-    keys: [String; KEY_FIELDS],
-    pub ollama: String,
-    pub ptt: String,
-    /// Waiting for the user to press the new hold-to-talk combination.
-    pub capturing_ptt: bool,
-    pub voice_mode: usize,
-    pub speak: bool,
-    /// Show the ghost cursor while KRATOS drives the mouse and keyboard.
-    pub agent_cursor: bool,
-    /// `[brain].local_model`.
-    pub local_model: bool,
-    /// Moment effect switches (`[hud].effects`, `[hud].effect_*`).
-    pub effects: MomentToggles,
-    /// KRATOS circles what it is about to click and sketches while it explains.
-    pub auto_draw: bool,
-    /// Full access (KRATOS runs as administrator); switched at once, not on SAVE.
-    pub full_access: bool,
-    pub gemini_voice: usize,
-    /// `None` = automatic (best installed voice).
-    pub tts_voice: Option<usize>,
-    pub tts_rate: f32,
-    pub tts_pitch: f32,
-    /// `[voice].patience_ms`: the pause that ends a spoken sentence.
-    pub patience_ms: u32,
-    pub style: usize,
-    pub orb: usize,
-    pub focus: Option<Field>,
-    /// Shown under SAVE: a validation error or the last save result.
-    pub status: Option<(String, bool)>,
-    pub saving: bool,
-    pub voice_lock: bool,
-    /// Index into [`SENSITIVITIES`].
-    pub lock_sensitivity: usize,
-    pub lock_ptt: bool,
-    /// The voice lock enrollment sheet (also shown when the panel is closed).
+    pub section: Section,
+    /// The "More" disclosure, per section.
+    pub more: [bool; 11],
+    /// Keyboard focus: row id and part.
+    pub focus: Option<(u32, u8)>,
+    pub search: String,
+    pub edit: Option<Edit>,
+    /// Typed but not yet saved text (secrets, instructions, a new server).
+    drafts: Vec<(Target, String)>,
+    /// Values sent but not yet confirmed by a snapshot.
+    pending: BTreeMap<&'static str, SettingValue>,
+    /// A slider or stepper value waiting for the hand to rest.
+    later: Option<(&'static str, SettingValue, f64)>,
+    hold: Option<Hold>,
+    /// A memory whose Forget was pressed once.
+    pub armed: Option<i64>,
+    /// Inline messages under rows.
+    pub notes: BTreeMap<u32, (Tone, String)>,
+    /// Keys changed this session that only take effect at the next start.
+    pub later_keys: BTreeSet<&'static str>,
+    pub memory: Option<MemoryView>,
+    pub routines: Option<RoutinesView>,
+    pub connectors: Option<ConnectorsSnapshot>,
+    /// A connector request is running.
+    pub busy: bool,
+    /// Autopilot, mirrored from the safety gate (never saved).
+    pub autopilot: bool,
+    pub phone: Option<PhoneView>,
     pub enroll: EnrollSheet,
-    /// The WAKE · STARTUP sheet (modal over the panel).
-    pub wake: WakeSheet,
-    /// The memory sheet (Settings › Memory; also opened by typing `memory`).
-    pub memory: MemorySheet,
-    /// The ROUTINES & ALERTS sheet (opened from SETTINGS).
-    pub routines: RoutinesSheet,
-    /// The INSTRUCTIONS sheet (opened from SETTINGS; also by typing `instructions`).
-    pub instructions: InstructionsSheet,
-    /// The LEARNED sheet: self-learn lessons (opened from SETTINGS).
-    pub learned: LearnedSheet,
+    /// A connector's "Set up" jumped to Accounts: offer the way back.
+    pub back: bool,
+    pub about: About,
+    pub rail: Spring,
+    // Geometry the view reports back (reference px).
+    pub scroll: Cell<f32>,
+    pub scroll_to: Cell<f32>,
+    pub max_scroll: Cell<f32>,
+    /// Physical px per reference px.
+    pub unit: Cell<f32>,
+    /// Scroll the focused row into view on the next frame.
+    pub reveal: Cell<bool>,
+    velocity: f32,
+    drag: Option<Drag>,
+    out: Vec<PanelAction>,
 }
 
 impl Default for SettingsPanel {
     fn default() -> Self {
-        let mut panel = Self {
-            open: false,
-            appear: Spring::new(0.0, 0.28, 0.86),
-            snapshot: SettingsSnapshot::default(),
-            keys: Default::default(),
-            ollama: String::new(),
-            ptt: String::new(),
-            capturing_ptt: false,
-            voice_mode: 0,
-            speak: true,
-            agent_cursor: true,
-            local_model: false,
-            effects: MomentToggles::default(),
-            auto_draw: true,
-            full_access: false,
-            gemini_voice: 0,
-            tts_voice: None,
-            tts_rate: 1.05,
-            tts_pitch: 0.9,
-            patience_ms: PATIENCE_DEFAULT_MS,
-            style: 0,
-            orb: 1,
-            focus: None,
-            status: None,
-            saving: false,
-            voice_lock: false,
-            lock_sensitivity: 1,
-            lock_ptt: false,
-            enroll: EnrollSheet::default(),
-            wake: WakeSheet::default(),
-            memory: MemorySheet::default(),
-            routines: RoutinesSheet::default(),
-            instructions: InstructionsSheet::default(),
-            learned: LearnedSheet::default(),
-        };
-        panel.load(&SettingsSnapshot::default());
-        panel
+        Self::new(SettingsSnapshot::default())
     }
-}
-
-fn index_of(list: &[&str], value: &str) -> Option<usize> {
-    list.iter().position(|v| v.eq_ignore_ascii_case(value.trim()))
 }
 
 impl SettingsPanel {
     pub fn new(snapshot: SettingsSnapshot) -> Self {
-        let mut panel = Self::default();
-        panel.apply_snapshot(snapshot);
-        panel
-    }
-
-    /// Copy the editable values from a snapshot.
-    fn load(&mut self, snap: &SettingsSnapshot) {
-        self.ollama = snap.ollama_url.clone();
-        self.ptt = snap.ptt_hotkey.clone();
-        self.voice_mode = index_of(&VOICE_MODES, &snap.voice_mode).unwrap_or(0);
-        self.speak = snap.speak_replies;
-        self.agent_cursor = snap.agent_cursor;
-        self.local_model = snap.local_model;
-        self.effects = snap.effects;
-        self.auto_draw = snap.auto_draw;
-        self.full_access = snap.full_access;
-        self.gemini_voice = index_of(&GEMINI_VOICES, &snap.gemini_voice).unwrap_or(0);
-        let wanted = snap.tts_voice.trim().to_ascii_lowercase();
-        self.tts_voice = (!wanted.is_empty()).then(|| snap.voices.iter().position(|v| v.to_ascii_lowercase().contains(&wanted))).flatten();
-        self.tts_rate = if snap.tts_rate > 0.0 { snap.tts_rate } else { 1.05 };
-        self.tts_pitch = if snap.tts_pitch > 0.0 { snap.tts_pitch } else { 0.9 };
-        self.patience_ms = snap.patience_ms.clamp(PATIENCE_MIN_MS, PATIENCE_MAX_MS);
-        self.style = index_of(&STYLES, &snap.style).unwrap_or(0);
-        self.orb = index_of(&ORB_SWATCHES, &snap.orb_color).unwrap_or(1);
-        self.voice_lock = snap.voice_lock && snap.voiceprint;
-        self.lock_sensitivity = index_of(&SENSITIVITIES, &snap.voice_lock_sensitivity).unwrap_or(1);
-        self.lock_ptt = snap.voice_lock_ptt;
-    }
-
-    /// Voice lock enrollment progress from the runtime. Returns true when the
-    /// sheet just opened (the HUD comes forward).
-    pub fn apply_voice_lock(&mut self, view: VoiceLockView) -> bool {
-        if view.kind == kratos_core::voicelock::EnrollKind::WakeWord {
-            self.wake.apply_enroll(&view);
-            return self.enroll.apply(view);
-        }
-        match view.phase {
-            EnrollPhase::Done => self.voice_lock = true,
-            // nothing new was enrolled: the switch shows whether a voiceprint exists
-            EnrollPhase::Cancelled | EnrollPhase::Failed => self.voice_lock = self.voice_lock && self.snapshot.voiceprint,
-            EnrollPhase::Idle => self.voice_lock = false,
-            _ => {}
-        }
-        self.enroll.apply(view)
-    }
-
-    /// Voice lock status under the switches.
-    pub fn lock_hint(&self) -> &'static str {
-        match (self.voice_lock, self.snapshot.voiceprint) {
-            (true, true) => "On · free · checked on this PC before any audio is sent",
-            (false, true) => "Voiceprint enrolled · switch on to use it",
-            (_, false) => "Only your voice reaches the model · free · offline",
+        Self {
+            open: false,
+            appear: Spring::new(0.0, 0.26, 1.0),
+            snapshot,
+            section: Section::General,
+            more: [false; 11],
+            focus: None,
+            search: String::new(),
+            edit: None,
+            drafts: Vec::new(),
+            pending: BTreeMap::new(),
+            later: None,
+            hold: None,
+            armed: None,
+            notes: BTreeMap::new(),
+            later_keys: BTreeSet::new(),
+            memory: None,
+            routines: None,
+            connectors: None,
+            busy: false,
+            autopilot: false,
+            phone: None,
+            enroll: EnrollSheet::default(),
+            back: false,
+            about: About::default(),
+            rail: Spring::new(0.0, 0.22, 0.9),
+            scroll: Cell::new(0.0),
+            scroll_to: Cell::new(0.0),
+            max_scroll: Cell::new(0.0),
+            unit: Cell::new(1.0),
+            reveal: Cell::new(false),
+            velocity: 0.0,
+            drag: None,
+            out: Vec::new(),
         }
     }
 
-    /// A fresh snapshot from the runtime. While the panel is closed (or right
-    /// after a save) the editable values follow it; typed keys are never kept.
-    pub fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
-        let reload = !self.open || self.saving;
-        if self.saving {
-            self.saving = false;
-            self.status = Some(("Saved ✓".into(), true));
-        }
-        self.wake.sync(&snapshot.wake);
-        self.instructions.sync(&snapshot.instructions);
-        self.learned.sync(&snapshot.learnings);
-        if reload {
-            self.load(&snapshot);
-        } else if self.tts_voice.is_none() && !snapshot.tts_voice.trim().is_empty() {
-            let wanted = snapshot.tts_voice.trim().to_ascii_lowercase();
-            self.tts_voice = snapshot.voices.iter().position(|v| v.to_ascii_lowercase().contains(&wanted));
-        }
-        self.snapshot = snapshot;
+    /// Everything the interaction asked for since the last call.
+    pub fn take(&mut self) -> Vec<PanelAction> {
+        std::mem::take(&mut self.out)
     }
+
+    fn send(&mut self, command: HudCommand) {
+        self.out.push(PanelAction::Command(command));
+    }
+
+    // ----- values ------------------------------------------------------------------------------
+
+    /// A setting as the screen shows it: what was just chosen, else the file.
+    pub fn value(&self, key: &str) -> Option<&SettingValue> {
+        self.pending.get(key).or_else(|| self.snapshot.values.get(key))
+    }
+
+    pub fn on(&self, key: &str) -> bool {
+        self.value(key).and_then(SettingValue::as_bool).unwrap_or(false)
+    }
+
+    pub fn string(&self, key: &str) -> String {
+        match self.value(key) {
+            Some(SettingValue::Text(t)) => t.clone(),
+            Some(SettingValue::List(l)) => l.join(", "),
+            _ => String::new(),
+        }
+    }
+
+    pub fn number(&self, key: &str) -> f64 {
+        self.value(key).and_then(SettingValue::as_f64).unwrap_or(0.0)
+    }
+
+    /// What a text field shows for `target`, if anything was typed for it.
+    pub fn draft(&self, target: &Target) -> Option<&str> {
+        match &self.edit {
+            Some(e) if e.target == *target => Some(&e.text),
+            _ => self.drafts.iter().find(|(t, _)| t == target).map(|(_, v)| v.as_str()),
+        }
+    }
+
+    pub fn editing(&self, target: &Target) -> bool {
+        self.edit.as_ref().is_some_and(|e| e.target == *target)
+    }
+
+    fn set_draft(&mut self, target: Target, text: String) {
+        self.drop_draft(&target);
+        if !text.is_empty() {
+            self.drafts.push((target, text));
+        }
+    }
+
+    fn drop_draft(&mut self, target: &Target) {
+        for (t, v) in &mut self.drafts {
+            if t == target && matches!(t, Target::Secret(_)) {
+                wipe(v);
+            }
+        }
+        self.drafts.retain(|(t, _)| t != target);
+    }
+
+    /// Save `value` for `key` now. Invalid values are explained under the row.
+    fn set(&mut self, row: u32, key: &'static str, value: SettingValue) {
+        let checked = match check_setting(key, &value) {
+            Ok(v) => v,
+            Err(e) => {
+                self.notes.insert(row, (Tone::Error, e));
+                return;
+            }
+        };
+        self.notes.remove(&row);
+        if self.later.as_ref().is_some_and(|(k, ..)| *k == key) {
+            self.later = None;
+        } else if self.value(key) == Some(&checked) {
+            return;
+        }
+        self.save(key, checked);
+    }
+
+    fn save(&mut self, key: &'static str, value: SettingValue) {
+        if setting(key).is_some_and(|s| s.apply != Apply::Live) {
+            self.later_keys.insert(key);
+        }
+        self.pending.insert(key, value.clone());
+        self.send(HudCommand::SetSetting { key: key.into(), value });
+    }
+
+    /// Show `value` now and save it once the hand rests.
+    fn set_soon(&mut self, key: &'static str, value: SettingValue, now: f64) {
+        if self.later.as_ref().is_some_and(|(k, ..)| *k != key) {
+            self.flush();
+        }
+        self.pending.insert(key, value.clone());
+        self.later = Some((key, value, now + SETTLE_SECS));
+    }
+
+    /// Send a waiting slider value at once.
+    fn flush(&mut self) {
+        if let Some((key, value, _)) = self.later.take() {
+            self.save(key, value);
+        }
+    }
+
+    // ----- open, close, navigate ---------------------------------------------------------------
 
     pub fn show(&mut self) {
         if !self.open {
             self.open = true;
-            self.status = None;
-            self.focus = if self.snapshot.key("gemini").is_some_and(|k| k.set) { None } else { Some(Field::Key(0)) };
-            self.load(&self.snapshot.clone());
+            self.notes.clear();
+            self.search.clear();
+            self.back = false;
+            self.rail = Spring::new(self.section.index() as f32, 0.22, 0.9);
+            self.request();
         }
         self.appear.set(1.0);
     }
 
     pub fn hide(&mut self) {
+        self.blur();
+        self.flush();
+        self.end_pairing();
         self.open = false;
-        self.wake.hide();
-        self.capturing_ptt = false;
+        self.search.clear();
         self.focus = None;
-        self.wipe_keys();
+        self.hold = None;
+        self.armed = None;
+        self.drag = None;
+        self.velocity = 0.0;
+        let secrets: Vec<Target> = self.drafts.iter().filter(|(t, _)| matches!(t, Target::Secret(_))).map(|(t, _)| t.clone()).collect();
+        for target in secrets {
+            self.drop_draft(&target);
+        }
         self.appear.set(0.0);
-        self.routines.hide();
-        self.instructions.hide();
-        self.learned.hide();
     }
 
-    fn wipe_keys(&mut self) {
-        for k in self.keys.iter_mut() {
-            // overwrite before freeing so the key does not linger in the heap
-            let len = k.len();
-            k.clear();
-            k.extend(std::iter::repeat_n('\0', len));
-            k.clear();
-        }
-    }
-
-    /// Characters typed into a key field (the text itself is never exposed for drawing).
-    pub fn key_chars(&self, i: usize) -> usize {
-        self.keys.get(i).map(|k| k.chars().count()).unwrap_or(0)
-    }
-
-    /// What a key field shows: bullets for typed text, else the stored state.
-    pub fn key_display(&self, i: usize) -> (String, Option<bool>) {
-        let typed = self.key_chars(i);
-        if typed > 0 {
-            return (mask(typed), None);
-        }
-        let set = KEY_SLOTS.get(i).and_then(|slot| self.snapshot.key(slot.id)).is_some_and(|k| k.set);
-        (if set { "set ✓".to_string() } else { "not set".to_string() }, Some(set))
-    }
-
-    pub fn gemini_voice_name(&self) -> &'static str {
-        GEMINI_VOICES.get(self.gemini_voice).copied().unwrap_or("Charon")
-    }
-
-    pub fn tts_voice_name(&self) -> String {
-        match self.tts_voice.and_then(|i| self.snapshot.voices.get(i)) {
-            Some(name) => name.clone(),
-            None if self.snapshot.voices.is_empty() => "Auto · system voice".into(),
-            None => format!("Auto · {}", self.snapshot.voices[0]),
-        }
-    }
-
-    fn field_mut(&mut self, field: Field) -> &mut String {
-        match field {
-            Field::Key(i) => &mut self.keys[usize::from(i).min(KEY_FIELDS - 1)],
-            Field::Ollama => &mut self.ollama,
-            Field::Ptt => &mut self.ptt,
-        }
-    }
-
-    /// Typed or pasted text into the focused field (pasted keys arrive with
-    /// newlines and spaces stripped).
-    pub fn insert(&mut self, text: &str) {
-        let Some(field) = self.focus else { return };
-        if field == Field::Ptt {
-            return; // captured by pressing the keys, not typed
-        }
-        let clean: String = match field {
-            Field::Key(_) => text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect(),
-            _ => text.chars().filter(|c| !c.is_control()).collect(),
-        };
-        let target = self.field_mut(field);
-        let room = FIELD_CAP.saturating_sub(target.chars().count());
-        target.extend(clean.chars().take(room));
-        self.status = None;
-    }
-
-    pub fn backspace(&mut self, word: bool) {
-        let Some(field) = self.focus else { return };
-        let target = self.field_mut(field);
-        if word {
-            target.clear();
-        } else {
-            target.pop();
-        }
-    }
-
-    pub fn tab(&mut self, back: bool) {
-        self.capturing_ptt = false;
-        self.focus = Some(self.focus.map(|f| f.next(back)).unwrap_or(Field::Key(0)));
-    }
-
-    /// The hold-to-talk combo pressed while capturing (`None` = ignored key).
-    pub fn capture_ptt(&mut self, combo: Option<String>) -> bool {
-        if !self.capturing_ptt {
-            return false;
-        }
-        if let Some(combo) = combo {
-            self.ptt = combo;
-            self.capturing_ptt = false;
-            self.status = None;
-        }
-        true
-    }
-
-    /// Escape: stop capturing, else close the panel. Returns true when it closed.
-    pub fn escape(&mut self) -> bool {
-        if self.capturing_ptt {
-            self.capturing_ptt = false;
-            return false;
-        }
-        self.hide();
-        true
-    }
-
-    /// Build and validate the update (typed keys only; everything else as shown).
-    pub fn build_update(&self) -> Result<SettingsUpdate, String> {
-        let mut keys = Vec::new();
-        for (i, slot) in KEY_SLOTS.iter().enumerate() {
-            let typed = self.keys[i].trim();
-            if typed.is_empty() {
-                continue;
+    /// Ask for the live data the current section shows.
+    fn request(&mut self) {
+        match self.section {
+            Section::Connectors => self.send(HudCommand::Connector(ConnectorRequest::Refresh)),
+            Section::Memory => {
+                let query = self.memory.as_ref().map(|m| m.query.clone()).unwrap_or_default();
+                self.send(HudCommand::Memory(MemoryRequest::Search(query)));
             }
-            let env = self.snapshot.key(slot.id).map(|k| k.env.clone()).unwrap_or_default();
-            keys.push((env, SecretValue::new(typed)));
+            Section::Routines => self.send(HudCommand::Routines(RoutinesCommand::Refresh)),
+            Section::Phone => self.send(HudCommand::Phone(PhoneCommand::Open)),
+            _ => {}
         }
-        let mut update = SettingsUpdate {
-            keys,
-            voice_mode: VOICE_MODES[self.voice_mode.min(VOICE_MODES.len() - 1)].to_string(),
-            speak_replies: self.speak,
-            gemini_voice: self.gemini_voice_name().to_string(),
-            ollama_url: self.ollama.clone(),
-            orb_color: ORB_SWATCHES[self.orb.min(ORB_SWATCHES.len() - 1)].to_string(),
-            style: STYLES[self.style.min(STYLES.len() - 1)].to_string(),
-            tts_voice: self.tts_voice.and_then(|i| self.snapshot.voices.get(i)).cloned().unwrap_or_default(),
-            tts_rate: self.tts_rate,
-            tts_pitch: self.tts_pitch,
-            ptt_hotkey: self.ptt.clone(),
-            agent_cursor: self.agent_cursor,
-            local_model: Some(self.local_model),
-            effects: Some(self.effects),
-            auto_draw: Some(self.auto_draw),
-            patience_ms: Some(self.patience_ms),
-            // the INSTRUCTIONS sheet saves its own text
-            instructions: None,
-            // never switched on without a voiceprint (enrollment turns it on itself)
-            voice_lock: Some(Box::new(VoiceLockUpdate {
-                enabled: self.voice_lock && self.snapshot.voiceprint,
-                sensitivity: SENSITIVITIES[self.lock_sensitivity.min(SENSITIVITIES.len() - 1)].to_string(),
-                push_to_talk: self.lock_ptt,
-            })),
-        };
-        validate_update(&mut update)?;
-        Ok(update)
     }
 
-    /// SAVE: validated update for the runtime, typed keys wiped.
-    pub fn save(&mut self) -> Option<PanelAction> {
-        match self.build_update() {
-            Ok(update) => {
-                self.wipe_keys();
-                self.saving = true;
-                self.capturing_ptt = false;
-                self.status = Some(("Saving…".into(), true));
-                Some(PanelAction::Command(HudCommand::SaveSettings(Box::new(update))))
+    fn end_pairing(&mut self) {
+        if self.section == Section::Phone && self.phone.as_ref().is_some_and(|p| p.pairing.is_some()) {
+            if let Some(p) = self.phone.as_mut() {
+                p.pairing = None;
             }
-            Err(e) => {
-                self.status = Some((e, false));
-                None
+            self.send(HudCommand::Phone(PhoneCommand::EndPairing));
+        }
+    }
+
+    pub fn go(&mut self, section: Section) {
+        self.blur();
+        self.flush();
+        if section != self.section {
+            self.end_pairing();
+            self.section = section;
+            self.focus = None;
+            self.scroll.set(0.0);
+            self.scroll_to.set(0.0);
+            self.velocity = 0.0;
+            self.armed = None;
+            self.hold = None;
+            self.back = false;
+            self.rail.set(section.index() as f32);
+            self.request();
+        }
+        self.search.clear();
+    }
+
+    /// Open `section` with the row `row` focused and in view.
+    pub fn jump(&mut self, section: Section, row: u32) {
+        self.go(section);
+        if !self.rows().iter().any(|r| r.id == row) {
+            self.more[section.index()] = true;
+        }
+        self.focus = Some((row, 0));
+        self.reveal.set(true);
+    }
+
+    // ----- runtime events ----------------------------------------------------------------------
+
+    pub fn apply_snapshot(&mut self, snapshot: SettingsSnapshot) {
+        self.pending.clear();
+        if let Some((key, value, _)) = &self.later {
+            self.pending.insert(key, value.clone());
+        }
+        self.snapshot = snapshot;
+    }
+
+    pub fn apply_voice_lock(&mut self, view: VoiceLockView) -> bool {
+        self.enroll.apply(view)
+    }
+
+    /// Returns true when the screen should come forward.
+    pub fn apply_memory(&mut self, view: MemoryView) -> bool {
+        let open = view.open;
+        self.memory = Some(view);
+        if open {
+            self.show();
+            self.go(Section::Memory);
+        }
+        open
+    }
+
+    pub fn apply_routines(&mut self, view: RoutinesView) -> bool {
+        let open = view.open;
+        self.routines = Some(view);
+        if open {
+            self.show();
+            self.go(Section::Routines);
+        }
+        open
+    }
+
+    pub fn apply_connectors(&mut self, snapshot: ConnectorsSnapshot, open: bool) {
+        self.busy = false;
+        self.connectors = Some(snapshot);
+        if open {
+            self.show();
+            self.go(Section::Connectors);
+        }
+    }
+
+    pub fn apply_phone(&mut self, view: PhoneView, open: bool) {
+        self.phone = Some(view);
+        // the answer to our own Open arrives with `open` set; only come forward
+        // when something else asked
+        if open && !(self.open && self.section == Section::Phone) {
+            self.show();
+            self.go(Section::Phone);
+        }
+    }
+
+    // ----- time --------------------------------------------------------------------------------
+
+    pub fn tick(&mut self, now: f64, dt: f32, motion: bool) {
+        self.appear.step(dt, motion);
+        self.enroll.appear.step(dt, motion);
+        self.rail.step(dt, motion);
+        if self.later.as_ref().is_some_and(|(.., due)| now >= *due) {
+            self.flush();
+        }
+        if let Some(hold) = self.hold {
+            if now - hold.since >= HOLD_SECS {
+                self.hold = None;
+                if let Some(action) = self.part_action(hold.row, hold.part) {
+                    self.run(hold.row, action);
+                }
             }
         }
+        if self.velocity != 0.0 {
+            let next = self.scroll_to.get() + self.velocity * dt;
+            let clamped = next.clamp(0.0, self.max_scroll.get());
+            self.scroll_to.set(clamped);
+            self.scroll.set(clamped);
+            self.velocity *= (-4.5 * dt).exp();
+            if clamped != next || self.velocity.abs() < 24.0 || !motion {
+                self.velocity = 0.0;
+            }
+        }
+        let (at, to) = (self.scroll.get(), self.scroll_to.get());
+        if at != to {
+            let next = if motion { at + (to - at) * (1.0 - (-18.0 * dt).exp()) } else { to };
+            self.scroll.set(if (next - to).abs() < 0.5 { to } else { next });
+        }
     }
 
-    /// A click on part of the sheet.
-    pub fn click(&mut self, hit: SettingsHit) -> Option<PanelAction> {
-        if !matches!(hit, SettingsHit::Field(Field::Ptt)) {
-            self.capturing_ptt = false;
+    pub fn animating(&self) -> bool {
+        !self.appear.settled()
+            || (self.open
+                && (self.edit.is_some()
+                    || self.hold.is_some()
+                    || self.later.is_some()
+                    || self.velocity != 0.0
+                    || self.scroll.get() != self.scroll_to.get()
+                    || self.reveal.get()
+                    || !self.rail.settled()
+                    || self.busy
+                    || (self.section == Section::Phone && self.phone.as_ref().is_some_and(|p| p.pairing.is_some()))))
+    }
+
+    /// Is `hit` a text field (for the pointer shape)?
+    pub fn is_text(&self, hit: SettingsHit) -> bool {
+        match hit {
+            SettingsHit::Search => true,
+            SettingsHit::Row(row, 0) => self.rows().iter().any(|r| r.id == row && matches!(r.act, Act::Edit { .. })),
+            _ => false,
+        }
+    }
+
+    /// Would Enter or Space start a hold?
+    pub fn focus_is_hold(&self) -> bool {
+        self.open && self.edit.is_none() && self.focus.is_some_and(|(row, part)| self.is_hold(SettingsHit::Row(row, part)))
+    }
+
+    // ----- holding -----------------------------------------------------------------------------
+
+    /// Is `hit` a control that must be held?
+    pub fn is_hold(&self, hit: SettingsHit) -> bool {
+        let SettingsHit::Row(row, part) = hit else { return false };
+        self.rows().iter().find(|r| r.id == row).is_some_and(|r| r.held(part))
+    }
+
+    pub fn holding(&self) -> bool {
+        self.hold.is_some()
+    }
+
+    pub fn hold_release(&mut self) {
+        self.hold = None;
+    }
+
+    /// 0..1 progress of the hold on `(row, part)`.
+    pub fn hold_progress(&self, row: u32, part: u8, now: f64) -> f32 {
+        match self.hold {
+            Some(h) if h.row == row && h.part == part => ((now - h.since) / HOLD_SECS).clamp(0.0, 1.0) as f32,
+            _ => 0.0,
+        }
+    }
+
+    // ----- pointer -----------------------------------------------------------------------------
+
+    /// A press on `hit` at pointer height `y` (physical px).
+    pub fn press(&mut self, hit: SettingsHit, y: f32, now: f64) {
+        // inertia stops the moment anything is touched
+        self.velocity = 0.0;
+        self.scroll_to.set(self.scroll.get());
+        match hit {
+            SettingsHit::Row(row, part) if self.is_hold(hit) => {
+                self.hold = Some(Hold { row, part, since: now });
+                self.focus = Some((row, part));
+            }
+            SettingsHit::Column => self.drag = Some(Drag { last_y: y, last_t: now, velocity: 0.0, moved: 0.0 }),
+            _ => {}
+        }
+    }
+
+    /// The pointer moved while the button is down.
+    pub fn drag_to(&mut self, y: f32, hit: Option<SettingsHit>, now: f64) {
+        if let Some(mut d) = self.drag {
+            let dy = (d.last_y - y) / self.unit.get().max(0.1);
+            let dt = (now - d.last_t).max(1.0 / 240.0) as f32;
+            let to = (self.scroll.get() + dy).clamp(0.0, self.max_scroll.get());
+            self.scroll.set(to);
+            self.scroll_to.set(to);
+            d.velocity = 0.6 * (dy / dt) + 0.4 * d.velocity;
+            d.moved += dy.abs();
+            d.last_y = y;
+            d.last_t = now;
+            self.drag = Some(d);
+        } else if let Some(SettingsHit::Row(row, part)) = hit {
+            // sliding along a slider
+            if self.rows().iter().any(|r| r.id == row && matches!(r.control, Control::Slider { .. })) {
+                self.notch(row, part, now);
+            }
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// The button was released.
+    pub fn release(&mut self, now: f64) {
+        self.hold = None;
+        if let Some(d) = self.drag.take() {
+            if d.moved > 8.0 && now - d.last_t < 0.08 {
+                self.velocity = d.velocity.clamp(-4000.0, 4000.0);
+            }
+        }
+    }
+
+    /// Mouse wheel over the screen (`lines` > 0 scrolls up).
+    pub fn wheel(&mut self, lines: f32) {
+        self.velocity = 0.0;
+        self.scroll_to.set((self.scroll_to.get() - lines * WHEEL_STEP).clamp(0.0, self.max_scroll.get()));
+    }
+
+    pub fn click(&mut self, hit: SettingsHit, now: f64) {
+        if !matches!(hit, SettingsHit::Enroll(_)) {
+            let same = matches!((&self.edit, hit), (Some(e), SettingsHit::Row(row, _)) if e.row == row);
+            if !same {
+                self.blur();
+            }
         }
         match hit {
-            SettingsHit::Routines(h) => self.routines.click(h),
-            SettingsHit::Instructions(h) => self.instructions.click(h),
-            SettingsHit::Learned(h) => self.learned.click(h),
-            SettingsHit::Sheet => {
-                self.focus = None;
-                None
-            }
+            SettingsHit::Sheet | SettingsHit::Column => {}
+            SettingsHit::Search => self.focus = None,
             SettingsHit::Close => {
                 self.hide();
-                Some(PanelAction::Close)
+                self.out.push(PanelAction::Close);
             }
-            SettingsHit::Save => self.save(),
-            SettingsHit::Field(field) => {
-                self.focus = Some(field);
-                if field == Field::Ptt {
-                    self.capturing_ptt = true;
+            SettingsHit::Rail(i) => {
+                if let Some(section) = Section::ALL.get(usize::from(i)) {
+                    self.go(*section);
                 }
-                None
             }
-            SettingsHit::Mode(i) => {
-                self.voice_mode = usize::from(i).min(VOICE_MODES.len() - 1);
-                None
-            }
-            SettingsHit::Speak => {
-                self.speak = !self.speak;
-                None
-            }
-            SettingsHit::AgentCursor => {
-                self.agent_cursor = !self.agent_cursor;
-                None
-            }
-            SettingsHit::LocalModel => {
-                self.local_model = !self.local_model;
-                None
-            }
-            SettingsHit::Effects => {
-                self.effects.enabled = !self.effects.enabled;
-                None
-            }
-            SettingsHit::Effect(i) => {
-                if let Some(kind) = MomentKind::ALL.get(usize::from(i)) {
-                    let on = self.effects.get(*kind);
-                    self.effects.set(*kind, !on);
+            SettingsHit::Row(row, part) => {
+                self.focus = Some((row, part));
+                if !self.is_hold(hit) {
+                    self.activate(row, part, now);
                 }
-                None
             }
-            SettingsHit::AutoDraw => {
-                self.auto_draw = !self.auto_draw;
-                None
-            }
-            SettingsHit::FullAccess => {
-                self.full_access = !self.full_access;
-                Some(PanelAction::Command(HudCommand::FullAccess(self.full_access)))
-            }
-            SettingsHit::GeminiVoice(next) => {
-                let n = GEMINI_VOICES.len();
-                self.gemini_voice = if next { (self.gemini_voice + 1) % n } else { (self.gemini_voice + n - 1) % n };
-                None
-            }
-            SettingsHit::TtsVoice(next) => {
-                // None (auto) → 0 → 1 … → last → None
-                let n = self.snapshot.voices.len();
-                self.tts_voice = match (self.tts_voice, next) {
-                    (_, _) if n == 0 => None,
-                    (None, true) => Some(0),
-                    (None, false) => Some(n - 1),
-                    (Some(i), true) if i + 1 < n => Some(i + 1),
-                    (Some(_), true) => None,
-                    (Some(0), false) => None,
-                    (Some(i), false) => Some(i - 1),
-                };
-                None
-            }
-            SettingsHit::Rate(up) => {
-                self.tts_rate = ((self.tts_rate + if up { 0.05 } else { -0.05 }) * 100.0).round().clamp(50.0, 300.0) / 100.0;
-                None
-            }
-            SettingsHit::Pitch(up) => {
-                self.tts_pitch = ((self.tts_pitch + if up { 0.05 } else { -0.05 }) * 100.0).round().clamp(0.0, 200.0) / 100.0;
-                None
-            }
-            SettingsHit::Patience(i) => {
-                self.patience_ms = PATIENCE_STOPS[usize::from(i).min(PATIENCE_STOPS.len() - 1)];
-                None
-            }
-            SettingsHit::TestVoice => Some(PanelAction::Command(HudCommand::TestVoice)),
-            SettingsHit::Style(i) => {
-                self.style = usize::from(i).min(STYLES.len() - 1);
-                None
-            }
-            SettingsHit::Swatch(i) => {
-                self.orb = usize::from(i).min(ORB_SWATCHES.len() - 1);
-                Some(PanelAction::OrbColor(ORB_SWATCHES[self.orb].to_string()))
-            }
-            SettingsHit::VoiceLock => {
-                if !self.voice_lock && !self.snapshot.voiceprint {
-                    // switching on without a voiceprint starts enrollment
-                    self.voice_lock = true;
-                    return self.enroll.begin();
+            SettingsHit::Enroll(hit) => {
+                if let Some(PanelAction::Command(command)) = self.enroll.click(hit) {
+                    self.send(command);
                 }
-                self.voice_lock = !self.voice_lock;
-                None
             }
-            SettingsHit::LockSensitivity(i) => {
-                self.lock_sensitivity = usize::from(i).min(SENSITIVITIES.len() - 1);
-                None
-            }
-            SettingsHit::LockPtt => {
-                self.lock_ptt = !self.lock_ptt;
-                None
-            }
-            SettingsHit::ReEnroll => self.enroll.begin(),
-            SettingsHit::ResetLock => {
-                self.voice_lock = false;
-                self.status = Some(("Voice lock reset · voiceprint deleted".into(), true));
-                Some(PanelAction::Command(HudCommand::VoiceLockReset))
-            }
-            SettingsHit::Enroll(hit) => self.enroll.click(hit),
-            SettingsHit::Connectors => Some(PanelAction::Command(HudCommand::OpenConnectors)),
-            SettingsHit::OpenWake => self.wake.show(&self.snapshot.wake),
-            SettingsHit::Wake(hit) => super::wake::route(&mut self.wake, &mut self.enroll, hit),
-            SettingsHit::OpenMemory => self.memory.show(),
-            SettingsHit::Memory(hit) => self.memory.click(hit),
         }
     }
 
-    /// The masked / plain text a field shows.
-    pub fn field_text(&self, field: Field) -> String {
-        match field {
-            Field::Key(i) => self.key_display(usize::from(i)).0,
-            Field::Ollama => self.ollama.clone(),
-            Field::Ptt if self.capturing_ptt => "press the keys…".into(),
-            Field::Ptt => self.ptt.clone(),
+    // ----- rows ---------------------------------------------------------------------------------
+
+    fn part_action(&self, row: u32, part: u8) -> Option<Do> {
+        self.rows().into_iter().find(|r| r.id == row)?.action(part)
+    }
+
+    /// Use control `part` of row `row`.
+    fn activate(&mut self, row: u32, part: u8, now: f64) {
+        let Some(r) = self.rows().into_iter().find(|r| r.id == row) else { return };
+        if !r.enabled {
+            return;
         }
+        match &r.act {
+            Act::Notches { .. } => self.notch(row, part, now),
+            Act::Edit { target, .. } if part == 0 => self.start_edit(row, target.clone()),
+            _ => match r.action(part) {
+                Some(Do::Set(key, value)) if matches!(r.control, Control::Stepper(_)) => self.set_soon(key, value, now),
+                Some(action) => self.run(row, action),
+                None => {}
+            },
+        }
+    }
+
+    fn notch(&mut self, row: u32, part: u8, now: f64) {
+        let Some(r) = self.rows().into_iter().find(|r| r.id == row && r.enabled) else { return };
+        let Act::Notches { key, values } = r.act else { return };
+        if let Some(value) = values.into_iter().nth(usize::from(part)) {
+            if self.value(key) != Some(&value) {
+                self.set_soon(key, value, now);
+            }
+        }
+    }
+
+    pub fn start_edit(&mut self, row: u32, target: Target) {
+        if self.edit.as_ref().is_some_and(|e| e.row == row && e.target == target) {
+            return;
+        }
+        self.blur();
+        let text = match self.drafts.iter().find(|(t, _)| *t == target) {
+            Some((_, v)) => v.clone(),
+            None => match &target {
+                Target::Key(key) | Target::Ids(key) => self.string(key),
+                Target::Phrase => self.string("general.wake_word"),
+                Target::Instructions => self.string(INSTRUCTIONS_KEY),
+                Target::MemorySearch => self.memory.as_ref().map(|m| m.query.clone()).unwrap_or_default(),
+                Target::Lesson(id) => self.snapshot.learnings.iter().find(|l| l.id == *id).map(|l| l.lesson.clone()).unwrap_or_default(),
+                Target::Hotkey(_) | Target::Secret(_) | Target::ServerName | Target::ServerTarget => String::new(),
+            },
+        };
+        self.notes.remove(&row);
+        self.focus = Some((row, 0));
+        self.edit = Some(Edit { row, target, text });
+    }
+
+    /// Focus moved away: ordinary fields save, the rest keep their draft.
+    pub fn blur(&mut self) {
+        match self.edit.as_ref().map(|e| e.target.clone()) {
+            Some(Target::Key(_) | Target::Ids(_) | Target::Phrase | Target::MemorySearch) => {
+                self.commit();
+                // an invalid value is dropped; its message stays under the row
+                self.edit = None;
+            }
+            Some(_) => {
+                if let Some(e) = self.edit.take() {
+                    if !matches!(e.target, Target::Hotkey(_)) {
+                        self.set_draft(e.target, e.text);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Save the open edit. It stays open when the text is not acceptable.
+    pub fn commit(&mut self) {
+        let Some(Edit { row, target, text }) = self.edit.clone() else { return };
+        match self.accept(row, &target, &text) {
+            Ok(()) => {
+                if !matches!(target, Target::ServerName | Target::ServerTarget) {
+                    self.drop_draft(&target);
+                }
+                if let Some(mut e) = self.edit.take() {
+                    if matches!(e.target, Target::Secret(_)) {
+                        wipe(&mut e.text);
+                    }
+                }
+            }
+            Err(message) => {
+                self.notes.insert(row, (Tone::Error, message));
+            }
+        }
+    }
+
+    fn accept(&mut self, row: u32, target: &Target, text: &str) -> Result<(), String> {
+        let trimmed = text.trim();
+        match target {
+            Target::Key(key) => {
+                let value = match setting(key).map(|s| s.kind) {
+                    Some(SettingKind::Int { .. }) => SettingValue::Int(trimmed.parse().map_err(|_| "Type a number.".to_string())?),
+                    _ => SettingValue::text(trimmed),
+                };
+                check_setting(key, &value)?;
+                self.set(row, key, value);
+            }
+            Target::Ids(key) => {
+                let ids = text.split([',', ' ', ';']).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                let value = SettingValue::List(ids);
+                check_setting(key, &value)?;
+                self.set(row, key, value);
+            }
+            Target::Hotkey(key) => {
+                let value = SettingValue::text(text);
+                check_setting(key, &value)?;
+                self.set(row, key, value);
+            }
+            Target::Phrase => {
+                let SettingValue::Text(phrase) = check_setting("general.wake_word", &SettingValue::text(trimmed))? else { return Ok(()) };
+                if phrase != self.string("general.wake_word") {
+                    if self.string("voice.voice_mode") == "wake_word" {
+                        // a new phrase has to be recorded before it can be heard
+                        self.begin(Enrol::Wake(phrase));
+                    } else {
+                        self.set(row, "general.wake_word", SettingValue::Text(phrase));
+                    }
+                }
+            }
+            Target::Secret(name) => {
+                if !trimmed.is_empty() {
+                    let clean = validate_key(trimmed).map_err(|e| key_problem(&e).to_string())?;
+                    self.send(HudCommand::Secret { name: name.clone(), value: Some(SecretValue::new(clean)) });
+                    self.notes.remove(&row);
+                }
+            }
+            Target::MemorySearch => self.send(HudCommand::Memory(MemoryRequest::Search(trimmed.to_string()))),
+            Target::Instructions => {
+                if text.chars().count() > kratos_core::config::MAX_INSTRUCTIONS_CHARS {
+                    return Err("That is over 4000 characters. Shorten it to save.".into());
+                }
+                self.set(row, INSTRUCTIONS_KEY, SettingValue::text(text));
+            }
+            Target::Lesson(id) => {
+                if trimmed.is_empty() {
+                    return Err("Add some text, or use Delete.".into());
+                }
+                self.send(HudCommand::Learn(LearnRequest::Edit { id: *id, lesson: trimmed.to_string() }));
+            }
+            Target::ServerName | Target::ServerTarget => self.set_draft(target.clone(), trimmed.to_string()),
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, what: Enrol) {
+        let action = match what {
+            Enrol::Voice => self.enroll.begin(),
+            Enrol::Wake(phrase) => self.enroll.begin_wake(&phrase),
+        };
+        if let Some(PanelAction::Command(command)) = action {
+            self.send(command);
+        }
+    }
+
+    /// Run what a control does.
+    fn run(&mut self, row: u32, action: Do) {
+        if !matches!(action, Do::Forget(_)) {
+            self.armed = None;
+        }
+        match action {
+            Do::Set(key, value) => self.set(row, key, value),
+            Do::Send(command) => {
+                if matches!(&*command, HudCommand::Connector(c) if *c != ConnectorRequest::Refresh) {
+                    if self.busy {
+                        return;
+                    }
+                    self.busy = true;
+                }
+                self.send(*command);
+            }
+            Do::Colour(hex) => {
+                self.out.push(PanelAction::OrbColor(hex.to_string()));
+                self.set(row, "orb.color", SettingValue::text(hex));
+            }
+            Do::Jump(section, target) => {
+                let back = self.section == Section::Connectors && section == Section::Accounts;
+                self.jump(section, target);
+                self.back = back;
+                // a jump to a key field starts typing at once
+                if let Some(Act::Edit { target: t @ Target::Secret(_), .. }) =
+                    self.rows().into_iter().find(|r| r.id == target).map(|r| r.act)
+                {
+                    self.start_edit(target, t);
+                }
+            }
+            Do::Edit(target) => self.start_edit(row, target),
+            Do::Enrol(what) => self.begin(what),
+            Do::More => {
+                let i = self.section.index();
+                self.more[i] = !self.more[i];
+            }
+            Do::Fill(text) => {
+                self.hide();
+                self.out.push(PanelAction::Fill(text));
+            }
+            Do::Forget(id) => {
+                if self.armed == Some(id) {
+                    self.armed = None;
+                    self.send(HudCommand::Memory(MemoryRequest::Delete(id)));
+                } else {
+                    self.armed = Some(id);
+                }
+            }
+            Do::Commit(target) => {
+                if !self.editing(&target) {
+                    self.start_edit(row, target);
+                }
+                self.commit();
+            }
+            Do::Discard(target) => {
+                if self.editing(&target) {
+                    self.edit = None;
+                }
+                self.drop_draft(&target);
+                self.notes.remove(&row);
+            }
+            Do::Clear(target) => {
+                self.drop_draft(&target);
+                self.edit = Some(Edit { row, target, text: String::new() });
+                self.notes.insert(row, (Tone::Info, "Cleared. Save to keep it that way.".into()));
+            }
+            Do::AddServer => {
+                self.blur();
+                let name = self.draft(&Target::ServerName).unwrap_or_default().trim().to_string();
+                let target = self.draft(&Target::ServerTarget).unwrap_or_default().trim().to_string();
+                if name.is_empty() || target.is_empty() {
+                    self.notes.insert(row, (Tone::Error, "Give the server a name and a command or address.".into()));
+                } else if !self.busy {
+                    self.busy = true;
+                    self.drop_draft(&Target::ServerName);
+                    self.drop_draft(&Target::ServerTarget);
+                    self.notes.remove(&row);
+                    self.send(HudCommand::Connector(ConnectorRequest::AddCustom { name, target }));
+                }
+            }
+        }
+    }
+
+    // ----- keyboard ----------------------------------------------------------------------------
+
+    /// Add typed or pasted text where it belongs: the open field, a focused key
+    /// row, else the search.
+    pub fn insert(&mut self, text: &str) {
+        if self.enroll.open {
+            return;
+        }
+        if self.edit.is_none() {
+            let secret = self.focus.and_then(|(row, _)| {
+                self.rows().into_iter().find(|r| r.id == row).and_then(|r| match r.act {
+                    Act::Edit { target: target @ Target::Secret(_), .. } => Some((row, target)),
+                    _ => None,
+                })
+            });
+            match secret {
+                Some((row, target)) if text.trim().len() > 1 => self.start_edit(row, target),
+                _ => {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        if self.search.chars().count() < 64 {
+                            self.search.push(c);
+                        }
+                    }
+                    self.focus = None;
+                    self.scroll.set(0.0);
+                    self.scroll_to.set(0.0);
+                    return;
+                }
+            }
+        }
+        let Some(e) = self.edit.as_mut() else { return };
+        if matches!(e.target, Target::Hotkey(_)) {
+            return;
+        }
+        let multiline = e.target == Target::Instructions;
+        let cap = if multiline { kratos_core::config::MAX_INSTRUCTIONS_CHARS } else { FIELD_CAP };
+        let secret = matches!(e.target, Target::Secret(_));
+        let mut over = false;
+        for c in text.replace("\r\n", "\n").chars() {
+            let c = if c == '\t' { ' ' } else { c };
+            if (c.is_control() && !(multiline && c == '\n')) || (secret && c.is_whitespace()) {
+                continue;
+            }
+            if e.text.chars().count() >= cap {
+                over = true;
+                break;
+            }
+            e.text.push(c);
+        }
+        let row = e.row;
+        if over {
+            self.notes.insert(row, (Tone::Error, format!("The limit is {cap} characters. The rest was left out.")));
+        } else {
+            self.notes.remove(&row);
+        }
+    }
+
+    fn backspace(&mut self, word: bool) {
+        let text = match self.edit.as_mut() {
+            Some(e) => &mut e.text,
+            None => &mut self.search,
+        };
+        if word {
+            let keep = text.trim_end().rfind([' ', '\n']).map_or(0, |i| i + 1);
+            text.truncate(keep);
+        } else {
+            text.pop();
+        }
+    }
+
+    /// Tab: the next control. Up and Down: the next row.
+    fn step_focus(&mut self, forward: bool, by_row: bool) {
+        let rows = self.rows();
+        let stops: Vec<(u32, u8)> = rows.iter().filter(|r| r.enabled).flat_map(|r| r.stops().map(move |p| (r.id, p))).collect();
+        if stops.is_empty() {
+            return;
+        }
+        let n = stops.len();
+        let advance = |i: usize| if forward { (i + 1) % n } else { (i + n - 1) % n };
+        let mut i = match self.focus.and_then(|f| stops.iter().position(|s| *s == f)) {
+            Some(here) => {
+                let row = stops[here].0;
+                let mut i = advance(here);
+                while by_row && stops[i].0 == row && i != here {
+                    i = advance(i);
+                }
+                i
+            }
+            None if forward => 0,
+            None => n - 1,
+        };
+        if by_row {
+            let target = stops[i].0;
+            i = stops.iter().position(|s| s.0 == target).unwrap_or(i);
+        }
+        let (row, mut part) = stops[i];
+        if by_row {
+            if let Some(selected) = rows.iter().find(|r| r.id == row).and_then(Row::selected) {
+                part = selected;
+            }
+        }
+        self.focus = Some((row, part));
+        self.reveal.set(true);
+    }
+
+    /// Left and Right change the focused control's value.
+    fn adjust(&mut self, up: bool, now: f64) {
+        let Some((row, part)) = self.focus else { return };
+        let Some(r) = self.rows().into_iter().find(|r| r.id == row && r.enabled) else { return };
+        let step = |i: usize, n: usize| if up { (i + 1).min(n.saturating_sub(1)) } else { i.saturating_sub(1) };
+        match &r.control {
+            Control::Toggle(on) => {
+                if *on != up {
+                    self.activate(row, 0, now);
+                }
+            }
+            Control::Segments { options, selected } => {
+                let next = step(selected.unwrap_or(0), options.len());
+                if Some(next) != *selected {
+                    self.focus = Some((row, next as u8));
+                    self.activate(row, next as u8, now);
+                }
+            }
+            Control::Swatches { colors, selected } => {
+                let next = step(selected.unwrap_or(0), colors.len()) as u8;
+                self.focus = Some((row, next));
+                self.activate(row, next, now);
+            }
+            Control::Stepper(_) => self.activate(row, u8::from(up), now),
+            Control::Slider { notches, at, .. } => self.notch(row, step(*at, *notches) as u8, now),
+            _ => {
+                let n = r.stops().count();
+                if n > 1 {
+                    self.focus = Some((row, step(usize::from(part), n) as u8));
+                }
+            }
+        }
+    }
+
+    /// A key while the screen is open. `false` = not ours.
+    pub fn key(&mut self, press: Press<'_>, now: f64) -> bool {
+        let Press { key, text, pressed, repeat, ctrl, alt, shift, combo } = press;
+        if !pressed {
+            if matches!(key, Key::Named(NamedKey::Enter | NamedKey::Space)) {
+                self.hold = None;
+            }
+            return true;
+        }
+        // F11 and Ctrl+Q stay global
+        let quit = ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"));
+        if quit || matches!(key, Key::Named(NamedKey::F11)) {
+            return false;
+        }
+        self.velocity = 0.0;
+        if self.enroll.open {
+            match key {
+                Key::Named(NamedKey::Escape) if !repeat => self.click(SettingsHit::Enroll(EnrollHit::Cancel), now),
+                Key::Named(NamedKey::Enter | NamedKey::Space) if !repeat => self.click(SettingsHit::Enroll(EnrollHit::Primary), now),
+                _ => {}
+            }
+            return true;
+        }
+        // capturing a key combination takes everything but Escape
+        if matches!(self.edit.as_ref().map(|e| &e.target), Some(Target::Hotkey(_))) && !matches!(key, Key::Named(NamedKey::Escape)) {
+            if let (Some(combo), false) = (combo, repeat) {
+                if let Some(e) = self.edit.as_mut() {
+                    e.text = combo;
+                }
+                self.commit();
+            }
+            return true;
+        }
+        match key {
+            Key::Named(NamedKey::Escape) => {
+                if !repeat {
+                    if let Some(e) = self.edit.take() {
+                        self.notes.remove(&e.row);
+                        self.drop_draft(&e.target);
+                    } else if !self.search.is_empty() {
+                        self.search.clear();
+                        self.focus = None;
+                    } else {
+                        self.hide();
+                        self.out.push(PanelAction::Close);
+                    }
+                }
+            }
+            Key::Named(NamedKey::Tab) if ctrl => self.step_section(!shift),
+            Key::Named(NamedKey::Tab) => {
+                self.blur();
+                self.step_focus(!shift, false);
+            }
+            Key::Named(NamedKey::PageDown) if ctrl => self.step_section(true),
+            Key::Named(NamedKey::PageUp) if ctrl => self.step_section(false),
+            Key::Named(NamedKey::PageDown) => self.wheel(-5.0),
+            Key::Named(NamedKey::PageUp) => self.wheel(5.0),
+            Key::Named(NamedKey::Enter) if self.edit.is_some() => {
+                if self.editing(&Target::Instructions) && !ctrl {
+                    self.insert("\n");
+                } else if !repeat {
+                    self.commit();
+                }
+            }
+            Key::Named(NamedKey::Backspace) if self.edit.is_some() => self.backspace(ctrl),
+            Key::Named(NamedKey::Backspace) => {
+                self.backspace(ctrl);
+                self.focus = None;
+            }
+            Key::Named(NamedKey::ArrowDown) if self.edit.is_none() => self.step_focus(true, true),
+            Key::Named(NamedKey::ArrowUp) if self.edit.is_none() => self.step_focus(false, true),
+            Key::Named(NamedKey::ArrowLeft) if self.edit.is_none() => self.adjust(false, now),
+            Key::Named(NamedKey::ArrowRight) if self.edit.is_none() => self.adjust(true, now),
+            Key::Named(NamedKey::Enter | NamedKey::Space) if self.edit.is_none() && (self.search.is_empty() || self.focus.is_some()) => {
+                match self.focus {
+                    Some((row, part)) if !repeat => {
+                        if self.is_hold(SettingsHit::Row(row, part)) {
+                            self.hold = Some(Hold { row, part, since: now });
+                        } else {
+                            self.activate(row, part, now);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Enter in the search takes the first result
+            Key::Named(NamedKey::Enter) if self.edit.is_none() => {
+                if let Some(first) = self.rows().first().map(|r| r.id) {
+                    if !repeat {
+                        self.activate(first, 0, now);
+                    }
+                }
+            }
+            _ => {
+                if !(ctrl && !alt) {
+                    if let Some(t) = text {
+                        if t.chars().any(|c| !c.is_control()) {
+                            self.insert(t);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn step_section(&mut self, forward: bool) {
+        let n = Section::ALL.len();
+        let i = self.section.index();
+        self.go(Section::ALL[if forward { (i + 1) % n } else { (i + n - 1) % n }]);
     }
 }
 
-/// Typed directives that open the panel instead of going to the brain.
-pub fn opens_settings(directive: &str) -> bool {
+/// Overwrite a secret before freeing it so it does not linger in the heap.
+fn wipe(text: &mut String) {
+    let len = text.len();
+    text.clear();
+    text.extend(std::iter::repeat_n('\0', len));
+    text.clear();
+}
+
+fn key_problem(reason: &str) -> &'static str {
+    match reason {
+        "keys contain no spaces" => "A key has no spaces.",
+        "too short for an API key" => "That key looks too short.",
+        r if r.starts_with("longer than") => "That key is over 512 characters.",
+        _ => "That does not look like a key.",
+    }
+}
+
+/// Typed directives that open the screen instead of going to the brain, and
+/// the section they open on (`None` = the last one).
+pub fn opens(directive: &str) -> Option<Option<Section>> {
     let d = directive.trim().trim_end_matches(['.', '!']).to_ascii_lowercase();
-    matches!(d.as_str(), "settings" | "setting" | "open settings" | "show settings" | "setup" | "preferences" | "config" | "keys")
+    Some(match d.as_str() {
+        "settings" | "setting" | "open settings" | "show settings" | "setup" | "preferences" | "config" => None,
+        "keys" => Some(Section::Accounts),
+        "connectors" | "connector" | "open connectors" | "show connectors" | "integrations" | "mcp" | "mcp servers" => {
+            Some(Section::Connectors)
+        }
+        "memory" | "memories" | "open memory" | "show memory" | "learned" | "show learned" | "what did you learn" => Some(Section::Memory),
+        "instructions" | "my instructions" | "open instructions" | "show instructions" => Some(Section::Brain),
+        _ => return None,
+    })
 }
 
 /// `Ctrl+Space`-style label for a key pressed with modifiers (`None` without a
@@ -671,193 +1249,5 @@ pub fn combo_label(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kratos_core::settings::KeyStatus;
-    use kratos_core::KratosConfig;
-
-    fn snapshot() -> SettingsSnapshot {
-        let mut s = SettingsSnapshot::from_config(
-            &KratosConfig::default(),
-            |n| n == "BRAVE_SEARCH_API_KEY",
-            "offline",
-            "windows_speech",
-            true,
-            "k.toml",
-        );
-        s.voices = vec!["Microsoft Guy".into(), "Microsoft Aria".into()];
-        s
-    }
-
-    #[test]
-    fn keys_are_masked_and_only_typed_ones_are_sent() {
-        let mut p = SettingsPanel::new(snapshot());
-        p.show();
-        assert_eq!(p.focus, Some(Field::Key(0)), "no Gemini key yet: its field is focused");
-        assert_eq!(p.key_display(0), ("not set".into(), Some(false)));
-        assert_eq!(p.key_display(2), ("set ✓".into(), Some(true)));
-        p.insert("AIzaSy-test 0123456789\n");
-        assert_eq!(p.key_chars(0), 21, "pasted whitespace is dropped");
-        assert_eq!(p.field_text(Field::Key(0)), "•".repeat(18) + " 21");
-        let Some(PanelAction::Command(HudCommand::SaveSettings(update))) = p.save() else { panic!("save failed: {:?}", p.status) };
-        assert_eq!(update.keys.len(), 1);
-        assert_eq!(update.keys[0].0, "GEMINI_API_KEY");
-        assert_eq!(update.keys[0].1.expose(), "AIzaSy-test0123456789");
-        assert!(!format!("{update:?}").contains("AIza"));
-        assert_eq!(p.key_chars(0), 0, "typed keys are wiped after save");
-        assert!(p.saving);
-        p.apply_snapshot(snapshot());
-        assert!(!p.saving);
-        assert_eq!(p.status, Some(("Saved ✓".into(), true)));
-    }
-
-    #[test]
-    fn moment_effect_switches_reach_the_update() {
-        let mut snap = snapshot();
-        snap.effects.set(MomentKind::Error, false);
-        let mut p = SettingsPanel::new(snap);
-        p.show();
-        assert!(!p.effects.get(MomentKind::Error), "loaded from the snapshot");
-        p.click(SettingsHit::Effect(MomentKind::Error.index() as u8));
-        p.click(SettingsHit::Effect(MomentKind::Listening.index() as u8));
-        p.click(SettingsHit::Effects);
-        p.click(SettingsHit::Effect(200));
-        let update = p.build_update().unwrap();
-        let fx = update.effects.unwrap();
-        assert!(!fx.enabled && fx.get(MomentKind::Error) && !fx.get(MomentKind::Listening));
-    }
-
-    #[test]
-    fn invalid_values_are_reported_not_sent() {
-        let mut p = SettingsPanel::new(snapshot());
-        p.show();
-        p.focus = Some(Field::Ollama);
-        p.backspace(true);
-        p.insert("not a url");
-        assert!(p.save().is_none());
-        assert!(p.status.as_ref().is_some_and(|(m, ok)| !ok && m.contains("Ollama")));
-    }
-
-    #[test]
-    fn controls_cycle_and_clamp() {
-        let mut p = SettingsPanel::new(snapshot());
-        p.show();
-        assert_eq!(p.gemini_voice_name(), "Charon");
-        p.click(SettingsHit::GeminiVoice(true));
-        assert_eq!(p.gemini_voice_name(), "Puck");
-        p.click(SettingsHit::GeminiVoice(false));
-        p.click(SettingsHit::GeminiVoice(false));
-        assert_eq!(p.gemini_voice_name(), GEMINI_VOICES[GEMINI_VOICES.len() - 1]);
-        assert!(p.tts_voice_name().starts_with("Auto · Microsoft Guy"));
-        p.click(SettingsHit::TtsVoice(true));
-        assert_eq!(p.tts_voice_name(), "Microsoft Guy");
-        p.click(SettingsHit::TtsVoice(true));
-        p.click(SettingsHit::TtsVoice(true));
-        assert!(p.tts_voice.is_none(), "wraps back to auto");
-        for _ in 0..100 {
-            p.click(SettingsHit::Rate(true));
-            p.click(SettingsHit::Pitch(false));
-        }
-        assert_eq!(p.tts_rate, 3.0);
-        assert_eq!(p.tts_pitch, 0.0);
-        p.click(SettingsHit::Mode(1));
-        p.click(SettingsHit::Style(2));
-        assert_eq!(p.click(SettingsHit::Swatch(0)), Some(PanelAction::OrbColor("#00E5FF".into())));
-        let u = p.build_update().unwrap();
-        assert_eq!(u.voice_mode, "continuous");
-        assert_eq!(u.style, "normal");
-        assert_eq!(u.orb_color, "#00E5FF");
-        assert_eq!(u.patience_ms, Some(PATIENCE_DEFAULT_MS), "the snapshot's patience is sent back untouched");
-        assert_eq!(p.click(SettingsHit::TestVoice), Some(PanelAction::Command(HudCommand::TestVoice)));
-    }
-
-    #[test]
-    fn the_patience_slider_snaps_to_notches_and_saves() {
-        let mut p = SettingsPanel::new(snapshot());
-        p.show();
-        assert_eq!(PATIENCE_STOPS[patience_notch(p.patience_ms)], PATIENCE_DEFAULT_MS);
-        p.click(SettingsHit::Patience(5));
-        assert_eq!(p.patience_ms, 1200);
-        p.click(SettingsHit::Patience(200));
-        assert_eq!(p.patience_ms, PATIENCE_MAX_MS, "an out-of-range notch clamps to the last one");
-        assert_eq!(patience_notch(1_050), 3, "ties snap to the lower notch");
-        assert_eq!(patience_notch(10), 0);
-        assert!(PATIENCE_STOPS.windows(2).all(|w| w[0] < w[1]));
-        assert!(PATIENCE_STOPS[0] >= PATIENCE_MIN_MS && *PATIENCE_STOPS.last().unwrap() == PATIENCE_MAX_MS);
-        p.click(SettingsHit::Patience(1));
-        assert_eq!(p.build_update().unwrap().patience_ms, Some(750));
-    }
-
-    #[test]
-    fn hotkey_capture_and_tab_order() {
-        let mut p = SettingsPanel::new(snapshot());
-        p.show();
-        p.click(SettingsHit::Field(Field::Ptt));
-        assert!(p.capturing_ptt);
-        assert_eq!(p.field_text(Field::Ptt), "press the keys…");
-        assert!(p.capture_ptt(None), "a bare key is ignored while capturing");
-        assert!(p.capturing_ptt);
-        assert!(p.capture_ptt(combo_label(false, true, true, false, "K")));
-        assert_eq!(p.ptt, "Alt+Shift+K");
-        assert_eq!(p.build_update().unwrap().ptt_hotkey, "Alt+Shift+K");
-        assert_eq!(combo_label(true, false, false, false, "Ctrl"), None);
-        assert_eq!(combo_label(false, false, false, false, "K"), None);
-        p.focus = Some(Field::Ptt);
-        p.tab(false);
-        assert_eq!(p.focus, Some(Field::Key(0)));
-        p.tab(true);
-        assert_eq!(p.focus, Some(Field::Ptt));
-        assert!(!p.escape() || !p.open);
-    }
-
-    #[test]
-    fn voice_lock_switch_enrolls_first_and_saves_only_with_a_voiceprint() {
-        let mut p = SettingsPanel::new(snapshot());
-        p.show();
-        assert!(!p.voice_lock);
-        let begin = p.click(SettingsHit::VoiceLock);
-        assert_eq!(begin, Some(PanelAction::Command(HudCommand::VoiceLockEnroll(kratos_core::voicelock::EnrollStep::Begin))));
-        assert!(p.enroll.open && p.voice_lock);
-        assert!(!p.build_update().unwrap().voice_lock.unwrap().enabled, "no voiceprint yet: not switched on in kratos.toml");
-        p.apply_voice_lock(VoiceLockView::at(EnrollPhase::Cancelled, 0, "", false));
-        assert!(!p.voice_lock && !p.enroll.open);
-        let mut s = snapshot();
-        s.voiceprint = true;
-        s.voice_lock = true;
-        s.voice_lock_sensitivity = "relaxed".into();
-        p.hide();
-        p.apply_snapshot(s);
-        assert!(p.voice_lock);
-        assert_eq!(p.lock_sensitivity, 2);
-        p.click(SettingsHit::LockSensitivity(0));
-        p.click(SettingsHit::LockPtt);
-        let lock = p.build_update().unwrap().voice_lock.unwrap();
-        assert!(lock.enabled && lock.push_to_talk);
-        assert_eq!(lock.sensitivity, "strict");
-        assert_eq!(p.click(SettingsHit::VoiceLock), None, "with a voiceprint the switch just toggles");
-        assert!(!p.voice_lock);
-        assert_eq!(p.click(SettingsHit::ResetLock), Some(PanelAction::Command(HudCommand::VoiceLockReset)));
-        assert!(matches!(p.click(SettingsHit::ReEnroll), Some(PanelAction::Command(HudCommand::VoiceLockEnroll(_)))));
-    }
-
-    #[test]
-    fn typed_settings_words_open_the_panel() {
-        assert!(opens_settings("settings"));
-        assert!(opens_settings(" Open Settings. "));
-        assert!(!opens_settings("open spotify"));
-    }
-
-    #[test]
-    fn snapshot_reload_respects_open_edits() {
-        let mut p = SettingsPanel::new(snapshot());
-        p.show();
-        p.click(SettingsHit::Mode(1));
-        let mut s = snapshot();
-        s.keys.push(KeyStatus::default());
-        p.apply_snapshot(s);
-        assert_eq!(p.voice_mode, 1, "an open panel keeps the user's edits");
-        p.hide();
-        p.apply_snapshot(snapshot());
-        assert_eq!(p.voice_mode, 0);
-    }
-}
+#[path = "settings_tests.rs"]
+pub(crate) mod tests;

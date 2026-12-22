@@ -518,6 +518,9 @@ pub struct HudConfig {
     pub height: u32,
     /// Show the frame rate in the title bar and the status chrome.
     pub show_fps: bool,
+    /// How much the HUD shows: "calm" (what matters now) or "full" (adds the
+    /// instruments, which only ever show real data).
+    pub density: String,
     /// Frame rate while nothing is animating (the reactor keeps breathing).
     pub idle_fps: u32,
     /// Frameless, per-pixel transparent window: the HUD floats over the desktop.
@@ -558,8 +561,6 @@ pub struct HudConfig {
     pub auto_draw_secs: f32,
     /// How fast KRATOS moves the pointer and types: calm | normal | fast.
     pub pace: String,
-    /// How much instrument detail the HUD shows: calm | full.
-    pub density: String,
 }
 
 impl Default for HudConfig {
@@ -569,6 +570,7 @@ impl Default for HudConfig {
             width: 1600,
             height: 900,
             show_fps: true,
+            density: "calm".into(),
             idle_fps: 30,
             transparent: false,
             backdrop: "acrylic".into(),
@@ -592,7 +594,6 @@ impl Default for HudConfig {
             auto_draw: true,
             auto_draw_secs: crate::ink::AUTO_HOLD_SECS,
             pace: "normal".into(),
-            density: "calm".into(),
         }
     }
 }

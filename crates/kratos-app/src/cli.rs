@@ -315,10 +315,10 @@ pub struct SnapshotArgs {
     /// Mode to render: idle, listening, thinking, executing, speaking or halted
     #[arg(long, default_value = "executing", value_parser = parse_mode)]
     pub mode: AssistantMode,
-    /// Capture with the SETTINGS panel open
+    /// Capture with Settings open
     #[arg(long)]
     pub settings: bool,
-    /// Also open one Settings sheet: wake, routines, connectors, memory, instructions or learned
+    /// Open Settings on one section: general, voice, brain, accounts, connectors, memory, routines, phone, privacy, appearance or about
     #[arg(long, value_name = "NAME")]
     pub sheet: Option<String>,
     /// Render with a transparent window over a neutral wallpaper (shows what bleeds through)

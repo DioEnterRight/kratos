@@ -15,7 +15,7 @@
 use crate::platform;
 use crate::runtime::KratosRuntime;
 use kratos_core::wakeprefs::WakePrefs;
-use kratos_core::{FeedKind, HealthCheck, KratosConfig, KratosEvent, Speaker, ToastLevel, WakeSource};
+use kratos_core::{FeedKind, HealthCheck, KratosConfig, KratosEvent, Speaker, WakeSource};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -151,45 +151,6 @@ pub fn register(on: bool) -> Option<String> {
         }
     }
     (on && state.approved == Some(false)).then(|| "Windows has this turned off. Enable it in Task Manager, Startup apps.".into())
-}
-
-/// The WAKE · STARTUP sheet's SAVE: kratos.toml, the Run entry, hot reload.
-pub fn save(rt: &Arc<KratosRuntime>, mut prefs: WakePrefs) {
-    let rt = rt.clone();
-    let spawned = std::thread::Builder::new().name("kratos-wake-save".into()).spawn(move || {
-        let outcome = (|| -> Result<String, String> {
-            prefs.validate()?;
-            if prefs.wake_word && !crate::wakeword::exists() {
-                return Err("enroll the wake word first (ENROLL)".into());
-            }
-            rt.save_config_with(|existing| kratos_core::wakeprefs::apply_to_toml(existing, &prefs))?;
-            let mut notes = Vec::new();
-            let state = platform::startup_state();
-            if prefs.start_with_windows != state.command.is_some() {
-                match platform::set_startup(prefs.start_with_windows) {
-                    Ok(m) => notes.push(m),
-                    Err(e) => notes.push(format!("Start with Windows: {e}")),
-                }
-            }
-            if prefs.start_with_windows && state.approved == Some(false) {
-                notes.push("Start with Windows is disabled in Task Manager › Startup apps; enable it there too.".into());
-            }
-            Ok(notes.join(" "))
-        })();
-        match outcome {
-            Ok(notes) => {
-                rt.bus.toast(ToastLevel::Info, if notes.is_empty() { "Saved.".to_string() } else { format!("Saved. {notes}") });
-            }
-            Err(e) => {
-                tracing::warn!("wake & startup not saved: {e}");
-                rt.bus.toast(ToastLevel::Warning, format!("Not saved: {e}"));
-            }
-        }
-        rt.publish_settings(false);
-    });
-    if let Err(e) = spawned {
-        tracing::error!("cannot save wake & startup settings: {e}");
-    }
 }
 
 /// Doctor lines: speech-to-text route, wake word, Start with Windows, activity log.

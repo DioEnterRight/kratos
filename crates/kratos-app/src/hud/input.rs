@@ -7,12 +7,9 @@
 //! Ctrl+C copy input (or the last reply) · Ctrl+L clear · PgUp/PgDn feed ·
 //! F11 fullscreen · Ctrl+Q quit.
 
-use super::connectors::opens_connectors;
-use super::settings::{combo_label, opens_settings, PanelAction, SettingsHit};
+use super::settings::{combo_label, opens, Press};
 use super::state::{Effect, Hit, HudState};
 use super::ui::Rect;
-use super::voicelock::EnrollHit;
-use super::wake::WakeKey;
 use crate::link::HudCommand;
 use kratos_core::AssistantMode;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -220,102 +217,17 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
     }
     if pressed {
         state.note_activity();
-        // the memory sheet is modal: typing searches, Enter runs it, Esc leaves the field / closes
-        if state.settings.memory.open {
-            if matches!(key, Key::Named(NamedKey::F11)) || (ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"))) {
-                // fullscreen and quit still work
-            } else {
-                let action = state.settings.memory.key(key, text, ctrl && !alt);
-                panel_action(state, action);
-                return true;
-            }
-        }
-        // the LEARNED sheet is modal: typing edits the chosen lesson, Enter saves, Delete removes, Esc leaves
-        if state.settings.learned.open {
-            if matches!(key, Key::Named(NamedKey::F11)) || (ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"))) {
-                // fullscreen and quit still work
-            } else {
-                if ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
-                    if state.settings.learned.selected.is_some() {
-                        state.settings.learned.focus = true;
-                        state.push_effect(Effect::Paste);
-                    }
-                    return true;
-                }
-                if !repeat || !matches!(key, Key::Named(NamedKey::Escape)) {
-                    let action = state.settings.learned.key(key, text, ctrl && !alt);
-                    panel_action(state, action);
-                }
-                return true;
-            }
-        }
-        // the INSTRUCTIONS sheet is modal: typing edits, Enter adds a line, Ctrl+Enter saves, Esc leaves
-        if state.settings.instructions.open {
-            if matches!(key, Key::Named(NamedKey::F11)) || (ctrl && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("q"))) {
-                // fullscreen and quit still work
-            } else {
-                if ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
-                    state.settings.instructions.focus = true;
-                    state.push_effect(Effect::Paste);
-                    return true;
-                }
-                if !repeat || !matches!(key, Key::Named(NamedKey::Escape)) {
-                    let action = state.settings.instructions.key(key, text, ctrl && !alt);
-                    panel_action(state, action);
-                }
-                return true;
-            }
-        }
-        // the voice lock enrollment sheet is modal: Enter/Space record or stop, Esc cancels
-        if state.settings.enroll.open {
-            let action = match key {
-                Key::Named(NamedKey::Escape) if !repeat => state.settings.click(SettingsHit::Enroll(EnrollHit::Cancel)),
-                Key::Named(NamedKey::Enter | NamedKey::Space) if !repeat => state.settings.click(SettingsHit::Enroll(EnrollHit::Primary)),
-                _ => None,
-            };
-            panel_action(state, action);
-            return true;
-        }
-        if state.connectors.open {
-            if let Some(consumed) = connectors_key(state, key, text, repeat, mods) {
-                return consumed;
-            }
-        }
-        // the wake & startup sheet is modal over SETTINGS
-        if state.settings.wake.open {
-            let wk = match key {
-                Key::Named(NamedKey::Escape) if !repeat => WakeKey::Escape,
-                Key::Named(NamedKey::Enter) if !repeat => WakeKey::Enter,
-                Key::Named(NamedKey::Tab) => WakeKey::Tab { back: mods.shift_key() },
-                Key::Named(NamedKey::Backspace) => WakeKey::Backspace { word: mods.control_key() },
-                Key::Character(c) if mods.control_key() && !mods.alt_key() && c.eq_ignore_ascii_case("v") => {
-                    state.push_effect(Effect::Paste);
-                    WakeKey::Other
-                }
-                _ if mods.control_key() && !mods.alt_key() => WakeKey::Other,
-                _ => match text.map(|t| t.chars().filter(|c| !c.is_control()).collect::<String>()) {
-                    Some(t) if !t.is_empty() => WakeKey::Typed(t),
-                    _ => WakeKey::Other,
-                },
-            };
-            let action = state.settings.wake.key(wk);
-            panel_action(state, action);
-            return true;
-        }
-        // the ROUTINES & ALERTS sheet is modal over SETTINGS: Esc closes it
-        if state.settings.routines.open {
-            if matches!(key, Key::Named(NamedKey::Escape)) && !repeat {
-                state.settings.routines.hide();
-            }
-            return true;
-        }
-        if state.settings.open {
-            if let Some(consumed) = settings_key(state, key, text, repeat, mods) {
+        // Settings is modal: it takes the keyboard while it is open
+        if state.settings.open || state.settings.enroll.open {
+            if let Some(consumed) = settings_key(state, key, text, pressed, repeat, mods) {
                 return consumed;
             }
         }
     }
     if !pressed {
+        if state.settings.open {
+            settings_key(state, key, text, pressed, repeat, mods);
+        }
         if matches!(key, Key::Named(NamedKey::Control)) {
             if let Some(card) = state.confirm.as_mut() {
                 card.hold_key = false;
@@ -401,33 +313,9 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
             if !repeat {
                 if let Some(directive) = line.submit() {
                     line.last_edit = now;
-                    if opens_connectors(&directive) {
-                        state.open_connectors();
-                        state.push_effect(Effect::Command(HudCommand::OpenConnectors));
-                        return true;
-                    }
-                    if super::memory::opens_memory(&directive) {
-                        // "memory" opens the memory sheet here; it never goes to the brain
-                        state.open_settings();
-                        let action = state.settings.memory.show();
-                        panel_action(state, action);
-                        return true;
-                    }
-                    if super::learned::opens_learned(&directive) {
-                        state.open_settings();
-                        state.settings.learned.show();
-                        return true;
-                    }
-                    if super::instructions::opens_instructions(&directive) {
-                        // "instructions" opens the owner-instructions sheet; it never goes to the brain
-                        state.open_settings();
-                        state.settings.instructions.show();
-                        return true;
-                    }
-                    if opens_settings(&directive) {
-                        // "settings" opens the panel here; it never goes to the brain
-                        state.open_settings();
-                        state.push_effect(Effect::Command(HudCommand::OpenSettings));
+                    if let Some(section) = opens(&directive) {
+                        // these open Settings here; they never go to the brain
+                        state.open_settings_at(section);
                         return true;
                     }
                     line.focused = true;
@@ -505,19 +393,6 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
     false
 }
 
-/// Route a panel interaction's result to the shell.
-pub fn panel_action(state: &mut HudState, action: Option<PanelAction>) {
-    match action {
-        Some(PanelAction::Command(HudCommand::OpenConnectors)) => {
-            state.open_connectors();
-            state.push_effect(Effect::Command(HudCommand::OpenConnectors));
-        }
-        Some(PanelAction::Command(command)) => state.push_effect(Effect::Command(command)),
-        Some(PanelAction::OrbColor(hex)) => state.push_effect(Effect::OrbColor(hex)),
-        Some(PanelAction::Close) | None => {}
-    }
-}
-
 /// Display name of a key for the hold-to-talk capture (`Space`, `K`, `F5`).
 fn key_name(key: &Key) -> Option<String> {
     match key {
@@ -541,117 +416,19 @@ fn key_name(key: &Key) -> Option<String> {
     }
 }
 
-/// Keys while the CONNECTORS sheet is open (same contract as [`settings_key`]).
-fn connectors_key(state: &mut HudState, key: &Key, text: Option<&str>, repeat: bool, mods: ModifiersState) -> Option<bool> {
-    let ctrl = mods.control_key();
-    let alt = mods.alt_key();
-    let panel = &mut state.connectors;
-    match key {
-        Key::Named(NamedKey::Escape) => {
-            if !repeat {
-                panel.escape();
-            }
-            return Some(true);
-        }
-        Key::Named(NamedKey::F11) => return None,
-        Key::Named(NamedKey::Enter) => {
-            if !repeat {
-                if let Some(command) = panel.enter() {
-                    state.push_effect(Effect::Command(command));
-                }
-            }
-            return Some(true);
-        }
-        Key::Named(NamedKey::Tab) => {
-            panel.tab(mods.shift_key());
-            return Some(true);
-        }
-        Key::Named(NamedKey::Backspace) => {
-            panel.backspace(ctrl);
-            return Some(true);
-        }
-        _ => {}
-    }
-    if ctrl && !alt {
-        if let Key::Character(c) = key {
-            return match c.to_ascii_lowercase().as_str() {
-                "q" => None,
-                "v" => {
-                    state.push_effect(Effect::Paste);
-                    Some(true)
-                }
-                _ => Some(true),
-            };
-        }
-    }
-    if let Some(t) = text {
-        let printable: String = t.chars().filter(|c| !c.is_control()).collect();
-        if !printable.is_empty() {
-            state.connectors.insert(&printable);
-        }
-    }
-    Some(true)
-}
-
-/// Keys while the SETTINGS panel is open. `Some(consumed)` = handled here;
-/// `None` = fall through to the HUD shortcuts (F11, Ctrl+Q).
-fn settings_key(state: &mut HudState, key: &Key, text: Option<&str>, repeat: bool, mods: ModifiersState) -> Option<bool> {
-    let ctrl = mods.control_key();
-    let alt = mods.alt_key();
-    let panel = &mut state.settings;
-    if panel.capturing_ptt && !matches!(key, Key::Named(NamedKey::Escape)) {
-        if !repeat {
-            let combo = key_name(key).and_then(|k| combo_label(ctrl, alt, mods.shift_key(), mods.super_key(), &k));
-            panel.capture_ptt(combo);
-        }
+/// A key for Settings. `Some(consumed)` = handled there; `None` = fall through
+/// to the HUD shortcuts (F11, Ctrl+Q).
+fn settings_key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, repeat: bool, mods: ModifiersState) -> Option<bool> {
+    let (ctrl, alt, shift) = (mods.control_key(), mods.alt_key(), mods.shift_key());
+    if pressed && ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("v")) {
+        state.push_effect(Effect::Paste);
         return Some(true);
     }
-    match key {
-        Key::Named(NamedKey::Escape) => {
-            if !repeat {
-                panel.escape();
-            }
-            return Some(true);
-        }
-        Key::Named(NamedKey::F11) => return None,
-        Key::Named(NamedKey::Enter) => {
-            if !repeat {
-                let action = state.settings.save();
-                panel_action(state, action);
-            }
-            return Some(true);
-        }
-        Key::Named(NamedKey::Tab) => {
-            panel.tab(mods.shift_key());
-            return Some(true);
-        }
-        Key::Named(NamedKey::Backspace) => {
-            panel.backspace(ctrl);
-            return Some(true);
-        }
-        _ => {}
-    }
-    if ctrl && !alt {
-        if let Key::Character(c) = key {
-            match c.to_ascii_lowercase().as_str() {
-                "q" => return None,
-                "v" => {
-                    state.push_effect(Effect::Paste);
-                    return Some(true);
-                }
-                _ => return Some(true),
-            }
-        }
-    }
-    if let Some(t) = text {
-        if !(ctrl && !alt) {
-            let printable: String = t.chars().filter(|c| !c.is_control()).collect();
-            if !printable.is_empty() {
-                state.settings.insert(&printable);
-            }
-        }
-    }
-    Some(true)
+    let combo = key_name(key).and_then(|k| combo_label(ctrl, alt, shift, mods.super_key(), &k));
+    let now = state.now;
+    let ours = state.settings.key(Press { key, text, pressed, repeat, ctrl, alt, shift, combo }, now);
+    state.drain_settings();
+    ours.then_some(true)
 }
 
 /// Coordinate space of a hit region.
@@ -743,20 +520,12 @@ pub fn pointer_down(state: &mut HudState, hit: Option<Hit>) {
                 }
             }
         }
-        Some(Hit::Settings(SettingsHit::Memory(super::memory::MemHit::Wipe))) => {
-            let now = state.now;
-            state.settings.memory.hold_start(now);
-        }
+        // (rows press and drag through `settings_press`, which knows the pointer)
         Some(Hit::Field) | Some(Hit::Feed) => {
             state.line.focused = true;
-            if state.settings.open {
-                state.settings.focus = None;
-            }
-            if state.connectors.open {
-                state.connectors.focus = None;
-            }
+            state.settings.focus = None;
         }
-        None => state.line.focused = !state.settings.open && !state.connectors.open,
+        None => state.line.focused = !state.settings.open,
         _ => {}
     }
 }
@@ -766,7 +535,8 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
     if let Some(card) = state.confirm.as_mut() {
         card.hold_mouse = false;
     }
-    state.settings.memory.hold_release();
+    let now = state.now;
+    state.settings.release(now);
     let pressed = state.pressed.take();
     let Some(h) = hit.filter(|h| Some(*h) == pressed) else {
         return;
@@ -789,19 +559,16 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
         Hit::Gear => {
             if state.settings.open {
                 state.settings.hide();
+                state.drain_settings();
             } else {
                 state.open_settings();
                 state.push_effect(Effect::Command(HudCommand::OpenSettings));
             }
         }
         Hit::Settings(h) => {
-            let action = state.settings.click(h);
-            panel_action(state, action);
-        }
-        Hit::Connectors(h) => {
-            if let Some(command) = state.connectors.click(h) {
-                state.push_effect(Effect::Command(command));
-            }
+            let now = state.now;
+            state.settings.click(h, now);
+            state.drain_settings();
         }
         Hit::Stop | Hit::Field | Hit::ConfirmHold | Hit::Feed | Hit::Core => {}
     }
@@ -809,7 +576,9 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
 
 /// Mouse wheel (`lines` > 0 scrolls up/back to newer entries).
 pub fn wheel(state: &mut HudState, hit: Option<Hit>, lines: f32) {
-    if hit == Some(Hit::Feed) {
+    if matches!(hit, Some(Hit::Settings(_))) {
+        state.settings.wheel(lines);
+    } else if hit == Some(Hit::Feed) {
         let max = state.feed.len().saturating_sub(1) as f32;
         state.feed_scroll = (state.feed_scroll - lines).clamp(0.0, max);
     }
