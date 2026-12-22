@@ -453,3 +453,36 @@ fn fallback_chain_stops_on_final_errors_and_cools_bad_keys_for_long() {
     assert!(chain.cooldowns()[0].1 >= 590, "a rejected key is not retried for ten minutes");
     assert_eq!(chain.cooldowns()[1].1, 0);
 }
+
+#[test]
+fn used_up_gemini_quota_moves_to_another_model_then_says_so_once() {
+    let daily = || {
+        Reply::json(
+            429,
+            json!({ "error": { "code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED", "details": [
+                { "@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{ "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] },
+                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "30s" }
+            ] } }),
+        )
+    };
+    let answer = Reply::ok(
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "role": "model", "parts": [{ "text": "Lite here." }] } }] }),
+    );
+    let server = MockServer::start(vec![daily(), answer, daily()]);
+    let primary = Arc::new(gemini(&server, "gemini-flash-latest").with_alternates(&["gemini-flash-lite-latest"]));
+    let chain = FallbackBrain::new(vec![primary, Arc::new(Counting::ok("offline"))]);
+
+    let first = chain.chat(&convo(), &tools()).unwrap();
+    assert_eq!((first.text.as_str(), first.provider.as_str()), ("Lite here.", "gemini · gemini-flash-lite-latest"));
+
+    let second = chain.chat(&convo(), &tools()).unwrap();
+    assert!(second.text.starts_with("The model quota is used up, back in about "), "{}", second.text);
+    let third = chain.chat(&convo(), &tools()).unwrap();
+    assert!(!third.text.contains("quota"), "said once: {}", third.text);
+
+    let paths: Vec<String> = server.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths.len(), 3, "exhausted models are not asked again: {paths:?}");
+    assert!(paths[0].contains("gemini-flash-latest:"));
+    assert!(paths[1].contains("gemini-flash-lite-latest:"));
+    assert!(paths[2].contains("gemini-flash-lite-latest:"), "the daily-quota model stays out until reset");
+}
