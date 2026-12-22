@@ -220,6 +220,18 @@ pub fn intent_for(t: &str) -> Option<Intent> {
         | "tumne kya badla"
         | "kya change kiya"
         | "tumne kya change kiya" => op("changes"),
+        "prove it"
+        | "show me proof"
+        | "show the receipt"
+        | "receipt"
+        | "what did you do"
+        | "what did you just do"
+        | "did you really do it"
+        | "saboot dikhao"
+        | "saboot do"
+        | "kya kiya"
+        | "tumne kya kiya"
+        | "kya kiya tumne" => op("receipt"),
         "clear history"
         | "clear your history"
         | "clear the history"
@@ -284,6 +296,13 @@ mod tests {
         for (t, op) in [("cloak", "cloak"), ("sab chupa do", "cloak"), ("uncloak", "uncloak"), ("Kratos, decloak", "uncloak")] {
             let (id, args) = route(t);
             assert_eq!((id, args["op"].as_str()), ("workspace_matrix", Some(op)), "{t}");
+        }
+    }
+
+    #[test]
+    fn receipt_phrases() {
+        for t in ["prove it", "what did you do?", "saboot dikhao", "tumne kya kiya"] {
+            assert_eq!(route(t).1["op"], "receipt", "{t}");
         }
     }
 

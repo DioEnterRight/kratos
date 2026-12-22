@@ -7,6 +7,7 @@ pub mod cloak;
 pub mod desks;
 pub mod nl;
 pub mod pointing;
+pub mod receipts;
 pub mod rewind;
 pub mod world;
 
@@ -47,6 +48,8 @@ pub struct Signature {
     /// a hash of the text that replaced them.
     clips: Mutex<HashMap<u64, String>>,
     task: Mutex<TaskClock>,
+    /// Receipts of recent tasks (loaded on first use).
+    book: Mutex<Option<receipts::Book>>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,6 +76,7 @@ impl Signature {
             journal: Mutex::new(None),
             clips: Mutex::default(),
             task: Mutex::default(),
+            book: Mutex::default(),
         }
     }
 
@@ -129,32 +133,35 @@ impl Signature {
 
 /// What the engine read before running a call.
 pub(crate) struct Mark {
+    cap: String,
     pre: Option<rewind::Pre>,
 }
 
 /// Call before a capability runs.
 pub(crate) fn before(e: &CapabilityEngine, cap: &str, args: &Value) -> Mark {
     let rewind = e.signature.rewind_on.load(Ordering::Relaxed);
-    Mark { pre: rewind.then(|| rewind::capture(e, cap, args)).flatten() }
+    Mark { cap: cap.to_string(), pre: rewind.then(|| rewind::capture(e, cap, args)).flatten() }
 }
 
 /// Call after it ran: journal what really changed.
 pub(crate) fn after(e: &CapabilityEngine, mark: Mark, args: &Value, out: &CapabilityOutcome) {
-    if !out.ok || out.needs_confirmation {
+    if out.needs_confirmation {
         return;
     }
     // the call may have just switched rewind off
-    if let Some(pre) = mark.pre.filter(|_| e.signature.rewind_on.load(Ordering::Relaxed)) {
-        let lines = rewind::commit(e, pre, args, out);
-        if !lines.is_empty() {
-            let (task, _) = e.signature.task_now();
-            let now = kratos_core::unix_ms();
-            with_journal(e, |journal| {
-                for (what, change) in lines {
-                    journal.push(now, task, kratos_core::safety::redact_secrets(&what), change);
-                }
-            });
-        }
+    let pre = mark.pre.filter(|_| out.ok && e.signature.rewind_on.load(Ordering::Relaxed));
+    let lines = pre.map(|pre| rewind::commit(e, pre, args, out)).unwrap_or_default();
+    if e.signature.receipts_on.load(Ordering::Relaxed) {
+        receipts::note(e, &mark.cap, args, out, &lines);
+    }
+    if !lines.is_empty() {
+        let (task, _) = e.signature.task_now();
+        let now = kratos_core::unix_ms();
+        with_journal(e, |journal| {
+            for (what, change) in lines {
+                journal.push(now, task, kratos_core::safety::redact_secrets(&what), change);
+            }
+        });
     }
 }
 
@@ -220,7 +227,7 @@ pub(crate) fn undo_organize(e: &CapabilityEngine, legacy: &Path) -> Result<Capab
 pub(crate) fn is_op(cap: &str, a: &Args) -> bool {
     let op = a.op("");
     match cap {
-        "macro_protocol" => matches!(op.as_str(), "rewind" | "changes" | "history_clear"),
+        "macro_protocol" => matches!(op.as_str(), "rewind" | "changes" | "history_clear" | "receipt"),
         "workspace_matrix" => {
             matches!(op.as_str(), "desk_save" | "desk_open" | "desks" | "desk_delete" | "desk_back" | "cloak" | "uncloak")
         }
@@ -245,6 +252,7 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
         };
     }
     match a.op("").as_str() {
+        "receipt" => receipts::run(e),
         "rewind" => {
             let n = a.u64("n").unwrap_or(1).max(1);
             let scope = match a.str("scope").as_deref() {
@@ -275,9 +283,10 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
             with_journal(e, |j| j.entries.clear());
             lock(&e.signature.clips).clear();
             e.signature.ears.clear();
+            receipts::with_book(e, |book| book.receipts.clear());
             outcome("History cleared. What I did before can no longer be undone or recalled.", json!({ "cleared": true }))
         }
-        _ => Err(unknown_op(cap, &a.op(""), "rewind {scope?, n?} | changes | history_clear")),
+        _ => Err(unknown_op(cap, &a.op(""), "rewind {scope?, n?} | changes | receipt | history_clear")),
     }
 }
 
