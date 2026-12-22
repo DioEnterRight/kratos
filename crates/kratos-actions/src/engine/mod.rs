@@ -128,6 +128,8 @@ pub struct CapabilityEngine {
     pub plans: crate::plans::PlanHub,
     /// Screen drawing: `[hud] auto_draw` and the last automatic mark.
     pub(crate) draw: draw::DrawState,
+    /// Rewind, pointing, desks, cloak and receipts.
+    pub signature: crate::signature::Signature,
 }
 
 /// Typed access to a JSON argument object.
@@ -332,6 +334,7 @@ impl CapabilityEngine {
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));
         let plans = crate::plans::PlanHub::new(ctx.config.resolved_memory_db(&ctx.config_path));
         let draw = draw::DrawState::new(&ctx.config.hud);
+        let signature = crate::signature::Signature::new(ctx.config.history);
         Self {
             mind,
             plans,
@@ -357,6 +360,7 @@ impl CapabilityEngine {
             settings_port: RwLock::new(None),
             confirm_destructive,
             draw,
+            signature,
         }
     }
 
@@ -515,7 +519,10 @@ impl CapabilityEngine {
             return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
         }
         if id.trim() == kratos_core::autopilot::SETTINGS_TOOL {
-            return self.kratos_settings(&args, confirmed);
+            let mark = crate::signature::before(self, id.trim(), &args);
+            let out = self.kratos_settings(&args, confirmed);
+            crate::signature::after(self, mark, &args, &out);
+            return out;
         }
         let Some(cap) = crate::registry::find(id.trim()) else {
             return CapabilityOutcome::error(format!("Unknown capability `{id}`. Known ids: {}", crate::registry::ids().join(", ")));
@@ -548,6 +555,7 @@ impl CapabilityEngine {
         let watch = launching.and_then(|app| {
             self.ctx.hooks.watch_window(crate::verify::WindowExpect::for_app(&app), crate::verify::LAUNCH_DEADLINE).map(|w| (app, w))
         });
+        let mark = crate::signature::before(self, cap.id, &args);
         kratos_core::latency::mark(kratos_core::latency::Stage::ActionStart);
         let started = std::time::Instant::now();
         let mut out = match self.dispatch(cap.id, &args, confirmed) {
@@ -611,6 +619,7 @@ impl CapabilityEngine {
                 }
             }
         }
+        crate::signature::after(self, mark, &args, &out);
         out
     }
 
@@ -679,6 +688,7 @@ impl CapabilityEngine {
             "workspace_recall" => knowledge::workspace_recall(self, &a),
             "workspace_matrix" => knowledge::workspace_matrix(self, &a),
             "war_room" => desktop::war_room(self, &a),
+            "macro_protocol" if crate::signature::is_op(id, &a) => crate::signature::run(self, id, &a, confirmed),
             "macro_protocol" if crate::routines::hub::is_routine_op(&a) => crate::routines::hub::macro_routines(self, &a, confirmed),
             "macro_protocol" if crate::plans::hub::is_plan_op(&a) => crate::plans::hub::macro_plans(self, &a, confirmed),
             "macro_protocol" => knowledge::macros(self, &a, confirmed),

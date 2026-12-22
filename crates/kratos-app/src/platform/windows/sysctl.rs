@@ -292,6 +292,9 @@ mod imp {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
         let mode = arg.get("mode").and_then(Value::as_str).unwrap_or("toggle");
         let light_now = read_dword("AppsUseLightTheme").unwrap_or(1) != 0;
+        if mode == "read" {
+            return Ok(json!({ "mode": if light_now { "light" } else { "dark" } }));
+        }
         let light = portable::next_light(mode, light_now).ok_or_else(|| KratosError::Denied(format!("unknown theme mode `{mode}`")))?;
         write_dword("AppsUseLightTheme", u32::from(light))?;
         write_dword("SystemUsesLightTheme", u32::from(light))?;
@@ -312,11 +315,12 @@ mod imp {
     /// `{"kind": "wifi" | "bluetooth", "on": bool}`.
     pub fn radio(arg: &Value) -> Result<Value> {
         let kind = arg.get("kind").and_then(Value::as_str).unwrap_or("").to_string();
-        let on = arg.get("on").and_then(Value::as_bool).ok_or_else(|| KratosError::Denied("`on` must be true or false".into()))?;
+        // without `on`: report the state and change nothing
+        let on = arg.get("on").and_then(Value::as_bool);
         RADIO_WORKER.run(Duration::from_secs(12), move || set_radio(&kind, on))
     }
 
-    fn set_radio(kind: &str, on: bool) -> Result<Value> {
+    fn set_radio(kind: &str, on: Option<bool>) -> Result<Value> {
         use windows::Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState};
         let want = match kind {
             "wifi" => RadioKind::WiFi,
@@ -340,6 +344,10 @@ mod imp {
             if radio.Kind().map_err(backend("radio kind"))? != want {
                 continue;
             }
+            let was = radio.State().map(|s| s == RadioState::On).map_err(backend("radio state"))?;
+            let Some(on) = on else {
+                return Ok(json!({ "radio": kind, "on": was }));
+            };
             let status = await_winrt!(
                 radio.SetStateAsync(if on { RadioState::On } else { RadioState::Off }).map_err(backend("radio switch"))?,
                 deadline,
@@ -350,7 +358,7 @@ mod imp {
             }
             let state = radio.State().map(|s| s == RadioState::On).unwrap_or(on);
             let name = radio.Name().map(|n| n.to_string()).unwrap_or_default();
-            return Ok(json!({ "radio": kind, "name": name, "on": state }));
+            return Ok(json!({ "radio": kind, "name": name, "on": state, "was": was }));
         }
         Err(KratosError::NotConfigured(format!("no {label} adapter is present")))
     }

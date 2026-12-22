@@ -1123,6 +1123,7 @@ How you work:\n\
 
         self.turn_stops.store(self.engine.guard.stop_generation(), Ordering::SeqCst);
         self.engine.guard.set_utterance(text);
+        self.engine.signature.begin_task(text);
         let Some(epoch) = gate.begin_run() else {
             let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);

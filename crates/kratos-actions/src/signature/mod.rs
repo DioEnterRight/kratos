@@ -1,0 +1,275 @@
+//! The signature features: Rewind, This and there, Desks, Cloak and Receipts.
+//!
+//! One hook pair in the engine ([`before`] / [`after`]) sees every capability
+//! call, whatever route it came by (typed, spoken, live voice, routine, MCP).
+
+pub mod nl;
+pub mod rewind;
+pub mod world;
+
+#[cfg(test)]
+pub(crate) mod testworld;
+
+use crate::engine::{outcome, unknown_op, Args, CapabilityEngine};
+use kratos_core::history::HistoryConfig;
+use kratos_core::{CapabilityOutcome, FeedKind, KratosError, Result};
+use kratos_memory::MemoryMode;
+use rewind::{Journal, Scope};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+/// A request older than this no longer collects changes.
+const TASK_GAP_MS: u64 = 90_000;
+
+#[derive(Default)]
+struct TaskClock {
+    id: u64,
+    asked: String,
+    last_ms: u64,
+}
+
+/// State shared by the signature features; one per engine.
+pub struct Signature {
+    rewind_on: AtomicBool,
+    receipts_on: AtomicBool,
+    pointer_on: AtomicBool,
+    journal: Mutex<Option<Journal>>,
+    /// Earlier clipboard texts, in RAM only (they may be passwords), keyed by
+    /// a hash of the text that replaced them.
+    clips: Mutex<HashMap<u64, String>>,
+    task: Mutex<TaskClock>,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Write through a temporary file so a crash never leaves half a journal.
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
+    std::fs::rename(&tmp, path)
+}
+
+impl Signature {
+    pub fn new(history: HistoryConfig) -> Self {
+        Self {
+            rewind_on: AtomicBool::new(history.rewind),
+            receipts_on: AtomicBool::new(history.receipts),
+            pointer_on: AtomicBool::new(history.pointer),
+            journal: Mutex::new(None),
+            clips: Mutex::default(),
+            task: Mutex::default(),
+        }
+    }
+
+    /// The switches as they are now.
+    pub fn history(&self) -> HistoryConfig {
+        HistoryConfig {
+            rewind: self.rewind_on.load(Ordering::Relaxed),
+            receipts: self.receipts_on.load(Ordering::Relaxed),
+            pointer: self.pointer_on.load(Ordering::Relaxed),
+        }
+    }
+
+    /// A new request from the user: what changes next belongs together.
+    pub fn begin_task(&self, asked: &str) {
+        let mut task = lock(&self.task);
+        task.id += 1;
+        task.asked = kratos_core::safety::redact_secrets(asked.trim());
+        task.last_ms = kratos_core::unix_ms();
+    }
+
+    /// Like [`Self::begin_task`], but repeated tool calls of one spoken turn
+    /// stay in the same task.
+    pub fn continue_task(&self, asked: &str) {
+        let same = lock(&self.task).asked == kratos_core::safety::redact_secrets(asked.trim());
+        if !same {
+            self.begin_task(asked);
+        }
+    }
+
+    /// The running task's number and words, starting a fresh one after a gap.
+    fn task_now(&self) -> (u64, String) {
+        let now = kratos_core::unix_ms();
+        let mut task = lock(&self.task);
+        if task.id == 0 || now.saturating_sub(task.last_ms) > TASK_GAP_MS {
+            task.id += 1;
+            task.asked.clear();
+        }
+        task.last_ms = now;
+        (task.id, task.asked.clone())
+    }
+
+    pub(crate) fn keep_clipboard(&self, replaced_by: u64, previous: String) {
+        let mut clips = lock(&self.clips);
+        if clips.len() >= 8 {
+            clips.clear();
+        }
+        clips.insert(replaced_by, previous);
+    }
+
+    pub(crate) fn take_clipboard(&self, replaced_by: u64) -> Option<String> {
+        lock(&self.clips).remove(&replaced_by)
+    }
+}
+
+/// What the engine read before running a call.
+pub(crate) struct Mark {
+    pre: Option<rewind::Pre>,
+}
+
+/// Call before a capability runs.
+pub(crate) fn before(e: &CapabilityEngine, cap: &str, args: &Value) -> Mark {
+    let rewind = e.signature.rewind_on.load(Ordering::Relaxed);
+    Mark { pre: rewind.then(|| rewind::capture(e, cap, args)).flatten() }
+}
+
+/// Call after it ran: journal what really changed.
+pub(crate) fn after(e: &CapabilityEngine, mark: Mark, args: &Value, out: &CapabilityOutcome) {
+    if !out.ok || out.needs_confirmation {
+        return;
+    }
+    // the call may have just switched rewind off
+    if let Some(pre) = mark.pre.filter(|_| e.signature.rewind_on.load(Ordering::Relaxed)) {
+        let lines = rewind::commit(e, pre, args, out);
+        if !lines.is_empty() {
+            let (task, _) = e.signature.task_now();
+            let now = kratos_core::unix_ms();
+            with_journal(e, |journal| {
+                for (what, change) in lines {
+                    journal.push(now, task, kratos_core::safety::redact_secrets(&what), change);
+                }
+            });
+        }
+    }
+}
+
+/// The history file, in long-term memory mode only: short-term and off keep
+/// everything in RAM.
+pub(crate) fn history_file(e: &CapabilityEngine, name: &str) -> Option<PathBuf> {
+    (e.mind.mode() == MemoryMode::LongTerm).then(|| e.data_dir().join(name))
+}
+
+/// Read or change the journal (loaded on first use, saved after).
+pub(crate) fn with_journal<R>(e: &CapabilityEngine, f: impl FnOnce(&mut Journal) -> R) -> R {
+    let mut slot = lock(&e.signature.journal);
+    let file = history_file(e, "rewind.json");
+    let journal = slot.get_or_insert_with(|| file.as_deref().map(Journal::load).unwrap_or_default());
+    let out = f(journal);
+    journal.trim(kratos_core::unix_ms());
+    if let Some(file) = file {
+        if let Err(err) = journal.save(&file) {
+            tracing::warn!("could not save the rewind journal: {err}");
+        }
+    }
+    out
+}
+
+fn say_undo(e: &CapabilityEngine, scope: Scope) -> Result<CapabilityOutcome> {
+    if !e.signature.rewind_on.load(Ordering::Relaxed) {
+        return outcome("Rewind is switched off, so I have nothing to take back.", json!({ "undone": 0 }));
+    }
+    let now = kratos_core::unix_ms();
+    let report = with_journal(e, |journal| rewind::undo(e, journal, scope, now));
+    let mut said = report.say();
+    if report.results.is_empty() {
+        said = match scope {
+            Scope::Minutes(m) => format!("I changed nothing in the last {m} minutes."),
+            Scope::Organize => "There is no organise to undo.".into(),
+            _ => said,
+        };
+    }
+    e.ctx.bus.feed(FeedKind::Result, "Rewind", said.clone(), Some(report.done() > 0 || report.results.is_empty()), None);
+    outcome(said, json!({ "undone": report.done() }))
+}
+
+/// `file_controller undo`: the latest organise, from the journal or, for one
+/// made before this journal existed, from the organise file itself.
+pub(crate) fn undo_organize(e: &CapabilityEngine, legacy: &Path) -> Result<CapabilityOutcome> {
+    let journalled = with_journal(e, |j| !j.select(Scope::Organize, kratos_core::unix_ms()).is_empty());
+    if journalled {
+        let out = say_undo(e, Scope::Organize)?;
+        let _ = std::fs::remove_file(legacy);
+        return Ok(out);
+    }
+    let v = crate::files::undo_organize(legacy)?;
+    let restored = v["restored"].as_u64().unwrap_or(0);
+    let said = if restored == 0 {
+        "There was nothing to undo.".to_string()
+    } else {
+        format!("Restored {restored} file(s) to their original places.")
+    };
+    outcome(said, v)
+}
+
+/// Is this call one of the signature operations (hosted on existing ids)?
+pub(crate) fn is_op(cap: &str, a: &Args) -> bool {
+    let op = a.op("");
+    match cap {
+        "macro_protocol" => matches!(op.as_str(), "rewind" | "changes" | "history_clear"),
+        _ => false,
+    }
+}
+
+pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, _confirmed: bool) -> Result<CapabilityOutcome> {
+    match a.op("").as_str() {
+        "rewind" => {
+            let n = a.u64("n").unwrap_or(1).max(1);
+            let scope = match a.str("scope").as_deref() {
+                Some("minutes") => Scope::Minutes(n),
+                Some("steps") => Scope::Steps(n as usize),
+                Some("all") => Scope::All,
+                Some("organize") => Scope::Organize,
+                Some("last") | None => Scope::Last,
+                Some(other) => {
+                    return Err(KratosError::Denied(format!("unknown rewind scope `{other}` (last, minutes, steps, all, organize)")))
+                }
+            };
+            say_undo(e, scope)
+        }
+        "changes" => {
+            let list = with_journal(e, |j| rewind::changes(j, 20));
+            let lines: Vec<&str> = list.iter().take(5).filter_map(|v| v["what"].as_str()).collect();
+            let said = if lines.is_empty() {
+                "I haven't changed anything.".to_string()
+            } else {
+                let more = list.len().saturating_sub(lines.len());
+                let tail = if more > 0 { format!("; and {more} before that") } else { String::new() };
+                format!("Latest first: {}{tail}. Say \"undo that\" to take back the latest.", lines.join("; "))
+            };
+            outcome(said, json!({ "changes": list }))
+        }
+        "history_clear" => {
+            with_journal(e, |j| j.entries.clear());
+            lock(&e.signature.clips).clear();
+            outcome("History cleared. What I did before can no longer be undone or recalled.", json!({ "cleared": true }))
+        }
+        _ => Err(unknown_op(cap, &a.op(""), "rewind {scope?, n?} | changes | history_clear")),
+    }
+}
+
+impl CapabilityEngine {
+    /// Turn one history switch on or off and save it.
+    pub(crate) fn history_switch(&self, key: &str, on: bool) -> Result<String> {
+        let (field, slot, name) = match key {
+            "rewind_history" => ("rewind", &self.signature.rewind_on, "Rewind history"),
+            "receipts" => ("receipts", &self.signature.receipts_on, "Receipts"),
+            "pointer_trail" => ("pointer", &self.signature.pointer_on, "The pointer trail"),
+            other => return Err(KratosError::Denied(format!("there is no history switch `{other}`"))),
+        };
+        self.edit_config(&|existing| kratos_core::history::set_history_in_toml(existing, field, on))?;
+        slot.store(on, Ordering::Relaxed);
+        Ok(format!("{name} {}.", if on { "on" } else { "off" }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -413,6 +413,13 @@ auto_draw_secs = 6.0
 # The particle orb overlay: an always-on-top orb of GPU particles that takes over
 # from the HUD while you work in other apps. Click it to open the HUD, right-click
 # for colours / listen / hide / quit, drag it anywhere (the position is remembered).
+# Rewind ("undo that"), receipts ("prove it") and the three second pointer trail
+# behind "this" and "there". Each can also be switched off by voice.
+[history]
+rewind = true
+receipts = true
+pointer = true
+
 [orb]
 enabled = true
 # auto = shown while the HUD is not the foreground window | always | never.

@@ -568,6 +568,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     ) {
         return Intent::Resume;
     }
+    // ---- rewind, desks, cloak, receipts, "this" and "there" (local) ----------
+    if let Some(intent) = crate::signature::nl::intent_for(&t) {
+        return intent;
+    }
     // ---- screen drawing: "circle the send button in red", "clear the screen" ----
     if let Some(intent) = draw_intent(&t) {
         return intent;

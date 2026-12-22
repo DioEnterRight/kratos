@@ -394,6 +394,7 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         | KratosEvent::Connectors { .. }
         | KratosEvent::Memory { .. }
         | KratosEvent::Routines { .. }
+        | KratosEvent::Receipt { .. }
         | KratosEvent::Wake { .. } => 0xF,
         // the ghost cursor and marks overlays consume these before the HUD state does
         KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } | KratosEvent::Draw { .. } => 0x0,
@@ -1289,6 +1290,8 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
+            // drawn by the receipt card; nothing in the core state changes
+            KratosEvent::Receipt { .. } => {}
         }
     }
 

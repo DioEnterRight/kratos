@@ -26,6 +26,7 @@ pub mod routines;
 pub mod selfknow;
 pub mod selflearn;
 pub mod sentinel;
+pub mod signature;
 pub mod sysctl;
 pub mod telemetry;
 pub mod timeparse;

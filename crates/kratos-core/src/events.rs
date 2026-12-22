@@ -192,7 +192,14 @@ pub enum KratosEvent {
     Routines {
         view: Box<crate::proactive::RoutinesView>,
     },
+    /// The record of the task just run (updated as steps finish; same `id`).
+    Receipt {
+        receipt: Box<crate::history::Receipt>,
+    },
 }
+
+/// A synchronous observer of the bus ([`EventBus::set_tap`]).
+pub type Tap = Box<dyn Fn(&KratosEvent) + Send + Sync>;
 
 /// What woke KRATOS ([`KratosEvent::Wake`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +303,8 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 pub struct EventBus {
     tx: Sender<KratosEvent>,
     waker: Arc<Mutex<Option<Waker>>>,
+    /// Sees every event on the emitting thread; must return at once.
+    tap: Arc<std::sync::OnceLock<Tap>>,
     pub levels: Arc<LiveLevels>,
 }
 
@@ -303,7 +312,7 @@ impl EventBus {
     /// Create a bus and the receiver the HUD (or a CLI printer) drains.
     pub fn channel() -> (Self, Receiver<KratosEvent>) {
         let (tx, rx) = channel();
-        (Self { tx, waker: Arc::new(Mutex::new(None)), levels: Arc::new(LiveLevels::default()) }, rx)
+        (Self { tx, waker: Arc::new(Mutex::new(None)), tap: Arc::default(), levels: Arc::new(LiveLevels::default()) }, rx)
     }
 
     /// A bus whose receiver is dropped: every event is discarded. Used by
@@ -319,7 +328,15 @@ impl EventBus {
         }
     }
 
+    /// Install the one synchronous observer (the pointer trail listens here).
+    pub fn set_tap(&self, tap: Tap) {
+        let _ = self.tap.set(tap);
+    }
+
     pub fn emit(&self, event: KratosEvent) {
+        if let Some(tap) = self.tap.get() {
+            tap(&event);
+        }
         if self.tx.send(event).is_ok() {
             if let Ok(slot) = self.waker.lock() {
                 if let Some(wake) = slot.as_ref() {

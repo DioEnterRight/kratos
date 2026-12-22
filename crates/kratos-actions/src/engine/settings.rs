@@ -49,6 +49,9 @@ pub const SETTABLE: &[&str] = &[
     "ptt_hotkey",
     "agent_cursor",
     "patience_ms",
+    "rewind_history",
+    "receipts",
+    "pointer_trail",
 ];
 
 /// Orb colour names → `#RRGGBB` (the panel's swatches plus everyday names).
@@ -94,6 +97,9 @@ fn canonical(key: &str) -> String {
         "hotkey" | "push_to_talk_hotkey" => "ptt_hotkey".into(),
         "onecore_voice" | "windows_voice" => "tts_voice".into(),
         "ghost_cursor" | "cursor" => "agent_cursor".into(),
+        "rewind" | "undo_history" => "rewind_history".into(),
+        "receipt" | "receipt_history" => "receipts".into(),
+        "pointing" | "this_and_there" => "pointer_trail".into(),
         _ => k,
     }
 }
@@ -199,7 +205,7 @@ impl CapabilityEngine {
     }
 
     /// Edit kratos.toml through the app (serialized, hot reload) or directly.
-    fn edit_config(&self, edit: &dyn Fn(Option<&str>) -> std::result::Result<String, String>) -> Result<bool> {
+    pub(crate) fn edit_config(&self, edit: &dyn Fn(Option<&str>) -> std::result::Result<String, String>) -> Result<bool> {
         if let Some(port) = self.settings_port() {
             port.edit_config(edit).map_err(KratosError::Denied)?;
             return Ok(true);
@@ -265,6 +271,9 @@ impl CapabilityEngine {
             "patience_ms": snap.patience_ms,
             "voice_lock": snap.voice_lock,
             "keys_set": keys,
+            "rewind_history": self.signature.history().rewind,
+            "receipts": self.signature.history().receipts,
+            "pointer_trail": self.signature.history().pointer,
             "settable": SETTABLE,
         });
         let summary = format!(
@@ -318,6 +327,11 @@ impl CapabilityEngine {
                     }
                     data.insert(key.clone(), json!(self.mind.mode().as_str()));
                     said.push(out.summary);
+                }
+                "rewind_history" | "receipts" | "pointer_trail" => {
+                    let on = bool_of(value).ok_or_else(|| KratosError::Denied(format!("`{key}` takes on or off")))?;
+                    said.push(self.history_switch(&key, on)?);
+                    data.insert(key.clone(), json!(on));
                 }
                 _ if SETTABLE.contains(&key.as_str()) => panel.push((key, value.clone())),
                 _ => {

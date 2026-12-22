@@ -1634,6 +1634,7 @@ impl VoiceHost for AppVoiceHost {
     fn tool_policy(&self, user_turn: &str, _name: &str, _args: &Value) -> Option<Value> {
         let engine = &self.agent.engine;
         engine.guard.set_utterance(user_turn);
+        engine.signature.continue_task(user_turn);
         if intent::is_feedback(&intent::clean(user_turn)) {
             engine.ctx.bus.feed(FeedKind::Safety, "Feedback, not a command", truncate(user_turn, 120), Some(true), None);
             return Some(json!({
