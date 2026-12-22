@@ -1521,6 +1521,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kratos-phone"
+version = "0.2.5"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "image",
+ "kratos-phone",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "kratos-voice"
 version = "0.2.5"
 dependencies = [
