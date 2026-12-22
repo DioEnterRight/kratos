@@ -723,9 +723,16 @@ impl KratosRuntime {
 
     /// One typed directive from the HUD; the reply is spoken when enabled.
     pub fn run_directive(&self, text: &str) -> AgentReply {
-        if let Some(line) = crate::sense::claim(&self.engine, text, Origin::Hud) {
+        if let Some(line) = crate::sense::claim(&self.engine, text, kratos_core::autopilot::Origin::Hud) {
             self.announce(&line, self.speak_replies());
-            return AgentReply { text: line, ..AgentReply::default() };
+            return AgentReply {
+                text: line,
+                provider: "local".into(),
+                actions: Vec::new(),
+                pending: self.gate.pending_view(),
+                halted: false,
+                elapsed_ms: 0.0,
+            };
         }
         let reply = self.agent.handle(text, Source::Hud);
         if self.speak_replies() && !reply.text.trim().is_empty() {
@@ -1579,7 +1586,7 @@ impl VoiceHost for AppVoiceHost {
             return line;
         }
         self.lock.set(false);
-        if let Some(line) = crate::sense::claim(&self.agent.engine, text, Origin::Voice) {
+        if let Some(line) = crate::sense::claim(&self.agent.engine, text, kratos_core::autopilot::Origin::Voice) {
             return line;
         }
         crate::speculate::commit_final(&self.agent, text);
@@ -1720,7 +1727,7 @@ impl VoiceHost for AppVoiceHost {
     fn on_live_turn(&self, user: &str, reply: &str) {
         // logged by memory mode, then the memory pipeline learns from it
         crate::memory::on_live_turn(&self.agent, user, reply);
-        match crate::sense::claim(&self.agent.engine, user, Origin::Voice) {
+        match crate::sense::claim(&self.agent.engine, user, kratos_core::autopilot::Origin::Voice) {
             Some(line) => self.agent.engine.ctx.bus.toast(kratos_core::ToastLevel::Info, line),
             None => crate::sense::done(&self.agent.engine, user),
         }

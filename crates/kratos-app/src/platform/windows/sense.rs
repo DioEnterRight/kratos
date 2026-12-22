@@ -117,11 +117,12 @@ pub(super) fn writing_clipboard(text: &str) {
 
 /// One clipboard change: text, idle time, and whether KRATOS wrote it.
 type Copied = Box<dyn Fn(String, u64, bool)>;
+type Listener = (Box<dyn Fn() -> bool>, Copied);
 
 // False positive on the windows-gnu build-std toolchain: the initializer is already `const`.
 thread_local! {
     #[allow(clippy::missing_const_for_thread_local)]
-    static ON_COPY: RefCell<Option<(Box<dyn Fn() -> bool>, Copied)>> = const { RefCell::new(None) };
+    static ON_COPY: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
 fn copied() {

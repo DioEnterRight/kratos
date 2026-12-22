@@ -80,7 +80,20 @@ pub fn answer(text: &str) -> Option<Answer> {
     let t = t.trim_end_matches(['.', '!', '?']);
     let t = t.trim_start_matches("kratos").trim_start_matches([',', ' ']);
     let t = ["yes ", "yes, ", "ok ", "okay ", "sure ", "haan ", "ha "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
-    if matches!(t, "no" | "no thanks" | "no thank you" | "not now" | "don't" | "don't ask" | "nah" | "nahi" | "nahin" | "nahi chahiye" | "rehne do" | "mat karo") {
+    if matches!(
+        t,
+        "no" | "no thanks"
+            | "no thank you"
+            | "not now"
+            | "don't"
+            | "don't ask"
+            | "nah"
+            | "nahi"
+            | "nahin"
+            | "nahi chahiye"
+            | "rehne do"
+            | "mat karo"
+    ) {
         return Some(Answer::No);
     }
     let name = ["call it ", "call that ", "call this ", "name it ", "name that ", "save it as ", "save that as ", "iska naam ", "isko "]

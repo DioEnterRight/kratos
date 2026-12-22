@@ -114,7 +114,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let run = || e.sense.timed(&e, "network_auditor", &json!({"op": "scan"}), false, || CapabilityOutcome::ok("done", json!({})));
+        let run = || e.sense.timed(&e, "network_auditor", &json!({"op": "scan"}), false, || CapabilityOutcome::ok("done"));
         e.sense.keep(&e, "network_auditor:scan", 40_000);
         e.sense.keep(&e, "network_auditor:scan", 42_000);
         run();

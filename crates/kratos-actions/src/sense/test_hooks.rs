@@ -21,7 +21,6 @@ impl SenseHooks {
     }
 
     /// What `op` answers from now on.
-    #[allow(dead_code)]
     pub fn answer(&self, op: &str, value: Value) {
         self.answers.lock().unwrap().insert(op.to_string(), value);
     }
@@ -30,7 +29,6 @@ impl SenseHooks {
         self.spoken.lock().unwrap().clone()
     }
 
-    #[allow(dead_code)]
     pub fn calls_of(&self, op: &str) -> Vec<Value> {
         self.calls.lock().unwrap().iter().filter(|(o, _)| o == op).map(|(_, a)| a.clone()).collect()
     }

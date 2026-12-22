@@ -127,7 +127,8 @@ impl super::Sense {
     pub fn request_done(&self, e: &CapabilityEngine, words: &str, at: i64) {
         let calls: Vec<Call> = {
             let mut h = super::lock(&self.habits);
-            let from = std::mem::replace(&mut h.consumed, h.seq);
+            let latest = h.seq;
+            let from = std::mem::replace(&mut h.consumed, latest);
             h.trail.iter().filter(|c| c.seq > from).cloned().collect()
         };
         if !self.config().habit_offers || e.mind.mode() == kratos_memory::MemoryMode::Off {
@@ -142,8 +143,7 @@ impl super::Sense {
             return;
         }
         let Some(steps) = steps_of(&calls) else { return };
-        let mut book: HabitBook =
-            e.ctx.memory.kv_get(BOOK).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        let mut book: HabitBook = e.ctx.memory.kv_get(BOOK).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let offer = book.note(&digest(&key), at);
         match serde_json::to_value(&book) {
             Ok(v) => {

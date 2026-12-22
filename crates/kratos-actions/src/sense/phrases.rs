@@ -17,17 +17,37 @@ const SWITCHES: &[(&str, bool, &[&str])] = &[
         "sounds",
         false,
         &[
-            "sounds off", "turn off sounds", "turn off your sounds", "turn the sounds off", "disable sounds", "no more beeps",
-            "stop beeping", "sounds band karo", "sound effects off", "beep band karo",
+            "sounds off",
+            "turn off sounds",
+            "turn off your sounds",
+            "turn the sounds off",
+            "disable sounds",
+            "no more beeps",
+            "stop beeping",
+            "sounds band karo",
+            "sound effects off",
+            "beep band karo",
         ],
     ),
     (
         "sounds",
         true,
-        &["sounds on", "turn on sounds", "turn on your sounds", "turn the sounds on", "enable sounds", "sounds chalu karo", "sound effects on"],
+        &[
+            "sounds on",
+            "turn on sounds",
+            "turn on your sounds",
+            "turn the sounds on",
+            "enable sounds",
+            "sounds chalu karo",
+            "sound effects on",
+        ],
     ),
     ("natural_pause", false, &["interrupt me anytime", "don't wait to tell me", "natural pause off", "alerts turant batao"]),
-    ("natural_pause", true, &["wait for a pause before telling me", "natural pause on", "don't interrupt me while i type", "beech mein mat toko"]),
+    (
+        "natural_pause",
+        true,
+        &["wait for a pause before telling me", "natural pause on", "don't interrupt me while i type", "beech mein mat toko"],
+    ),
     ("clipboard_guard", false, &["clipboard guard off", "turn off clipboard guard", "clipboard guard band karo"]),
     ("clipboard_guard", true, &["clipboard guard on", "turn on clipboard guard", "clipboard guard chalu karo"]),
     ("habit_offers", false, &["stop suggesting phrases", "stop suggesting shortcuts", "suggestion mat do", "habit suggestions off"]),
@@ -39,15 +59,24 @@ const SWITCHES: &[(&str, bool, &[&str])] = &[
 ];
 
 const MISSED: &[&str] = &[
-    "what did i miss", "what happened while i was away", "what happened while i was gone", "while i was away", "what happened when i was away",
-    "mere jaane ke baad kya hua", "mere peeche kya hua", "main nahi tha tab kya hua", "maine kya miss kiya",
+    "what did i miss",
+    "what happened while i was away",
+    "what happened while i was gone",
+    "while i was away",
+    "what happened when i was away",
+    "mere jaane ke baad kya hua",
+    "mere peeche kya hua",
+    "main nahi tha tab kya hua",
+    "maine kya miss kiya",
 ];
 
 /// "throw this to the other screen", "isko dusri screen pe bhejo", "move it to screen 2".
 fn throw(t: &str) -> Option<Intent> {
     let words: Vec<&str> = t.split_whitespace().collect();
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
-    if !has(&["screen", "monitor", "display"]) || has(&["mouse", "cursor", "pointer", "file", "folder", "brightness", "record", "screenshot"]) {
+    if !has(&["screen", "monitor", "display"])
+        || has(&["mouse", "cursor", "pointer", "file", "folder", "brightness", "record", "screenshot"])
+    {
         return None;
     }
     let verb = has(&["throw", "move", "send", "push", "put", "shift", "fling"])
@@ -56,7 +85,8 @@ fn throw(t: &str) -> Option<Intent> {
     if !verb {
         return None;
     }
-    let number = words.windows(2).find_map(|w| matches!(w[0], "screen" | "monitor" | "display").then(|| w[1].parse::<u64>().ok()).flatten());
+    let number =
+        words.windows(2).find_map(|w| matches!(w[0], "screen" | "monitor" | "display").then(|| w[1].parse::<u64>().ok()).flatten());
     let other = has(&["other", "next", "second", "another", "dusri", "doosri", "dusre", "doosre", "agli", "agle"]);
     let subject = has(&["this", "it", "window", "ye", "yeh", "isko", "ise", "isse"]) || words.first().is_some_and(|w| *w == "throw");
     // "dusri screen pe bhejo" needs no subject

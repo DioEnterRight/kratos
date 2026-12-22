@@ -56,7 +56,9 @@ fn recognise(text: &str) -> Option<(ValueKind, String)> {
     let bare = bare.split('?').next().unwrap_or(bare);
     if let Some(kind) = crypto(bare) {
         // hex and bech32 addresses are case-insensitive: compare them folded
-        let folded = matches!(kind, ValueKind::Ethereum) || bare.to_ascii_lowercase().starts_with("bc1") || bare.to_ascii_lowercase().starts_with("ltc1");
+        let folded = matches!(kind, ValueKind::Ethereum)
+            || bare.to_ascii_lowercase().starts_with("bc1")
+            || bare.to_ascii_lowercase().starts_with("ltc1");
         return Some((kind, if folded { bare.to_ascii_lowercase() } else { bare.to_string() }));
     }
     let compact: String = t.chars().filter(|c| *c != ' ').collect();
@@ -80,7 +82,7 @@ fn crypto(s: &str) -> Option<ValueKind> {
     let lower = s.to_ascii_lowercase();
     if lower.starts_with("bc1") || lower.starts_with("ltc1") {
         let kind = if lower.starts_with("bc1") { ValueKind::Bitcoin } else { ValueKind::Litecoin };
-        return (s == lower || s == s.to_ascii_uppercase()).then_some(()).filter(|()| bech32(&lower)).map(|()| kind);
+        return ((s == lower || s == s.to_ascii_uppercase()) && bech32(&lower)).then_some(kind);
     }
     if s.len() == 95 && matches!(s.as_bytes()[0], b'4' | b'8') && s.bytes().all(|b| base58_digit(b).is_some()) {
         return Some(ValueKind::Monero);
@@ -175,12 +177,30 @@ fn eip55(hex: &str) -> bool {
 fn keccak256(data: &[u8]) -> [u8; 32] {
     const RATE: usize = 136;
     const RC: [u64; 24] = [
-        0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
-        0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
-        0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
-        0x0000_0000_8000_808b, 0x8000_0000_0000_008b, 0x8000_0000_0000_8089, 0x8000_0000_0000_8003,
-        0x8000_0000_0000_8002, 0x8000_0000_0000_0080, 0x0000_0000_0000_800a, 0x8000_0000_8000_000a,
-        0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
+        0x0000_0000_0000_0001,
+        0x0000_0000_0000_8082,
+        0x8000_0000_0000_808a,
+        0x8000_0000_8000_8000,
+        0x0000_0000_0000_808b,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8009,
+        0x0000_0000_0000_008a,
+        0x0000_0000_0000_0088,
+        0x0000_0000_8000_8009,
+        0x0000_0000_8000_000a,
+        0x0000_0000_8000_808b,
+        0x8000_0000_0000_008b,
+        0x8000_0000_0000_8089,
+        0x8000_0000_0000_8003,
+        0x8000_0000_0000_8002,
+        0x8000_0000_0000_0080,
+        0x0000_0000_0000_800a,
+        0x8000_0000_8000_000a,
+        0x8000_0000_8000_8081,
+        0x8000_0000_0000_8080,
+        0x0000_0000_8000_0001,
+        0x8000_0000_8000_8008,
     ];
     const ROT: [u32; 24] = [1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44];
     const PI: [usize; 24] = [10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1];
@@ -204,15 +224,15 @@ fn keccak256(data: &[u8]) -> [u8; 32] {
                 st.iter_mut().skip(i).step_by(5).for_each(|lane| *lane ^= t);
             }
             let mut carried = st[1];
-            for i in 0..24 {
-                let next = st[PI[i]];
-                st[PI[i]] = carried.rotate_left(ROT[i]);
+            for (&to, &by) in PI.iter().zip(&ROT) {
+                let next = st[to];
+                st[to] = carried.rotate_left(by);
                 carried = next;
             }
             for row in st.chunks_exact_mut(5) {
                 let old: [u64; 5] = std::array::from_fn(|i| row[i]);
-                for i in 0..5 {
-                    row[i] ^= !old[(i + 1) % 5] & old[(i + 2) % 5];
+                for (i, lane) in row.iter_mut().enumerate() {
+                    *lane ^= !old[(i + 1) % 5] & old[(i + 2) % 5];
                 }
             }
             st[0] ^= rc;
@@ -244,9 +264,42 @@ fn iban(s: &str) -> bool {
 /// `name@bank`, only for the handles payment apps issue (so mail addresses never match).
 fn upi(s: &str) -> bool {
     const HANDLES: &[&str] = &[
-        "upi", "ybl", "ibl", "axl", "oksbi", "okaxis", "okicici", "okhdfcbank", "paytm", "ptyes", "ptaxis", "pthdfc", "ptsbi", "apl", "yapl",
-        "sbi", "icici", "hdfcbank", "axisbank", "kotak", "barodampay", "idfcbank", "indus", "federal", "airtel", "postbank", "freecharge",
-        "waicici", "wahdfcbank", "waaxis", "wasbi", "ikwik", "jupiteraxis", "fam", "naviaxis", "superyes",
+        "upi",
+        "ybl",
+        "ibl",
+        "axl",
+        "oksbi",
+        "okaxis",
+        "okicici",
+        "okhdfcbank",
+        "paytm",
+        "ptyes",
+        "ptaxis",
+        "pthdfc",
+        "ptsbi",
+        "apl",
+        "yapl",
+        "sbi",
+        "icici",
+        "hdfcbank",
+        "axisbank",
+        "kotak",
+        "barodampay",
+        "idfcbank",
+        "indus",
+        "federal",
+        "airtel",
+        "postbank",
+        "freecharge",
+        "waicici",
+        "wahdfcbank",
+        "waaxis",
+        "wasbi",
+        "ikwik",
+        "jupiteraxis",
+        "fam",
+        "naviaxis",
+        "superyes",
     ];
     let Some((name, handle)) = s.split_once('@') else { return false };
     name.len() >= 2

@@ -77,9 +77,12 @@ impl super::Sense {
                 status::DONE if ended => report.finished.push(plan.goal),
                 status::FAILED if ended => report.failed.push(plan.goal),
                 _ if plan.is_active() => {
-                    let asks = e.plans.get(plan.id).ok().flatten().is_some_and(|(_, steps)| {
-                        steps.iter().any(|s| s.status == status::CONFIRM || s.status == status::UNCERTAIN)
-                    });
+                    let asks = e
+                        .plans
+                        .get(plan.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, steps)| steps.iter().any(|s| s.status == status::CONFIRM || s.status == status::UNCERTAIN));
                     if asks {
                         report.waiting.push(plan.goal);
                     }

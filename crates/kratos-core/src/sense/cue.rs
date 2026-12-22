@@ -122,7 +122,10 @@ pub fn render(cue: Cue, volume: f32) -> Vec<f32> {
 /// [`Heard::Hush`], cancels one that is still waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Heard {
-    Play { cue: Cue, after_ms: u64 },
+    Play {
+        cue: Cue,
+        after_ms: u64,
+    },
     /// KRATOS is about to speak (or the turn failed): drop what is waiting.
     Hush,
 }
@@ -160,7 +163,9 @@ impl CueMapper {
                             Some(Heard::Hush)
                         }
                     }
-                    AssistantMode::Thinking => (before == Some(AssistantMode::Listening)).then_some(Heard::Play { cue: Cue::Understood, after_ms: 0 }),
+                    AssistantMode::Thinking => {
+                        (before == Some(AssistantMode::Listening)).then_some(Heard::Play { cue: Cue::Understood, after_ms: 0 })
+                    }
                     AssistantMode::Executing => {
                         if self.confirm.is_some() {
                             return None;
@@ -301,7 +306,9 @@ mod tests {
     #[test]
     #[ignore = "writes files"]
     fn write_wavs() {
-        let dir = std::env::var_os("KRATOS_SOUNDS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("kratos-sounds"));
+        let dir = std::env::var_os("KRATOS_SOUNDS_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("kratos-sounds"));
         std::fs::create_dir_all(&dir).unwrap();
         for cue in Cue::ALL {
             let samples = render(cue, 1.0);
@@ -326,7 +333,8 @@ mod tests {
             let peak = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
             let rms = (samples.iter().map(|v| v * v).sum::<f32>() / samples.len() as f32).sqrt();
             let clipped = samples.iter().filter(|v| v.abs() >= 0.999).count();
-            let notes: Vec<String> = cue.notes().iter().map(|(_, f, _)| format!("{f:.0}Hz:{:.1}dB", 10.0 * power(&samples, *f).log10())).collect();
+            let notes: Vec<String> =
+                cue.notes().iter().map(|(_, f, _)| format!("{f:.0}Hz:{:.1}dB", 10.0 * power(&samples, *f).log10())).collect();
             println!(
                 "{:<11} {:>5.0} ms  peak {:.1} dBFS  rms {:.1} dBFS  clipped {clipped}  {}  off-key(3300Hz) {:.1}dB",
                 cue.name(),
