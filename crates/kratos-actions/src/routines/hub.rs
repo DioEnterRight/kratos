@@ -483,6 +483,12 @@ impl ProactiveHub {
         lock(&self.policy).may_speak(moment)
     }
 
+    /// May KRATOS make a sound now, whatever the spoken-alerts switch says?
+    pub fn may_sound(&self, e: &CapabilityEngine) -> bool {
+        let moment = self.moment(e);
+        lock(&self.policy).may_sound(moment)
+    }
+
     /// Deliver one alert through the policy. Returns how it went out.
     pub fn alert(&self, e: &CapabilityEngine, alert: Alert, user_asked: bool) -> Delivery {
         let moment = self.moment(e);

@@ -596,6 +596,11 @@ impl KratosRuntime {
         self.announce(line, self.speak_replies());
     }
 
+    /// KRATOS's own voice is playing.
+    pub fn speaking(&self) -> bool {
+        self.voice().is_some_and(|v| v.status().speaking.load(Ordering::SeqCst))
+    }
+
     /// KRATOS is in the middle of a spoken exchange.
     pub fn voice_busy(&self) -> bool {
         self.voice().is_some_and(|v| v.status().is_busy())
@@ -746,6 +751,7 @@ impl KratosRuntime {
         self.spawn("relay", |rt| rt.relay_loop());
         self.spawn("proactive", crate::proactive::run);
         self.spawn("plans", crate::proactive::run_plans);
+        crate::sense::start(self);
         self.start_safety_listener(true);
         self.boot(opts);
     }

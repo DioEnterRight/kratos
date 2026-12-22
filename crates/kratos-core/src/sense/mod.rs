@@ -4,6 +4,7 @@
 //! is pure (the clock and the signals are passed in), so it is tested on every
 //! platform; the engine and the app only feed it.
 
+pub mod cue;
 pub mod pause;
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,15 @@ impl Default for SenseConfig {
 }
 
 /// The keys the settings tool accepts (the `kratos.toml` names).
+/// Something a sense feature wants the HUD (and the sounds) to know about,
+/// carried by [`crate::KratosEvent::Sense`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SenseNote {
+    /// A phone or other device has just linked.
+    Linked { device: String },
+}
+
 pub const KEYS: &[&str] =
     &["natural_pause", "sounds", "sound_volume", "etas", "habit_offers", "away_card", "away_after_mins", "clipboard_guard", "throw_window"];
 
