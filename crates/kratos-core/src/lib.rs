@@ -15,6 +15,7 @@ pub mod latency;
 pub mod memview;
 pub mod moments;
 pub mod persona;
+pub mod phone;
 pub mod proactive;
 pub mod safety;
 pub mod settings;

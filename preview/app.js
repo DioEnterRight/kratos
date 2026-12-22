@@ -66,6 +66,7 @@
     { id: 'flight_finder', name: 'Travel scout', group: 'Integrations', summary: 'Build flight/hotel search links and remember travel constraints.', setup: 'Local', usage: 'search {from, to, date?, return_date?, adults?} | hotels {city, checkin?, checkout?} | remember {note}' },
     { id: 'drone_swarm', name: 'Drone swarm', group: 'Integrations', summary: 'Fan out read-only tasks to parallel worker threads and merge their reports.', setup: 'Local', usage: 'run {tasks:[{id, args}]}' },
     { id: 'android_bridge', name: 'Android bridge', group: 'Integrations', summary: 'Use a connected ADB device for notifications, taps, text and screenshots.', setup: 'Hardware', usage: 'devices | notifications | screenshot | tap {x, y} | text {text} | key {code} | open {url} | battery' },
+    { id: 'phone_link', name: 'Phone link', group: 'Integrations', summary: 'Your own paired Android phone or iPhone over your network: notify, speak, ring, open links and apps, torch, clipboard, battery, volume, timers, alarms and the dialer.', setup: 'Needs setup', usage: 'devices | notify {title?, text} | say {text} | ring {on?} | open_url {url} | open_app {name} | torch {on?} | clip_set {text?: default the PC clipboard} | clip_get | battery | volume {level} | timer {seconds, label?} | alarm {hour, minute, label?} | dial {number} | pair | unpair {name}; phone: "name" picks one phone' },
     { id: 'game_updater', name: 'Game updater', group: 'Integrations', summary: 'Find Steam/Epic clients and installed games and open their update queues.', setup: 'Local', usage: 'scan | update {app?}' },
     { id: 'purge_protocol', name: 'Purge protocol', group: 'Autonomy & evolution', summary: 'Dry-run and confirmed cleanup of stale files in user temp folders.', setup: 'Local', usage: 'scan {days?} | purge {days?}' },
     { id: 'system_utility', name: 'System utility', group: 'Desktop & workstation', summary: 'Hostname, OS, CPU, disk usage, environment names, locale and PATH diagnostics.', setup: 'Local', usage: 'info | path_check' },
@@ -1324,7 +1325,7 @@
     },
     {
       re: /^(hi|hello|hey|yo|good (morning|afternoon|evening)|who are you|what are you)\b/i,
-      run: async () => say('At your service, sir. KRATOS — native Windows intelligence, fifty-two capabilities, one safety gate. What do you need?'),
+      run: async () => say('At your service, sir. KRATOS — native Windows intelligence, fifty-three capabilities, one safety gate. What do you need?'),
     },
     {
       re: /\b(what time|time is it|what'?s the time|date today|what day)\b/i,
@@ -1619,7 +1620,7 @@
       re: /\b(what can you do|capabilit(?:y|ies)|help me|commands)\b|^help$/i,
       run: async () => {
         if (K.overlays) K.overlays.openCapabilities();
-        await say('Fifty-two capabilities across seven domains. The matrix is open — pick any card and I will show you how to ask.');
+        await say('Fifty-three capabilities across seven domains. The matrix is open — pick any card and I will show you how to ask.');
       },
     },
   ];
@@ -1982,8 +1983,8 @@
     state.booted = true;
     glass.measure();
     placeGlider(true);
-    feed('info', 'Systems online', 'Cerebro 1,284 memories · 52 capabilities · safety gate armed · voice gemini_live', { ok: true, elapsed_ms: 1840 });
-    say('Welcome back, sir. All systems online — fifty-two capabilities armed and the safety gate is green.');
+    feed('info', 'Systems online', 'Cerebro 1,284 memories · 53 capabilities · safety gate armed · voice gemini_live', { ok: true, elapsed_ms: 1840 });
+    say('Welcome back, sir. All systems online — fifty-three capabilities armed and the safety gate is green.');
   }
   bus.on('boot:done', onBooted);
   setTimeout(onBooted, 4200);

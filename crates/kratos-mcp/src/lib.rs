@@ -3,7 +3,7 @@
 //! 2024-11-05 (the client's revision is echoed when supported).
 //!
 //! * **Tools** — desktop observation/action, overlay, session control, telemetry,
-//!   Cerebro memory, the 52 capabilities and natural-language commands, each
+//!   Cerebro memory, the 53 capabilities and natural-language commands, each
 //!   with title, input/output JSON Schemas, behaviour annotations and
 //!   `structuredContent` results.
 //! * **Resources** — `kratos://session`, `kratos://telemetry`, `kratos://manual`,
@@ -94,7 +94,7 @@ pub trait DesktopBridge: Send + Sync {
     /// Search Cerebro; returns hits as JSON.
     fn memory_search(&self, query: &str, limit: usize) -> Result<Value>;
 
-    /// Invoke one of the 52 capabilities. Destructive operations come back
+    /// Invoke one of the 53 capabilities. Destructive operations come back
     /// with `needs_confirmation` and wait for the local HUD.
     fn capability(&self, id: &str, args: Value) -> Result<kratos_core::CapabilityOutcome> {
         let _ = (id, args);

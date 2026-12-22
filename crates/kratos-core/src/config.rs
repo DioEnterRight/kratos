@@ -32,6 +32,25 @@ pub struct KratosConfig {
     pub workspaces: BTreeMap<String, WorkspacePreset>,
     /// External MCP servers: `[[connectors]]` (see `crate::connectors`).
     pub connectors: Vec<crate::connectors::ConnectorConfig>,
+    /// The paired-phone link: `[phone]`.
+    pub phone: PhoneConfig,
+}
+
+/// KRATOS Link: the user's own phones over the local network. Off by default;
+/// nothing listens until it is switched on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneConfig {
+    pub enabled: bool,
+    pub port: u16,
+    /// Paired phones may ask for a picture of the screen.
+    pub allow_screen: bool,
+}
+
+impl Default for PhoneConfig {
+    fn default() -> Self {
+        Self { enabled: false, port: 47815, allow_screen: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -733,6 +752,7 @@ impl Default for KratosConfig {
             routines: crate::proactive::RoutinesConfig::default(),
             workspaces: default_workspaces(),
             connectors: Vec::new(),
+            phone: PhoneConfig::default(),
         }
     }
 }
@@ -847,6 +867,9 @@ impl KratosConfig {
 
     pub fn validate(&self) -> crate::Result<()> {
         crate::connectors::validate_all(&self.connectors)?;
+        if self.phone.port == 0 {
+            return Err(crate::KratosError::Config("phone.port must be between 1 and 65535".into()));
+        }
         if crate::memview::normalize_memory_mode(&self.memory.mode).is_none() {
             return Err(crate::KratosError::Config(format!(
                 "unknown memory.mode `{}` (expected one of {})",

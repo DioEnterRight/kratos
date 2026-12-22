@@ -65,7 +65,7 @@ pub enum Command {
     Doctor(JsonFlag),
     /// Measure memory, embedding, capability and telemetry latency
     Bench(BenchArgs),
-    /// List the 52 native capabilities
+    /// List the 53 native capabilities
     Capabilities(CapabilitiesArgs),
     /// Inspect or create the configuration file
     Config {
