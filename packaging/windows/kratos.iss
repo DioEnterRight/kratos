@@ -85,9 +85,11 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\kratos.exe"; WorkingDir: "{a
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\kratos.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
+; The installer always runs kratos.exe, never kratos.com: the launcher owns the hidden console it
+; gets here and would wait for Enter forever.
 ; KRATOS writes its own Run entry, so the installer and Settings always agree. Skipped on an
 ; upgrade that already had the task: the user may have switched it off inside KRATOS since.
-Filename: "{app}\kratos.com"; Parameters: "startup enable"; Tasks: startup; Check: StartupNewlyChosen; Flags: runhidden waituntilterminated
+Filename: "{app}\kratos.exe"; Parameters: "startup enable"; Tasks: startup; Check: StartupNewlyChosen; Flags: runhidden waituntilterminated
 Filename: "{app}\kratos.exe"; Parameters: "run --minimized"; WorkingDir: "{app}"; Check: WasRunning; Flags: nowait
 Filename: "{app}\kratos.exe"; WorkingDir: "{app}"; Description: "&Launch KRATOS"; Check: not WasRunning; Flags: nowait postinstall skipifsilent
 
@@ -218,8 +220,8 @@ begin
   Result := not (InUse(AddBackslash(Dir) + 'kratos.exe') or InUse(AddBackslash(Dir) + 'kratos.com'));
 
   { a terminated HUD cannot restore the themed mouse cursor itself }
-  if Killed and Result and FileExists(AddBackslash(Dir) + 'kratos.com') then
-    Exec(AddBackslash(Dir) + 'kratos.com', 'cursor restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if Killed and Result and FileExists(AddBackslash(Dir) + 'kratos.exe') then
+    Exec(AddBackslash(Dir) + 'kratos.exe', 'cursor restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 function StillRunningMessage: String;
@@ -286,8 +288,8 @@ begin
     while not CloseKratos(Dir) do
       if UninstallSilent or (MsgBox(StillRunningMessage, mbError, MB_RETRYCANCEL) <> IDRETRY) then
         Abort;
-    if FileExists(AddBackslash(Dir) + 'kratos.com') then
-      Exec(AddBackslash(Dir) + 'kratos.com', 'cursor restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if FileExists(AddBackslash(Dir) + 'kratos.exe') then
+      Exec(AddBackslash(Dir) + 'kratos.exe', 'cursor restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     RemoveFullAccess(Dir);
     RemoveStartupEntry(Dir);
   end
