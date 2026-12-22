@@ -9,7 +9,6 @@ use crate::hud::gpu::FrameData;
 
 pub const DT: f32 = 1.0 / 60.0;
 pub const RED: [f32; 3] = [1.0, 0.231, 0.122];
-pub const CYAN: [f32; 3] = [0.0, 0.898, 1.0];
 
 /// Mode names in [`OrbInput`] weight order.
 pub const MODES: [&str; 6] = ["idle", "listening", "thinking", "executing", "halted", "speaking"];

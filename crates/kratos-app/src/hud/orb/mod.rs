@@ -40,6 +40,8 @@ mod bench_gpu;
 #[cfg(test)]
 mod gallery;
 #[cfg(test)]
+mod showcase;
+#[cfg(test)]
 mod sim;
 
 pub use confirm::OrbPending;

@@ -1,19 +1,19 @@
-//! Arc / neural core renderer (HUD Mark II): one full-screen pass of
-//! `shaders/core.wgsl` into the premultiplied HDR scene texture
-//! ([`SCENE_FORMAT`]), cleared to transparent first.
+//! The aperture core: two draws of `shaders/core.wgsl` into the premultiplied
+//! HDR scene ([`SCENE_FORMAT`]) around the particle heart. [`CoreRenderer::render`]
+//! clears the target and paints what lies behind the heart;
+//! [`CoreRenderer::render_front`] paints the camera aperture and the near half
+//! of the task orbit over it.
 //!
-//! The shader is a pure function of [`CoreParams`] except for the ring phases:
-//! rotations must stop when the safety gate latches, snap into alignment while
-//! executing or authorising, and freeze under reduced motion. None of that can
-//! be derived from `time` alone without the rings jumping, so [`CoreRenderer`]
-//! integrates the phases on the CPU every frame (a few dozen flops, no
-//! allocation) and uploads them beside the contract uniforms.
+//! The shader is a pure function of [`CoreParams`] except for what has history:
+//! rotations that stop, align and morph, the voice level behind the pressure
+//! waves and the satellites of the running tasks. [`Motion`] integrates those
+//! on the CPU every frame (a few dozen flops, no allocation).
 
-use super::frame::{CoreParams, SCENE_FORMAT};
+use super::frame::{CoreParams, OrbitTask, OrbitTasks, TaskPhase, MAX_TASKS, SCENE_FORMAT};
 use bytemuck::{Pod, Zeroable};
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-/// WGSL source of the core pass.
+/// WGSL source of the core passes.
 pub const CORE_WGSL: &str = include_str!("shaders/core.wgsl");
 
 /// Lean of the core plane with the cursor centred (rad, top edge away from the viewer).
@@ -22,55 +22,185 @@ const BASE_PITCH: f32 = 0.16;
 const CURSOR_TILT: f32 = 0.085;
 /// Alignment spring rate (1/s) while executing / authorising (~280 ms to settle).
 const ALIGN_RATE: f32 = 14.0;
-/// Particle rows the drift phase wraps at (the shader hashes rows modulo 64).
-const DRIFT_WRAP: f32 = 64.0;
-/// Ember cells the rise phase wraps at (the shader hashes ember rows modulo 256).
-const RISE_WRAP: f32 = 256.0;
 /// Decay of the rim flash that marks a mode change, 1/s.
 const FLASH_DECAY: f32 = 3.2;
+/// Voice level samples kept for the pressure waves, and how often one is taken.
+const WAVE_SAMPLES: usize = 32;
+const WAVE_HZ: f32 = 30.0;
+/// The task orbit (mirrored in `core.wgsl`): radius as a fraction of R, the
+/// vertical squash of the circle and its tilt (rad).
+pub const ORBIT_R: f32 = 1.18;
+pub const ORBIT_SQUASH: f32 = 0.34;
+pub const ORBIT_TILT: f32 = -0.20;
+/// Where a task that needs the owner (or failed) drifts to.
+const ATTENTION_R: f32 = 1.34;
+/// Radius a satellite launches from and docks into.
+const DOCK_R: f32 = 0.45;
 
-/// One integrated ring: base speed (rad/s at tempo 1) and whether it snaps to
-/// its symmetry period while aligning.
-#[derive(Clone, Copy)]
-struct Ring {
-    speed: f32,
-    aligns: bool,
+/// Screen offset (in units of R, +y down) of a satellite at `angle` on an orbit
+/// of `radius`, and its depth -1..1 (positive is toward the viewer). Mirrors
+/// `orbit_pos` in the shader, so labels and hit tests line up with the pixels.
+pub fn orbit_point(angle: f32, radius: f32) -> ([f32; 2], f32) {
+    let flat = [angle.cos() * radius, angle.sin() * ORBIT_SQUASH * radius];
+    let (st, ct) = ORBIT_TILT.sin_cos();
+    ([flat[0] * ct - flat[1] * st, flat[0] * st + flat[1] * ct], angle.sin())
 }
 
-/// Phase slots, in [`CoreMotion`] order.
-const RINGS: [Ring; 7] = [
-    Ring { speed: 0.20, aligns: true },  // iris (10 segments)
-    Ring { speed: 0.06, aligns: true },  // per-core CPU cells (n cores)
-    Ring { speed: -0.10, aligns: true }, // tick ring (asymmetric gaps)
-    Ring { speed: 0.015, aligns: true }, // bezel (12 majors)
-    Ring { speed: -0.14, aligns: true }, // dash ring (64 dashes, 3 arcs at -2/3)
-    Ring { speed: 0.85, aligns: false }, // radar sweep
-    Ring { speed: 0.10, aligns: false }, // gimbal precession, particle orbits
-];
+/// One satellite's orbit, kept across frames by task id.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Satellite {
+    pub id: u64,
+    pub angle: f32,
+    /// Fraction of R.
+    pub radius: f32,
+    /// 0..1 visibility; a free slot has 0.
+    pub alpha: f32,
+    progress: Option<f32>,
+    activity: f32,
+    phase: TaskPhase,
+    /// Still listed by the caller.
+    listed: bool,
+    used: bool,
+}
+
+impl Satellite {
+    fn follow(&mut self, task: &OrbitTask) {
+        self.progress = task.progress.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0));
+        self.activity = if task.activity.is_finite() { task.activity.clamp(0.0, 1.0) } else { 0.0 };
+        self.phase = task.phase;
+        self.listed = true;
+    }
+}
+
+/// The shortest signed way from `from` to `to` (rad).
+fn turn_toward(from: f32, to: f32) -> f32 {
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
+/// Exponential approach, framerate independent.
+fn approach(value: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    value + (target - value) * (1.0 - (-rate * dt).exp())
+}
+
+/// The satellites of the running tasks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Orbit {
+    pub sats: [Satellite; MAX_TASKS],
+}
+
+impl Orbit {
+    /// Advances every satellite by `dt`. `still` (reduced motion) places them
+    /// evenly and at rest instead.
+    pub fn step(&mut self, tasks: &OrbitTasks, dt: f32, still: bool) {
+        for sat in &mut self.sats {
+            sat.listed = false;
+        }
+        for task in tasks.as_slice() {
+            let known = self.sats.iter().position(|s| s.used && s.id == task.id);
+            let slot = known.or_else(|| {
+                // a task that finished before it was ever shown needs no satellite
+                (task.phase != TaskPhase::Done).then(|| self.sats.iter().position(|s| !s.used)).flatten()
+            });
+            let Some(slot) = slot else { continue };
+            if known.is_none() {
+                // launch from the core, spaced by the golden angle
+                let angle = wrap(1.0 + slot as f32 * 2.399_963, TAU);
+                self.sats[slot] = Satellite { id: task.id, angle, radius: DOCK_R, used: true, ..Satellite::default() };
+            }
+            self.sats[slot].follow(task);
+        }
+        let shown = self.sats.iter().filter(|s| s.used).count().max(1);
+        let mut rank = 0;
+        for sat in &mut self.sats {
+            if !sat.used {
+                continue;
+            }
+            let attention = matches!(sat.phase, TaskPhase::NeedsYou | TaskPhase::Failed);
+            let docking = sat.listed && sat.phase == TaskPhase::Done;
+            let (radius, alpha) = match (sat.listed, sat.phase) {
+                (false, _) => (sat.radius, 0.0),
+                (true, TaskPhase::Done) => (DOCK_R, if sat.radius < DOCK_R + 0.12 { 0.0 } else { 1.0 }),
+                (true, _) if attention => (ATTENTION_R, 1.0),
+                (true, _) => (ORBIT_R, 1.0),
+            };
+            if still {
+                sat.angle = if attention { 0.55 } else { 0.55 + rank as f32 * TAU / shown as f32 };
+                sat.radius = radius;
+                sat.alpha = if docking { 0.0 } else { alpha };
+            } else {
+                if attention {
+                    // glide to the near right side, where it is easy to see, and wait there
+                    sat.angle += turn_toward(sat.angle, 0.55) * (1.0 - (-2.2 * dt).exp());
+                } else {
+                    let speed = if docking { 1.6 } else { 0.42 + 0.6 * sat.activity };
+                    sat.angle += speed * dt;
+                }
+                sat.angle = wrap(sat.angle, TAU);
+                sat.radius = approach(sat.radius, radius, if docking { 3.5 } else { 5.0 }, dt);
+                sat.alpha = approach(sat.alpha, alpha, 8.0, dt);
+            }
+            rank += 1;
+            if !sat.listed && sat.alpha < 0.01 {
+                *sat = Satellite::default();
+            }
+        }
+    }
+
+    /// Visible satellites.
+    fn visible(&self) -> impl Iterator<Item = &Satellite> {
+        self.sats.iter().filter(|s| s.used && s.alpha >= 0.01)
+    }
+
+    /// Screen direction (clockwise from 12 o'clock) of the newest running task,
+    /// or 3 o'clock when there is none.
+    fn heading(&self, tasks: &OrbitTasks) -> f32 {
+        tasks
+            .as_slice()
+            .iter()
+            .rev()
+            .find(|t| t.phase == TaskPhase::Running)
+            .and_then(|t| self.sats.iter().find(|s| s.used && s.id == t.id))
+            .map_or(FRAC_PI_2, |s| {
+                let (p, _) = orbit_point(s.angle, s.radius);
+                p[0].atan2(-p[1])
+            })
+    }
+}
 
 /// Uniform block mirrored by `CoreMotion` in `core.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct CoreMotion {
-    /// Iris, CPU ring, tick ring, bezel phases (rad).
-    pub spin_a: [f32; 4],
-    /// Dash ring, radar sweep, gimbal precession (rad), particle drift (rows, wraps at 64).
-    pub spin_b: [f32; 4],
+    /// Aperture turn and frame turn (rad), flow and fold phases (cycles).
+    pub spin: [f32; 4],
+    /// Task direction (rad), mode-change rim flash, wave fraction, satellite count.
+    pub aim: [f32; 4],
     /// Core-plane x axis (xyz) and perspective focal length (px).
     pub axis_x: [f32; 4],
-    /// Core-plane y axis (xyz), ember rise phase (cells, wraps at 256).
+    /// Core-plane y axis (xyz).
     pub axis_y: [f32; 4],
-    /// Core-plane normal (xyz), mode-change rim flash 0..1.
+    /// Core-plane normal (xyz).
     pub axis_n: [f32; 4],
+    /// Voice level history, newest first.
+    pub wave: [[f32; 4]; WAVE_SAMPLES / 4],
+    /// Orbit angle, radius, progress (-1 unknown), alpha.
+    pub sat: [[f32; 4]; MAX_TASKS],
+    /// Phase, activity, unused, unused.
+    pub tag: [[f32; 4]; MAX_TASKS],
 }
 
-/// CPU-side integrator of the ring phases and the cursor-tilted core plane.
+/// CPU-side state of everything with history.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Motion {
-    phases: [f32; 7],
-    drift: f32,
-    rise: f32,
+    turn: f32,
+    frame: f32,
+    flow: f32,
+    fold: f32,
+    heading: f32,
     flash: f32,
+    wave: [f32; WAVE_SAMPLES],
+    wave_clock: f32,
+    orbit: Orbit,
     mode: Option<usize>,
     seeded: bool,
 }
@@ -87,17 +217,6 @@ fn dominant_mode(p: &CoreParams) -> usize {
     best
 }
 
-/// Rotation period a ring snaps to when aligning (rad).
-fn symmetry(slot: usize, cores: f32) -> f32 {
-    match slot {
-        0 => TAU / 10.0,
-        1 => TAU / cores.round().clamp(1.0, 32.0),
-        3 => TAU / 12.0,
-        4 => TAU / 2.0,
-        _ => TAU,
-    }
-}
-
 fn wrap(value: f32, period: f32) -> f32 {
     let v = value.rem_euclid(period);
     if v.is_finite() {
@@ -112,47 +231,58 @@ fn normalize(v: [f32; 3]) -> [f32; 3] {
     [v[0] / len, v[1] / len, v[2] / len]
 }
 
+/// The rim of the aperture repeats every eighth of a turn.
+const BLADE_PERIOD: f32 = TAU / 8.0;
+
 impl Motion {
-    /// Advances the phases by the frame's dt under the frame's mode weights.
-    pub fn step(&mut self, p: &CoreParams) {
-        let t = if p.time[0].is_finite() { p.time[0] } else { 0.0 };
+    /// Advances by the frame's dt under the frame's mode weights and tasks.
+    pub fn step(&mut self, p: &CoreParams, tasks: &OrbitTasks) {
+        let still = p.misc[3] > 0.5;
+        let dt = if p.time[1].is_finite() { p.time[1].clamp(0.0, 0.1) } else { 0.0 };
         if !self.seeded {
-            // deterministic start: as if every ring had spun at its base speed since t = 0
-            for (phase, ring) in self.phases.iter_mut().zip(RINGS) {
-                *phase = wrap(ring.speed * t, TAU);
-            }
-            self.drift = wrap(0.6 * t, DRIFT_WRAP);
-            self.rise = wrap(0.5 * t, RISE_WRAP);
+            // deterministic start: as if the frame had turned at rest speed since t = 0
+            let t = if p.time[0].is_finite() { p.time[0] } else { 0.0 };
+            self.turn = 0.0;
+            self.frame = wrap(0.03 * t, TAU);
+            self.heading = FRAC_PI_2;
             self.mode = Some(dominant_mode(p));
             self.seeded = true;
+            self.orbit.step(tasks, 0.0, still);
             return;
         }
-        let dt = if p.time[1].is_finite() { p.time[1].clamp(0.0, 0.1) } else { 0.0 };
         let [_, listening, thinking, executing] = p.mode_a.map(|w| w.clamp(0.0, 1.0));
         let [halted, speaking, confirm, hold] = p.mode_b.map(|w| w.clamp(0.0, 1.0));
-        let still = if p.misc[3] > 0.5 { 0.0 } else { 1.0 };
-        let cadence = p.audio[3].clamp(0.0, 1.0);
         let sealed = p.lock[0].clamp(0.0, 1.0);
-        let live = (1.0 - halted) * (1.0 - sealed);
-        let tempo = live * still * (1.0 + 1.5 * thinking + 0.3 * listening + 0.25 * speaking * (1.0 + cadence) + 0.2 * executing);
-        let align = executing.max(confirm * (0.4 + 0.6 * hold)) * still;
-        let pull = 1.0 - (-ALIGN_RATE * align * dt).exp();
-        for (slot, (phase, ring)) in self.phases.iter_mut().zip(RINGS).enumerate() {
-            let slow = if ring.aligns { 1.0 - 0.92 * align } else { 1.0 };
-            let mut next = *phase + ring.speed * tempo * slow * dt;
-            if ring.aligns && pull > 0.0 {
-                let period = symmetry(slot, p.misc[0]);
-                let target = (next / period).round() * period;
-                next += (target - next) * pull;
-            }
-            *phase = wrap(next, TAU);
+        let live = if still { 0.0 } else { (1.0 - halted) * (1.0 - sealed) };
+
+        self.orbit.step(tasks, dt * (1.0 - halted), still);
+        let target = self.orbit.heading(tasks);
+        self.heading = wrap(self.heading + turn_toward(self.heading, target) * (1.0 - (-6.0 * dt).exp()), TAU);
+
+        // the aperture turns while thinking and lines a blade up with the task
+        // while acting or asking
+        let align = executing.max(confirm * (0.4 + 0.6 * hold));
+        self.turn += 0.55 * thinking * (1.0 - align) * live * dt;
+        if live > 0.0 && align > 0.0 {
+            let want = if executing > 0.0 { self.heading } else { 0.0 };
+            let goal = want + ((self.turn - want) / BLADE_PERIOD).round() * BLADE_PERIOD;
+            self.turn += (goal - self.turn) * (1.0 - (-ALIGN_RATE * align * dt).exp());
         }
-        let telem = p.telem.map(|v| v.clamp(0.0, 1.0));
-        let activity = (telem[0] * 0.7).max(cadence).max(thinking * 0.7).max(executing * 0.8).max(p.misc[1].clamp(0.0, 1.0));
-        let drift_rate = live * still * (0.35 + 0.9 * activity);
-        self.drift = wrap(self.drift + drift_rate * dt, DRIFT_WRAP);
-        let rise_rate = still * (1.0 - 0.85 * sealed) * (0.3 + 0.7 * activity + 0.5 * p.lock[1].clamp(0.0, 1.0));
-        self.rise = wrap(self.rise + rise_rate * dt, RISE_WRAP);
+        self.turn = wrap(self.turn, TAU);
+        self.frame = wrap(self.frame + (0.03 + 0.10 * thinking + 0.04 * listening) * live * (1.0 - align) * dt, TAU);
+        self.flow = wrap(self.flow + 1.1 * executing * live * dt, 1.0);
+        self.fold = wrap(self.fold + 0.75 * thinking * live * dt, 1.0);
+
+        // the voice level behind the pressure waves: what KRATOS is saying, or
+        // what it hears
+        let level = (p.audio[1].clamp(0.0, 1.0) * speaking).max(p.audio[0].clamp(0.0, 1.0) * listening);
+        self.wave_clock += dt * WAVE_HZ;
+        while self.wave_clock >= 1.0 {
+            self.wave_clock -= 1.0;
+            self.wave.copy_within(0..WAVE_SAMPLES - 1, 1);
+            self.wave[0] = level;
+        }
+
         let mode = dominant_mode(p);
         self.flash *= (-FLASH_DECAY * dt).exp();
         if self.mode != Some(mode) {
@@ -176,20 +306,33 @@ impl Motion {
         let y = normalize([y0[0] - dot * x[0], y0[1] - dot * x[1], y0[2] - dot * x[2]]);
         let n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
         let focal = (1.25 * finite(p.res[1])).max(64.0);
-        let ph = self.phases;
-        CoreMotion {
-            spin_a: [ph[0], ph[1], ph[2], ph[3]],
-            spin_b: [ph[4], ph[5], ph[6], self.drift],
+
+        let mut out = CoreMotion {
+            spin: [self.turn, self.frame, self.flow, self.fold],
+            aim: [self.heading, self.flash, self.wave_clock.clamp(0.0, 1.0), 0.0],
             axis_x: [x[0], x[1], x[2], focal],
-            axis_y: [y[0], y[1], y[2], self.rise],
-            axis_n: [n[0], n[1], n[2], self.flash],
+            axis_y: [y[0], y[1], y[2], 0.0],
+            axis_n: [n[0], n[1], n[2], 0.0],
+            ..CoreMotion::default()
+        };
+        for (i, level) in self.wave.iter().enumerate() {
+            out.wave[i / 4][i % 4] = *level;
         }
+        let mut count = 0;
+        for sat in self.orbit.visible() {
+            out.sat[count] = [sat.angle, sat.radius, sat.progress.unwrap_or(-1.0), sat.alpha];
+            out.tag[count] = [f32::from(sat.phase as u8), sat.activity, 0.0, 0.0];
+            count += 1;
+        }
+        out.aim[3] = count as f32;
+        out
     }
 }
 
-/// The arc / neural core pass.
+/// The two core passes.
 pub struct CoreRenderer {
-    pipeline: wgpu::RenderPipeline,
+    back: wgpu::RenderPipeline,
+    front: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     params: wgpu::Buffer,
     motion_buffer: wgpu::Buffer,
@@ -197,11 +340,11 @@ pub struct CoreRenderer {
 }
 
 impl CoreRenderer {
-    /// Builds the pipeline (renders into [`SCENE_FORMAT`]).
+    /// Builds the pipelines (they render into [`SCENE_FORMAT`]).
     pub fn new(device: &wgpu::Device) -> Self {
         let uniform = |binding| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
@@ -227,68 +370,97 @@ impl CoreRenderer {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kratos-core"),
-            source: wgpu::ShaderSource::Wgsl(CORE_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::hud::frame::wgsl(&["core.wgsl"], CORE_WGSL)),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("kratos-core"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("kratos-core"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: SCENE_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { pipeline, bind_group, params, motion_buffer, motion: Motion::default() }
+        let pipeline = |label, vertex: &str, fragment: &str, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(vertex),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: SCENE_FORMAT, blend, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let back = pipeline("kratos-core", "vs_main", "fs_main", None);
+        let front = pipeline("kratos-core-front", "vs_front", "fs_front", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
+        Self { back, front, bind_group, params, motion_buffer, motion: Motion::default() }
     }
 
-    /// Records the core pass into `encoder`, clearing `target` to transparent
-    /// first. The uniforms go through `queue.write_buffer`, so submit the
-    /// encoder before rendering the core again.
-    pub fn render(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, params: &CoreParams) {
-        self.motion.step(params);
+    /// Records the back pass into `encoder`, clearing `target`. The uniforms go
+    /// through `queue.write_buffer`, so submit the encoder before rendering the
+    /// core again.
+    pub fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        params: &CoreParams,
+        tasks: &OrbitTasks,
+    ) {
+        self.motion.step(params, tasks);
         let motion = self.motion.uniform(params);
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
         queue.write_buffer(&self.motion_buffer, 0, bytemuck::bytes_of(&motion));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("kratos-core"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.pipeline);
+        let mut pass = begin(encoder, "kratos-core", target, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+        pass.set_pipeline(&self.back);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    /// Restarts the phases from `time` on the next frame (offscreen galleries).
+    /// Records the aperture and the near satellites over `target` (after the
+    /// heart, same frame as [`CoreRenderer::render`]).
+    pub fn render_front(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let mut pass = begin(encoder, "kratos-core-front", target, wgpu::LoadOp::Load);
+        pass.set_pipeline(&self.front);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+
+    /// Restarts from `time` on the next frame (offscreen galleries).
     #[cfg(test)]
     pub(crate) fn reseed(&mut self) {
         self.motion = Motion::default();
     }
+}
+
+fn begin<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    target: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
 }
 
 #[cfg(test)]
@@ -332,7 +504,9 @@ pub(crate) mod tests {
     #[test]
     fn core_shader_validates_and_mirrors_the_contract() {
         let module = validated("core.wgsl", CORE_WGSL);
-        assert!(has_entry(&module, "vs_main") && has_entry(&module, "fs_main"));
+        for entry in ["vs_main", "fs_main", "vs_front", "fs_front"] {
+            assert!(has_entry(&module, entry), "{entry}");
+        }
         assert_eq!(global_size(&module, "u"), std::mem::size_of::<CoreParams>());
         assert_eq!(global_size(&module, "m"), std::mem::size_of::<CoreMotion>());
         let expect = |pairs: &[(&str, usize)]| pairs.iter().map(|(n, o)| (n.to_string(), *o)).collect::<Vec<_>>();
@@ -361,11 +535,14 @@ pub(crate) mod tests {
         assert_eq!(
             member_offsets(&module, "CoreMotion"),
             expect(&[
-                ("spin_a", std::mem::offset_of!(CoreMotion, spin_a)),
-                ("spin_b", std::mem::offset_of!(CoreMotion, spin_b)),
+                ("spin", std::mem::offset_of!(CoreMotion, spin)),
+                ("aim", std::mem::offset_of!(CoreMotion, aim)),
                 ("axis_x", std::mem::offset_of!(CoreMotion, axis_x)),
                 ("axis_y", std::mem::offset_of!(CoreMotion, axis_y)),
                 ("axis_n", std::mem::offset_of!(CoreMotion, axis_n)),
+                ("wave", std::mem::offset_of!(CoreMotion, wave)),
+                ("sat", std::mem::offset_of!(CoreMotion, sat)),
+                ("tag", std::mem::offset_of!(CoreMotion, tag)),
             ])
         );
         assert!(std::mem::size_of::<CoreMotion>() as u64 <= wgpu::Limits::downlevel_defaults().max_uniform_buffer_binding_size);
@@ -380,83 +557,121 @@ pub(crate) mod tests {
         }
     }
 
+    const NONE: OrbitTasks = OrbitTasks::EMPTY;
+    const DT: f32 = 1.0 / 60.0;
+
+    fn run(m: &mut Motion, p: &CoreParams, tasks: &OrbitTasks, frames: usize) {
+        for _ in 0..frames {
+            m.step(p, tasks);
+        }
+    }
+
+    fn tasks(list: &[(u64, TaskPhase)]) -> OrbitTasks {
+        let mut t = OrbitTasks::default();
+        for &(id, phase) in list {
+            assert!(t.push(OrbitTask { id, progress: Some(0.5), activity: 0.5, phase }));
+        }
+        t
+    }
+
     #[test]
     fn first_frame_seeds_deterministically_from_time() {
         let mut a = Motion::default();
         let mut b = Motion::default();
-        a.step(&params(12.5, 0.016));
-        b.step(&params(12.5, 0.9));
+        a.step(&params(12.5, 0.016), &NONE);
+        b.step(&params(12.5, 0.9), &NONE);
         assert_eq!(a, b);
-        let u = a.uniform(&params(12.5, 0.0));
-        assert!((u.spin_a[0] - wrap(0.2 * 12.5, TAU)).abs() < 1e-5);
-        assert!(u.spin_b[3] >= 0.0 && u.spin_b[3] < DRIFT_WRAP);
+        assert!((a.uniform(&params(12.5, 0.0)).spin[1] - wrap(0.03 * 12.5, TAU)).abs() < 1e-5);
     }
 
     #[test]
-    fn halted_and_reduced_motion_freeze_the_rings() {
+    fn halted_sealed_and_reduced_motion_hold_still() {
         for frozen in [
-            CoreParams { mode_b: [1.0, 0.0, 0.0, 0.0], ..params(3.0, 1.0 / 60.0) },
-            CoreParams { misc: [8.0, 0.0, 0.0, 1.0], ..params(3.0, 1.0 / 60.0) },
-            CoreParams { lock: [1.0, 0.0, 0.0, 4.0], ..params(3.0, 1.0 / 60.0) },
+            CoreParams { mode_a: [0.0; 4], mode_b: [1.0, 0.0, 0.0, 0.0], ..params(3.0, DT) },
+            CoreParams { misc: [8.0, 0.0, 0.0, 1.0], ..params(3.0, DT) },
+            CoreParams { lock: [1.0, 0.0, 0.0, 4.0], ..params(3.0, DT) },
         ] {
             let mut m = Motion::default();
-            m.step(&frozen);
+            m.step(&frozen, &NONE);
             let before = m;
-            for _ in 0..30 {
-                m.step(&frozen);
-            }
-            assert_eq!(m.phases, before.phases);
-            assert_eq!(m.drift, before.drift);
+            run(&mut m, &frozen, &NONE, 30);
+            assert_eq!((m.turn, m.frame, m.flow, m.fold), (before.turn, before.frame, before.flow, before.fold));
         }
-        let mut sealed = Motion::default();
-        let p = CoreParams { lock: [1.0, 0.0, 0.0, 4.0], ..params(3.0, 1.0 / 60.0) };
-        sealed.step(&p);
-        let start = sealed.rise;
-        sealed.step(&p);
-        assert!(sealed.rise > start, "cold dust keeps drifting while sealed");
         let mut live = Motion::default();
-        let p = params(3.0, 1.0 / 60.0);
-        live.step(&p);
-        let before = live;
-        live.step(&p);
-        assert_ne!(live.phases, before.phases);
+        live.step(&params(3.0, DT), &NONE);
+        let before = live.frame;
+        live.step(&params(3.0, DT), &NONE);
+        assert_ne!(live.frame, before);
     }
 
     #[test]
-    fn executing_snaps_rings_to_their_symmetry() {
+    fn thinking_turns_the_aperture_and_executing_lines_a_blade_up_with_the_task() {
         let mut m = Motion::default();
-        let mut p = params(7.3, 1.0 / 60.0);
-        p.misc[0] = 8.0;
-        m.step(&p);
+        let mut p = params(7.3, DT);
+        m.step(&p, &NONE);
+        p.mode_a = [0.0, 0.0, 1.0, 0.0];
+        run(&mut m, &p, &NONE, 30);
+        assert!(m.turn > 0.2, "{}", m.turn);
         p.mode_a = [0.0, 0.0, 0.0, 1.0];
-        for _ in 0..60 {
-            m.step(&p);
-        }
-        for (slot, ring) in RINGS.iter().enumerate() {
-            if !ring.aligns {
-                continue;
-            }
-            let period = symmetry(slot, 8.0);
-            let off = m.phases[slot] / period;
-            let err = (off - off.round()).abs() * period;
-            assert!(err < 0.01, "ring {slot} misaligned by {err} rad");
-        }
+        let running = tasks(&[(1, TaskPhase::Running)]);
+        run(&mut m, &p, &running, 90);
+        let off = turn_toward(m.turn, m.heading) / BLADE_PERIOD;
+        assert!((off - off.round()).abs() * BLADE_PERIOD < 0.1, "turn {} heading {}", m.turn, m.heading);
     }
 
     #[test]
-    fn thinking_spins_faster_than_idle() {
-        let advance = |mode_a: [f32; 4]| {
-            let mut m = Motion::default();
-            let mut p = params(1.0, 1.0 / 60.0);
-            p.mode_a = mode_a;
-            m.step(&p);
-            let start = m.phases[0];
-            m.step(&p);
-            wrap(m.phases[0] - start, TAU)
-        };
-        let idle = advance([1.0, 0.0, 0.0, 0.0]);
-        let think = advance([0.0, 0.0, 1.0, 0.0]);
-        assert!(think > idle * 2.0, "idle {idle} think {think}");
+    fn the_wave_history_follows_the_real_voice_level() {
+        let mut m = Motion::default();
+        let mut p = params(1.0, DT);
+        m.step(&p, &NONE);
+        run(&mut m, &p, &NONE, 30);
+        assert!(m.wave.iter().all(|v| *v == 0.0), "silence draws no waves");
+        p.mode_a = [0.0; 4];
+        p.mode_b = [0.0, 1.0, 0.0, 0.0];
+        p.audio = [0.0, 0.8, 1.0, 0.0];
+        run(&mut m, &p, &NONE, 12);
+        assert!((m.wave[0] - 0.8).abs() < 1e-6);
+        assert_eq!(m.wave[WAVE_SAMPLES - 1], 0.0, "old samples are still the silence before");
+    }
+
+    #[test]
+    fn satellites_launch_orbit_drift_out_and_dock() {
+        let mut orbit = Orbit::default();
+        let running = tasks(&[(7, TaskPhase::Running), (8, TaskPhase::Running)]);
+        orbit.step(&running, DT, false);
+        assert!(orbit.sats[0].radius < 0.6, "launches from the core");
+        for _ in 0..120 {
+            orbit.step(&running, DT, false);
+        }
+        let [a, b] = [orbit.sats[0], orbit.sats[1]];
+        assert!((a.radius - ORBIT_R).abs() < 0.02 && a.alpha > 0.99);
+        assert!(turn_toward(a.angle, b.angle).abs() > 0.5, "spread apart");
+
+        let asking = tasks(&[(7, TaskPhase::NeedsYou), (8, TaskPhase::Done)]);
+        for _ in 0..240 {
+            orbit.step(&asking, DT, false);
+        }
+        assert!(orbit.sats[0].radius > ORBIT_R + 0.1, "drifts out to be seen");
+        assert!(turn_toward(orbit.sats[0].angle, 0.55).abs() < 0.05);
+        assert!(orbit.sats[1].alpha < 0.05 && orbit.sats[1].radius < 0.7, "docked");
+
+        for _ in 0..120 {
+            orbit.step(&OrbitTasks::EMPTY, DT, false);
+        }
+        assert_eq!(orbit, Orbit::default(), "unlisted tasks leave and free their orbit");
+        orbit.step(&tasks(&[(9, TaskPhase::Done)]), DT, false);
+        assert_eq!(orbit, Orbit::default(), "a task already done never appears");
+    }
+
+    #[test]
+    fn reduced_motion_places_satellites_without_orbiting() {
+        let mut orbit = Orbit::default();
+        let running = tasks(&[(1, TaskPhase::Running), (2, TaskPhase::Running)]);
+        orbit.step(&running, DT, true);
+        let first = orbit;
+        orbit.step(&running, DT, true);
+        assert_eq!(first, orbit);
+        assert!((turn_toward(orbit.sats[0].angle, orbit.sats[1].angle).abs() - PI).abs() < 1e-3);
     }
 
     #[test]
@@ -479,16 +694,14 @@ pub(crate) mod tests {
     #[test]
     fn a_mode_change_flashes_the_rims_then_fades() {
         let mut m = Motion::default();
-        let mut p = params(2.0, 1.0 / 60.0);
-        m.step(&p);
-        m.step(&p);
-        assert_eq!(m.uniform(&p).axis_n[3], 0.0);
+        let mut p = params(2.0, DT);
+        m.step(&p, &NONE);
+        m.step(&p, &NONE);
+        assert_eq!(m.uniform(&p).aim[1], 0.0);
         p.mode_a = [0.2, 0.8, 0.0, 0.0];
-        m.step(&p);
-        assert_eq!(m.uniform(&p).axis_n[3], 1.0);
-        for _ in 0..120 {
-            m.step(&p);
-        }
-        assert!(m.uniform(&p).axis_n[3] < 0.01);
+        m.step(&p, &NONE);
+        assert_eq!(m.uniform(&p).aim[1], 1.0);
+        run(&mut m, &p, &NONE, 120);
+        assert!(m.uniform(&p).aim[1] < 0.01);
     }
 }

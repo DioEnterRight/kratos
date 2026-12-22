@@ -1,13 +1,13 @@
 //! Holographic compositor (HUD Mark II). Per frame, into the output view:
 //!
-//! 1. bloom: Karis-weighted, soft-knee threshold of the HDR scene (+ the
-//!    wings' light) at ¼ resolution, three 13-tap downsamples to 1/32 and tent
+//! 1. bloom: Karis-weighted, soft-knee threshold of the HDR scene (never the
+//!    wings' text) at ¼ resolution, three 13-tap downsamples to 1/32 and tent
 //!    upsamples back (`fx_chain.wgsl`, `fx_composite.wgsl::fs_prefilter`);
 //! 2. lens: the hottest light squeezed into a ¼ × ⅛ target and smeared by four
-//!    widening horizontal Gaussians into an anamorphic streak, then chromatic
-//!    ghosts + halo mirrored through the centre (`fs_streak`, `fs_flare`);
-//! 3. composite: scene (heat haze near hot light, radial aberration) + bloom +
-//!    flare + the two perspective-projected holographic wings (`fs_base`);
+//!    widening horizontal Gaussians into an anamorphic streak (`fs_streak`,
+//!    `fs_flare`);
+//! 3. composite: scene + bloom + flare, both dimmed behind the wings, + the two
+//!    perspective-projected wings, supersampled and steady (`fs_base`);
 //! 4. Liquid Glass shapes refracting that composite with a ¼-res frosted copy
 //!    (`fx_glass.wgsl`), then vignette, tone map, grain, transfer curve and the
 //!    premultiplied alpha the transparent window hands to DWM. Without glass
@@ -38,8 +38,8 @@ const STREAK_THRESHOLD: f32 = 0.8;
 const STREAK_GAIN: f32 = 3.0;
 /// Share of each streak pass that is blurred (the rest keeps the sharp core).
 const STREAK_MIX: f32 = 0.7;
-/// Flare mix: streak gain, ghost + halo gain.
-const FLARE_MIX: [f32; 2] = [0.5, 0.06];
+/// Flare mix: streak gain, unused.
+const FLARE_MIX: [f32; 2] = [0.5, 0.0];
 /// Weight of each coarser bloom level when it is added back (keeps the wide glow from fogging the frame).
 const BLOOM_FALLOFF: f32 = 0.45;
 /// Decay of the glass rim flash after a mode (accent) change, 1/s.
@@ -331,9 +331,10 @@ impl FxRenderer {
             device
                 .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
         };
-        let chain_module = module("kratos-fx-chain", FX_CHAIN_WGSL);
-        let composite_module = module("kratos-fx-composite", FX_COMPOSITE_WGSL);
-        let glass_module = module("kratos-fx-glass", FX_GLASS_WGSL);
+        use crate::hud::frame::wgsl;
+        let chain_module = module("kratos-fx-chain", &wgsl(&["fx_chain.wgsl"], FX_CHAIN_WGSL));
+        let composite_module = module("kratos-fx-composite", &wgsl(&["fx_common.wgsl", "fx_composite.wgsl"], FX_COMPOSITE_WGSL));
+        let glass_module = module("kratos-fx-glass", &wgsl(&["fx_common.wgsl", "fx_glass.wgsl"], FX_GLASS_WGSL));
         let pipeline_layout = |label, layout: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -1096,7 +1097,8 @@ mod gallery {
                 core.reseed();
                 let started = std::time::Instant::now();
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gallery-core") });
-                core.render(&queue, &mut enc, &scene, &cp);
+                core.render(&queue, &mut enc, &scene, &cp, &Default::default());
+                core.render_front(&mut enc, &scene);
                 queue.submit(Some(enc.finish()));
                 device.poll(wgpu::PollType::wait_indefinitely()).expect("core pass");
                 let core_ms = started.elapsed().as_secs_f64() * 1e3;

@@ -84,7 +84,7 @@ impl Timer {
         for i in 0..SAMPLES + 5 {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             for _ in 0..BALLAST {
-                self.ballast.render(queue, &mut enc, &self.ballast_view, &ballast);
+                self.ballast.render(queue, &mut enc, &self.ballast_view, &ballast, &Default::default());
             }
             enc.write_timestamp(&self.queries, 0);
             queue.submit(Some(enc.finish()));

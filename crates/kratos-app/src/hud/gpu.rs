@@ -283,7 +283,7 @@ impl Renderer {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kratos-hud-ui"),
-            source: wgpu::ShaderSource::Wgsl(UI_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::hud::frame::wgsl(&["ui.wgsl"], UI_WGSL)),
         });
         let ui_wing = ui_pipeline(device, &module, &layout, WING_FORMAT);
         let ui_out = ui_pipeline(device, &module, &layout, output_format);
@@ -387,11 +387,13 @@ impl Renderer {
         text.prepare(device, queue, [w as f32, h as f32]);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kratos-hud-frame") });
-        self.core.render(queue, &mut encoder, &self.scene.view, &frame.core);
+        self.core.render(queue, &mut encoder, &self.scene.view, &frame.core, &frame.tasks);
         let heart = &frame.heart;
         if heart.radius > 1.0 {
             self.heart.render(queue, &mut encoder, &self.scene.view, (w, h), heart.center, heart.radius, heart.color, &heart.input);
         }
+        // the aperture closes over the heart
+        self.core.render_front(&mut encoder, &self.scene.view);
         for (i, wing) in self.wings.iter().enumerate() {
             let layer = LAYER_WING_L + i;
             let mut pass = begin(&mut encoder, "kratos-hud-wing", &wing.view, true);

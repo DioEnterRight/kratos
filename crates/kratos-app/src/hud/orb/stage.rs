@@ -280,11 +280,11 @@ impl OrbStage {
         });
         let bloom_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kratos-orb-bloom"),
-            source: wgpu::ShaderSource::Wgsl(BLOOM_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::hud::frame::wgsl(&["orb_bloom.wgsl"], BLOOM_WGSL)),
         });
         let present_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kratos-orb-present"),
-            source: wgpu::ShaderSource::Wgsl(PRESENT_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::hud::frame::wgsl(&["orb_present.wgsl"], PRESENT_WGSL)),
         });
         let bloom_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("kratos-orb-bloom"),
