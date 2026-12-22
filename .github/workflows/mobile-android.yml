@@ -80,12 +80,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      # TEMPORARY (removed before review): test against the PC side before feat/phone is merged
-      - name: Overlay feat/phone
-        run: |
-          [ -f crates/kratos-phone/examples/link_server.rs ] && exit 0
-          git fetch --depth=1 origin feat/phone
-          git checkout FETCH_HEAD -- crates/kratos-phone Cargo.toml Cargo.lock
       - uses: actions/download-artifact@v7
         with:
           name: kratos-android
@@ -121,12 +115,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-      # TEMPORARY (removed before review): test against the PC side before feat/phone is merged
-      - name: Overlay feat/phone
-        run: |
-          [ -f crates/kratos-phone/examples/link_server.rs ] && exit 0
-          git fetch --depth=1 origin feat/phone
-          git checkout FETCH_HEAD -- crates/kratos-phone Cargo.toml Cargo.lock
       - name: Is the Rust link server present?
         id: chk
         run: |
