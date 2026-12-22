@@ -17,3 +17,5 @@ gh attestation verify .\kratos-setup.exe -R DioEnterRight/kratos
 ```
 
 If both checks pass, choose **More info > Run anyway**. If either fails, delete the file.
+
+The phone packages each have their own checksum file (`kratos-android.apk.sha256`, `kratos-ios-unsigned.ipa.sha256`).
