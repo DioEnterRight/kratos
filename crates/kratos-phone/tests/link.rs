@@ -404,6 +404,15 @@ fn full_size_frames_work_after_authentication() {
 }
 
 #[test]
+fn a_big_message_sent_with_the_handshake_arrives() {
+    let (_, _, server) = start(Limits::default());
+    let (id, key) = paired(&server);
+    let big = PhoneMessage::ClipSet { id: 1, text: "y".repeat(100_000) };
+    let mut phone = Client::hello_with(server.addr(), &id, &key, big).unwrap();
+    assert_eq!(phone.recv_until(|m| !is_state(m)).unwrap(), PcMessage::Ok { id: 1 });
+}
+
+#[test]
 fn a_closed_clipboard_says_why() {
     let (pc, _, server) = start(Limits::default());
     pc.no_clipboard.store(true, Ordering::SeqCst);
@@ -445,4 +454,16 @@ fn removing_a_phone_tells_the_pc_to_stop_its_work() {
     assert!(server.unpair(&id).unwrap());
     wait("the PC was not told", || *pc.removed.lock().unwrap() == [id.clone()]);
     assert!(!server.unpair(&id).unwrap());
+}
+
+#[test]
+fn protocol_limits_hold_and_a_code_never_outlives_five_minutes() {
+    let (_, _, server) = start(Limits::default());
+    let offer = server.begin_pairing(&["127.0.0.1".into()], Duration::from_secs(3600)).unwrap();
+    assert!(offer.expires <= Instant::now() + PAIRING_TTL);
+    let (id, key) = paired(&server);
+    assert_eq!(Client::connect(server.addr(), "device", &"d".repeat(65), &key).err().unwrap(), "unknown");
+    let mut phone = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    phone.send(&PhoneMessage::Ask { id: 1, text: "a".repeat(4001) }).unwrap();
+    assert!(matches!(phone.recv_until(|m| !is_state(m)).unwrap(), PcMessage::Error { code, .. } if code == "too_large"));
 }

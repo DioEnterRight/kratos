@@ -9,6 +9,7 @@
 
 use super::hotkeys;
 use crate::platform::logic::{keys, motion};
+use kratos_core::autopilot::{self, Origin};
 use kratos_core::{Button, KratosError, MediaAction, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -117,10 +118,20 @@ fn refuse_own_window(inputs: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
+/// Typing is running anything: a terminal, the Run box, `kratos` itself. So a
+/// phone's task types nothing, whichever tool asked.
+fn refuse_phone_typing(inputs: &[INPUT]) -> Result<()> {
+    if presses(inputs).0 && autopilot::current() == Origin::Phone {
+        return Err(KratosError::Denied("A phone cannot type on this PC. Approve this on the PC.".into()));
+    }
+    Ok(())
+}
+
 fn send(inputs: &[INPUT]) -> Result<()> {
     if inputs.is_empty() {
         return Ok(());
     }
+    refuse_phone_typing(inputs)?;
     refuse_own_window(inputs)?;
     // SAFETY: `inputs` is a valid slice of fully initialised INPUT structures.
     let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
@@ -441,6 +452,14 @@ pub fn media_key(action: MediaAction) -> Result<String> {
 #[cfg(test)]
 mod own_window_tests {
     use super::*;
+
+    #[test]
+    fn a_phones_task_types_nothing() {
+        let _phone = autopilot::enter(Origin::Phone);
+        // F24: harmless even if the guard ever broke
+        assert!(send(&[key_input(0x87, 0, 0)]).is_err());
+        assert!(refuse_phone_typing(&[key_input(0x87, 0, KEYEVENTF_KEYUP)]).is_ok(), "releases go through");
+    }
 
     #[test]
     fn only_presses_are_guarded() {

@@ -698,8 +698,41 @@ mod tests {
         }
         assert_eq!(rt.gate.mode(), SafetyMode::Stopped);
         assert_eq!(toml(), before, "no setting was written");
-        // the latch is shared with other test processes of this session
-        rt.resume_local();
+        rt.shutdown();
+    }
+
+    /// A vault that answers every call with one error.
+    struct Vault(fn() -> KratosError);
+
+    impl PlatformHooks for Vault {
+        fn system_control(&self, _: &str, _: &Value) -> kratos_core::Result<Value> {
+            Err(self.0())
+        }
+    }
+
+    #[test]
+    fn an_empty_vault_means_no_phones_and_a_broken_one_is_an_error() {
+        let empty = || KratosError::Other(format!("no DPAPI secret is stored as `{DEVICES_SECRET}`"));
+        assert_eq!(VaultStore(Arc::new(Vault(empty))).load(), Ok(Vec::new()));
+        let broken = || KratosError::Backend("cannot read the file".into());
+        assert!(VaultStore(Arc::new(Vault(broken))).load().is_err());
+    }
+
+    #[test]
+    fn the_switch_starts_and_stops_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.phone.port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        std::fs::write(dir.path().join("kratos.toml"), toml::to_string(&cfg).unwrap()).unwrap();
+        let port = cfg.phone.port;
+        let (rt, _, _) = runtime_with(cfg, dir.path());
+        rt.phone.activate();
+        let reach = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        assert!(!reach());
+        rt.phone.command(PhoneCommand::Enable(true));
+        assert!(rt.phone.view().listening && reach());
+        rt.phone.command(PhoneCommand::Enable(false));
+        assert!(!rt.phone.view().listening && !reach());
         rt.shutdown();
     }
 

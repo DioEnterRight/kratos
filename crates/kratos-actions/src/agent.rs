@@ -574,7 +574,8 @@ impl Agent {
         }
         bus.feed(FeedKind::Safety, "STOP", format!("{source:?}: turn and pending actions cancelled."), Some(true), None);
         bus.toast(ToastLevel::Info, "Stopped.");
-        if let Ok(mut h) = self.history.lock() {
+        // a removed phone stops without having said anything
+        if let Some(mut h) = self.history.lock().ok().filter(|_| !text.trim().is_empty()) {
             h.push(ChatMessage::user(text.trim()));
             h.push(ChatMessage::assistant("Stopped."));
         }

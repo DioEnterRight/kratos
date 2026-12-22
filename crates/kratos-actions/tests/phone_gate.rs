@@ -135,6 +135,8 @@ fn a_phones_model_cannot_change_settings_accept_marks_or_leave_work_behind() {
         cap("macro_protocol", json!({ "op": "plan_create", "goal": "x", "steps": [] })),
         cap("macro_protocol", json!({ "op": "routine_add", "name": "x", "command": "turn on autopilot" })),
         ("skill", json!({ "op": "teach", "name": "x", "steps": [] })),
+        cap("desktop_control", json!({ "op": "type", "text": "kratos resume" })),
+        ("desktop_action", json!({ "action": { "type": "key", "key": "enter" } })),
     ] {
         brain.play(vec![call.clone()]);
         let reply = agent.handle("do the thing we discussed earlier", Source::Phone);
@@ -166,4 +168,39 @@ fn a_removed_phones_waiting_request_does_nothing() {
     assert_eq!(brain.asked.load(Ordering::SeqCst), 0);
     let reply = agent.handle_phone("do the thing we discussed earlier", "d-1", &|| true);
     assert_eq!(reply.text, "Done.");
+}
+
+/// Says it was asked, then waits to be let go.
+struct Held(Mutex<std::sync::mpsc::Sender<()>>, Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl Brain for Held {
+    fn label(&self) -> String {
+        "held".into()
+    }
+
+    fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+        self.0.lock().unwrap().send(()).unwrap();
+        self.1.lock().unwrap().recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        Ok(BrainReply { text: "Finished.".into(), tool_calls: Vec::new(), provider: "test".into(), raw: None, latency_ms: 0.0 })
+    }
+}
+
+#[test]
+fn removing_a_phone_stops_only_its_own_running_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel();
+    let brain = Arc::new(Held(Mutex::new(asked), Mutex::new(wait)));
+    let engine = common::engine(dir.path(), Arc::new(SafetyGate::default()), |_| {});
+    let agent = Arc::new(Agent::new(engine, Arc::new(FallbackBrain::new(vec![brain]))));
+    for (removed, expected) in [("d-2", "Finished."), ("d-1", "Stopped.")] {
+        let turn = {
+            let agent = agent.clone();
+            std::thread::spawn(move || agent.handle_phone("do the thing we discussed earlier", "d-1", &|| true))
+        };
+        was_asked.recv().unwrap();
+        agent.stop_phone(removed);
+        go.send(()).unwrap();
+        assert_eq!(turn.join().unwrap().text, expected, "{removed}");
+    }
 }

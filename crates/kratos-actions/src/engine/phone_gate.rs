@@ -13,6 +13,7 @@ use super::Args;
 
 pub(crate) const APPROVE_ON_PC: &str = "Approve this on the PC.";
 const SETTINGS: &str = "A phone cannot change my settings. Approve this on the PC.";
+const TYPING: &str = "A phone cannot type on this PC. Approve this on the PC.";
 const LATER: &str = "A phone cannot set up work that runs later. Approve this on the PC.";
 const NO_SCREEN: &str = "Phones may not see this screen. Allow it on the PC.";
 const NO_CLIPBOARD: &str = "Phones may not use this clipboard. Allow it on the PC.";
@@ -33,7 +34,27 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
     if reads_screen && !screen {
         return Some(NO_SCREEN);
     }
+    // the kind of raw input step, for `desktop_control {op: act}`
+    let step = if id == "desktop_control" && op == "act" {
+        let action = match args.get("action") {
+            Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => args.clone(),
+        };
+        action.get("type").and_then(Value::as_str).unwrap_or_default().to_string()
+    } else {
+        String::new()
+    };
+    // typing runs anything (a terminal, the Run box), whichever way the keys get there
+    let types = id == "desktop_control"
+        && (matches!(op, "type" | "write" | "key" | "press" | "hotkey" | "shortcut" | "app_type")
+            || matches!(step.as_str(), "type" | "key" | "hotkey")
+            || (matches!(op, "ui_act" | "ui_click") && (a.raw_str("text").is_some() || a.raw_str("value").is_some())));
+    if types {
+        return Some(TYPING);
+    }
     let uses_clipboard = id == "clipboard_control"
+        || matches!(step.as_str(), "clipboard_read" | "clipboard_write")
         // with no text of its own it sends this PC's clipboard to the phone
         || (id == "phone_link" && op == "clip_set" && a.raw_str("text").is_none());
     if uses_clipboard && !clipboard {
@@ -134,6 +155,13 @@ mod tests {
             ("macro_protocol", json!({"op": "routine_run", "name": "x"})),
             ("macro_protocol", json!({"op": "record", "name": "x"})),
             ("macro_protocol", json!({"op": "skill_teach", "name": "x"})),
+            ("desktop_control", json!({"op": "type", "text": "x"})),
+            ("desktop_control", json!({"op": "key", "key": "enter"})),
+            ("desktop_control", json!({"op": "hotkey", "keys": ["win", "r"]})),
+            ("desktop_control", json!({"op": "app_type", "text": "x"})),
+            ("desktop_control", json!({"op": "act", "action": {"type": "type", "text": "x"}})),
+            ("desktop_control", json!({"op": "act", "type": "hotkey"})),
+            ("desktop_control", json!({"op": "ui_act", "name": "Address", "value": "x"})),
         ] {
             assert!(said(id, args.clone()).is_some(), "{id} {args}");
         }
@@ -145,6 +173,8 @@ mod tests {
             ("system_monitor", json!({"op": "snapshot"})),
             ("open_app", json!({"name": "notepad"})),
             ("phone_link", json!({"op": "clip_set", "text": "hello"})),
+            ("desktop_control", json!({"op": "click", "x": 1, "y": 1})),
+            ("desktop_control", json!({"op": "ui_act", "name": "Play", "action": "invoke"})),
         ] {
             assert_eq!(said(id, args.clone()), None, "{id} {args}");
         }
@@ -153,7 +183,11 @@ mod tests {
     #[test]
     fn screen_and_clipboard_follow_their_switches() {
         let screen = [("screen_processor", json!({"op": "describe"})), ("desktop_control", json!({"op": "ui_snapshot"}))];
-        let clip = [("clipboard_control", json!({"op": "read"})), ("phone_link", json!({"op": "clip_set"}))];
+        let clip = [
+            ("clipboard_control", json!({"op": "read"})),
+            ("phone_link", json!({"op": "clip_set"})),
+            ("desktop_control", json!({"op": "act", "action": {"type": "clipboard_read"}})),
+        ];
         for (id, args) in &screen {
             assert_eq!(refusal(id, args, false, true), Some(NO_SCREEN), "{id}");
             assert_eq!(refusal(id, args, true, false), None, "{id}");
