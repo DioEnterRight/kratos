@@ -83,6 +83,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Some(Command::Config { action: ConfigAction::Init { force } }) => return config_init(&config_path, *force),
         Some(Command::Capabilities(args)) => return capabilities(args),
         Some(Command::Bench(args)) => return bench_cmd(args),
+        Some(Command::Gym(args)) => return crate::gym::command(args),
         Some(Command::Startup { action }) => return startup(action),
         Some(Command::Snapshot(args)) => return snapshot(args, cli.config.as_deref()),
         Some(Command::Resume) => return resume_global(),
@@ -121,6 +122,7 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
             Command::Config { .. }
             | Command::Capabilities(_)
             | Command::Bench(_)
+            | Command::Gym(_)
             | Command::Startup { .. }
             | Command::Snapshot(_)
             | Command::Resume
@@ -232,6 +234,9 @@ fn doctor_cmd(cfg: &KratosConfig, config_path: &Path, json: bool) -> Result<Exit
 }
 
 fn bench_cmd(args: &BenchArgs) -> Result<ExitCode> {
+    if args.see_to_click {
+        return see_to_click(args.json);
+    }
     let report = bench::run(args.entries);
     if args.json {
         out!("{}", serde_json::to_string_pretty(&report)?);
@@ -239,6 +244,26 @@ fn bench_cmd(args: &BenchArgs) -> Result<ExitCode> {
         emit(&bench::render_text(&report));
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "windows")]
+fn see_to_click(json: bool) -> Result<ExitCode> {
+    use crate::gym::see_to_click;
+    match see_to_click::run(30) {
+        Ok(report) if json => out!("{}", serde_json::to_string_pretty(&report)?),
+        Ok(report) => emit(&see_to_click::render(&report)),
+        Err(e) => {
+            emit(&format!("see to click: not measured ({e})"));
+            return Ok(ExitCode::from(1));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn see_to_click(_: bool) -> Result<ExitCode> {
+    emit("see to click: not measured (needs Windows)");
+    Ok(ExitCode::from(1))
 }
 
 fn capabilities(args: &CapabilitiesArgs) -> Result<ExitCode> {

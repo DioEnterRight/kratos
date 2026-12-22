@@ -31,6 +31,7 @@ mod doctor;
 mod early;
 mod eyes;
 mod fullaccess;
+mod gym;
 mod hud;
 mod link;
 #[allow(dead_code)] // called by hud::snapshot once the Mark II HUD lands

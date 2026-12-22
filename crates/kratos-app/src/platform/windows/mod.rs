@@ -19,7 +19,7 @@
 mod appsfolder;
 mod audio;
 mod camera;
-mod capture;
+pub(crate) mod capture;
 mod clipboard;
 pub mod console;
 pub mod eyes;

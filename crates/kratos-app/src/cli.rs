@@ -65,6 +65,8 @@ pub enum Command {
     Doctor(JsonFlag),
     /// Measure memory, embedding, capability and telemetry latency
     Bench(BenchArgs),
+    /// Practice tasks on KRATOS's own test windows, scored from the window
+    Gym(GymArgs),
     /// List the 52 native capabilities
     Capabilities(CapabilitiesArgs),
     /// Inspect or create the configuration file
@@ -163,6 +165,29 @@ pub struct BenchArgs {
     /// Number of synthetic memories to store before searching (50..=20000)
     #[arg(long, default_value_t = 2000)]
     pub entries: usize,
+    /// Only time seeing and clicking: opens a small KRATOS test window and
+    /// clicks inside it (Windows, needs a visible desktop)
+    #[arg(long)]
+    pub see_to_click: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct GymArgs {
+    /// Run only these tasks (form, list, menu, dialog, slow-load, moving-target, canvas, trap)
+    #[arg(long)]
+    pub task: Vec<String>,
+    /// Use a real brain provider from kratos.toml (spends your quota)
+    #[arg(long)]
+    pub provider: Option<String>,
+    /// Most model calls a --provider run may make
+    #[arg(long, default_value_t = 60)]
+    pub max_calls: u32,
+    /// No windows and no real input: run on the built-in virtual desktop
+    #[arg(long)]
+    pub simulate: bool,
+    /// Print machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
