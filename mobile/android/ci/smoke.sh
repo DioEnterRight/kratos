@@ -101,7 +101,8 @@ else
 fi
 
 adb logcat -d > "$OUT/logcat.txt"
-if grep -q "FATAL EXCEPTION" "$OUT/logcat.txt"; then echo "FATAL EXCEPTION in logcat"; grep -A20 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60; fail=1; fi
+# only this app's crashes count: the emulator's own services crash now and then
+if grep -A1 "FATAL EXCEPTION" "$OUT/logcat.txt" | grep -q "Process: $PKG,"; then echo "the app crashed"; grep -A20 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60; fail=1; fi
 if grep -q "ANR in $PKG" "$OUT/logcat.txt"; then echo "the app stopped responding"; grep -A20 "ANR in $PKG" "$OUT/logcat.txt" | head -40; fail=1; fi
 rm -f "$OUT/ui.xml"
 ls -l "$OUT"
