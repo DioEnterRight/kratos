@@ -13,8 +13,8 @@
 use super::confirm::{ConfirmConfig, ConfirmVerdict, OrbConfirm};
 use super::gesture::{Gesture, GestureConfig, GestureEvent};
 use super::paint::{Painter, PanelContent};
-use super::pill::PillInfo;
 use super::panel::{self, CaptionGeom, MenuShape, PanelAnim, PanelItem, PanelLayout, WindowShape, PETALS};
+use super::pill::PillInfo;
 use super::render::OrbExtras;
 use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
 use super::store::{self, Corner, OrbStore};

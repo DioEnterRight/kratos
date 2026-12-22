@@ -15,8 +15,8 @@ use super::nl;
 use super::{Fire, Limits, Routine, Scheduler, Skip, Step, SystemEvent};
 use crate::engine::{outcome, unknown_op, Args, CapabilityEngine};
 use crate::sentinel::{
-    self, Alert, AlertPolicy, BatterySentinel, CalendarSource, Delivery, DiskReading, DiskSentinel, HeadsetSentinel, MeetingSentinel,
-    Moment, NetworkSentinel, ThermalSentinel, WatchedProcess,
+    self, Alert, AlertPolicy, BatterySentinel, CalendarSource, Delivery, DiskReading, DiskSentinel, HeadsetSentinel, Meeting,
+    MeetingSentinel, Moment, NetworkSentinel, ThermalSentinel, WatchedProcess,
 };
 use kratos_core::proactive::AlertKind;
 use kratos_core::{CapabilityOutcome, FeedKind, KratosError, Result, ToastLevel};
@@ -87,6 +87,8 @@ pub struct ProactiveHub {
     routines_on: AtomicBool,
     directive: RwLock<Option<DirectiveRunner>>,
     calendar: RwLock<Option<Arc<dyn CalendarSource>>>,
+    /// Meetings the last sweep fetched (starting within the alert lead time).
+    meetings: Mutex<Vec<Meeting>>,
     loaded: AtomicBool,
 }
 
@@ -113,6 +115,7 @@ impl ProactiveHub {
             routines_on: AtomicBool::new(cfg.routines.enabled),
             directive: RwLock::new(None),
             calendar: RwLock::new(None),
+            meetings: Mutex::default(),
             loaded: AtomicBool::new(false),
         }
     }
@@ -536,7 +539,10 @@ impl ProactiveHub {
             if let Some(source) = source {
                 let lead = Duration::from_secs(u64::from(cfg.meeting_lead_minutes) * 60 + 60);
                 match source.upcoming(lead) {
-                    Ok(meetings) => alerts.extend(lock(&self.sentinels).meeting.observe(&meetings, kratos_core::unix_secs(), &cfg)),
+                    Ok(meetings) => {
+                        alerts.extend(lock(&self.sentinels).meeting.observe(&meetings, kratos_core::unix_secs(), &cfg));
+                        *lock(&self.meetings) = meetings;
+                    }
                     Err(err) => tracing::debug!("calendar {} unavailable: {err}", source.label()),
                 }
             }
@@ -544,6 +550,12 @@ impl ProactiveHub {
         for a in alerts {
             self.alert(e, a, false);
         }
+    }
+
+    /// Meetings coming up within the alert lead time, as last fetched by the
+    /// sweep (no call is made here; empty without a signed-in calendar).
+    pub fn meetings(&self) -> Vec<Meeting> {
+        lock(&self.meetings).clone()
     }
 
     pub fn watch(&self, pid: u32, name: &str) {

@@ -17,6 +17,7 @@
 use super::watch::{self, WatchState};
 use super::{status, validate, OnTimeout, PlanLimits, Step, StepAction, MAX_ACTIONS, MAX_ACTIVE_PLANS};
 use crate::engine::{is_probe_pending, outcome, probe, unknown_op, Args, CapabilityEngine};
+use kratos_core::presence::{self, StepState, TaskState};
 use kratos_core::{CapabilityOutcome, FeedKind, KratosError, Result, SafetyMode, ToastLevel};
 use kratos_memory::{PlanRow, PlanStepRow, PlanStore};
 use serde_json::{json, Value};
@@ -240,9 +241,29 @@ impl PlanHub {
                 moved += 1;
                 continue;
             }
+            let (id, before) = (plan.id, moved);
             moved += self.advance(e, &store, plan, now);
+            if moved > before {
+                Self::show(e, &store, id);
+            }
         }
         moved
+    }
+
+    /// Show the plan and its steps as the task in hand (only changes are sent).
+    fn show(e: &CapabilityEngine, store: &PlanStore, plan_id: i64) {
+        let (Ok(Some(plan)), Ok(rows)) = (store.get(plan_id), store.steps(plan_id)) else { return };
+        let steps: Vec<presence::Step> = rows.iter().map(|row| presence::Step { label: step_label(row), state: step_state(row) }).collect();
+        let state = match plan.status.as_str() {
+            "done" => TaskState::Done,
+            "failed" => TaskState::Failed,
+            "cancelled" => TaskState::Stopped,
+            _ if steps.iter().any(|s| s.state == StepState::NeedsYou) => TaskState::NeedsYou,
+            _ => TaskState::Working,
+        };
+        // plan ids count from 1; the high bit keeps them apart from turn tasks
+        let id = plan.id as u64 | 1 << 63;
+        e.ctx.bus.task_show(presence::TaskView { id, goal: kratos_core::phrases::clip(&plan.goal, 200), steps, state });
     }
 
     fn finish(&self, e: &CapabilityEngine, store: &PlanStore, plan: &PlanRow, state: &str, detail: &str) {
@@ -255,6 +276,7 @@ impl PlanHub {
             }
         }
         lock(&self.adopted).remove(&plan.id);
+        Self::show(e, store, plan.id);
         // Withdraw a card this plan filed: nothing may run for it now.
         if let Ok(nodes) = Self::nodes(store, plan.id) {
             for n in nodes.iter().filter(|n| n.row.status == status::CONFIRM) {
@@ -551,6 +573,7 @@ impl PlanHub {
             // Without the checkpoint a crash could repeat the side effect: do not act.
             return "could not checkpoint the step; not running it".into();
         }
+        Self::show(e, store, plan.id);
         let line = match &step.action {
             StepAction::Capability { id, args } => {
                 let out = if confirmed { e.invoke_confirmed(id, args) } else { probe(|| e.invoke(id, args)) };
@@ -941,6 +964,30 @@ pub fn macro_plans(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Ca
             hub.run_confirmed_step(e, id, &key)
         }
         other => Err(unknown_op("macro_protocol", other, USAGE)),
+    }
+}
+
+/// A plan step in the owner's words.
+fn step_label(row: &PlanStepRow) -> String {
+    let Ok(step) = serde_json::from_value::<Step>(row.spec.clone()) else { return "A step".into() };
+    match &step.action {
+        StepAction::Capability { id, args } => kratos_core::phrases::phrase(id, args, &Value::Null).doing,
+        StepAction::Directive { text } | StepAction::Say { text } => {
+            kratos_core::phrases::sentence_case(&kratos_core::phrases::clip(text, 80))
+        }
+        StepAction::WatchUntil(_) => "Waiting for it to finish".into(),
+    }
+}
+
+fn step_state(row: &PlanStepRow) -> StepState {
+    match row.status.as_str() {
+        status::RUNNING | status::WATCHING => StepState::Doing,
+        status::DONE if row.evidence.starts_with("verified") => StepState::Checked,
+        status::DONE | status::SKIPPED => StepState::Done,
+        status::FAILED => StepState::Failed,
+        status::CONFIRM => StepState::NeedsYou,
+        status::UNCERTAIN => StepState::Unsure,
+        _ => StepState::Waiting,
     }
 }
 

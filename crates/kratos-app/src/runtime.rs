@@ -39,6 +39,7 @@ use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
 use kratos_core::connectors::ConnectorRequest;
+use kratos_core::presence::{IssueSource, UpItem, UpKind};
 use kratos_core::settings::{apply_to_toml, validate_update};
 use kratos_core::{
     Action, AssistantMode, CapabilityOutcome, EventBus, FeedKind, KratosConfig, KratosError, KratosEvent, LiveStats, SafetyGate,
@@ -326,6 +327,34 @@ impl KratosRuntime {
         if changed {
             self.bus.emit(KratosEvent::Stats { stats });
         }
+    }
+
+    /// Report what is wrong with the model chain and what is coming up
+    /// (timers, reminders, meetings). The bus sends only changes.
+    fn publish_presence(&self) {
+        self.bus.health(IssueSource::Brain, self.brain.health());
+        let now_ms = kratos_core::unix_ms();
+        let now = (now_ms / 1000) as i64;
+        let mut items: Vec<UpItem> = self
+            .engine
+            .timers()
+            .iter()
+            .map(|t| UpItem {
+                kind: UpKind::Timer,
+                label: t.label.clone(),
+                // the end time to the nearest second, so an unchanged timer reads as unchanged
+                at_unix: ((now_ms + t.remaining().as_millis() as u64 + 500) / 1000) as i64,
+            })
+            .collect();
+        if let Ok(reminders) = self.memory.reminders_open(kratos_core::presence::MAX_UP_NEXT) {
+            items.extend(reminders.into_iter().map(|r| UpItem { kind: UpKind::Reminder, label: r.text, at_unix: r.due_at }));
+        }
+        items.extend(self.engine.proactive.meetings().into_iter().filter(|m| m.starts_at >= now).map(|m| UpItem {
+            kind: UpKind::Meeting,
+            label: m.title,
+            at_unix: m.starts_at,
+        }));
+        self.bus.up_next(items);
     }
 
     /// Send [`KratosEvent::Brain`] when the live brain label changed (always
@@ -793,6 +822,7 @@ impl KratosRuntime {
             self.bus.emit(KratosEvent::Voice { active: false, route: self.voice_route(), detail: detail.into() });
         }
         self.publish_stats(true);
+        self.publish_presence();
         // Connect enabled MCP servers in the background (built-ins need no connection).
         self.agent.engine.connectors().start_background();
         crate::morning::register_connector_sources(self.agent.engine.connectors(), &self.engine.proactive);
@@ -1068,6 +1098,7 @@ impl KratosRuntime {
                     // A turn can remember, schedule, install or fail over.
                     self.publish_stats(false);
                     self.publish_brain(false);
+                    self.publish_presence();
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if self.signal.is_set() {
@@ -1104,6 +1135,7 @@ impl KratosRuntime {
             Chore::Stats => {
                 self.publish_stats(false);
                 self.publish_brain(false);
+                self.publish_presence();
             }
             Chore::Relock => {
                 let after = Duration::from_secs(self.config.hud.relock_after_secs);
@@ -1568,6 +1600,10 @@ impl AppVoiceHost {
 }
 
 impl VoiceHost for AppVoiceHost {
+    fn tool_turn(&self, asked: &str) {
+        self.agent.engine.ctx.bus.task_begin(asked);
+    }
+
     fn handle_utterance(&self, text: &str) -> String {
         if let Some(line) = self.lock_reflex(text) {
             return line;

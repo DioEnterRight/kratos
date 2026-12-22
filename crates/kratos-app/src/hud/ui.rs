@@ -52,7 +52,7 @@ mod settings_view;
 mod voicelock_view;
 #[path = "wake_view.rs"]
 mod wake_view;
-pub use detail::DetailLayout;
+pub use detail::{Density, DetailLayout};
 
 const WHITE: Rgb = [1.0, 1.0, 1.0];
 
@@ -1292,7 +1292,8 @@ pub fn build(
         wings_fx[i] = WingFx {
             inv_h,
             corners: frame::pack_corners(corners[i]),
-            look: [0.95 * opacity.clamp(0.0, 1.0), glitch.max(state.unlock_flash() * 0.8), 36.0, (1.6 + 2.5 * glitch) * layout.k],
+            // wing text stays steady and crisp: only the opacity shapes the layer
+            look: [0.95 * opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
             tint: rgba(mix(acc, [0.0; 3], 0.35), 0.09 + 0.04 * glitch),
         };
     }
@@ -1363,6 +1364,7 @@ pub fn build(
     frame.heart.radius = layout.heart_radius() * state.core_scale.value;
     frame.heart.color = look.orb_srgb;
     frame.heart.input = orb_input(state, look);
+    frame.tasks = state.presence.orbit(state.now);
 }
 
 /// The particle heart / overlay orb drive from the HUD state.

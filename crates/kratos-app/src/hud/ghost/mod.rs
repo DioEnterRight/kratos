@@ -18,6 +18,7 @@
 mod ink;
 mod marks;
 #[cfg(test)]
+#[allow(unused_imports)] // used by the gallery tests as they land
 pub use marks::Marks;
 pub use marks::MarksOverlay;
 

@@ -488,6 +488,9 @@ pub struct HudConfig {
     pub height: u32,
     /// Show the frame rate in the title bar and the status chrome.
     pub show_fps: bool,
+    /// How much the HUD shows: "calm" (what matters now) or "full" (adds the
+    /// instruments, which only ever show real data).
+    pub density: String,
     /// Frame rate while nothing is animating (the reactor keeps breathing).
     pub idle_fps: u32,
     /// Frameless, per-pixel transparent window: the HUD floats over the desktop.
@@ -535,6 +538,7 @@ impl Default for HudConfig {
             width: 1600,
             height: 900,
             show_fps: true,
+            density: "calm".into(),
             idle_fps: 30,
             transparent: false,
             backdrop: "acrylic".into(),

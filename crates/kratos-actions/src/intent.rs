@@ -22,6 +22,8 @@ pub enum Intent {
     /// Feedback about how the last action went ("do it faster next time"):
     /// remembered as a preference, never a request to act again.
     Feedback,
+    /// Change how the HUD shows its own text ("make the text yellow").
+    Appearance(kratos_core::appearance::Change),
     /// Clear the hard stop (only honoured from the local HUD).
     Resume,
     /// Not understood.
@@ -561,6 +563,9 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     }
     if is_feedback(&t) {
         return Intent::Feedback;
+    }
+    if let Some(change) = kratos_core::appearance::parse(&t) {
+        return Intent::Appearance(change);
     }
     if matches!(
         t.as_str(),
@@ -1163,7 +1168,7 @@ pub fn is_go_ahead(text: &str) -> bool {
 
 pub fn is_reflex(intent: &Intent) -> bool {
     match intent {
-        Intent::Halt | Intent::Stop | Intent::Feedback | Intent::Resume | Intent::Reply(_) => true,
+        Intent::Halt | Intent::Stop | Intent::Feedback | Intent::Resume | Intent::Reply(_) | Intent::Appearance(_) => true,
         Intent::Capability { id, args } => {
             // Free-text fallbacks from trigger matching are not reflexes.
             if args.get("query").is_some() && args.get("op").is_none() && *id != "web_search" {

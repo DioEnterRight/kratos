@@ -19,6 +19,8 @@ use super::frame::{CORE_CPU_SLOTS, CORE_HISTORY, CORE_SPECTRUM_BINS};
 use super::input::CommandLine;
 use super::settings::{SettingsHit, SettingsPanel};
 use super::theme::{Rgb, Theme};
+use crate::hud::presence::Presence;
+use crate::hud::ui::Density;
 use crate::link::{HudCommand, HudInfo};
 use kratos_core::{
     ActiveContext, AssistantMode, ConfirmView, FeedEntry, KratosConfig, KratosEvent, LiveLevels, LiveStats, SafetyMode, Speaker,
@@ -394,7 +396,13 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         | KratosEvent::Connectors { .. }
         | KratosEvent::Memory { .. }
         | KratosEvent::Routines { .. }
-        | KratosEvent::Wake { .. } => 0xF,
+        | KratosEvent::Wake { .. }
+        | KratosEvent::Task { .. }
+        | KratosEvent::Activity { .. }
+        | KratosEvent::UpNext { .. }
+        | KratosEvent::Health { .. }
+        | KratosEvent::Looking { .. }
+        | KratosEvent::Appearance { .. } => 0xF,
         // the ghost cursor and marks overlays consume these before the HUD state does
         KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } | KratosEvent::Draw { .. } => 0x0,
     }
@@ -693,6 +701,8 @@ pub struct Prefs {
     pub lock_on_start: bool,
     /// Re-seal after this many idle seconds; 0 = never (`[hud].relock_after_secs`).
     pub relock_after_secs: u64,
+    /// `[hud] density = "full"`.
+    pub full_detail: bool,
 }
 
 impl Default for Prefs {
@@ -713,6 +723,7 @@ impl Prefs {
             confirm_ttl: cfg.safety.confirm_ttl_secs as f64,
             lock_on_start: cfg.hud.lock_on_start,
             relock_after_secs: cfg.hud.relock_after_secs,
+            full_detail: cfg.hud.density.eq_ignore_ascii_case("full"),
         }
     }
 }
@@ -746,6 +757,8 @@ pub struct HudState {
     pub voice_route: String,
     pub voice_detail: String,
     pub brain: String,
+    /// Tasks, results, what is coming and what is wrong.
+    pub presence: Presence,
     pub speak_replies: bool,
     pub line: CommandLine,
     /// Raw audio levels of the last tick.
@@ -868,6 +881,7 @@ impl HudState {
             voice_route,
             voice_detail: String::new(),
             brain,
+            presence: Presence::default(),
             speak_replies: false,
             line: CommandLine::default(),
             input_level: 0.0,
@@ -1092,6 +1106,15 @@ impl HudState {
         self.stats.map(|s| s.plugins).unwrap_or(self.info.plugins as u64)
     }
 
+    /// How much to show: calm unless the owner asked for the instruments.
+    pub fn density(&self) -> Density {
+        if self.presence.appearance.full_detail.unwrap_or(self.prefs.full_detail) {
+            Density::Full
+        } else {
+            Density::Calm
+        }
+    }
+
     /// Apply one runtime event.
     pub fn apply(&mut self, event: KratosEvent) {
         let now = self.now;
@@ -1214,6 +1237,14 @@ impl HudState {
                 self.voice_detail = detail;
             }
             KratosEvent::Brain { label } => self.brain = label,
+            KratosEvent::Task { task } => self.presence.task(task.map(|t| *t), now),
+            KratosEvent::Activity { item } => self.presence.record(item),
+            KratosEvent::UpNext { items } => self.presence.up_next = items,
+            KratosEvent::Health { issues } => self.presence.issues = issues,
+            KratosEvent::Looking { on } => self.presence.looking = on,
+            KratosEvent::Appearance { change } => {
+                self.presence.appearance.apply(change);
+            }
             KratosEvent::Stats { stats } => {
                 if stats.memories > self.memories() {
                     self.memory_pulse = 1.0;
@@ -1224,6 +1255,7 @@ impl HudState {
                 self.stats = Some(stats);
             }
             KratosEvent::Halted { reason } => {
+                self.presence.stop_all(now);
                 self.halted_reason = Some(if reason.trim().is_empty() { "Hard stop engaged".into() } else { reason });
                 self.set_mode(AssistantMode::Halted);
                 if let Some(card) = self.confirm.as_mut() {
@@ -1449,6 +1481,7 @@ impl HudState {
 
     /// Advance animations to state time `now` with the live audio levels.
     pub fn tick(&mut self, now: f64, audio: &AudioFrame) {
+        self.presence.prune(now);
         let dt = ((now - self.now).max(0.0) as f32).min(0.25);
         self.now = now;
         let motion = self.motion;

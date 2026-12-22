@@ -40,6 +40,7 @@ use crate::speaker::Verdict;
 use crate::spectrum::{SpectrumAnalyzer, FFT_SIZE};
 use crate::speech;
 use crate::uplink_lock::{UplinkLock, VoiceLockConfig};
+use kratos_core::presence::{Issue, IssueSource};
 use kratos_core::{
     AssistantMode, EventBus, FeedKind, KratosConfig, KratosEvent, SafetyGate, SafetyMode, Secrets, Speaker, ToastLevel, SPECTRUM_BINS,
 };
@@ -119,6 +120,9 @@ pub trait VoiceHost: Send + Sync + 'static {
     /// transcripts, so the host can log the turn (the Live route answers
     /// without going through `handle_utterance`).
     fn on_live_turn(&self, _user: &str, _reply: &str) {}
+
+    /// A live tool call is about to run for the request `_asked` (the task it belongs to).
+    fn tool_turn(&self, _asked: &str) {}
     /// Answer a typed directive that was sent to the voice link when no Live
     /// session could take it (the session closed first, or never opened).
     /// The reply is spoken. Hosts should treat the text as typed input.
@@ -1641,6 +1645,9 @@ async fn live_link_main(
                             }
                             running.insert(call_id.clone(), name.clone());
                             send(LiveOut::ToolStarted { name: name.clone() });
+                            if !turn_user.trim().is_empty() {
+                                host.tool_turn(turn_user.trim());
+                            }
                             let host = host.clone();
                             let tx = tool_tx.clone();
                             let gone = cancelled.clone();
@@ -2287,6 +2294,7 @@ impl Worker {
             let reopened = self.capture_failures <= 2 && self.open_capture().is_ok();
             if !reopened {
                 self.report_error("Microphone silent", "the microphone stopped delivering audio");
+                self.bus.health(IssueSource::Voice, vec![Issue::MicBlocked]);
                 self.stop_listening_now("microphone silent");
                 return;
             }
@@ -2501,6 +2509,7 @@ impl Worker {
             self.capture_failures += 1;
             if self.capture_failures > 2 || self.open_capture().is_err() {
                 self.report_error("Microphone lost", why);
+                self.bus.health(IssueSource::Voice, vec![Issue::MicBlocked]);
                 self.stop_listening_now("microphone lost");
             }
             return;
@@ -2686,6 +2695,7 @@ impl Worker {
         if let Err(e) = opened {
             if !system {
                 self.report_error("Microphone unavailable", e);
+                self.bus.health(IssueSource::Voice, vec![Issue::MicBlocked]);
                 return;
             }
             // the platform recognizer opens the microphone itself; only the meters are lost
@@ -2696,6 +2706,7 @@ impl Worker {
             return;
         }
         self.capture_failures = 0;
+        self.bus.health(IssueSource::Voice, Vec::new());
         self.warm_player();
         if let Some(lock) = self.voice_lock.as_mut() {
             lock.reset();
@@ -3164,6 +3175,7 @@ impl Worker {
                 }
                 self.reconnect.reset();
                 self.reconnect_at = None;
+                self.bus.health(IssueSource::Voice, Vec::new());
                 if let Some((asked, at)) = self.live_resume.take() {
                     if at.elapsed() < Duration::from_secs(120) && self.live_resumes < 2 {
                         self.live_resumes += 1;
@@ -3296,6 +3308,13 @@ impl Worker {
         }
         let typed = self.turn.typed.take();
         let (user, reply) = self.turn.captions.take();
+        self.bus.task_finish(cut);
+        // "make the text yellow" changes the HUD even when the live model answers it
+        if typed.is_none() {
+            if let Some(change) = kratos_core::appearance::parse(&user) {
+                self.bus.emit(KratosEvent::Appearance { change });
+            }
+        }
         if !user.is_empty() && typed.is_none() {
             self.bus.caption(Speaker::User, user.clone(), false);
         }
@@ -3396,6 +3415,7 @@ impl Worker {
                 // never give up on the link while the mic is open: back off, capped at 10 s
                 let delay = self.reconnect.next_delay().min(Duration::from_secs(10));
                 self.reconnect_at = Some(Instant::now() + delay);
+                self.bus.health(IssueSource::Voice, vec![Issue::VoiceReconnecting]);
                 if self.reconnect.failures() == MAX_RECONNECTS {
                     self.report_error("Voice link unstable", format!("{err}; still reconnecting every {} s", delay.as_secs()));
                 } else {

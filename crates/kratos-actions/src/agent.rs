@@ -21,7 +21,8 @@ use crate::brain::{synthetic_call_id, Brain, ChatMessage, FallbackBrain, Role, T
 use crate::engine::CapabilityEngine;
 use crate::host::truncate;
 use crate::intent::{self, Intent, IntentContext};
-use kratos_core::{AssistantMode, CapabilityOutcome, ConfirmView, FeedKind, KratosEvent, SafetyMode, Speaker, ToastLevel};
+use kratos_core::presence::{Outcome, StepState};
+use kratos_core::{AssistantMode, CapabilityOutcome, ConfirmView, EventBus, FeedKind, KratosEvent, SafetyMode, Speaker, ToastLevel};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -417,6 +418,29 @@ pub fn speakable(text: &str) -> String {
 
 /// Canonical identity of a tool call for duplicate detection (serde_json maps
 /// are ordered, so equal arguments serialise identically).
+/// Tell the task and the activity list how a call turned out, in words.
+/// "Checked" needs proof on screen (`data.verified`); an unproven check is
+/// "Unsure", never "Done".
+fn report_outcome(bus: &EventBus, id: &str, args: &Value, out: &CapabilityOutcome) {
+    let words = kratos_core::phrases::phrase(id, args, &out.data);
+    let (sentence, step, outcome) = if out.needs_confirmation {
+        (words.needs_ok(), StepState::NeedsYou, Outcome::NeedsYou)
+    } else if !out.ok {
+        (words.failed(&out.summary), StepState::Failed, Outcome::Failed)
+    } else {
+        match out.data.get("verified").and_then(Value::as_bool) {
+            Some(true) => (words.done, StepState::Checked, Outcome::Checked),
+            Some(false) => {
+                let what = kratos_core::phrases::target(args).unwrap_or_else(|| "It".into());
+                (format!("{what} may not have opened."), StepState::Unsure, Outcome::Unsure)
+            }
+            None => (words.done, StepState::Done, Outcome::Done),
+        }
+    };
+    bus.task_settle(&sentence, step);
+    bus.activity(sentence, outcome);
+}
+
 fn call_key(call: &ToolCall) -> String {
     format!("{}|{}", call.name, call.arguments)
 }
@@ -737,6 +761,7 @@ How you work:\n\
         self.engine.guard.stopped();
         bus.mode(AssistantMode::Halted);
         bus.emit(KratosEvent::Halted { reason: format!("Runaway loop: {why}") });
+        bus.task_finish(true);
         bus.feed(FeedKind::Safety, "RUNAWAY HALTED", format!("{why}. Everything is stopped until a local resume."), Some(true), None);
         bus.toast(ToastLevel::Critical, "Runaway loop halted. Press RESUME to continue.");
         tracing::warn!("runaway loop halted: {why}");
@@ -857,7 +882,10 @@ How you work:\n\
             None,
             None,
         );
+        let asked_about = kratos_core::phrases::phrase(&id, &args, &Value::Null);
+        bus.task_step(&asked_about.doing);
         let out = self.engine.invoke(&id, &args);
+        report_outcome(bus, &id, &args, &out);
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let kind = if out.needs_confirmation {
             FeedKind::Safety
@@ -1095,6 +1123,7 @@ How you work:\n\
         self.remembered.store(false, Ordering::Relaxed);
         bus.caption(Speaker::User, text, false);
         bus.feed(FeedKind::Command, format!("{source:?}").to_uppercase(), truncate(text, 200), None, None);
+        bus.task_begin(text);
 
         match &intent {
             Intent::Halt => {
@@ -1102,6 +1131,7 @@ How you work:\n\
                 bus.mode(AssistantMode::Halted);
                 bus.emit(KratosEvent::Halted { reason: format!("{source:?} stop command") });
                 bus.feed(FeedKind::Safety, "HARD STOP", "All actions blocked until a local resume.", Some(true), None);
+                bus.task_finish(true);
                 let reply = "Hard stop. Resume from HUD.".to_string();
                 self.remember_turn(text, &reply);
                 return self.finish(reply, "local".into(), Vec::new(), None, true, started);
@@ -1151,6 +1181,10 @@ How you work:\n\
             match intent {
                 Intent::Reply(t) => t,
                 Intent::Feedback => self.take_feedback(text),
+                Intent::Appearance(change) => {
+                    bus.emit(KratosEvent::Appearance { change });
+                    "Done.".to_string()
+                }
                 Intent::Capability { id, args } => {
                     bus.mode(AssistantMode::Executing);
                     let call =
@@ -1186,6 +1220,8 @@ How you work:\n\
         let reply = speakable(&reply);
         let reply = if reply.is_empty() { Self::fallback_summary(&actions, &address) } else { reply };
         self.remember_turn(text, &reply);
+        // a task waiting for the owner's OK stays open until the confirmed action runs
+        bus.task_finish(halted || self.soft_stopped());
         self.finish(reply, provider, actions, pending, halted, started)
     }
 

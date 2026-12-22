@@ -29,6 +29,7 @@ mod learned;
 mod memory;
 mod moments;
 pub mod orb;
+mod presence;
 mod routines;
 mod settings;
 mod state;
@@ -481,6 +482,7 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             self.moments.observe(&event);
             if let KratosEvent::AgentPointer { seq, x, y, kind, label } = event {
+                self.state.presence.target = Some(([x, y], self.state.now));
                 match self.ghost.as_mut() {
                     Some(g) => g.push(&ghost::PointerEvent { seq, at: [x, y], kind, label }),
                     // nobody draws it: never hold the input back
@@ -860,6 +862,7 @@ impl App {
         let view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
         gfx.renderer.set_wing_size(&gfx.device, self.layout.wings[0].tex);
         gfx.text.clear();
+        self.layout.detail.density = self.state.density();
         ui::build(&self.state, &self.layout, &mut gfx.text, &mut self.cache, &mut self.frame, &self.clock, &look, &mut self.out);
         gfx.renderer.render(&gfx.device, &gfx.queue, &view, &self.frame, &mut gfx.text);
         gfx.window.pre_present_notify();
@@ -901,6 +904,8 @@ impl App {
         };
         let (Some(orb), Some(gfx)) = (self.orb.as_mut(), self.gfx.as_ref()) else { return };
         orb.set_panel_info(info);
+        orb.set_pill(presence::pill(&self.state));
+        orb.set_tasks(self.state.presence.orbit(self.state.now));
         if let Err(err) = orb.frame(&gfx.device, &gfx.queue, &input) {
             tracing::warn!("orb frame failed: {err:#}");
         }
@@ -1465,7 +1470,8 @@ fn render_png(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut renderer = Renderer::new(&device, format, width, height, particles);
     let mut text = TextRenderer::new(&device, &queue, format, 1);
-    let layout = Layout::compute(width as f32, height as f32, snapshot_scale(width, height));
+    let mut layout = Layout::compute(width as f32, height as f32, snapshot_scale(width, height));
+    layout.detail.density = state.density();
     renderer.set_wing_size(&device, layout.wings[0].tex);
     let clock = ClockText::now();
     let mut cache = TextCache::default();

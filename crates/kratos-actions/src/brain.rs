@@ -20,6 +20,7 @@
 use crate::intent::{self, Intent, IntentContext};
 use base64::Engine as _;
 use kratos_core::config::{BrainConfig, KratosConfig};
+use kratos_core::presence::Issue;
 use kratos_core::{KratosError, Result, Secrets};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -176,6 +177,22 @@ fn tidy_temperature(t: f32) -> Value {
 /// auth or quota) rather than a final answer?
 fn retriable(err: &KratosError) -> bool {
     matches!(err, KratosError::Backend(_) | KratosError::NotConfigured(_))
+}
+
+/// Which thing to tell the owner about a failed model call; `None` for faults
+/// that pass by themselves (a busy minute, a server error).
+fn classify_trouble(err: &KratosError) -> Option<Issue> {
+    let text = err.to_string().to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&[NOT_RUNNING, NOT_INSTALLED]) {
+        Some(Issue::LocalModel)
+    } else if has(&["401", "403", "api key not valid", "invalid api key", "api_key_invalid", "permission_denied"]) {
+        Some(Issue::BadKey)
+    } else if has(&["unreachable", "error sending request", "dns", "connect error", "failed to lookup", "network"]) {
+        Some(Issue::Offline)
+    } else {
+        None
+    }
 }
 
 /// Phrases of the two local-server states that will not fix themselves.
@@ -1373,6 +1390,7 @@ impl Brain for OfflineBrain {
             Intent::Halt => (format!("Hard stop engaged, {}.", self.ctx.address), Vec::new()),
             Intent::Stop => ("Stopped.".to_string(), Vec::new()),
             Intent::Feedback => ("Noted.".to_string(), Vec::new()),
+            Intent::Appearance(_) => ("Done.".to_string(), Vec::new()),
             Intent::Resume => (format!("Controls released, {}.", self.ctx.address), Vec::new()),
             Intent::None => ("No brain. Add key in Settings. Try \"open spotify\" or \"system status\".".to_string(), Vec::new()),
         };
@@ -1398,6 +1416,8 @@ pub struct FallbackBrain {
     quota_until: Mutex<Vec<Option<Instant>>>,
     /// The owner has been told once since a model last answered.
     quota_told: AtomicBool,
+    /// Why the last model call fell back, until a model answers again.
+    trouble: Mutex<Option<Issue>>,
 }
 
 impl FallbackBrain {
@@ -1410,6 +1430,34 @@ impl FallbackBrain {
             cooldown: Duration::from_secs(45),
             quota_until: Mutex::new(vec![None; n]),
             quota_told: AtomicBool::new(false),
+            trouble: Mutex::new(None),
+        }
+    }
+
+    /// What the owner should know about the model chain right now: no model
+    /// at all, a used-up quota with no sibling left, or why the last call fell
+    /// back. Empty while a model answers.
+    pub fn health(&self) -> Vec<Issue> {
+        if !self.chain().iter().any(|b| !b.label().starts_with("offline")) {
+            return vec![Issue::NoKey];
+        }
+        let mut issues = Vec::new();
+        if !self.has_language_model() {
+            let now = Instant::now();
+            let soonest = self.quota_until.lock().ok().and_then(|q| q.iter().flatten().filter(|t| **t > now).min().copied());
+            if let Some(until) = soonest {
+                issues.push(Issue::Quota { until_unix: Some(kratos_core::unix_secs() + (until - now).as_secs() as i64) });
+            }
+        }
+        if let Some(trouble) = self.trouble.lock().ok().and_then(|t| t.clone()) {
+            issues.push(trouble);
+        }
+        issues
+    }
+
+    fn set_trouble(&self, trouble: Option<Issue>) {
+        if let Ok(mut slot) = self.trouble.lock() {
+            *slot = trouble;
         }
     }
 
@@ -1464,6 +1512,7 @@ impl FallbackBrain {
             *quota = vec![None; n];
         }
         self.quota_told.store(false, Ordering::Relaxed);
+        self.set_trouble(None);
     }
 
     fn set_quota(&self, slot: usize, until: Option<Instant>) {
@@ -1564,6 +1613,7 @@ impl Brain for FallbackBrain {
                     } else {
                         self.set_quota(i, None);
                         self.quota_told.store(false, Ordering::Relaxed);
+                        self.set_trouble(None);
                     }
                     if let Ok(mut d) = self.down_until.lock() {
                         if let Some(slot) = d.get_mut(i) {
@@ -1580,6 +1630,9 @@ impl Brain for FallbackBrain {
                     let pause = cooldown_for(&err, self.cooldown);
                     if let Some(wait) = quota_wait(&err) {
                         self.set_quota(i, Some(Instant::now() + wait));
+                    }
+                    if let Some(trouble) = classify_trouble(&err) {
+                        self.set_trouble(Some(trouble));
                     }
                     if let Ok(mut d) = self.down_until.lock() {
                         if let Some(slot) = d.get_mut(i) {
@@ -1992,6 +2045,16 @@ mod tests {
         assert!(brain.last_used().starts_with("offline"));
         assert!(!brain.has_language_model(), "the only model is cooling down");
         assert!(brain.cooldowns()[0].1 > 0);
+    }
+
+    #[test]
+    fn health_says_what_is_wrong_with_the_chain_and_nothing_else() {
+        let offline: Arc<dyn Brain> = Arc::new(OfflineBrain::new(IntentContext::default()));
+        assert_eq!(FallbackBrain::new(vec![offline]).health(), vec![Issue::NoKey]);
+        assert_eq!(classify_trouble(&KratosError::Backend("gemini: 403 API key not valid".into())), Some(Issue::BadKey));
+        assert_eq!(classify_trouble(&KratosError::Backend("error sending request for url".into())), Some(Issue::Offline));
+        assert_eq!(classify_trouble(&KratosError::Backend(not_running("http://127.0.0.1:11434"))), Some(Issue::LocalModel));
+        assert_eq!(classify_trouble(&KratosError::Backend("HTTP 500".into())), None);
     }
 
     #[test]
