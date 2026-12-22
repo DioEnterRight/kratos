@@ -332,3 +332,25 @@ fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
     assert!(recap.content.contains("start as many timers") && recap.content.contains("quick_timer: Timer for t1"), "{}", recap.content);
     assert!(kratos_actions::taskstore::load(&second.engine).is_none(), "finished: cleared");
 }
+
+/// Answers with a thought summary and nothing else.
+struct Thinker(Mutex<u32>);
+
+impl Brain for Thinker {
+    fn label(&self) -> String {
+        "thinker".into()
+    }
+    fn chat(&self, _messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        *self.0.lock().unwrap() += 1;
+        text("**Verifying app launch status**\n\nSince my last attempt yielded a null trace, I will check.")
+    }
+}
+
+#[test]
+fn a_typed_reply_that_is_only_reasoning_is_not_shown_logged_or_called_done() {
+    let (_d, agent) = agent_over(Arc::new(Thinker(Mutex::new(0))), Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("please sort out my downloads eventually", Source::Hud);
+    assert!(reply.text.starts_with("I could not get that done"), "{}", reply.text);
+    let turns = agent.engine.ctx.memory.recent_turns(4).unwrap();
+    assert!(turns.iter().all(|t| !t.content.contains("Verifying") && !t.content.contains("null trace")), "{turns:?}");
+}

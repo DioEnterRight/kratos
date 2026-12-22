@@ -1240,7 +1240,8 @@ How you work:\n\
                 crate::taskstore::save(&self.engine, unfinished.then_some(&job.task));
             }
         }
-        let reply = speakable(&reply);
+        // before `speakable`: it strips the markdown the heading is recognised by
+        let reply = speakable(&kratos_core::reasoning::clean(&reply));
         let reply = if reply.is_empty() { Self::fallback_summary(&actions, &address) } else { reply };
         self.remember_turn(text, &reply);
         self.finish(reply, provider, actions, pending, halted, started)
@@ -1316,7 +1317,7 @@ How you work:\n\
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
-            let reply = match self.brain.chat(&messages, &tools) {
+            let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
                 Err(err) => {
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
@@ -1332,6 +1333,10 @@ How you work:\n\
             };
             *provider = reply.provider.clone();
             bus.emit(KratosEvent::Brain { label: reply.provider.clone() });
+            // reasoning is cut before anything else sees the text (the raw parts keep their signatures)
+            let had_text = !reply.text.trim().is_empty();
+            reply.text = kratos_core::reasoning::clean(&reply.text);
+            let only_thought = had_text && reply.text.is_empty();
             if !reply.text.is_empty() {
                 last_text = reply.text.clone();
             }
@@ -1349,7 +1354,8 @@ How you work:\n\
                     continue;
                 }
                 // never "done" when nothing ran and the model only announces or says nothing
-                let empty_handed = actions.is_empty() && nudges >= 2 && kratos_core::announce::promises_action(&reply.text);
+                let empty_handed =
+                    actions.is_empty() && (only_thought || nudges >= 2 && kratos_core::announce::promises_action(&reply.text));
                 if empty_handed {
                     return format!("I could not get that done, {address}: nothing ran.");
                 }
@@ -1516,9 +1522,10 @@ How you work:\n\
                 "(KRATOS system note: {why}. Do not call any more tools. In one or two spoken sentences, tell {address} plainly what was done and what is left.)"
             )));
             if let Ok(reply) = self.brain.chat(messages, tools) {
-                if !reply.text.trim().is_empty() {
+                let said = kratos_core::reasoning::clean(&reply.text);
+                if !said.is_empty() {
                     *provider = reply.provider;
-                    return reply.text;
+                    return said;
                 }
             }
         }
