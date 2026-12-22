@@ -81,6 +81,8 @@ pub enum SettingsHit {
     Speak,
     /// `[hud].agent_cursor` (the ghost cursor).
     AgentCursor,
+    /// `[brain].local_model` (a model on this PC).
+    LocalModel,
     /// `[hud].effects`: the moment effects master switch.
     Effects,
     /// One moment effect's switch (index into [`MomentKind::ALL`]).
@@ -157,6 +159,8 @@ pub struct SettingsPanel {
     pub speak: bool,
     /// Show the ghost cursor while KRATOS drives the mouse and keyboard.
     pub agent_cursor: bool,
+    /// `[brain].local_model`.
+    pub local_model: bool,
     /// Moment effect switches (`[hud].effects`, `[hud].effect_*`).
     pub effects: MomentToggles,
     /// KRATOS circles what it is about to click and sketches while it explains.
@@ -207,6 +211,7 @@ impl Default for SettingsPanel {
             voice_mode: 0,
             speak: true,
             agent_cursor: true,
+            local_model: false,
             effects: MomentToggles::default(),
             auto_draw: true,
             full_access: false,
@@ -253,6 +258,7 @@ impl SettingsPanel {
         self.voice_mode = index_of(&VOICE_MODES, &snap.voice_mode).unwrap_or(0);
         self.speak = snap.speak_replies;
         self.agent_cursor = snap.agent_cursor;
+        self.local_model = snap.local_model;
         self.effects = snap.effects;
         self.auto_draw = snap.auto_draw;
         self.full_access = snap.full_access;
@@ -461,6 +467,7 @@ impl SettingsPanel {
             tts_pitch: self.tts_pitch,
             ptt_hotkey: self.ptt.clone(),
             agent_cursor: self.agent_cursor,
+            local_model: Some(self.local_model),
             effects: Some(self.effects),
             auto_draw: Some(self.auto_draw),
             patience_ms: Some(self.patience_ms),
@@ -529,6 +536,10 @@ impl SettingsPanel {
             }
             SettingsHit::AgentCursor => {
                 self.agent_cursor = !self.agent_cursor;
+                None
+            }
+            SettingsHit::LocalModel => {
+                self.local_model = !self.local_model;
                 None
             }
             SettingsHit::Effects => {

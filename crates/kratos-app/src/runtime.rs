@@ -210,6 +210,15 @@ impl KratosRuntime {
         #[cfg(not(test))]
         {
             brain.prewarm_background();
+            if config.brain.local_model {
+                let (cfg, bus) = (config.brain.clone(), bus.clone());
+                std::thread::spawn(move || {
+                    if let Some(problem) = kratos_actions::brain::local_model_problem(&cfg) {
+                        tracing::warn!("{problem}");
+                        bus.toast(ToastLevel::Warning, problem);
+                    }
+                });
+            }
             kratos_core::latency::LatencyLog::global().set_sink(kratos_core::latency::default_sink());
             crate::speculate::Speculator::global().set_sink(crate::speculate::default_sink());
         }
@@ -438,6 +447,10 @@ impl KratosRuntime {
                 Ok(route) => {
                     rt.bus.toast(ToastLevel::Info, format!("Saved. Voice: {route}."));
                     rt.bus.feed(FeedKind::Info, "Settings saved", format!("voice {route} · brain {}", rt.brain_chain()), Some(true), None);
+                    let brain = rt.live_config.lock().map(|c| c.brain.clone()).unwrap_or_default();
+                    if let Some(problem) = kratos_actions::brain::local_model_problem(&brain) {
+                        rt.bus.toast(ToastLevel::Warning, problem);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("settings not saved: {e}");
@@ -2231,6 +2244,7 @@ mod tests {
             speak_replies: false,
             gemini_voice: "Puck".into(),
             ollama_url: "http://127.0.0.1:11434/v1".into(),
+            local_model: None,
             orb_color: "#00e5ff".into(),
             style: "brief".into(),
             tts_voice: String::new(),

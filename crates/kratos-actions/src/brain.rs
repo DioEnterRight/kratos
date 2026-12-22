@@ -178,10 +178,62 @@ fn retriable(err: &KratosError) -> bool {
     matches!(err, KratosError::Backend(_) | KratosError::NotConfigured(_))
 }
 
+/// Phrases of the two local-server states that will not fix themselves.
+const NOT_RUNNING: &str = "is not running";
+const NOT_INSTALLED: &str = "is not installed";
+
+fn not_running(base_url: &str) -> String {
+    format!("the local model server {NOT_RUNNING} at {base_url}")
+}
+
+fn not_installed(model: &str) -> String {
+    format!("the local model {model} {NOT_INSTALLED} in Ollama (KRATOS never downloads it)")
+}
+
+/// The model the local server is asked for: `brain.model` when the owner set
+/// one, else `brain.local_model_name`.
+fn local_model_choice(b: &BrainConfig) -> &str {
+    if b.model == "llama3.2" {
+        &b.local_model_name
+    } else {
+        &b.model
+    }
+}
+
+/// With the local model switched on: what stops it from answering, if anything.
+/// Asks the server which models it has (2 s budget); never downloads.
+pub fn local_model_problem(b: &BrainConfig) -> Option<String> {
+    let provider = b.provider.to_ascii_lowercase();
+    if !b.local_model || !matches!(provider.as_str(), "auto" | "ollama") || !is_loopback(&b.base_url) {
+        return None;
+    }
+    let model = if provider == "ollama" { b.model.as_str() } else { local_model_choice(b) };
+    let url = format!("{}/models", b.base_url.trim_end_matches('/'));
+    let listed = crate::netpool::shared(true, Duration::from_secs(1))
+        .ok()
+        .and_then(|c| c.get(url).timeout(Duration::from_secs(2)).send().ok())
+        .and_then(|r| r.json::<Value>().ok());
+    let Some(listed) = listed else { return Some(not_running(&b.base_url)) };
+    (!has_model(&listed, model)).then(|| not_installed(model))
+}
+
+/// Is `model` in an OpenAI-style model list? A name without a tag means `:latest`.
+fn has_model(listed: &Value, model: &str) -> bool {
+    let full = |m: &str| if m.contains(':') { m.to_string() } else { format!("{m}:latest") };
+    listed
+        .get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|all| all.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).any(|id| full(id) == full(model)))
+}
+
 /// How long the fallback chain should skip a brain after `err`.
 fn cooldown_for(err: &KratosError, default: Duration) -> Duration {
     let text = err.to_string();
     let lower = text.to_lowercase();
+    if lower.contains(NOT_RUNNING) || lower.contains(NOT_INSTALLED) {
+        // Only the owner can change this: one log line, then leave it be.
+        return Duration::from_secs(600);
+    }
     if lower.contains("http 401")
         || lower.contains("http 403")
         || lower.contains("api_key_invalid")
@@ -544,6 +596,10 @@ impl OpenAiCompatible {
         let send_tools = p.tools && !tools.is_empty();
         let encoded = if send_tools { Self::encode_messages(messages) } else { Self::encode_messages_flat(messages) };
         let mut body = json!({ "model": self.model, "messages": encoded, "stream": false });
+        if self.provider == "ollama" && self.model.starts_with("qwen3") {
+            // A small thinking model would spend the reply budget on reasoning.
+            body["reasoning_effort"] = json!("none");
+        }
         if p.temperature {
             body["temperature"] = tidy_temperature(self.temperature);
         }
@@ -566,8 +622,10 @@ impl OpenAiCompatible {
             req = req.bearer_auth(key);
         }
         let resp = req.send().map_err(|e| {
-            let hint = if self.provider == "ollama" && is_loopback(&self.base_url) { " (is Ollama running? `ollama serve`)" } else { "" };
-            KratosError::Backend(format!("{} unreachable at {}{hint}: {e}", self.provider, self.base_url))
+            if e.is_connect() && is_loopback(&self.base_url) {
+                return KratosError::Backend(not_running(&self.base_url));
+            }
+            KratosError::Backend(format!("{} unreachable at {}: {e}", self.provider, self.base_url))
         })?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
@@ -643,6 +701,9 @@ impl OpenAiCompatible {
                     }
                     _ => {}
                 }
+            }
+            if status == 404 && self.provider == "ollama" && text.to_lowercase().contains("model") {
+                return Err(KratosError::Backend(not_installed(&self.model)));
             }
             return Err(http_error(&self.provider, status, delay, &text));
         }
@@ -1615,8 +1676,13 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
             }
         }
         _ => {
-            // auto: local first, then Gemini, then OpenAI.
-            chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, &b.model, None, b)));
+            // auto: the local model (when switched on), then Gemini, then OpenAI.
+            // A server elsewhere on the network is not "the local model".
+            if !is_loopback(&b.base_url) {
+                chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, &b.model, None, b)));
+            } else if b.local_model {
+                chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, local_model_choice(b), None, b)));
+            }
             if let Some(k) = gemini_key.clone() {
                 chain.push(Arc::new(GeminiRest::new("gemini-flash-latest", k, b).with_alternates(GEMINI_ALTERNATES)));
             }
@@ -1627,9 +1693,14 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
     };
     push_provider(&b.provider.to_ascii_lowercase(), &mut chain);
     let fallback = b.fallback_provider.to_ascii_lowercase();
-    if !fallback.is_empty() && fallback != b.provider.to_ascii_lowercase() && fallback != "auto" {
+    // The default fallback is the local Ollama: only with the local model on.
+    let provider = b.provider.to_ascii_lowercase();
+    let local_off = fallback == "ollama" && provider != "ollama" && !b.local_model && is_loopback(&b.fallback_base_url);
+    if !fallback.is_empty() && fallback != provider && fallback != "auto" && !local_off {
         if matches!(fallback.as_str(), "ollama" | "lmstudio") {
-            chain.push(Arc::new(OpenAiCompatible::new(&fallback, &b.fallback_base_url, &b.fallback_model, None, b)));
+            let default_local_name = fallback == "ollama" && b.local_model && b.fallback_model == "llama3.2";
+            let model = if default_local_name { &b.local_model_name } else { &b.fallback_model };
+            chain.push(Arc::new(OpenAiCompatible::new(&fallback, &b.fallback_base_url, model, None, b)));
         } else {
             push_provider(&fallback, &mut chain);
         }
@@ -1854,6 +1925,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_local_server_is_one_long_pause_and_missing_models_are_named() {
+        let cfg = BrainConfig::default();
+        let brain = OpenAiCompatible::new("ollama", "http://127.0.0.1:9/v1", "m", None, &cfg);
+        let err = brain.chat(&[ChatMessage::user("hi")], &[]).unwrap_err();
+        assert!(err.to_string().contains("is not running at"), "{err}");
+        assert_eq!(cooldown_for(&err, Duration::from_secs(45)), Duration::from_secs(600));
+        let listed = json!({ "data": [{ "id": "qwen3.5:4b-q4_K_M" }, { "id": "llama3.2:latest" }] });
+        assert!(has_model(&listed, "llama3.2") && has_model(&listed, "qwen3.5:4b-q4_K_M"));
+        assert!(!has_model(&listed, "qwen3.5:9b"));
+        assert!(local_model_problem(&cfg).is_none(), "off: nothing is asked");
+        let on = BrainConfig { local_model: true, base_url: "http://127.0.0.1:9/v1".into(), ..BrainConfig::default() };
+        assert!(local_model_problem(&on).unwrap().contains("is not running"));
+    }
+
+    #[test]
     fn loopback_detection() {
         assert!(is_loopback("http://127.0.0.1:11434/v1"));
         assert!(is_loopback("http://localhost:1234/v1"));
@@ -1913,7 +1999,7 @@ mod tests {
         let cfg = KratosConfig::default();
         let brain = build_brain(&cfg, &Secrets::default());
         let labels = brain.labels();
-        assert!(labels.first().unwrap().starts_with("ollama"));
+        assert_eq!(labels.len(), 1, "local model off and no key: nothing is contacted: {labels:?}");
         assert!(labels.last().unwrap().starts_with("offline"));
         let mut secrets = Secrets::default();
         secrets.insert_for_test("GEMINI_API_KEY", "k");
@@ -1922,6 +2008,15 @@ mod tests {
         let mut google = Secrets::default();
         google.insert_for_test("GOOGLE_API_KEY", "k");
         assert!(build_brain(&cfg, &google).labels().iter().any(|l| l.starts_with("gemini")));
+        let mut local = KratosConfig::default();
+        local.brain.local_model = true;
+        let labels = build_brain(&local, &Secrets::default()).labels();
+        assert_eq!(labels, ["ollama · qwen3.5:4b-q4_K_M", "offline · intent engine"], "one local entry, the small 4-bit default");
+        local.brain.model = "my-model".into();
+        assert_eq!(build_brain(&local, &Secrets::default()).labels()[0], "ollama · my-model");
+        let mut chosen = KratosConfig::default();
+        chosen.brain.provider = "ollama".into();
+        assert_eq!(build_brain(&chosen, &Secrets::default()).labels()[0], "ollama · llama3.2", "an explicit choice still works");
         let mut offline = KratosConfig::default();
         offline.brain.provider = "offline".into();
         offline.brain.fallback_provider = String::new();

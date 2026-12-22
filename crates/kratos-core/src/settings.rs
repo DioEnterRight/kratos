@@ -126,6 +126,9 @@ pub struct SettingsSnapshot {
     /// "ollama · llama3.2 → gemini · gemini-flash-latest → offline"
     pub brain_chain: String,
     pub ollama_url: String,
+    /// `[brain].local_model`.
+    #[serde(default)]
+    pub local_model: bool,
     /// `#RRGGBB`.
     pub orb_color: String,
     /// The voice route the engine runs now (`gemini_live · Charon`, `windows_speech`, …).
@@ -209,6 +212,7 @@ impl SettingsSnapshot {
             gemini_voice: cfg.voice.gemini_voice.clone(),
             brain_chain: brain_chain.to_string(),
             ollama_url: ollama_url(cfg),
+            local_model: cfg.brain.local_model,
             orb_color: cfg.orb.color.clone(),
             voice_route: voice_route.to_string(),
             config_path: config_path.to_string(),
@@ -247,6 +251,8 @@ pub struct SettingsUpdate {
     pub speak_replies: bool,
     pub gemini_voice: String,
     pub ollama_url: String,
+    /// `[brain].local_model` (`None` = leave kratos.toml as it is).
+    pub local_model: Option<bool>,
     pub orb_color: String,
     pub style: String,
     pub tts_voice: String,
@@ -498,6 +504,9 @@ pub fn apply_to_toml(existing: Option<&str>, update: &SettingsUpdate) -> Result<
     for key in ollama_targets(&current) {
         set("brain", key, value(update.ollama_url.as_str()))?;
     }
+    if let Some(on) = update.local_model {
+        set("brain", "local_model", value(on))?;
+    }
     set("orb", "color", value(update.orb_color.as_str()))?;
     set("persona", "style", value(update.style.as_str()))?;
     set("voice", "onecore_voice", value(update.tts_voice.as_str()))?;
@@ -582,6 +591,7 @@ impl SettingsUpdate {
             speak_replies: snap.speak_replies,
             gemini_voice: snap.gemini_voice.clone(),
             ollama_url: snap.ollama_url.clone(),
+            local_model: None,
             orb_color: snap.orb_color.clone(),
             style: snap.style.clone(),
             tts_voice: snap.tts_voice.clone(),
@@ -640,6 +650,7 @@ mod tests {
             speak_replies: false,
             gemini_voice: " Puck ".into(),
             ollama_url: "http://127.0.0.1:11500/v1/".into(),
+            local_model: Some(true),
             orb_color: "#34ff7a".into(),
             style: "brief".into(),
             tts_voice: " Guy ".into(),

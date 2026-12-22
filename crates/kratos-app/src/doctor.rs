@@ -330,6 +330,12 @@ fn brain_check(cfg: &KratosConfig, chain: &[String]) -> HealthCheck {
     let joined = chain.join(" -> ");
     if provider == "offline" {
         HealthCheck::ok("brain", "Language brain", format!("offline intent engine only (brain.provider = offline): {joined}"))
+    } else if models == 0 && provider == "auto" {
+        HealthCheck::warn(
+            "brain",
+            "Language brain",
+            "no cloud model key and the local model is off; answering with the offline intent engine for now".to_string(),
+        )
     } else if models == 0 {
         HealthCheck::warn(
             "brain",
@@ -648,6 +654,12 @@ pub fn run_with(cfg: &KratosConfig, config_path: &Path, hooks: &dyn PlatformHook
     // Language brain chain (constructed only; nothing is contacted).
     let brain_chain = build_brain(cfg, secrets).labels();
     checks.push(brain_check(cfg, &brain_chain));
+    if cfg.brain.local_model {
+        checks.push(match kratos_actions::brain::local_model_problem(&cfg.brain) {
+            Some(problem) => HealthCheck::warn("local_model", "Local model", problem),
+            None => HealthCheck::ok("local_model", "Local model", format!("switched on · {}", cfg.brain.base_url)),
+        });
+    }
 
     // Voice.
     let (voice_route, voice_check) = voice_summary(cfg, secrets, env);
