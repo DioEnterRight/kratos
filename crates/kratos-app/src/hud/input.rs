@@ -13,8 +13,10 @@ use super::state::{Effect, Hit, HudState};
 use super::ui::Rect;
 use super::voicelock::EnrollHit;
 use super::wake::WakeKey;
+use crate::hud::ui::Density;
 use crate::link::HudCommand;
-use kratos_core::AssistantMode;
+use kratos_core::appearance::Change;
+use kratos_core::{AssistantMode, SafetyMode};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 pub const HISTORY_CAP: usize = 100;
@@ -324,6 +326,10 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
         return false;
     }
 
+    if !ctrl && !alt && !matches!(key, Key::Named(NamedKey::Shift)) && navigate(state, key, repeat, mods) {
+        return true;
+    }
+
     match key {
         Key::Named(NamedKey::F11) => {
             if !repeat {
@@ -399,43 +405,7 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
     match key {
         Key::Named(NamedKey::Enter) => {
             if !repeat {
-                if let Some(directive) = line.submit() {
-                    line.last_edit = now;
-                    if opens_connectors(&directive) {
-                        state.open_connectors();
-                        state.push_effect(Effect::Command(HudCommand::OpenConnectors));
-                        return true;
-                    }
-                    if super::memory::opens_memory(&directive) {
-                        // "memory" opens the memory sheet here; it never goes to the brain
-                        state.open_settings();
-                        let action = state.settings.memory.show();
-                        panel_action(state, action);
-                        return true;
-                    }
-                    if super::learned::opens_learned(&directive) {
-                        state.open_settings();
-                        state.settings.learned.show();
-                        return true;
-                    }
-                    if super::instructions::opens_instructions(&directive) {
-                        // "instructions" opens the owner-instructions sheet; it never goes to the brain
-                        state.open_settings();
-                        state.settings.instructions.show();
-                        return true;
-                    }
-                    if opens_settings(&directive) {
-                        // "settings" opens the panel here; it never goes to the brain
-                        state.open_settings();
-                        state.push_effect(Effect::Command(HudCommand::OpenSettings));
-                        return true;
-                    }
-                    line.focused = true;
-                    state.push_effect(Effect::Command(HudCommand::Directive(directive)));
-                    // any directive wakes the vault
-                    state.unlock();
-                    state.trigger_shockwave();
-                }
+                submit(state);
             }
             return true;
         }
@@ -484,7 +454,7 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
             return true;
         }
         Key::Named(NamedKey::PageDown) => {
-            state.feed_scroll = (state.feed_scroll + 3.0).min(state.presence.activity.len().saturating_sub(1) as f32);
+            state.feed_scroll = (state.feed_scroll + 3.0).min(state.scroll_rows().saturating_sub(1) as f32);
             return true;
         }
         _ => {}
@@ -731,6 +701,10 @@ pub fn hit_at(regions: &[Region], wings: &[WingMap; 2], x: f32, y: f32) -> Optio
 pub fn pointer_down(state: &mut HudState, hit: Option<Hit>) {
     state.pressed = hit.filter(|h| h.clickable());
     state.note_activity();
+    // a press anywhere but the menu closes it
+    if state.menu_open && !hit.is_some_and(|h| h == Hit::More || menu_rows(state).iter().any(|(row, _)| *row == h)) {
+        state.menu_open = false;
+    }
     match hit {
         Some(Hit::Stop) => state.push_effect(Effect::Command(HudCommand::HardStop)),
         // a click on the sealed core wakes KRATOS
@@ -761,6 +735,116 @@ pub fn pointer_down(state: &mut HudState, hit: Option<Hit>) {
     }
 }
 
+/// Send what is in the field (Enter, or the send button).
+fn submit(state: &mut HudState) {
+    let now = state.now;
+    let Some(directive) = state.line.submit() else { return };
+    state.line.last_edit = now;
+    if opens_connectors(&directive) {
+        state.open_connectors();
+        state.push_effect(Effect::Command(HudCommand::OpenConnectors));
+    } else if super::memory::opens_memory(&directive) {
+        // "memory" opens the memory sheet here; it never goes to the brain
+        state.open_settings();
+        let action = state.settings.memory.show();
+        panel_action(state, action);
+    } else if super::learned::opens_learned(&directive) {
+        state.open_settings();
+        state.settings.learned.show();
+    } else if super::instructions::opens_instructions(&directive) {
+        // "instructions" opens the owner-instructions sheet; it never goes to the brain
+        state.open_settings();
+        state.settings.instructions.show();
+    } else if opens_settings(&directive) {
+        // "settings" opens the panel here; it never goes to the brain
+        state.open_settings();
+        state.push_effect(Effect::Command(HudCommand::OpenSettings));
+    } else {
+        state.line.focused = true;
+        state.push_effect(Effect::Command(HudCommand::Directive(directive)));
+        // any directive wakes the vault
+        state.unlock();
+        state.trigger_shockwave();
+    }
+}
+
+/// Stop or Resume, when there is something to stop or resume.
+pub fn running_control(state: &HudState) -> Option<Hit> {
+    if state.halted() || matches!(state.gate_mode, SafetyMode::Stopped | SafetyMode::PausedPhysical) {
+        return Some(Hit::Resume);
+    }
+    let working = state.presence.focus(state.now).is_some_and(|t| !t.state.over());
+    (working || state.mode != AssistantMode::Idle || state.gate_mode != SafetyMode::Idle).then_some(Hit::Stop)
+}
+
+/// The bar menu, top to bottom.
+pub fn menu_rows(state: &HudState) -> Vec<(Hit, &'static str)> {
+    vec![
+        (Hit::Speak, if state.speak_replies { "Spoken replies: on" } else { "Spoken replies: off" }),
+        (Hit::Brief, "Briefing"),
+        (Hit::Detail, if state.density() == Density::Full { "Calm view" } else { "Show full detail" }),
+        (Hit::Lock, "Lock"),
+        (Hit::Gear, "Settings"),
+    ]
+}
+
+/// What Tab walks through, in order. Holding to approve has its own keys
+/// (Ctrl + Enter), so only Cancel is a stop on the card.
+pub fn focus_order(state: &HudState) -> Vec<Hit> {
+    if state.menu_open {
+        return menu_rows(state).into_iter().map(|(hit, _)| hit).chain([Hit::More]).collect();
+    }
+    let mut order = vec![Hit::Field, Hit::Mic];
+    if !state.line.text.trim().is_empty() {
+        order.push(Hit::Send);
+    }
+    order.push(Hit::More);
+    order.extend(running_control(state));
+    if state.confirm.as_ref().is_some_and(|c| c.actionable()) {
+        order.push(Hit::ConfirmCancel);
+    }
+    order
+}
+
+/// Tab, Enter, Space and Esc over the bar; `true` when the key was used.
+fn navigate(state: &mut HudState, key: &Key, repeat: bool, mods: ModifiersState) -> bool {
+    match key {
+        Key::Named(NamedKey::Tab) => {
+            let order = focus_order(state);
+            let last = order.len() - 1;
+            let at = state.kb_focus.and_then(|f| order.iter().position(|h| *h == f));
+            let next = match (at, mods.shift_key()) {
+                (None, false) => 0,
+                (None, true) => last,
+                (Some(i), false) => (i + 1) % order.len(),
+                (Some(i), true) => i.checked_sub(1).unwrap_or(last),
+            };
+            state.kb_focus = Some(order[next]);
+            state.line.focused = order[next] == Hit::Field;
+            true
+        }
+        Key::Named(NamedKey::Escape) if state.menu_open => {
+            state.menu_open = false;
+            state.kb_focus = None;
+            true
+        }
+        Key::Named(NamedKey::Enter | NamedKey::Space) => match state.kb_focus {
+            Some(hit) if hit != Hit::Field => {
+                if !repeat {
+                    pointer_down(state, Some(hit));
+                    pointer_up(state, Some(hit));
+                }
+                true
+            }
+            _ => false,
+        },
+        _ => {
+            state.kb_focus = None;
+            false
+        }
+    }
+}
+
 /// Mouse button released: a click is press + release on the same control.
 pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
     if let Some(card) = state.confirm.as_mut() {
@@ -771,6 +855,9 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
     let Some(h) = hit.filter(|h| Some(*h) == pressed) else {
         return;
     };
+    if h != Hit::More && state.menu_open {
+        state.menu_open = false;
+    }
     match h {
         Hit::Mic => state.push_effect(Effect::Command(HudCommand::VoiceToggle)),
         Hit::Resume => state.push_effect(Effect::Command(HudCommand::Resume)),
@@ -780,6 +867,13 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
             state.push_effect(Effect::Command(HudCommand::SpeakReplies(on)));
         }
         Hit::Brief => state.push_effect(Effect::Command(HudCommand::Briefing)),
+        Hit::Send => submit(state),
+        Hit::More => state.menu_open = !state.menu_open,
+        Hit::Lock => state.lock(),
+        Hit::Detail => {
+            let full = state.density() == Density::Full;
+            state.presence.appearance.apply(Change::FullDetail(!full));
+        }
         Hit::ConfirmCancel => {
             state.cancel_confirm();
         }
@@ -810,7 +904,7 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
 /// Mouse wheel (`lines` > 0 scrolls up/back to newer entries).
 pub fn wheel(state: &mut HudState, hit: Option<Hit>, lines: f32) {
     if hit == Some(Hit::Feed) {
-        let max = state.presence.activity.len().saturating_sub(1) as f32;
+        let max = state.scroll_rows().saturating_sub(1) as f32;
         state.feed_scroll = (state.feed_scroll - lines).clamp(0.0, max);
     }
 }
@@ -839,6 +933,44 @@ mod tests {
 
     fn press(state: &mut HudState, named: NamedKey, mods: ModifiersState) -> bool {
         key(state, &Key::Named(named), None, true, false, mods)
+    }
+
+    #[test]
+    fn tab_walks_the_bar_and_enter_presses_it() {
+        let mut s = state();
+        s.configure(crate::hud::state::Prefs { lock_on_start: false, ..Default::default() });
+        let mods = ModifiersState::empty();
+        let press = |s: &mut HudState, k: NamedKey| key(s, &Key::Named(k), None, true, false, mods);
+        assert_eq!(focus_order(&s), [Hit::Field, Hit::Mic, Hit::More]);
+        press(&mut s, NamedKey::Tab);
+        assert_eq!((s.kb_focus, s.line.focused), (Some(Hit::Field), true));
+        press(&mut s, NamedKey::Tab);
+        press(&mut s, NamedKey::Tab);
+        assert_eq!((s.kb_focus, s.line.focused), (Some(Hit::More), false));
+        press(&mut s, NamedKey::Enter);
+        assert!(s.menu_open);
+        assert_eq!(focus_order(&s)[0], Hit::Speak);
+        press(&mut s, NamedKey::Escape);
+        assert!(!s.menu_open && s.kb_focus.is_none());
+        // Stop appears only while something runs
+        assert_eq!(running_control(&s), None);
+        s.apply(kratos_core::KratosEvent::Mode { mode: AssistantMode::Thinking });
+        assert_eq!(running_control(&s), Some(Hit::Stop));
+        s.apply(kratos_core::KratosEvent::Halted { reason: String::new() });
+        assert_eq!(running_control(&s), Some(Hit::Resume));
+    }
+
+    #[test]
+    fn a_click_away_closes_the_menu_and_a_row_acts() {
+        let mut s = state();
+        s.menu_open = true;
+        pointer_down(&mut s, None);
+        assert!(!s.menu_open);
+        s.menu_open = true;
+        pointer_down(&mut s, Some(Hit::Detail));
+        pointer_up(&mut s, Some(Hit::Detail));
+        assert!(!s.menu_open);
+        assert_eq!(s.density(), Density::Full);
     }
 
     #[test]
@@ -1022,23 +1154,38 @@ mod tests {
         let round = vec![Region::round(Hit::Close, Rect::new(0.0, 0.0, 20.0, 20.0))];
         assert_eq!(hit_at(&round, &none, 10.0, 10.0), Some(Hit::Close));
         assert_eq!(hit_at(&round, &none, 1.0, 1.0), None);
-        let mut s = state();
-        for i in 0..10 {
-            s.apply(KratosEvent::Feed {
-                entry: kratos_core::FeedEntry {
-                    kind: kratos_core::FeedKind::Info,
-                    title: i.to_string(),
-                    detail: String::new(),
-                    ok: None,
-                    elapsed_ms: None,
-                    at_unix_ms: 0,
-                },
-            });
+        // the wheel scrolls whichever list is on screen: Activity, or the feed in full detail
+        for full in [false, true] {
+            let mut s = state();
+            s.presence.appearance.apply(Change::FullDetail(full));
+            for i in 0..10 {
+                if full {
+                    s.apply(KratosEvent::Feed {
+                        entry: kratos_core::FeedEntry {
+                            kind: kratos_core::FeedKind::Info,
+                            title: i.to_string(),
+                            detail: String::new(),
+                            ok: None,
+                            elapsed_ms: None,
+                            at_unix_ms: 0,
+                        },
+                    });
+                } else {
+                    s.apply(KratosEvent::Activity {
+                        item: kratos_core::presence::Activity {
+                            at_unix_ms: 0,
+                            sentence: format!("Opened file {i}"),
+                            asked: String::new(),
+                            outcome: kratos_core::presence::Outcome::Done,
+                        },
+                    });
+                }
+            }
+            wheel(&mut s, Some(Hit::Feed), -4.0);
+            assert_eq!(s.feed_scroll, 4.0, "full detail: {full}");
+            wheel(&mut s, Some(Hit::Feed), 10.0);
+            assert_eq!(s.feed_scroll, 0.0);
         }
-        wheel(&mut s, Some(Hit::Feed), -4.0);
-        assert_eq!(s.feed_scroll, 4.0);
-        wheel(&mut s, Some(Hit::Feed), 10.0);
-        assert_eq!(s.feed_scroll, 0.0);
     }
 
     #[test]

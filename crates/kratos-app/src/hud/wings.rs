@@ -11,6 +11,8 @@ use kratos_core::presence::{Issue, IssueSource, Outcome, StepState, TaskView, Up
 use std::f32::consts::TAU;
 
 const PAD: f32 = 24.0;
+/// The previous step, the current one and the next three.
+const STEPS_SHOWN: usize = 5;
 const HEADING: f32 = 18.0;
 const BODY: f32 = 15.0;
 const SMALL: f32 = 13.0;
@@ -23,7 +25,8 @@ pub(super) fn step_window(total: usize, current: usize, max: usize) -> (usize, u
     if total <= max {
         return (0, total);
     }
-    let start = current.saturating_sub(1).min(total - max);
+    // one step of history, unless there is room for the current one alone
+    let start = current.saturating_sub((max - 1).min(1)).min(total - max);
     (start, start + max)
 }
 
@@ -41,8 +44,7 @@ pub(super) fn when(item: &UpItem, now_unix: i64) -> String {
 pub(super) fn frame(c: &Ctx, p: &mut Painter, size: [f32; 2], wing: usize) {
     let s = p.s;
     let [tw, th] = size;
-    let hx = if wing == 0 { tw - 6.0 * s } else { 6.0 * s };
-    p.rule(hx, 24.0 * s, hx, th - 24.0 * s, 0.8 * s, rgba(c.acc, 0.35), 3.0 * s);
+    let _ = th;
     let (ox, dir) = if wing == 0 { (8.0 * s, 1.0) } else { (tw - 8.0 * s, -1.0) };
     p.line(ox, 10.0 * s, ox + 22.0 * s * dir, 10.0 * s, 1.2 * s, rgba(c.acc, 0.7));
     p.line(ox, 10.0 * s, ox, 32.0 * s, 1.2 * s, rgba(c.acc, 0.7));
@@ -72,7 +74,7 @@ fn heading(c: &Ctx, p: &mut Painter, ink: &mut Ink, text: &str, x: f32, y: f32, 
     let st = ink.st(FontFace::Body, HEADING, rgba(c.text, 1.0));
     ink.put(text, x, y, &st);
     let rule = y + ink.lh(&st) + 6.0 * s;
-    p.rule(x, rule, x + w, rule, 0.8 * s, rgba(c.acc, 0.5), 2.0 * s);
+    p.rule(x, rule, x + w, rule, 0.6 * s, rgba(c.acc, 0.25), 0.0);
     rule + 12.0 * s
 }
 
@@ -129,16 +131,19 @@ pub(super) fn now(c: &Ctx, p: &mut Painter, ink: &mut Ink, size: [f32; 2]) {
     let [tw, th] = size;
     let x = PAD * s;
     let w = tw - 2.0 * x;
-    let foot = machine_line(c, p, ink, x, th - 18.0 * s, w);
+    let lh = ink.lh(&ink.st(FontFace::Mono, TINY, [1.0; 4]));
+    let foot_h = lh * if c.st.battery.is_some() { 2.0 } else { 1.0 } + 9.0 * s;
+    let limit = th - 18.0 * s - foot_h - 12.0 * s;
     let y = heading(c, p, ink, "Now", x, 22.0 * s, w);
-    match c.st.presence.focus(c.st.now) {
-        Some(task) => task_block(c, p, ink, task, x, y, w, foot - 12.0 * s),
-        None => up_next(c, p, ink, x, y, w, foot - 12.0 * s),
-    }
+    let end = match c.st.presence.focus(c.st.now) {
+        Some(task) => task_block(c, p, ink, task, x, y, w, limit),
+        None => up_next(c, p, ink, x, y, w, limit),
+    };
+    machine_line(c, p, ink, x, end.min(limit) + 16.0 * s, w);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn task_block(c: &Ctx, p: &mut Painter, ink: &mut Ink, task: &TaskView, x: f32, y: f32, w: f32, limit: f32) {
+fn task_block(c: &Ctx, p: &mut Painter, ink: &mut Ink, task: &TaskView, x: f32, y: f32, w: f32, limit: f32) -> f32 {
     let s = p.s;
     let mut y = y;
     if !task.goal.is_empty() {
@@ -154,7 +159,7 @@ fn task_block(c: &Ctx, p: &mut Painter, ink: &mut Ink, task: &TaskView, x: f32, 
     let row = ink.lh(&ink.st(FontFace::Body, SMALL, [1.0; 4]));
     // two text lines per step at most
     let fit = ((limit - y - row) / (row * 2.0 + 6.0 * s)).floor().max(1.0) as usize;
-    let (start, end) = step_window(task.steps.len(), task.current().unwrap_or(0), fit);
+    let (start, end) = step_window(task.steps.len(), task.current().unwrap_or(0), fit.min(STEPS_SHOWN));
     if start > 0 {
         let st = ink.st(FontFace::Body, TINY, rgba(c.faint, 1.0));
         ink.put_fmt(format_args!("{start} earlier"), x + 18.0 * s, y, &st, 0);
@@ -173,23 +178,29 @@ fn task_block(c: &Ctx, p: &mut Painter, ink: &mut Ink, task: &TaskView, x: f32, 
         };
         y = block(ink, p, &step.label, x + 18.0 * s, y, w - 18.0 * s, SMALL, colour, 2) + 6.0 * s;
     }
+    let more = task.steps.len() - end;
+    if more > 0 {
+        let st = ink.st(FontFace::Body, TINY, rgba(c.faint, 1.0));
+        ink.put_fmt(format_args!("+{more} more"), x + 18.0 * s, y, &st, 0);
+        y += ink.lh(&st);
+    }
+    y
 }
 
 #[allow(clippy::too_many_arguments)]
-fn up_next(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, y: f32, w: f32, limit: f32) {
+fn up_next(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, y: f32, w: f32, limit: f32) -> f32 {
     let s = p.s;
     let items = &c.st.presence.up_next;
     if items.is_empty() {
         let y = block(ink, p, "Nothing scheduled.", x, y, w, BODY, rgba(c.text, 1.0), 2) + 6.0 * s;
-        block(ink, p, "Say “remind me at 6 to call back”.", x, y, w, SMALL, rgba(c.dim, 1.0), 2);
-        return;
+        return block(ink, p, "Say “remind me at 6 to call back”.", x, y, w, SMALL, rgba(c.dim, 1.0), 2);
     }
     let st = ink.st(FontFace::Body, SMALL, rgba(c.dim, 1.0));
     ink.put("Up next", x, y, &st);
     let mut y = y + ink.lh(&st) + 8.0 * s;
     let now_unix = chrono::Utc::now().timestamp();
     for item in items.iter().take(3) {
-        let time = ink.st(FontFace::Mono, TINY, rgba(c.acc, 1.0));
+        let time = ink.st(FontFace::Mono, TINY, rgba(c.dim, 1.0));
         let body = ink.lh(&ink.st(FontFace::Body, BODY, [1.0; 4]));
         if y + ink.lh(&time) + body > limit {
             break;
@@ -198,21 +209,16 @@ fn up_next(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, y: f32, w: f32, limi
         y += ink.lh(&time);
         y = block(ink, p, &item.label, x, y, w, BODY, rgba(c.text, 1.0), 2) + 10.0 * s;
     }
+    y
 }
 
-/// CPU, memory, disk and battery, bottom aligned. Returns its top.
-fn machine_line(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, bottom: f32, w: f32) -> f32 {
+/// CPU, memory, disk and battery, from `top` down.
+fn machine_line(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, top: f32, w: f32) {
     let s = p.s;
     let t = &c.st.telemetry;
     let st = ink.st(FontFace::Mono, TINY, rgba(c.dim, 1.0));
-    let mut y = bottom - ink.lh(&st);
-    if let Some(b) = c.st.battery {
-        let low = b.percent < 15.0 && !b.charging;
-        let colour = st.color(rgba(if low { c.warn } else { c.dim }, 1.0));
-        let word = if b.charging { "Charging" } else { "Battery" };
-        ink.put_fmt(format_args!("{word} {:.0}%", b.percent), x, y, &colour, 0);
-        y -= ink.lh(&st);
-    }
+    p.rule(x, top, x + w, top, 0.6 * s, rgba(c.acc, 0.2), 0.0);
+    let y = top + 8.0 * s;
     let cells = [("CPU", t.cpu.value), ("Memory", t.mem.value), ("Disk", t.disk.value)];
     for (i, (name, value)) in cells.into_iter().enumerate() {
         let cx = x + i as f32 * w / 3.0;
@@ -223,8 +229,12 @@ fn machine_line(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, bottom: f32, w:
             ink.put_fmt(format_args!("{name} —"), cx, y, &colour, 0);
         }
     }
-    p.rule(x, y - 8.0 * s, x + w, y - 8.0 * s, 0.6 * s, rgba(c.acc, 0.25), 0.0);
-    y - 8.0 * s
+    if let Some(b) = c.st.battery {
+        let low = b.percent < 15.0 && !b.charging;
+        let colour = st.color(rgba(if low { c.warn } else { c.dim }, 1.0));
+        let word = if b.charging { "Charging" } else { "Battery" };
+        ink.put_fmt(format_args!("{word} {:.0}%", b.percent), x, y + ink.lh(&st), &colour, 0);
+    }
 }
 
 // ------------------------------------------------------------ Activity -----
@@ -234,13 +244,16 @@ pub(super) fn activity(c: &Ctx, p: &mut Painter, ink: &mut Ink, size: [f32; 2], 
     let [tw, th] = size;
     let x = PAD * s;
     let w = tw - 2.0 * x;
-    let foot = status_foot(c, p, ink, x, th - 18.0 * s, w);
+    let status = status_lines(c, ink, w);
+    let foot_h = status.len() as f32 * ink.lh(&ink.st(FontFace::Body, TINY, [1.0; 4])) + 9.0 * s;
+    let limit = th - 18.0 * s - foot_h - 12.0 * s;
     let y = heading(c, p, ink, "Activity", x, 22.0 * s, w);
-    let area = Rect::new(x - 8.0 * s, y - 4.0 * s, w + 16.0 * s, (foot - 8.0 * s - y).max(0.0));
+    let area = Rect::new(x - 8.0 * s, y - 4.0 * s, w + 16.0 * s, (limit - y).max(0.0));
     wo.regions.push(Region::wing(wo.wing, Hit::Feed, area));
     let rows = &c.st.presence.activity;
     if rows.is_empty() {
-        block(ink, p, "What KRATOS does will show here.", x, y, w, BODY, rgba(c.dim, 1.0), 2);
+        let end = block(ink, p, "What KRATOS does will show here.", x, y, w, BODY, rgba(c.dim, 1.0), 2);
+        status_foot(c, p, ink, &status, x, end + 16.0 * s, w);
         return;
     }
     p.clip(Some(area));
@@ -255,6 +268,7 @@ pub(super) fn activity(c: &Ctx, p: &mut Painter, ink: &mut Ink, size: [f32; 2], 
     }
     p.clip(None);
     ink.set_clip(None);
+    status_foot(c, p, ink, &status, x, y.min(limit) + 4.0 * s, w);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,11 +310,9 @@ fn activity_row(c: &Ctx, p: &mut Painter, ink: &mut Ink, row: &Row, newest: bool
     y
 }
 
-/// What is wrong, most urgent first; or that all is well. Returns its top.
-fn status_foot(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, bottom: f32, w: f32) -> f32 {
-    let s = p.s;
+/// What is wrong, most urgent first; or that all is well.
+fn status_lines(c: &Ctx, ink: &mut Ink, w: f32) -> Vec<(String, Rgb)> {
     let st = ink.st(FontFace::Body, TINY, rgba(c.dim, 1.0));
-    let lh = ink.lh(&st);
     let issues = &c.st.presence.issues;
     let mut lines: Vec<(String, Rgb)> = Vec::new();
     for issue in issues.iter().take(2) {
@@ -311,12 +323,17 @@ fn status_foot(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, bottom: f32, w: 
     if lines.is_empty() {
         lines.push((ready_line(c.st.voice_active, &c.st.voice_route, issues).into(), c.dim));
     }
-    let top = bottom - lines.len() as f32 * lh;
+    lines
+}
+
+fn status_foot(c: &Ctx, p: &mut Painter, ink: &mut Ink, lines: &[(String, Rgb)], x: f32, top: f32, w: f32) {
+    let s = p.s;
+    let st = ink.st(FontFace::Body, TINY, rgba(c.dim, 1.0));
+    let lh = ink.lh(&st);
+    p.rule(x, top, x + w, top, 0.6 * s, rgba(c.acc, 0.2), 0.0);
     for (i, (line, colour)) in lines.iter().enumerate() {
-        ink.put(line, x, top + i as f32 * lh, &st.color(rgba(*colour, 1.0)));
+        ink.put(line, x, top + 8.0 * s + i as f32 * lh, &st.color(rgba(*colour, 1.0)));
     }
-    p.rule(x, top - 8.0 * s, x + w, top - 8.0 * s, 0.6 * s, rgba(c.acc, 0.25), 0.0);
-    top - 8.0 * s
 }
 
 fn ready_line(voice_active: bool, route: &str, issues: &[Issue]) -> &'static str {

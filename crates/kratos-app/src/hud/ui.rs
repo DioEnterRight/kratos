@@ -33,6 +33,8 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+#[path = "centre.rs"]
+mod centre;
 #[path = "connectors_view.rs"]
 mod connectors_view;
 #[path = "detail.rs"]
@@ -58,6 +60,12 @@ mod wings;
 pub use detail::{Density, DetailLayout};
 
 const WHITE: Rgb = [1.0, 1.0, 1.0];
+/// Text inks on the dark HUD: neutral secondaries, one colour per meaning.
+const INK_SECOND: Rgb = [0.80, 0.80, 0.83];
+const INK_THIRD: Rgb = [0.67, 0.67, 0.71];
+const INK_GOOD: Rgb = [0.42, 0.90, 0.60];
+const INK_WARN: Rgb = [1.0, 0.76, 0.30];
+const INK_DANGER: Rgb = [1.0, 0.45, 0.45];
 
 /// Reference composition size: everything scales from here with the window.
 pub const REF_W: f32 = 1600.0;
@@ -214,10 +222,7 @@ pub struct Layout {
     pub mic: Rect,
     pub field: Rect,
     /// VOICE, BRIEF, STOP/RESUME glyph buttons (icon circle + label).
-    pub chips: [Rect; 3],
-    /// The gear glyph (SETTINGS), icon only, left of the chips.
-    pub gear: Rect,
-    /// Narrow capsule: icon-only chips.
+    /// Narrow capsule: icon-only buttons.
     pub compact: bool,
     pub captions: Rect,
     pub mode_y: f32,
@@ -258,7 +263,7 @@ impl Layout {
         let dpi = dpi.clamp(0.5, 4.0);
         let k = (w / REF_W).min(h / REF_H).max(0.2);
         let text_k = k.max(0.82 * dpi);
-        let min_text = 9.0 * dpi;
+        let min_text = 12.0 * dpi;
         let cx = w * 0.5;
         let camera = WingCamera { view_center: [cx, h * 0.5], focal: 1.25 * h };
 
@@ -311,20 +316,9 @@ impl Layout {
         let capsule = Rect::new(cx - cap_w * 0.5, h - 24.0 * k - cap_h, cap_w, cap_h);
         let pad = cap_h * 0.13;
         let mic = Rect::new(capsule.x + pad, capsule.y + pad, cap_h - 2.0 * pad, cap_h - 2.0 * pad);
-        let icon = cap_h * 0.6;
-        let label_w = 46.0 * text_k;
-        let compact = capsule.w < 3.0 * (icon + label_w + 14.0 * k) + 260.0 * k;
-        let chip_w = if compact { icon } else { icon + 6.0 * k + label_w };
-        let gap = 10.0 * k;
-        let mut chips = [Rect::default(); 3];
-        let mut right_edge = capsule.right() - pad * 1.2;
-        for chip in chips.iter_mut().rev() {
-            *chip = Rect::new(right_edge - chip_w, capsule.cy() - icon * 0.5, chip_w, icon);
-            right_edge = chip.x - gap;
-        }
-        let gear = Rect::new(chips[0].x - gap - icon, capsule.cy() - icon * 0.5, icon, icon);
+        let compact = capsule.w < 560.0 * k.max(0.8);
         let field_x = mic.right() + 12.0 * k;
-        let field = Rect::new(field_x, capsule.y + pad, (gear.x - 12.0 * k - field_x).max(24.0 * k), cap_h - 2.0 * pad);
+        let field = Rect::new(field_x, capsule.y + pad, (capsule.right() - cap_h * 2.4 - field_x).max(24.0 * k), cap_h - 2.0 * pad);
 
         // captions, status and mode word stack up from the capsule
         let cap_block = (19.0 * 1.32 * 2.0 + 15.0 * 1.45 + 8.0) * text_k;
@@ -344,10 +338,10 @@ impl Layout {
         let r = (235.0 * k).min(r_v).min(r_h).max(36.0 * k);
         let cy = core_bottom - r * grow - (r_v - r).max(0.0) * grow * 0.5;
 
-        // toast tags: upper right of the core, inside the band
+        // toast tags: top centre, between the wings
         let tag_h = 30.0 * text_k;
-        let tag_w = (250.0 * text_k).min(band.1 - (cx + r * 0.32)).max(120.0 * k);
-        let toast = Rect::new(band.1 - tag_w, 18.0 * k, tag_w, tag_h);
+        let tag_w = (360.0 * text_k).min(band.1 - band.0 - 24.0 * k).max(120.0 * k);
+        let toast = Rect::new(cx - tag_w * 0.5, 8.0 * k, tag_w, tag_h);
 
         let mut layout = Layout {
             width: w,
@@ -365,8 +359,6 @@ impl Layout {
             capsule,
             mic,
             field,
-            chips,
-            gear,
             compact,
             captions,
             mode_y,
@@ -450,7 +442,7 @@ pub struct ClockText {
 impl ClockText {
     pub fn now() -> Self {
         let now = chrono::Local::now();
-        Self { time: now.format("%H:%M:%S").to_string(), date: now.format("%a %d %b").to_string().to_uppercase() }
+        Self { time: now.format("%H:%M:%S").to_string(), date: now.format("%A %-d %B").to_string() }
     }
 }
 
@@ -713,12 +705,10 @@ const K_BRACKETS: f32 = 5.0;
 const K_TICKS: f32 = 6.0;
 const K_AREA: f32 = 7.0;
 const K_MIC: f32 = 8.0;
-const K_SPEAKER: f32 = 9.0;
 const K_CHEVRON: f32 = 10.0;
 const K_HEX: f32 = 11.0;
 const K_ICON: f32 = 12.0;
 const K_DIAMOND: f32 = 13.0;
-const K_HAZARD: f32 = 14.0;
 const ADDITIVE: f32 = 100.0;
 
 /// Icons of the `K_ICON` primitive.
@@ -732,7 +722,6 @@ enum Icon {
     Info = 5,
     Spark = 6,
     Minimize = 7,
-    Lines = 8,
     Stop = 9,
     Play = 10,
     Command = 11,
@@ -987,10 +976,6 @@ impl<'a> Painter<'a> {
         self.push(K_MIC, r, color, [0.0; 4], [stroke, if filled { 1.0 } else { 0.0 }, 0.0, 0.0], [0.0; 4], 0.0);
     }
 
-    pub fn speaker(&mut self, r: Rect, stroke: f32, on: bool, color: [f32; 4]) {
-        self.push(K_SPEAKER, r, color, [0.0; 4], [stroke, if on { 1.0 } else { 0.0 }, 0.0, 0.0], [0.0; 4], 0.0);
-    }
-
     pub fn chevron(&mut self, r: Rect, width: f32, color: [f32; 4]) {
         self.push(K_CHEVRON, r, color, [0.0; 4], [width * 0.5, 0.0, 0.0, 0.0], [0.0; 4], 0.0);
     }
@@ -1006,10 +991,6 @@ impl<'a> Painter<'a> {
     /// Diamond marker; `stroke` 0 fills it.
     pub fn diamond(&mut self, cx: f32, cy: f32, size: f32, stroke: f32, color: [f32; 4], glow: f32) {
         self.push(K_DIAMOND, Rect::centered(cx, cy, size, size), color, [0.0; 4], [stroke * 0.5, glow, 0.0, 0.0], [0.0; 4], glow * 2.5);
-    }
-
-    pub fn hazard(&mut self, r: Rect, stripe: f32, speed: f32, c1: [f32; 4], c2: [f32; 4]) {
-        self.push(K_HAZARD, r, c1, c2, [stripe, speed, r.h * 0.5, 0.0], [0.0; 4], 0.0);
     }
 }
 
@@ -1276,9 +1257,6 @@ pub fn build(
     let seal = state.seal();
     let w = state.weight_values();
     let halt = w[4];
-    // secondary inks lean slightly toward the live accent so labels belong to the mode
-    let dim = mix(th.dim, mix(acc, WHITE, 0.45), 0.18);
-    let faint = mix(mix(th.faint, th.dim, 0.3), acc, 0.16);
     let mut quads = [[[0.0f32; 2]; 4]; 2];
     for (i, wl) in layout.wings.iter().enumerate() {
         let (yaw, pitch) = wing_pose(state, i);
@@ -1290,11 +1268,11 @@ pub fn build(
         acc,
         acc2,
         text: th.text,
-        dim,
-        faint,
-        good: th.good,
-        warn: th.warn,
-        alert: th.alert(),
+        dim: INK_SECOND,
+        faint: INK_THIRD,
+        good: INK_GOOD,
+        warn: INK_WARN,
+        alert: INK_DANGER,
         boot: state.boot.value.clamp(0.0, 1.0),
         t: if state.motion { (state.now % 3600.0) as f32 } else { 0.0 },
         seal,
@@ -1310,7 +1288,6 @@ pub fn build(
         corners[i] = c.quads[i];
         let inv_h = frame::wing_fx_matrix(corners[i]);
         out.wings[i] = WingMap { inv_h, size: [wl.tex.0 as f32, wl.tex.1 as f32] };
-        let glitch = state.wing_glitch(i).map(|p| (1.0 - p).powi(2)).unwrap_or(0.0);
         // locked hides the wings: nothing about the owner's work shows
         let opacity = c.boot * (1.0 - if state.density() == Density::Calm { seal } else { 0.75 * seal });
         wings_fx[i] = WingFx {
@@ -1318,7 +1295,7 @@ pub fn build(
             corners: frame::pack_corners(corners[i]),
             // wing text stays steady and crisp: only the opacity shapes the layer
             look: [0.95 * opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
-            tint: rgba(mix(acc, [0.0; 3], 0.35), 0.09 + 0.04 * glitch),
+            tint: rgba(mix(acc, [0.0; 3], 0.35), 0.05),
         };
     }
 
@@ -1887,7 +1864,7 @@ fn cerebro_section(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, y: f32, w: f
     let st = c.st;
     let turns = st.stats.map(|x| x.turns).map(|n| ink.memo(mkey(8, &[n]), || format!("{n} TURNS")));
     let tag = turns.as_deref().map(|t| (t, c.dim));
-    let y = header(c, p, ink, x, y, w, "02", "CEREBRO", tag);
+    let y = header(c, p, ink, x, y, w, "02", "MEMORIES", tag);
     let big = ink.st(FontFace::Mono, 23.0, rgba(c.text, 1.0)).glow(0.3 + 0.5 * st.memory_pulse);
     let bh = ink.lh(&big);
     let memories = st.memories();
@@ -2291,22 +2268,29 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
         detail::overlay_details(c, p, ink);
     }
     window_controls(c, p, out, glass);
+    let full = st.density() == Density::Full;
     if clear {
-        clock_arc(c, p, ink, clock);
-        callouts(c, p, ink);
+        if full {
+            clock_arc(c, p, ink, clock);
+        } else {
+            centre::date_line(c, ink, clock);
+        }
+        if full {
+            callouts(c, p, ink);
+        }
         lock_title(c, p, ink);
-        mode_and_status(c, p, ink, glass);
-    }
-    if c.gate > 0.01 {
-        safety_gate(c, p, ink, out, glass);
+        centre::word_and_status(c, p, ink);
     }
     if c.gate < 0.99 && clear {
         captions(c, p, ink, 1.0 - c.gate);
     }
-    if clear {
+    if clear && full {
         kinetic_words(c, p, ink);
     }
-    capsule(c, p, ink, out);
+    centre::bar(c, p, ink, out);
+    if c.gate > 0.01 && clear {
+        centre::approval(c, p, ink, out, glass);
+    }
     if sheet_on_top(st, 0) {
         settings_view::draw(c, p, ink, out);
     }
@@ -2336,6 +2320,7 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
         embers(c, p);
     }
     detail::pointer(c, p, ink);
+    centre::focus_ring(c, p, out);
     // the core is clickable: unlock while sealed (the gate registers its own hold region)
     if st.sealed && !st.confirm_pending() {
         let r = l.r * st.core_scale.value;
@@ -2438,6 +2423,7 @@ fn callouts(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
         if kind == CalloutKind::Battery && st.battery.is_none() {
             continue;
         }
+
         kinds[n] = kind;
         n += 1;
     }
@@ -2511,7 +2497,7 @@ fn callouts(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
                 let memories = st.memories();
                 let m = ink.memo(mkey(9, &[memories]), || group_thousands(memories));
                 ink.put_aligned(&m, tx, vy, &vst, align);
-                ink.put_aligned("CEREBRO", tx, ly, &lst, align);
+                ink.put_aligned("MEMORIES", tx, ly, &lst, align);
             }
             CalloutKind::Battery => {
                 if let Some(b) = st.battery {
@@ -2572,63 +2558,6 @@ fn lock_title(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     }
 }
 
-fn mode_and_status(c: &Ctx, p: &mut Painter, ink: &mut Ink, glass: &mut GlassList) {
-    let l = c.l;
-    let st = c.st;
-    let a = c.boot;
-    let label = if st.confirm_pending() {
-        "AUTHORIZE"
-    } else if st.halted() {
-        AssistantMode::Halted.label()
-    } else if st.sealed {
-        "SEALED"
-    } else {
-        st.mode.label()
-    };
-    let color = if st.confirm_pending() {
-        c.warn
-    } else if st.halted() {
-        c.alert
-    } else {
-        mix(c.acc, WHITE, 0.3)
-    };
-    let mst = ink.st(FontFace::Display, 24.0, rgba(color, a)).tracking(0.62).glow(0.45 + 0.4 * st.cadence);
-    let mw = ink.measure(label, &mst)[0];
-    let mh = ink.lh(&mst);
-    ink.put_center(label, l.cx, l.mode_y, &mst);
-    // chevron brackets around the word
-    let half = mw * 0.5 + 18.0 * l.k;
-    let cy = l.mode_y + mh * 0.5;
-    p.chevron(Rect::centered(l.cx + half, cy, 8.0 * l.k, 14.0 * l.k), 1.4 * l.k, rgba(color, 0.7 * a));
-    p.chevron(Rect::centered(l.cx - half, cy, -8.0 * l.k, 14.0 * l.k), 1.4 * l.k, rgba(color, 0.7 * a));
-    if st.halted() {
-        // alert badge: hexagon glass + hazard rule
-        let bx = l.cx - half - 30.0 * l.k;
-        let size = 34.0 * l.k;
-        glass.push(GlassShape {
-            rect: Rect::centered(bx, cy, size, size).array(),
-            shape: [glass_kind::HEXAGON, 0.0, 8.0 * l.k, 0.6],
-            tint: rgba(mix(c.alert, [0.0; 3], 0.5), 0.35),
-            rim: [1.4 * l.k, 0.9, rim_angle(c), 1.8 * l.k],
-        });
-        let pulse = if st.motion { 0.6 + 0.4 * (c.t * 8.0).sin() } else { 1.0 };
-        p.hex(Rect::centered(bx, cy, size * 0.8, size * 0.8), 1.4 * l.k, false, rgba(c.alert, pulse), 5.0 * l.k);
-        p.icon(Rect::centered(bx, cy, size * 0.4, size * 0.4), Icon::Bolt, 1.6 * l.k, rgba(c.alert, pulse));
-        let band = Rect::new(l.cx - half, l.status_y + 16.0 * l.text_k + 6.0 * l.k, half * 2.0, 3.0 * l.k);
-        p.hazard(band, 7.0 * l.k, if st.motion { 26.0 * l.k } else { 0.0 }, rgba(c.alert, 0.9), rgba(c.alert, 0.12));
-    }
-    let sst = ink.st(FontFace::Body, 13.5, rgba(c.dim, a));
-    let line = ink.memo(status_key(st), || status_line(st));
-    let status = ink.fit(&line, &sst, (l.band.1 - l.band.0) - 20.0 * l.k);
-    // soft dark band under the status and captions: legible over the ground rings
-    let dark = mix(st.theme.bg_bottom, [0.0; 3], 0.6);
-    let top = l.status_y + ink.lh(&sst) * 0.5;
-    let bottom = l.captions.bottom() - 4.0 * l.k;
-    let half = (l.captions.w * 0.5).min((l.band.1 - l.band.0) * 0.5);
-    p.shade(l.cx, (top + bottom) * 0.5, half * 0.62, ((bottom - top) * 0.5 + 12.0 * l.k) / (half * 0.62), rgba(dark, 0.55 * a));
-    ink.put_center(&status, l.cx, l.status_y, &sst);
-}
-
 fn caption_alpha(now: f64, cap: &Caption) -> f32 {
     1.0 - smoothstep(30.0, 60.0, (now - cap.updated) as f32) * 0.45
 }
@@ -2645,6 +2574,16 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
     }
     let user = &st.captions.user;
     let kr = &st.captions.kratos;
+    let look = &st.presence.appearance;
+    let grow = look.size_scale();
+    let words = look
+        .color
+        .and_then(|i| kratos_core::appearance::COLORS.get(usize::from(i)))
+        .map_or(c.text, |(_, rgb)| super::theme::legible(rgb.map(|v| f32::from(v) / 255.0), st.theme.bg_bottom, 4.5));
+    if look.backdrop_step > 0 {
+        let shade = 0.3 + 0.22 * f32::from(look.backdrop_step);
+        p.fill(area.inset(-8.0 * l.k), 16.0 * l.k, rgba([0.0; 3], shade.min(0.95) * a));
+    }
     let mut y = area.y;
     if user.text.is_empty() && kr.text.is_empty() {
         let hint = ink.st(FontFace::Body, 14.0, rgba(c.faint, a));
@@ -2653,7 +2592,7 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
             if sealed {
                 format!("Say “unlock” or press {}", hotkey_label(&st.prefs.hotkey))
             } else {
-                format!("Say “Kratos”, press {} — or just start typing.", hotkey_label(&st.prefs.hotkey))
+                format!("Say “Kratos”, press {} or type.", hotkey_label(&st.prefs.hotkey))
             }
         });
         let fitted = ink.fit(&text, &hint, area.w);
@@ -2663,12 +2602,12 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
     // the user line appears once the kinetic words have collapsed into it
     let kin = &st.kinetic;
     let user_a = match kin.collapse(st.now) {
-        _ if !st.motion || kin.words.is_empty() => 1.0,
+        _ if !st.motion || kin.words.is_empty() || st.density() == Density::Calm => 1.0,
         Some(cp) => cp,
         None => 0.0,
     };
     if !user.text.is_empty() && user_a > 0.0 {
-        let ust = ink.st(FontFace::Body, 14.5, rgba(c.dim, a * user_a * caption_alpha(st.now, user)));
+        let ust = ink.st(FontFace::Body, 15.0 * grow, rgba(c.dim, a * user_a * caption_alpha(st.now, user)));
         let lines = ink.wrap(user.visible(), &ust, area.w - 30.0 * l.k);
         if let Some(last) = lines.last() {
             let text = if lines.len() > 1 {
@@ -2678,19 +2617,18 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
                 ink.memo(skey(27, last, &[]), || last.clone())
             };
             let w = ink.measure(&text, &ust)[0];
-            let lst = ink.st(FontFace::Display, 7.5, rgba(c.faint, a * user_a)).tracking(0.35);
-            let tag_w = ink.measure("YOU", &lst)[0] + 8.0 * l.k;
+            let lst = ink.st(FontFace::Body, 12.0, rgba(c.faint, a * user_a));
+            let tag_w = ink.measure("You", &lst)[0] + 8.0 * l.k;
             let x = area.cx() - (w + tag_w) * 0.5;
-            ink.put("YOU", x, y + 4.0 * l.k, &lst);
+            ink.put("You", x, y + 3.0 * l.k, &lst);
             ink.put(&text, x + tag_w, y, &ust);
         }
     }
-    y += ink.lh(&ink.st(FontFace::Body, 14.5, [1.0; 4])) + 4.0 * l.k;
+    y += ink.lh(&ink.st(FontFace::Body, 15.0 * grow, [1.0; 4])) + 4.0 * l.k;
     if kr.text.is_empty() {
         return;
     }
-    let flicker = st.caption_flicker().map(|f| if ((f * 14.0) as u32) % 3 == 1 { 0.25 } else { 0.6 + 0.4 * f }).unwrap_or(1.0);
-    let base = ink.st(FontFace::Body, 19.0, rgba(c.text, a * caption_alpha(st.now, kr) * flicker)).glow(0.2 + 0.45 * st.cadence);
+    let base = ink.st(FontFace::Body, 18.0 * grow, rgba(words, a * caption_alpha(st.now, kr))).glow(0.2 + 0.45 * st.cadence);
     let lh = ink.lh(&base);
     let max_lines = (((area.bottom() - y) / lh).floor() as usize).clamp(1, 3);
     let lines = ink.wrap(&kr.text, &base, area.w);
@@ -2711,8 +2649,8 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
     let end = (frontier + 1).max(max_lines.min(total)).min(total);
     let start = end.saturating_sub(max_lines);
     let revealing = !kr.complete() || kr.partial;
-    let who = if st.captions.kratos_is_system { "SYSTEM" } else { "KRATOS" };
-    let wst = ink.st(FontFace::Display, 7.5, rgba(c.acc, a)).tracking(0.35).glow(0.3);
+    let who = if st.captions.kratos_is_system { "Notice" } else { "KRATOS" };
+    let wst = ink.st(FontFace::Body, 12.0, rgba(c.faint, a));
     for (i, line) in lines.iter().enumerate().take(end).skip(start) {
         let full_w = ink.measure(line, &base)[0];
         let x = area.cx() - full_w * 0.5;
@@ -2726,11 +2664,6 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
         let mut x = x;
         if i == start && start > 0 {
             x += ink.put("…", x, y, &base)[0];
-        }
-        // chromatic twin while flickering in
-        if flicker < 1.0 {
-            let twin = TextStyle { color: rgba(c.acc2, 0.35 * a), ..base };
-            ink.put(shown, x + 2.0 * l.k, y, &twin);
         }
         let w = ink.put(shown, x, y, &base)[0];
         if revealing && i == frontier {
@@ -2814,139 +2747,6 @@ fn kinetic_words(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     }
 }
 
-/// The Liquid Glass command capsule's content: mic, field (caret, IME, history), chips.
-fn capsule(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput) {
-    let l = c.l;
-    let st = c.st;
-    let k = l.k;
-    let b = l.capsule;
-    if st.drop_hover {
-        p.rule(b.x + b.h * 0.5, b.y - 3.0 * k, b.right() - b.h * 0.5, b.y - 3.0 * k, 1.5 * k, rgba(c.acc2, 0.9), 6.0 * k);
-    }
-    // mic glyph button with a live spectrum crown
-    let m = l.mic;
-    let listening = st.voice_active || st.mode == AssistantMode::Listening;
-    let hv = c.hover(Hit::Mic);
-    let (mx, my, mr) = (m.cx(), m.cy(), m.w * 0.5);
-    if listening {
-        p.glow(mx, my, mr * 1.6, rgba(c.acc, 0.25 + 0.5 * st.level));
-        for i in 0..24 {
-            let band = st.spectrum[i * 2].max(st.spectrum[i * 2 + 1]);
-            let a = i as f32 / 24.0 * TAU;
-            let r0 = mr + 3.0 * k;
-            let r1 = r0 + (2.0 + 12.0 * band) * k;
-            let [x0, y0] = polar(mx, my, r0, a);
-            let [x1, y1] = polar(mx, my, r1, a);
-            p.line(x0, y0, x1, y1, 1.6 * k, rgba(mix(c.acc, c.acc2, band), 0.5 + 0.5 * band));
-        }
-    }
-    p.ring(mx, my, mr - 1.0 * k, (1.2 + 0.6 * hv) * k, rgba(c.acc, 0.6 + 0.35 * hv), if listening { 4.0 * k } else { 0.0 });
-    if hv > 0.0 || listening {
-        p.glow(mx, my, mr * 0.9, rgba(c.acc, 0.12 + 0.2 * hv));
-    }
-    p.mic(m.inset(m.w * 0.24), 1.7 * k, listening, rgba(if listening { mix(c.acc, WHITE, 0.75) } else { c.text }, 1.0));
-    out.regions.push(Region::round(Hit::Mic, m));
-
-    // command field
-    let f = l.field;
-    p.chevron(Rect::new(f.x, f.cy() - 7.0 * k, 10.0 * k, 14.0 * k), 1.6 * k, rgba(c.acc, 0.9));
-    let tx = f.x + 20.0 * k;
-    let tw = (f.right() - tx).max(10.0);
-    let fst = ink.st(FontFace::Body, 16.5, rgba(c.text, 1.0));
-    let lh = ink.lh(&fst);
-    let ty = f.cy() - lh * 0.5;
-    let clip = Rect::new(tx - 2.0 * k, f.y, tw + 4.0 * k, f.h);
-    let line = &st.line;
-    if line.text.is_empty() && line.preedit.is_empty() {
-        let ph = ink.st(FontFace::Body, 14.5, rgba(c.faint, 1.0));
-        let (drop, sealed) = (st.drop_hover, st.sealed);
-        let text = ink.memo(skey(21, &st.prefs.hotkey, &[drop as u64, sealed as u64]), || {
-            if drop {
-                "Drop to insert the path".to_string()
-            } else if sealed {
-                format!("Say “unlock” or press {}", hotkey_label(&st.prefs.hotkey))
-            } else {
-                "Type a directive · Enter to send".to_string()
-            }
-        });
-        let fitted = ink.fit(&text, &ph, tw);
-        ink.put(&fitted, tx, f.cy() - ink.lh(&ph) * 0.5, &ph);
-        if line.focused {
-            caret(c, p, tx, ty, lh);
-        }
-        out.ime_area = Some(Rect::new(tx, ty, 2.0 * k, lh));
-        out.field_scroll = 0.0;
-    } else {
-        let caret_x = ink.measure(&line.text[..line.cursor.min(line.text.len())], &fst)[0];
-        let pre_w = if line.preedit.is_empty() { 0.0 } else { ink.measure(&line.preedit, &fst)[0] };
-        let mut scroll = line.scroll;
-        let edge = 10.0 * k;
-        if caret_x + pre_w - scroll > tw - edge {
-            scroll = caret_x + pre_w - tw + edge;
-        }
-        if caret_x - scroll < 0.0 {
-            scroll = caret_x;
-        }
-        scroll = scroll.max(0.0);
-        out.field_scroll = scroll;
-        p.clip(Some(clip));
-        ink.set_clip(Some(clip));
-        let (head, tail) = line.text.split_at(line.cursor.min(line.text.len()));
-        ink.put(head, tx - scroll, ty, &fst);
-        let mut cx = tx - scroll + caret_x;
-        if !line.preedit.is_empty() {
-            let pst = ink.st(FontFace::Body, 16.5, rgba(c.acc, 1.0));
-            ink.put(&line.preedit, cx, ty, &pst);
-            p.line(cx, ty + lh - 2.0 * k, cx + pre_w, ty + lh - 2.0 * k, 1.0 * k, rgba(c.acc, 0.9));
-            cx += pre_w;
-        }
-        ink.put(tail, cx, ty, &fst);
-        if line.focused {
-            caret(c, p, tx - scroll + caret_x + pre_w, ty, lh);
-        }
-        p.clip(None);
-        ink.set_clip(None);
-        out.ime_area = Some(Rect::new(tx - scroll + caret_x, ty, 2.0 * k, lh));
-    }
-    if line.focused {
-        p.rule(tx, f.bottom() - 2.0 * k, f.right(), f.bottom() - 2.0 * k, 0.7 * k, rgba(c.acc, 0.7), 2.0 * k);
-    }
-    out.regions.push(Region::screen(Hit::Field, f));
-
-    // glyph chips
-    let halted = st.halted();
-    chip(
-        c,
-        p,
-        ink,
-        out,
-        l.chips[0],
-        Hit::Speak,
-        if st.speak_replies { ChipIcon::SpeakerOn } else { ChipIcon::SpeakerOff },
-        "VOICE",
-        st.speak_replies,
-        c.acc,
-    );
-    chip(c, p, ink, out, l.chips[1], Hit::Brief, ChipIcon::Glyph(Icon::Lines), "BRIEF", false, c.acc);
-    chip(c, p, ink, out, l.gear, Hit::Gear, ChipIcon::Glyph(Icon::Gear), "", st.settings.open, c.acc);
-    if halted {
-        chip(c, p, ink, out, l.chips[2], Hit::Resume, ChipIcon::Glyph(Icon::Play), "RESUME", true, c.good);
-    } else {
-        chip(
-            c,
-            p,
-            ink,
-            out,
-            l.chips[2],
-            Hit::Stop,
-            ChipIcon::Glyph(Icon::Stop),
-            "STOP",
-            false,
-            if st.theme.is_orb() || st.theme.name == "crimson" { c.alert } else { st.theme.bad },
-        );
-    }
-}
-
 fn caret(c: &Ctx, p: &mut Painter, x: f32, y: f32, lh: f32) {
     let k = c.l.k;
     let st = c.st;
@@ -2956,13 +2756,6 @@ fn caret(c: &Ctx, p: &mut Painter, x: f32, y: f32, lh: f32) {
     p.glow(x + 1.0 * k, y + lh * 0.5, 5.0 * k, rgba(c.acc, 0.35 * on));
 }
 
-#[derive(Clone, Copy)]
-enum ChipIcon {
-    SpeakerOn,
-    SpeakerOff,
-    Glyph(Icon),
-}
-
 fn chip(
     c: &Ctx,
     p: &mut Painter,
@@ -2970,7 +2763,7 @@ fn chip(
     out: &mut BuildOutput,
     r: Rect,
     hit: Hit,
-    icon: ChipIcon,
+    icon: Icon,
     label: &str,
     active: bool,
     color: Rgb,
@@ -3001,11 +2794,7 @@ fn chip(
     );
     let ink_c = if active { mix(color, WHITE, 0.55) } else { mix(color, c.text, 0.45) };
     let ic = Rect::centered(cx, cy, d * 0.52, d * 0.52);
-    match icon {
-        ChipIcon::SpeakerOn => p.speaker(ic, 1.5 * k, true, rgba(ink_c, 1.0)),
-        ChipIcon::SpeakerOff => p.speaker(ic, 1.5 * k, false, rgba(ink_c, 1.0)),
-        ChipIcon::Glyph(g) => p.icon(ic, g, 1.6 * k, rgba(if matches!(g, Icon::Stop | Icon::Play) { color } else { ink_c }, 1.0)),
-    }
+    p.icon(ic, icon, 1.6 * k, rgba(if matches!(icon, Icon::Stop | Icon::Play) { color } else { ink_c }, 1.0));
     if !c.l.compact && !label.is_empty() {
         let st = ink.st(FontFace::Display, 9.0, rgba(if active { mix(color, WHITE, 0.6) } else { c.text }, 0.95)).tracking(0.22);
         ink.put(label, r.x + d + 6.0 * k, cy - ink.lh(&st) * 0.5, &st);
@@ -3019,19 +2808,20 @@ fn toasts(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput) {
     let st = c.st;
     let k = l.k;
     let mut y = l.toast.y;
-    for (i, toast) in st.toasts.iter().enumerate() {
+    // the newest two; the rest are already rows in Activity
+    let older = st.toasts.len().saturating_sub(2);
+    for (i, toast) in st.toasts.iter().enumerate().skip(older) {
         let a = toast.appear.value.clamp(0.0, 1.0);
         if a < 0.01 {
             continue;
         }
         let h = l.toast.h;
-        let x = l.toast.x + (1.0 - a) * 40.0 * k;
         let color = toast_color(c, toast.level);
         let tst = ink.st(FontFace::Body, 12.5, rgba(c.text, a));
         let text = ink.fit(&toast.text, &tst, l.toast.w - 30.0 * k);
         let w = ink.measure(&text, &tst)[0] + 30.0 * k;
-        let r = Rect::new(l.toast.right() - w + (1.0 - a) * 40.0 * k, y, w, h);
-        let _ = x;
+        // centred, dropping in from above
+        let r = Rect::new(l.cx - w * 0.5, y - (1.0 - a) * 16.0 * k, w, h);
         // tag: hex glyph, text, life rule underneath, leader tick toward the core
         p.hex(
             Rect::centered(r.x + 9.0 * k, r.cy(), 12.0 * k, 12.0 * k),
@@ -3050,121 +2840,8 @@ fn toasts(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput) {
             0.9 * k,
             rgba(color, 0.7 * a),
         );
-        p.rule(r.x - 26.0 * k, r.cy(), r.x - 4.0 * k, r.cy(), 0.8 * k, rgba(color, 0.6 * a), 0.0);
         out.regions.push(Region::screen(Hit::Toast(i), r));
         y += (h + 6.0 * k) * a;
-    }
-}
-
-/// The radial safety gate: the core becomes the authorize control.
-fn safety_gate(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput, glass: &mut GlassList) {
-    let l = c.l;
-    let st = c.st;
-    let k = l.k;
-    let Some(card) = st.confirm.as_ref() else { return };
-    let a = c.gate * card.appear.value.clamp(0.0, 1.0);
-    let r = l.r * st.core_scale.value;
-    let ring_r = r * 1.1;
-    let color = if card.sent {
-        c.good
-    } else if card.expired {
-        c.dim
-    } else {
-        c.warn
-    };
-    glass.push(GlassShape {
-        rect: Rect::centered(l.cx, l.cy, ring_r * 2.0 + 18.0 * k, ring_r * 2.0 + 18.0 * k).array(),
-        shape: [glass_kind::RING, 18.0 * k, 10.0 * k, 0.5],
-        tint: rgba(mix(color, [0.0; 3], 0.55), 0.3 * a),
-        rim: [1.4 * k, 0.9 * a, rim_angle(c) + c.t * 0.6, 1.8 * k],
-    });
-    // hold ring: track, ticks lighting up with the hold, progress arc
-    p.ring(l.cx, l.cy, ring_r, 1.2 * k, rgba(color, 0.3 * a), 0.0);
-    let hold = card.hold.clamp(0.0, 1.0);
-    p.ticks(
-        l.cx,
-        l.cy,
-        ring_r + 5.0 * k,
-        ring_r + 9.0 * k,
-        0.0,
-        TAU,
-        60.0,
-        5.0,
-        3.0 * k,
-        0.6 * k,
-        rgba(color, 0.25 * a),
-        rgba(color, 0.55 * a),
-    );
-    if hold > 0.0 {
-        p.ticks(
-            l.cx,
-            l.cy,
-            ring_r + 5.0 * k,
-            ring_r + 9.0 * k,
-            0.0,
-            TAU * hold,
-            (60.0 * hold).max(1.0),
-            5.0,
-            3.0 * k,
-            0.8 * k,
-            rgba(mix(color, WHITE, 0.4), a),
-            rgba(WHITE, a),
-        );
-        p.arc_sweep(l.cx, l.cy, ring_r, 4.0 * k, 0.0, TAU * hold.max(0.01), rgba(color, 0.8 * a), rgba(mix(color, WHITE, 0.5), a), 8.0 * k);
-    }
-    // countdown arc (TTL)
-    let remaining = card.remaining(st.now);
-    let frac = if card.ttl > 0.0 { (remaining / card.ttl) as f32 } else { 0.0 };
-    p.arc(l.cx, l.cy, ring_r - 8.0 * k, 1.0 * k, TAU * (1.0 - frac.clamp(0.0, 1.0)), TAU, rgba(color, 0.5 * a), 0.0);
-    // radial header on the top arc, reason on the bottom arc
-    let (sent, expired, holding, secs) = (card.sent, card.expired, card.holding(), remaining.ceil() as u64);
-    let head = ink.memo(mkey(22, &[sent as u64, expired as u64, holding as u64, secs]), || {
-        if sent {
-            "AUTHORIZED".to_string()
-        } else if expired {
-            "EXPIRED".to_string()
-        } else if holding {
-            "AUTHORIZING".to_string()
-        } else {
-            format!("AUTHORIZATION REQUIRED · {secs} S")
-        }
-    });
-    let hst = ink.st(FontFace::Display, 10.5, rgba(mix(color, WHITE, 0.25), a)).tracking(0.4).glow(0.4);
-    ink.put_arc(&head, l.cx, l.cy, ring_r + 22.0 * k, 0.0, &hst, false);
-    let reason_st = ink.st(FontFace::Display, 10.0, rgba(mix(color, WHITE, 0.55), a)).tracking(0.28).glow(0.45);
-    let reason_upper = ink.memo(skey(23, &card.view.reason, &[]), || card.view.reason.to_uppercase());
-    let reason = ink.fit(&reason_upper, &reason_st, ring_r * 2.4);
-    ink.put_arc(&reason, l.cx, l.cy, ring_r + 20.0 * k, PI, &reason_st, true);
-    // the full summary, wrapped, in the caption area (it is never truncated: security G1/C4)
-    let area = l.captions;
-    let mut sst = ink.st(FontFace::Body, 15.5, rgba(c.text, a));
-    let mut lines = ink.wrap(&card.view.summary, &sst, area.w);
-    let available = (l.capsule.y - 8.0 * k - area.y).max(ink.lh(&sst));
-    if lines.len() as f32 * ink.lh(&sst) > available {
-        sst = ink.st(FontFace::Body, 12.0, rgba(c.text, a));
-        lines = ink.wrap(&card.view.summary, &sst, area.w);
-    }
-    let lh = ink.lh(&sst);
-    let mut y = area.y;
-    for line in lines.iter() {
-        ink.put_center(line, area.cx(), y, &sst);
-        y += lh;
-    }
-    let ist = ink.st(FontFace::Display, 8.5, rgba(color, a)).tracking(0.32);
-    if card.actionable() {
-        ink.put_center("HOLD THE CORE OR CTRL+ENTER · ESC ABORTS", area.cx(), y + 3.0 * k, &ist);
-    }
-    // ABORT glyph at the ring's lower right
-    let [ax, ay] = polar(l.cx, l.cy, ring_r + 44.0 * k, 2.3);
-    let ar = 15.0 * k;
-    let hv = c.hover(Hit::ConfirmCancel);
-    p.ring(ax, ay, ar, (1.2 + 0.6 * hv) * k, rgba(c.alert, (0.6 + 0.4 * hv) * a), 3.0 * k * hv);
-    p.icon(Rect::centered(ax, ay, ar * 1.1, ar * 1.1), Icon::Cross, 1.6 * k, rgba(mix(c.alert, WHITE, 0.2), a));
-    let lst = ink.st(FontFace::Display, 7.5, rgba(c.alert, a)).tracking(0.35);
-    ink.put_center("ABORT", ax, ay + ar + 4.0 * k, &lst);
-    if card.actionable() {
-        out.regions.push(Region::round(Hit::ConfirmHold, Rect::centered(l.cx, l.cy, ring_r * 2.0, ring_r * 2.0)));
-        out.regions.push(Region::round(Hit::ConfirmCancel, Rect::centered(ax, ay, ar * 2.4, ar * 2.4)));
     }
 }
 
@@ -3257,7 +2934,7 @@ mod tests {
     #[test]
     fn everything_stays_on_screen_at_every_size() {
         for l in layouts() {
-            for r in [l.capsule, l.mic, l.field, l.chips[0], l.chips[1], l.chips[2], l.captions, l.toast, l.minimize, l.close] {
+            for r in [l.capsule, l.mic, l.field, l.captions, l.toast, l.minimize, l.close] {
                 assert!(inside(&r, &l) && r.w > 0.0 && r.h > 0.0, "{r:?} outside {}×{}", l.width, l.height);
             }
             assert!(l.cy - l.r * 1.06 > 0.0 && l.cy + l.r * 1.06 < l.mode_y, "core fits between the top and the mode word: {l:?}");
@@ -3338,7 +3015,7 @@ mod tests {
                 }
             }
             // capsule controls never overlap each other
-            let controls = [l.mic, l.field, l.chips[0], l.chips[1], l.chips[2]];
+            let controls = [l.mic, l.field];
             for (i, a) in controls.iter().enumerate() {
                 assert!(l.capsule.contains(a.cx(), a.cy()));
                 for b in controls.iter().skip(i + 1) {

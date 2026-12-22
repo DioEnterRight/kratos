@@ -44,7 +44,7 @@ pub const MAX_CORES: usize = CORE_CPU_SLOTS;
 /// Spectrum bands (matches `kratos_core::SPECTRUM_BINS`).
 pub const BINS: usize = CORE_SPECTRUM_BINS;
 /// Number of hover-animated controls (see [`Hit::slot`]).
-pub const HIT_SLOTS: usize = 15;
+pub const HIT_SLOTS: usize = 19;
 /// Angular frequency of the critically damped layout springs (rad/s).
 pub const LAYOUT_OMEGA: f32 = 16.0;
 /// Damping ratio of "mechanical" settles.
@@ -505,6 +505,14 @@ pub enum Hit {
     Settings(SettingsHit),
     /// Something on the CONNECTORS sheet.
     Connectors(super::connectors::ConnectorsHit),
+    /// Send what is in the field.
+    Send,
+    /// The bar's menu button.
+    More,
+    /// Menu: lock the HUD.
+    Lock,
+    /// Menu: calm view or full detail.
+    Detail,
 }
 
 impl Hit {
@@ -526,6 +534,10 @@ impl Hit {
             Hit::Gear => 12,
             Hit::Settings(_) => 13,
             Hit::Connectors(_) => 14,
+            Hit::Send => 15,
+            Hit::More => 16,
+            Hit::Lock => 17,
+            Hit::Detail => 18,
         }
     }
 
@@ -665,6 +677,10 @@ pub struct HudState {
     pub feed: VecDeque<FeedItem>,
     /// Feed scroll offset in rows (0 = newest at the top).
     pub feed_scroll: f32,
+    /// The bar's menu is open.
+    pub menu_open: bool,
+    /// What Tab has put the keyboard on.
+    pub kb_focus: Option<Hit>,
     pub telemetry: Telemetry,
     /// Latest live counters (`None` until the runtime reports them).
     pub stats: Option<LiveStats>,
@@ -786,6 +802,8 @@ impl HudState {
             captions: Captions::default(),
             feed: VecDeque::with_capacity(FEED_CAP),
             feed_scroll: 0.0,
+            menu_open: false,
+            kb_focus: None,
             telemetry: Telemetry::default(),
             stats: None,
             battery: None,
@@ -1032,8 +1050,23 @@ impl HudState {
     fn record_activity(&mut self, item: Activity) {
         let rows = self.presence.activity.len();
         self.presence.record(item);
-        if self.feed_scroll > 0.0 && self.presence.activity.len() > rows {
-            self.feed_scroll = (self.feed_scroll + 1.0).min(self.presence.activity.len().saturating_sub(1) as f32);
+        if self.density() == Density::Calm && self.presence.activity.len() > rows {
+            self.keep_scrolled_rows();
+        }
+    }
+
+    /// Rows in the list on the right wing: Activity, or the raw feed in full detail.
+    pub fn scroll_rows(&self) -> usize {
+        match self.density() {
+            Density::Calm => self.presence.activity.len(),
+            Density::Full => self.feed.len(),
+        }
+    }
+
+    /// A row arrived at the top: stay on the rows the owner scrolled to.
+    fn keep_scrolled_rows(&mut self) {
+        if self.feed_scroll > 0.0 {
+            self.feed_scroll = (self.feed_scroll + 1.0).min(self.scroll_rows().saturating_sub(1) as f32);
         }
     }
 
@@ -1085,6 +1118,9 @@ impl HudState {
                 let elapsed_label = entry.elapsed_ms.filter(|ms| ms.is_finite() && *ms >= 0.0).map(elapsed_label);
                 self.feed.push_front(FeedItem { entry, appear, born: now, time_label, elapsed_label });
                 self.feed.truncate(FEED_CAP);
+                if self.density() == Density::Full {
+                    self.keep_scrolled_rows();
+                }
                 self.event_pulse = 1.0;
                 self.wing_event_at[1] = Some(now);
                 self.note_activity();
