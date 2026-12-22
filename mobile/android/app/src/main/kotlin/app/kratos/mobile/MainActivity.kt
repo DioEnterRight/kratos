@@ -147,6 +147,7 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
     val s by app.store.settings.collectAsState()
     val status by app.link.status.collectAsState()
     val shared by app.assistant.shared.collectAsState()
+    val paired by app.store.paired.collectAsState()
     val accent = Color(Accents.colors[s.accent])
     var tab by rememberSaveable { mutableIntStateOf(startTab) }
     var pending by remember { mutableStateOf<PairingLink?>(null) }
@@ -212,7 +213,7 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
                 onDismissRequest = { if (!busy) pending = null },
                 title = { Text("Pair with ${link.name}?") },
                 text = {
-                    val current = app.store.paired.value
+                    val current = paired
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text("This phone and ${link.name} will be able to control each other. Continue only if you have just started pairing on that PC.")
                         if (current != null) Text("This replaces your link with ${current.pcName}.", color = K.warn)

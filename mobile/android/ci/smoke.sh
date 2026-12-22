@@ -80,6 +80,13 @@ if [ -n "$LINK_SERVER" ] && [ -x "$LINK_SERVER" ]; then
     screen home; shot home-linked 6
     tap "PC"; tap "Ask your PC"; adb shell input text "open%schrome"; tap "Send"; shot home-pc-reply 6
     screen settings; shot settings-linked
+    # the dialog at its longest: replacing a PC, large text, narrow phone
+    adb shell settings put system font_scale 1.3; adb shell wm density 480
+    screen home
+    adb shell "am start -W -a android.intent.action.VIEW -d '$link' -n $PKG/.MainActivity" >/dev/null
+    shot pair-replace-360dp-font13
+    adb shell input keyevent KEYCODE_BACK
+    adb shell wm density reset; adb shell settings put system font_scale 1.0
   fi
   kill $server 2>/dev/null || true
 else

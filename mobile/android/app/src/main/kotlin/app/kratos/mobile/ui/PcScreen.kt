@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.view.WindowManager
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -13,8 +14,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,6 +38,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -89,7 +90,6 @@ fun brainName(raw: String): String {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PcScreen(app: KratosApp, onLink: (String) -> Unit) {
     val ctx = LocalContext.current
@@ -151,108 +151,111 @@ fun PcScreen(app: KratosApp, onLink: (String) -> Unit) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        Column(
-            Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Column(Modifier.padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(paired?.pcName ?: "Your PC", color = K.text, style = T.screen, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-                if (paired != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Dot(if (online) K.ok else if (status == LinkStatus.Connecting) K.warn else K.faint)
-                        Text(if (online) "Linked" else if (status == LinkStatus.Connecting) "Linking" else "Not reachable", color = K.sub, style = T.small)
+        Box(Modifier.fillMaxWidth().weight(1f)) {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Column(Modifier.padding(top = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(paired?.pcName ?: "Your PC", color = K.text, style = T.screen, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
+                    if (paired != null) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Dot(if (online) K.ok else if (status == LinkStatus.Connecting) K.warn else K.faint)
+                            Text(if (online) "Linked" else if (status == LinkStatus.Connecting) "Linking" else "Not reachable", color = K.sub, style = T.small)
+                        }
                     }
                 }
+
+                if (paired == null) {
+                    Text("Pair once, then either one can help the other: ask your PC from the couch, see its screen, or let it ring this phone.", color = K.sub, style = T.body)
+                    Panel(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            for ((n, step) in listOf("Open KRATOS on your PC.", "In its settings, open Phone.", "Scan the code shown there.").withIndex()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    Text("${n + 1}", color = LocalAccent.current, style = T.label)
+                                    Text(step, color = K.text, style = T.body)
+                                }
+                            }
+                        }
+                    }
+                    PairActions(onLink)
+                } else if (!online) {
+                    val why = (status as? LinkStatus.Offline)?.reason ?: "Looking for your PC on this network."
+                    Notice(if (status == LinkStatus.Connecting) "Looking for your PC" else "Your PC is not reachable", if (status == LinkStatus.Connecting) K.warn else K.faint,
+                        detail = "$why KRATOS has to be open on the PC.") {
+                        KButton("Try again", { app.link.retry() }, tone = Tone.Tonal, glyph = Glyph.Refresh, enabled = status != LinkStatus.Connecting)
+                    }
+                } else {
+                    pc?.let { s ->
+                        if (s.halted) Notice("Hard stop is on", K.bad, detail = "Only someone at the PC can release it.")
+                        s.pending?.let { Notice("Needs your OK on the PC", K.warn, detail = it) }
+                        StatePanel(s)
+                    }
+
+                    Panel(
+                        Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(20.dp))
+                            .clickable(role = Role.Button) {
+                                if (shot == null) scope.launch { grab() } else viewing = true
+                            }
+                            .semantics { contentDescription = if (shot == null) "PC screen" else "Open the PC screen full size" },
+                    ) {
+                        val picture = shot
+                        if (picture != null) {
+                            Image(picture.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            Box(Modifier.align(Alignment.BottomEnd).padding(8.dp)) {
+                                Box(Modifier.clip(CircleShape).background(K.bg.copy(alpha = 0.8f)).padding(8.dp)) { GlyphIcon(Glyph.Expand, K.text, 20.dp) }
+                            }
+                        } else {
+                            Column(Modifier.align(Alignment.Center).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GlyphIcon(Glyph.Pc, K.sub, 32.dp)
+                                Text(if (loading) "Fetching the screen" else "Show the PC screen", color = K.text, style = T.label)
+                            }
+                        }
+                    }
+                    if (shotError.isNotEmpty()) Text(shotError, color = K.warn, style = T.small)
+
+                    Field(q, { q = it }, "Ask your PC", Modifier.fillMaxWidth(), action = ImeAction.Send, onDone = { ask() },
+                        trailing = { RoundButton(Glyph.Send, "Send to your PC", { ask() }, filled = true, enabled = !busy && q.isNotBlank()) })
+                    Row(Modifier.fillMaxWidth().bleed(20.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (s in listOf("What is on my screen?", "Open Chrome", "Mute the volume")) Chip(s, { app.assistant.askPcOnly(s) }, enabled = !busy)
+                    }
+                    if (busy) Text("Waiting for your PC", color = K.sub, style = T.small)
+                    reply?.let { Text(it.text, color = if (it.ok) K.text else K.bad, style = T.reply) }
+
+                    Section("Clipboard") {
+                        Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            KButton("Send to the PC", {
+                                val cm = ctx.getSystemService(ClipboardManager::class.java)
+                                val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                                if (t.isBlank()) note = "This phone's clipboard is empty." else scope.launch {
+                                    note = try { app.link.clipSet(t.take(MAX_CLIP)); "Copied to the PC." } catch (e: LinkException) { e.message.orEmpty() }
+                                }
+                            }, Modifier.fillMaxWidth(), tone = Tone.Tonal, glyph = Glyph.Copy)
+                            KButton("Get from the PC", {
+                                scope.launch {
+                                    note = try {
+                                        val t = app.link.clipGet()
+                                        if (t.isBlank()) "The PC clipboard is empty." else {
+                                            ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(sensitiveClip(t))
+                                            "Copied to this phone."
+                                        }
+                                    } catch (e: LinkException) { e.message.orEmpty() }
+                                }
+                            }, Modifier.fillMaxWidth(), tone = Tone.Tonal, glyph = Glyph.Paste)
+                        }
+                        if (note.isNotEmpty()) Text(note, color = K.sub, style = T.small, modifier = Modifier.padding(bottom = 8.dp))
+                    }
+                    Panel(Modifier.fillMaxWidth()) {
+                        Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                            ToggleRow("Home talks to this PC", "What you say on Home runs on the PC.", target == Target.PC) {
+                                app.assistant.setTarget(if (it) Target.PC else Target.PHONE)
+                            }
+                        }
+                    }
+                }
+                Box(Modifier.height(24.dp))
             }
-
-            if (paired == null) {
-                Text("Pair once, then either one can help the other: ask your PC from the couch, see its screen, or let it ring this phone.", color = K.sub, style = T.body)
-                Panel(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        for ((n, step) in listOf("Open KRATOS on your PC.", "In its settings, open Phone.", "Scan the code shown there.").withIndex()) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text("${n + 1}", color = LocalAccent.current, style = T.label)
-                                Text(step, color = K.text, style = T.body)
-                            }
-                        }
-                    }
-                }
-                PairActions(onLink)
-            } else if (!online) {
-                val why = (status as? LinkStatus.Offline)?.reason ?: "Looking for your PC on this network."
-                Notice(if (status == LinkStatus.Connecting) "Looking for your PC" else "Your PC is not reachable", if (status == LinkStatus.Connecting) K.warn else K.faint,
-                    detail = "$why KRATOS has to be open on the PC.") {
-                    KButton("Try again", { app.link.retry() }, tone = Tone.Tonal, glyph = Glyph.Refresh, enabled = status != LinkStatus.Connecting)
-                }
-            } else {
-                pc?.let { s ->
-                    if (s.halted) Notice("Hard stop is on", K.bad, detail = "Only someone at the PC can release it.")
-                    s.pending?.let { Notice("Needs your OK on the PC", K.warn, detail = it) }
-                    StatePanel(s)
-                }
-
-                Panel(
-                    Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(20.dp))
-                        .clickable(role = Role.Button) {
-                            if (shot == null) scope.launch { grab() } else viewing = true
-                        }
-                        .semantics { contentDescription = if (shot == null) "PC screen" else "Open the PC screen full size" },
-                ) {
-                    val picture = shot
-                    if (picture != null) {
-                        Image(picture.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                        Box(Modifier.align(Alignment.BottomEnd).padding(8.dp)) {
-                            Box(Modifier.clip(CircleShape).background(K.bg.copy(alpha = 0.8f)).padding(8.dp)) { GlyphIcon(Glyph.Expand, K.text, 20.dp) }
-                        }
-                    } else {
-                        Column(Modifier.align(Alignment.Center).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlyphIcon(Glyph.Pc, K.sub, 32.dp)
-                            Text(if (loading) "Fetching the screen" else "Show the PC screen", color = K.text, style = T.label)
-                        }
-                    }
-                }
-                if (shotError.isNotEmpty()) Text(shotError, color = K.warn, style = T.small)
-
-                Field(q, { q = it }, "Ask your PC", Modifier.fillMaxWidth(), action = ImeAction.Send, onDone = { ask() },
-                    trailing = { RoundButton(Glyph.Send, "Send to your PC", { ask() }, filled = true, enabled = !busy && q.isNotBlank()) })
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (s in listOf("What is on my screen?", "Open Chrome", "Mute the volume")) Chip(s, { app.assistant.askPcOnly(s) }, enabled = !busy)
-                }
-                if (busy) Text("Waiting for your PC", color = K.sub, style = T.small)
-                reply?.let { Text(it.text, color = if (it.ok) K.text else K.bad, style = T.reply) }
-
-                Section("Clipboard") {
-                    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        KButton("Send to the PC", {
-                            val cm = ctx.getSystemService(ClipboardManager::class.java)
-                            val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
-                            if (t.isBlank()) note = "This phone's clipboard is empty." else scope.launch {
-                                note = try { app.link.clipSet(t.take(MAX_CLIP)); "Copied to the PC." } catch (e: LinkException) { e.message.orEmpty() }
-                            }
-                        }, Modifier.fillMaxWidth(), tone = Tone.Tonal, glyph = Glyph.Copy)
-                        KButton("Get from the PC", {
-                            scope.launch {
-                                note = try {
-                                    val t = app.link.clipGet()
-                                    if (t.isBlank()) "The PC clipboard is empty." else {
-                                        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(sensitiveClip(t))
-                                        "Copied to this phone."
-                                    }
-                                } catch (e: LinkException) { e.message.orEmpty() }
-                            }
-                        }, Modifier.fillMaxWidth(), tone = Tone.Tonal, glyph = Glyph.Paste)
-                    }
-                    if (note.isNotEmpty()) Text(note, color = K.sub, style = T.small, modifier = Modifier.padding(bottom = 8.dp))
-                }
-                Panel(Modifier.fillMaxWidth()) {
-                    Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                        ToggleRow("Home talks to this PC", "What you say on Home runs on the PC.", target == Target.PC) {
-                            app.assistant.setTarget(if (it) Target.PC else Target.PHONE)
-                        }
-                    }
-                }
-            }
-            Box(Modifier.height(8.dp))
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(32.dp).background(Brush.verticalGradient(listOf(Color.Transparent, K.bg))))
         }
 
         if (online) {

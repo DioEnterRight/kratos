@@ -43,6 +43,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /** A short tick under the finger: mic, stop, pairing. */
@@ -216,4 +218,12 @@ fun Notice(title: String, color: Color, modifier: Modifier = Modifier, detail: S
             content?.invoke(this)
         }
     }
+}
+
+/** Draws wider than its column by [side] on each side, so a scrolling row can run to the screen edges. */
+fun Modifier.bleed(side: Dp): Modifier = layout { measurable, constraints ->
+    val px = side.roundToPx()
+    val wide = constraints.maxWidth + px * 2
+    val placed = measurable.measure(constraints.copy(minWidth = wide, maxWidth = wide))
+    layout(constraints.maxWidth, placed.height) { placed.place(-px, 0) }
 }
