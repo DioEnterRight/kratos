@@ -546,7 +546,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_rt, b, _) = bridge(dir.path());
         let status = b.status().unwrap();
-        assert_eq!(status.capabilities, 53);
+        assert_eq!(status.capabilities, kratos_actions::CAPABILITIES.len());
         assert_eq!(status.engine, "offline");
         assert!(status.model.contains("offline"));
         b.memory_remember("kratos runs on windows", "note", 0.8).unwrap();

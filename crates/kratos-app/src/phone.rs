@@ -221,12 +221,6 @@ impl PhoneLink {
         }
     }
 
-    /// The port of the running server.
-    #[cfg(test)]
-    pub fn port(&self) -> Option<u16> {
-        self.server().map(|s| s.addr().port())
-    }
-
     fn rows(&self) -> Result<Vec<PhoneRow>, String> {
         let online = self.server().map(|s| s.online()).unwrap_or_default();
         Ok(self
