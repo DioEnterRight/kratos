@@ -3,7 +3,7 @@
 use super::{outcome, unknown_op, Args, CapabilityEngine};
 use crate::host::{home_dir, truncate, validate_url};
 use crate::network::{self, GeoPoint};
-use kratos_core::{CapabilityOutcome, KratosError, Result};
+use kratos_core::{Action, Button, CapabilityOutcome, KratosError, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -253,6 +253,48 @@ fn ensure_cdp(e: &CapabilityEngine) -> Result<String> {
     Err(KratosError::Backend(format!("{} started but the DevTools endpoint at {cdp} did not answer", exe.display())))
 }
 
+/// Glide the ghost cursor to the page element before a selector click or
+/// type, when its box can be mapped to the desktop. A Stop during the glide
+/// cancels the step (the returned fence also covers what follows).
+fn lead_to_element(e: &CapabilityEngine, cdp: &str, selector: &str, click: bool) -> Result<kratos_core::fence::Armed> {
+    let (fence, _) = kratos_core::fence::arm_now(&e.ctx.gate);
+    if e.ghost_on_screen() {
+        let sel = serde_json::to_string(selector)?;
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({sel}); if (!el) return null; el.scrollIntoView({{block:'center'}}); \
+             const r = el.getBoundingClientRect(); return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, \
+             sx: window.screenX, sy: window.screenY, ow: window.outerWidth, oh: window.outerHeight, \
+             iw: window.innerWidth, ih: window.innerHeight, dpr: window.devicePixelRatio, shown: document.visibilityState === 'visible' }}; }})()"
+        );
+        if let Some((x, y)) = network::browser_eval(cdp, &expr).ok().and_then(|v| desktop_point(&v["value"])) {
+            let action = if click { Action::Click { x, y, button: Button::Left } } else { Action::Move { x, y } };
+            e.lead_pointer(&action, Some(&truncate(selector, 24)));
+        }
+    }
+    kratos_core::fence::check()?;
+    Ok(fence)
+}
+
+/// Desktop pixels of a page element from what the page reports about itself.
+/// `None` when it cannot be trusted: window hidden or minimised, the element
+/// outside the viewport, or chrome sizes that only a zoomed page or docked
+/// DevTools would give. Assumes one scale across the monitors.
+fn desktop_point(page: &Value) -> Option<(i32, i32)> {
+    let n = |key: &str| page.get(key).and_then(Value::as_f64).filter(|v| v.is_finite());
+    let (x, y, sx, sy) = (n("x")?, n("y")?, n("sx")?, n("sy")?);
+    let (ow, oh, iw, ih, dpr) = (n("ow")?, n("oh")?, n("iw")?, n("ih")?, n("dpr")?);
+    let (frame_x, frame_y) = (ow - iw, oh - ih);
+    let shown = page.get("shown").and_then(Value::as_bool) == Some(true);
+    let plausible = (0.0..=32.0).contains(&frame_x) && (0.0..=260.0).contains(&frame_y);
+    if !shown || !plausible || sx <= -10_000.0 || dpr <= 0.0 || !(0.0..=iw).contains(&x) || !(0.0..=ih).contains(&y) {
+        return None;
+    }
+    let border = frame_x / 2.0;
+    let left = sx + border + x;
+    let top = sy + (frame_y - border).max(0.0) + y;
+    Some(((left * dpr).round() as i32, (top * dpr).round() as i32))
+}
+
 /// "github.com" → "https://github.com"; real URLs pass through.
 fn normalize_url(raw: &str) -> String {
     let t = raw.trim();
@@ -283,6 +325,7 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
         "click" => {
             let sel = a.req("selector")?;
             let cdp = ensure_cdp(e)?;
+            let _fence = lead_to_element(e, &cdp, &sel, true)?;
             let v = network::browser_click(&cdp, &sel)?;
             if v["value"].as_str() == Some("not-found") {
                 return Err(KratosError::Denied(format!("no element matches `{sel}`")));
@@ -293,6 +336,7 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
             let sel = a.req("selector")?;
             let text = a.raw_str("text").ok_or_else(|| KratosError::Denied("`text` is required".into()))?;
             let cdp = ensure_cdp(e)?;
+            let _fence = lead_to_element(e, &cdp, &sel, false)?;
             let v = network::browser_type(&cdp, &sel, &text)?;
             if v["value"].as_str() == Some("not-found") {
                 return Err(KratosError::Denied(format!("no element matches `{sel}`")));
@@ -1084,6 +1128,19 @@ pub fn games(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
 mod tests {
     use super::super::test_support::{engine, mock_engine, mock_engine_with};
     use super::*;
+
+    #[test]
+    fn page_boxes_map_to_desktop_pixels_only_when_trustworthy() {
+        let page = json!({"x": 100.0, "y": 50.0, "sx": 200.0, "sy": 100.0, "ow": 1016.0, "oh": 800.0,
+                          "iw": 1000.0, "ih": 700.0, "dpr": 1.5, "shown": true});
+        // left 200 + 8 border + 100, top 100 + (100 - 8) chrome + 50, then 150 %
+        assert_eq!(desktop_point(&page), Some((462, 363)));
+        for (key, bad) in [("shown", json!(false)), ("sx", json!(-32000.0)), ("ow", json!(1600.0)), ("y", json!(900.0))] {
+            let mut broken = page.clone();
+            broken[key] = bad;
+            assert_eq!(desktop_point(&broken), None, "{key}");
+        }
+    }
 
     #[test]
     fn youtube_id_extraction() {

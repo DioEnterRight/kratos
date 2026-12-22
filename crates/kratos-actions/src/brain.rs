@@ -178,10 +178,62 @@ fn retriable(err: &KratosError) -> bool {
     matches!(err, KratosError::Backend(_) | KratosError::NotConfigured(_))
 }
 
+/// Phrases of the two local-server states that will not fix themselves.
+const NOT_RUNNING: &str = "is not running";
+const NOT_INSTALLED: &str = "is not installed";
+
+fn not_running(base_url: &str) -> String {
+    format!("the local model server {NOT_RUNNING} at {base_url}")
+}
+
+fn not_installed(model: &str) -> String {
+    format!("the local model {model} {NOT_INSTALLED} in Ollama (KRATOS never downloads it)")
+}
+
+/// The model the local server is asked for: `brain.model` when the owner set
+/// one, else `brain.local_model_name`.
+fn local_model_choice(b: &BrainConfig) -> &str {
+    if b.model == "llama3.2" {
+        &b.local_model_name
+    } else {
+        &b.model
+    }
+}
+
+/// With the local model switched on: what stops it from answering, if anything.
+/// Asks the server which models it has (2 s budget); never downloads.
+pub fn local_model_problem(b: &BrainConfig) -> Option<String> {
+    let provider = b.provider.to_ascii_lowercase();
+    if !b.local_model || !matches!(provider.as_str(), "auto" | "ollama") || !is_loopback(&b.base_url) {
+        return None;
+    }
+    let model = if provider == "ollama" { b.model.as_str() } else { local_model_choice(b) };
+    let url = format!("{}/models", b.base_url.trim_end_matches('/'));
+    let listed = crate::netpool::shared(true, Duration::from_secs(1))
+        .ok()
+        .and_then(|c| c.get(url).timeout(Duration::from_secs(2)).send().ok())
+        .and_then(|r| r.json::<Value>().ok());
+    let Some(listed) = listed else { return Some(not_running(&b.base_url)) };
+    (!has_model(&listed, model)).then(|| not_installed(model))
+}
+
+/// Is `model` in an OpenAI-style model list? A name without a tag means `:latest`.
+fn has_model(listed: &Value, model: &str) -> bool {
+    let full = |m: &str| if m.contains(':') { m.to_string() } else { format!("{m}:latest") };
+    listed
+        .get("data")
+        .and_then(Value::as_array)
+        .is_some_and(|all| all.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).any(|id| full(id) == full(model)))
+}
+
 /// How long the fallback chain should skip a brain after `err`.
 fn cooldown_for(err: &KratosError, default: Duration) -> Duration {
     let text = err.to_string();
     let lower = text.to_lowercase();
+    if lower.contains(NOT_RUNNING) || lower.contains(NOT_INSTALLED) {
+        // Only the owner can change this: one log line, then leave it be.
+        return Duration::from_secs(600);
+    }
     if lower.contains("http 401")
         || lower.contains("http 403")
         || lower.contains("api_key_invalid")
@@ -245,6 +297,58 @@ fn http_error(label: &str, status: u16, delay: Option<Duration>, body: &str) -> 
 
 /// Longest delay a request is retried in-line instead of falling back.
 const INLINE_RETRY_LIMIT: Duration = Duration::from_secs(3);
+
+/// Gemini models with their own free-tier quota, tried after the configured
+/// one is rate limited (limits are counted per model).
+pub const GEMINI_ALTERNATES: &[&str] = &["gemini-flash-lite-latest", "gemini-3.1-flash-lite"];
+
+/// A wait at least this long is reported as a used-up quota, not a busy minute.
+const QUOTA_WAIT: Duration = Duration::from_secs(300);
+
+/// Marker the fallback chain looks for to tell the owner about a used-up quota.
+const QUOTA_USED_UP: &str = "quota used up";
+
+/// Seconds until the next midnight Pacific time, when Gemini's daily quotas
+/// reset (US daylight saving: second Sunday of March to first of November).
+fn until_pacific_midnight(now: chrono::DateTime<chrono::Utc>) -> Duration {
+    use chrono::{Datelike as _, NaiveDate, Weekday};
+    let day = |month: u32, nth: u8, hour: u32| {
+        NaiveDate::from_weekday_of_month_opt(now.year(), month, Weekday::Sun, nth).and_then(|d| d.and_hms_opt(hour, 0, 0))
+    };
+    let summer = matches!((day(3, 2, 10), day(11, 1, 9)), (Some(a), Some(b)) if now.naive_utc() >= a && now.naive_utc() < b);
+    let offset: i64 = if summer { 7 * 3600 } else { 8 * 3600 };
+    let local = now.timestamp() - offset;
+    Duration::from_secs((86_400 - local.rem_euclid(86_400)) as u64)
+}
+
+/// How long a rate-limited model stays unusable: the advertised delay, or
+/// until the daily reset when the failed quota is a per-day one.
+fn rate_pause(delay: Option<Duration>, body: &str, now: chrono::DateTime<chrono::Utc>) -> Duration {
+    let delay = delay.unwrap_or(Duration::from_secs(60));
+    if body.contains("PerDay") {
+        delay.max(until_pacific_midnight(now))
+    } else {
+        delay
+    }
+}
+
+/// "5 h" / "12 min", rounded up.
+fn coarse_wait(wait: Duration) -> String {
+    let secs = wait.as_secs().max(1);
+    if secs >= 3600 {
+        format!("{} h", secs.div_ceil(3600))
+    } else {
+        format!("{} min", secs.div_ceil(60))
+    }
+}
+
+/// The wait carried by a used-up-quota error.
+fn quota_wait(err: &KratosError) -> Option<Duration> {
+    let text = err.to_string();
+    let rest = text.split(QUOTA_USED_UP).nth(1)?;
+    let digits: String = rest.split("retry after ").nth(1)?.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().map(Duration::from_secs)
+}
 
 /// Decode tool-call arguments from any backend: a JSON object, a JSON string
 /// (OpenAI), a double-encoded string, an empty string, fenced JSON or JSON
@@ -492,6 +596,10 @@ impl OpenAiCompatible {
         let send_tools = p.tools && !tools.is_empty();
         let encoded = if send_tools { Self::encode_messages(messages) } else { Self::encode_messages_flat(messages) };
         let mut body = json!({ "model": self.model, "messages": encoded, "stream": false });
+        if self.provider == "ollama" && self.model.starts_with("qwen3") {
+            // A small thinking model would spend the reply budget on reasoning.
+            body["reasoning_effort"] = json!("none");
+        }
         if p.temperature {
             body["temperature"] = tidy_temperature(self.temperature);
         }
@@ -514,8 +622,10 @@ impl OpenAiCompatible {
             req = req.bearer_auth(key);
         }
         let resp = req.send().map_err(|e| {
-            let hint = if self.provider == "ollama" && is_loopback(&self.base_url) { " (is Ollama running? `ollama serve`)" } else { "" };
-            KratosError::Backend(format!("{} unreachable at {}{hint}: {e}", self.provider, self.base_url))
+            if e.is_connect() && is_loopback(&self.base_url) {
+                return KratosError::Backend(not_running(&self.base_url));
+            }
+            KratosError::Backend(format!("{} unreachable at {}: {e}", self.provider, self.base_url))
         })?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
@@ -591,6 +701,9 @@ impl OpenAiCompatible {
                     }
                     _ => {}
                 }
+            }
+            if status == 404 && self.provider == "ollama" && text.to_lowercase().contains("model") {
+                return Err(KratosError::Backend(not_installed(&self.model)));
             }
             return Err(http_error(&self.provider, status, delay, &text));
         }
@@ -697,6 +810,10 @@ pub struct GeminiRest {
     client: OnceLock<reqwest::blocking::Client>,
     /// Cleared once the API rejected `thinkingConfig` for this model.
     thinking_ok: AtomicBool,
+    /// Other models tried when `model` is rate limited.
+    alternates: Vec<String>,
+    /// Rate-limited models and when each may be used again.
+    cooling: Mutex<Vec<(String, Instant)>>,
 }
 
 /// `Schema` fields the Gemini API accepts (OpenAPI 3.0 subset). Anything else
@@ -843,7 +960,44 @@ impl GeminiRest {
             base_url: GEMINI_API_BASE.to_string(),
             client: OnceLock::new(),
             thinking_ok: AtomicBool::new(true),
+            alternates: Vec::new(),
+            cooling: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Fall over to these models (own quota each) on HTTP 429.
+    pub fn with_alternates(mut self, models: &[&str]) -> Self {
+        self.alternates = models.iter().filter(|m| **m != self.model).map(|m| (*m).to_string()).collect();
+        self
+    }
+
+    /// Remaining cool-down of `model`, if any.
+    fn cooling_for(&self, model: &str) -> Option<Duration> {
+        let cooling = self.cooling.lock().unwrap_or_else(|p| p.into_inner());
+        let until = cooling.iter().find(|(m, _)| m == model)?.1;
+        Some(until.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
+    }
+
+    fn cool(&self, model: &str, pause: Duration) {
+        let mut cooling = self.cooling.lock().unwrap_or_else(|p| p.into_inner());
+        cooling.retain(|(m, _)| m != model);
+        cooling.push((model.to_string(), Instant::now() + pause));
+    }
+
+    /// The configured model, else the first alternate that is not cooling down.
+    fn ready_model(&self) -> Option<String> {
+        std::iter::once(&self.model).chain(&self.alternates).find(|m| self.cooling_for(m).is_none()).cloned()
+    }
+
+    /// Every model is cooling down: say what is true about the shortest wait.
+    fn exhausted(&self) -> KratosError {
+        let wait = std::iter::once(&self.model).chain(&self.alternates).filter_map(|m| self.cooling_for(m)).min().unwrap_or_default();
+        let secs = wait.as_secs().max(1);
+        KratosError::Backend(if wait >= QUOTA_WAIT {
+            format!("Gemini {QUOTA_USED_UP}, back in {} (retry after {secs}s)", coarse_wait(wait))
+        } else {
+            format!("Gemini is rate limited (HTTP 429); retry after {secs}s")
+        })
     }
 
     /// Point at another `…/v1beta` endpoint (a regional proxy, a test server).
@@ -863,8 +1017,8 @@ impl GeminiRest {
     /// Gemini 3+ (and the `-latest` aliases that point at it): keep the
     /// default temperature (Google warns that lower values cause looping) and
     /// ask for a low thinking level so spoken replies stay fast.
-    fn modern(&self) -> bool {
-        let m = self.model.to_lowercase();
+    fn modern(model: &str) -> bool {
+        let m = model.to_lowercase();
         m.contains("gemini-3") || m.contains("gemini-4") || m.ends_with("-latest")
     }
 
@@ -963,9 +1117,9 @@ impl GeminiRest {
         }
     }
 
-    fn body(&self, system: &Option<Value>, contents: &[Value], tools: &[ToolSpec], max_output: u32, thinking: bool) -> Value {
+    fn body(&self, model: &str, system: &Option<Value>, contents: &[Value], tools: &[ToolSpec], max_output: u32, thinking: bool) -> Value {
         let mut generation = json!({ "maxOutputTokens": max_output });
-        if self.modern() {
+        if Self::modern(model) {
             if thinking {
                 generation["thinkingConfig"] = json!({ "thinkingLevel": "low" });
             }
@@ -983,8 +1137,8 @@ impl GeminiRest {
         body
     }
 
-    fn post(&self, body: &Value) -> Result<(u16, reqwest::header::HeaderMap, String)> {
-        let url = format!("{}/models/{}:generateContent", self.base_url, self.model);
+    fn post(&self, model: &str, body: &Value) -> Result<(u16, reqwest::header::HeaderMap, String)> {
+        let url = format!("{}/models/{model}:generateContent", self.base_url);
         let resp = self
             .client()?
             .post(url)
@@ -1032,14 +1186,17 @@ impl Brain for GeminiRest {
         let mut max_output = self.output_budget();
         let mut thinking = self.thinking_ok.load(Ordering::Relaxed);
         let (mut waited, mut retried_content, mut signed) = (false, false, false);
-        for _ in 0..6 {
-            let body = self.body(&system, &contents, tools, max_output, thinking);
-            let (status, headers, text) = self.post(&body)?;
+        let Some(mut model) = self.ready_model() else { return Err(self.exhausted()) };
+        for _ in 0..6 + 2 * self.alternates.len() {
+            let body = self.body(&model, &system, &contents, tools, max_output, thinking);
+            let (status, headers, text) = self.post(&model, &body)?;
             if !(200..300).contains(&status) {
                 let lower = text.to_lowercase();
-                if status == 400 && thinking && self.modern() && lower.contains("thinking") {
+                if status == 400 && thinking && Self::modern(&model) && lower.contains("thinking") {
                     thinking = false;
-                    self.thinking_ok.store(false, Ordering::Relaxed);
+                    if model == self.model {
+                        self.thinking_ok.store(false, Ordering::Relaxed);
+                    }
                     continue;
                 }
                 if status == 400 && !signed && lower.contains("thought") && lower.contains("signature") {
@@ -1062,6 +1219,15 @@ impl Brain for GeminiRest {
                         }
                         _ => {}
                     }
+                }
+                if status == 429 && !self.alternates.is_empty() {
+                    self.cool(&model, rate_pause(delay, &text, chrono::Utc::now()));
+                    let Some(next) = self.ready_model() else { return Err(self.exhausted()) };
+                    tracing::warn!("Gemini model {model} is rate limited; using {next}");
+                    model = next;
+                    thinking = self.thinking_ok.load(Ordering::Relaxed);
+                    waited = false;
+                    continue;
                 }
                 return Err(http_error("Gemini", status, delay, &text));
             }
@@ -1137,7 +1303,7 @@ impl Brain for GeminiRest {
             return Ok(BrainReply {
                 text: reply_text.trim().to_string(),
                 tool_calls: calls,
-                provider: self.label(),
+                provider: format!("gemini · {model}"),
                 raw,
                 latency_ms: started.elapsed().as_secs_f32() * 1000.0,
             });
@@ -1228,6 +1394,10 @@ pub struct FallbackBrain {
     down_until: Mutex<Vec<Option<Instant>>>,
     last_used: Mutex<String>,
     cooldown: Duration,
+    /// Per brain: when its used-up quota returns.
+    quota_until: Mutex<Vec<Option<Instant>>>,
+    /// The owner has been told once since a model last answered.
+    quota_told: AtomicBool,
 }
 
 impl FallbackBrain {
@@ -1238,6 +1408,8 @@ impl FallbackBrain {
             down_until: Mutex::new(vec![None; n]),
             last_used: Mutex::new(String::new()),
             cooldown: Duration::from_secs(45),
+            quota_until: Mutex::new(vec![None; n]),
+            quota_told: AtomicBool::new(false),
         }
     }
 
@@ -1287,6 +1459,30 @@ impl FallbackBrain {
         }
         if let Ok(mut last) = self.last_used.lock() {
             last.clear();
+        }
+        if let Ok(mut quota) = self.quota_until.lock() {
+            *quota = vec![None; n];
+        }
+        self.quota_told.store(false, Ordering::Relaxed);
+    }
+
+    fn set_quota(&self, slot: usize, until: Option<Instant>) {
+        if let Ok(mut quota) = self.quota_until.lock() {
+            if let Some(q) = quota.get_mut(slot) {
+                *q = until;
+            }
+        }
+    }
+
+    /// The offline engine is answering because a quota is used up: put that in
+    /// front of the first spoken answer, once.
+    fn tell_quota_once(&self, reply: &mut BrainReply) {
+        let now = Instant::now();
+        let soonest = self.quota_until.lock().ok().and_then(|q| q.iter().flatten().filter(|t| **t > now).min().copied());
+        let Some(until) = soonest else { return };
+        if !self.quota_told.swap(true, Ordering::Relaxed) {
+            let notice = format!("The model quota is used up, back in about {}. This is the offline engine.", coarse_wait(until - now));
+            reply.text = format!("{notice} {}", reply.text).trim_end().to_string();
         }
     }
 
@@ -1359,7 +1555,16 @@ impl Brain for FallbackBrain {
                 continue;
             }
             match brain.chat(messages, tools) {
-                Ok(reply) => {
+                Ok(mut reply) => {
+                    if reply.provider.starts_with("offline") {
+                        // Background helpers send no tools; only a turn's final answer carries the notice.
+                        if !tools.is_empty() && reply.tool_calls.is_empty() {
+                            self.tell_quota_once(&mut reply);
+                        }
+                    } else {
+                        self.set_quota(i, None);
+                        self.quota_told.store(false, Ordering::Relaxed);
+                    }
                     if let Ok(mut d) = self.down_until.lock() {
                         if let Some(slot) = d.get_mut(i) {
                             *slot = None;
@@ -1373,6 +1578,9 @@ impl Brain for FallbackBrain {
                 Err(err) if retriable(&err) && i + 1 < chain.len() => {
                     tracing::warn!(brain = %brain.label(), error = %err, "brain failed; falling back");
                     let pause = cooldown_for(&err, self.cooldown);
+                    if let Some(wait) = quota_wait(&err) {
+                        self.set_quota(i, Some(Instant::now() + wait));
+                    }
                     if let Ok(mut d) = self.down_until.lock() {
                         if let Some(slot) = d.get_mut(i) {
                             *slot = Some(Instant::now() + pause);
@@ -1464,14 +1672,19 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
         }
         "gemini" | "gemini_live" => {
             if let Some(k) = gemini_key.clone() {
-                chain.push(Arc::new(GeminiRest::new(&pick_model("gemini-flash-latest"), k, b)));
+                chain.push(Arc::new(GeminiRest::new(&pick_model("gemini-flash-latest"), k, b).with_alternates(GEMINI_ALTERNATES)));
             }
         }
         _ => {
-            // auto: local first, then Gemini, then OpenAI.
-            chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, &b.model, None, b)));
+            // auto: the local model (when switched on), then Gemini, then OpenAI.
+            // A server elsewhere on the network is not "the local model".
+            if !is_loopback(&b.base_url) {
+                chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, &b.model, None, b)));
+            } else if b.local_model {
+                chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, local_model_choice(b), None, b)));
+            }
             if let Some(k) = gemini_key.clone() {
-                chain.push(Arc::new(GeminiRest::new("gemini-flash-latest", k, b)));
+                chain.push(Arc::new(GeminiRest::new("gemini-flash-latest", k, b).with_alternates(GEMINI_ALTERNATES)));
             }
             if let Some(k) = secrets.get("OPENAI_API_KEY") {
                 chain.push(Arc::new(OpenAiCompatible::new("openai", "https://api.openai.com/v1", "gpt-4o-mini", Some(k.to_string()), b)));
@@ -1480,9 +1693,14 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
     };
     push_provider(&b.provider.to_ascii_lowercase(), &mut chain);
     let fallback = b.fallback_provider.to_ascii_lowercase();
-    if !fallback.is_empty() && fallback != b.provider.to_ascii_lowercase() && fallback != "auto" {
+    // The default fallback is the local Ollama: only with the local model on.
+    let provider = b.provider.to_ascii_lowercase();
+    let local_off = fallback == "ollama" && provider != "ollama" && !b.local_model && is_loopback(&b.fallback_base_url);
+    if !fallback.is_empty() && fallback != provider && fallback != "auto" && !local_off {
         if matches!(fallback.as_str(), "ollama" | "lmstudio") {
-            chain.push(Arc::new(OpenAiCompatible::new(&fallback, &b.fallback_base_url, &b.fallback_model, None, b)));
+            let default_local_name = fallback == "ollama" && b.local_model && b.fallback_model == "llama3.2";
+            let model = if default_local_name { &b.local_model_name } else { &b.fallback_model };
+            chain.push(Arc::new(OpenAiCompatible::new(&fallback, &b.fallback_base_url, model, None, b)));
         } else {
             push_provider(&fallback, &mut chain);
         }
@@ -1692,6 +1910,36 @@ mod tests {
     }
 
     #[test]
+    fn daily_quota_waits_until_midnight_pacific() {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+        // Winter (UTC-8): 20:00 UTC is noon Pacific, twelve hours before reset.
+        assert_eq!(until_pacific_midnight(at("2026-12-22T20:00:00Z")), Duration::from_secs(12 * 3600));
+        // Summer (UTC-7): 06:00 UTC is 23:00 Pacific.
+        assert_eq!(until_pacific_midnight(at("2026-07-01T06:00:00Z")), Duration::from_secs(3600));
+        let now = at("2026-12-22T20:00:00Z");
+        let daily = r#"{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}"#;
+        assert_eq!(rate_pause(Some(Duration::from_secs(30)), daily, now), Duration::from_secs(12 * 3600));
+        assert_eq!(rate_pause(Some(Duration::from_secs(30)), "{}", now), Duration::from_secs(30));
+        assert_eq!(coarse_wait(Duration::from_secs(12 * 3600 - 5)), "12 h");
+        assert_eq!(coarse_wait(Duration::from_secs(61)), "2 min");
+    }
+
+    #[test]
+    fn a_stopped_local_server_is_one_long_pause_and_missing_models_are_named() {
+        let cfg = BrainConfig::default();
+        let brain = OpenAiCompatible::new("ollama", "http://127.0.0.1:9/v1", "m", None, &cfg);
+        let err = brain.chat(&[ChatMessage::user("hi")], &[]).unwrap_err();
+        assert!(err.to_string().contains("is not running at"), "{err}");
+        assert_eq!(cooldown_for(&err, Duration::from_secs(45)), Duration::from_secs(600));
+        let listed = json!({ "data": [{ "id": "qwen3.5:4b-q4_K_M" }, { "id": "llama3.2:latest" }] });
+        assert!(has_model(&listed, "llama3.2") && has_model(&listed, "qwen3.5:4b-q4_K_M"));
+        assert!(!has_model(&listed, "qwen3.5:9b"));
+        assert!(local_model_problem(&cfg).is_none(), "off: nothing is asked");
+        let on = BrainConfig { local_model: true, base_url: "http://127.0.0.1:9/v1".into(), ..BrainConfig::default() };
+        assert!(local_model_problem(&on).unwrap().contains("is not running"));
+    }
+
+    #[test]
     fn loopback_detection() {
         assert!(is_loopback("http://127.0.0.1:11434/v1"));
         assert!(is_loopback("http://localhost:1234/v1"));
@@ -1751,7 +1999,7 @@ mod tests {
         let cfg = KratosConfig::default();
         let brain = build_brain(&cfg, &Secrets::default());
         let labels = brain.labels();
-        assert!(labels.first().unwrap().starts_with("ollama"));
+        assert_eq!(labels.len(), 1, "local model off and no key: nothing is contacted: {labels:?}");
         assert!(labels.last().unwrap().starts_with("offline"));
         let mut secrets = Secrets::default();
         secrets.insert_for_test("GEMINI_API_KEY", "k");
@@ -1760,6 +2008,15 @@ mod tests {
         let mut google = Secrets::default();
         google.insert_for_test("GOOGLE_API_KEY", "k");
         assert!(build_brain(&cfg, &google).labels().iter().any(|l| l.starts_with("gemini")));
+        let mut local = KratosConfig::default();
+        local.brain.local_model = true;
+        let labels = build_brain(&local, &Secrets::default()).labels();
+        assert_eq!(labels, ["ollama · qwen3.5:4b-q4_K_M", "offline · intent engine"], "one local entry, the small 4-bit default");
+        local.brain.model = "my-model".into();
+        assert_eq!(build_brain(&local, &Secrets::default()).labels()[0], "ollama · my-model");
+        let mut chosen = KratosConfig::default();
+        chosen.brain.provider = "ollama".into();
+        assert_eq!(build_brain(&chosen, &Secrets::default()).labels()[0], "ollama · llama3.2", "an explicit choice still works");
         let mut offline = KratosConfig::default();
         offline.brain.provider = "offline".into();
         offline.brain.fallback_provider = String::new();
