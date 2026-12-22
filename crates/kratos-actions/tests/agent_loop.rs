@@ -7,6 +7,7 @@ use common::{MockServer, Reply};
 use kratos_actions::brain::{Brain, BrainReply, ChatMessage, FallbackBrain, GeminiRest, OpenAiCompatible, Role, ToolCall, ToolSpec};
 use kratos_actions::{Agent, Source};
 use kratos_core::config::BrainConfig;
+use kratos_core::task::TaskStatus;
 use kratos_core::{KratosConfig, Result, SafetyGate, SafetyMode};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -313,4 +314,21 @@ fn a_stuck_run_is_told_to_reroute_and_then_ends_with_an_honest_sentence() {
     assert!(seen.len() < 10, "a repeating model is cut off early: {}", seen.len());
     assert_eq!(agent.engine.timers().len(), 1);
     assert!(reply.text.starts_with("I could not finish that"), "{}", reply.text);
+}
+
+#[test]
+fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX });
+    let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = 2);
+    agent.handle("start as many timers as you like", Source::Hud);
+    let stored = kratos_actions::taskstore::load(&agent.engine).expect("an unfinished task is kept");
+    assert_eq!((stored.status, stored.steps.len()), (TaskStatus::Stuck, 2));
+    // a restart: a new agent over the same Cerebro
+    let chatty = Arc::new(Chatty(Mutex::new(Vec::new())));
+    let second = Agent::new(agent.engine.clone(), Arc::new(FallbackBrain::new(vec![chatty.clone()])));
+    second.handle("carry on", Source::Hud);
+    let asked = chatty.0.lock().unwrap();
+    let recap = asked.iter().flatten().find(|m| m.content.contains("do not repeat what is already done")).expect("the task is sent");
+    assert!(recap.content.contains("start as many timers") && recap.content.contains("quick_timer: Timer for t1"), "{}", recap.content);
+    assert!(kratos_actions::taskstore::load(&second.engine).is_none(), "finished: cleared");
 }
