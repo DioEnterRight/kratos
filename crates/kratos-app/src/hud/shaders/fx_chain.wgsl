@@ -8,14 +8,13 @@
 //   fs_streak — hottest light only, squeezed vertically: the anamorphic flare source
 //   fs_smear  — horizontal Gaussian mixed with its input: chained with widening
 //               spreads it builds a sharp-cored streak with long tails
-//   fs_flare  — streak (`src`) + chromatic ghosts and halo mirrored through the
-//               centre from the blurred bloom (`aux`), John Chapman style
+//   fs_flare  — the finished streak (`src`)
 
 struct Chain {
   texel: vec2<f32>,  // 1 / size of `src`
   dir: vec2<f32>,    // fs_gauss: direction × spread (texels); fs_up: radius (texels), weight;
                      // fs_streak: threshold, gain; fs_smear: spread (texels), blur mix;
-                     // fs_flare: streak gain, ghost gain
+                     // fs_flare: streak gain
 };
 
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -114,32 +113,7 @@ fn fs_streak(in: VsOut) -> @location(0) vec4<f32> {
   return vec4<f32>(c.rgb * keep * ch.dir.y, 1.0);
 }
 
-fn ghost_tap(uv: vec2<f32>, shift: vec2<f32>) -> vec3<f32> {
-  return vec3<f32>(
-    textureSampleLevel(aux, samp, uv + shift, 0.0).r,
-    textureSampleLevel(aux, samp, uv, 0.0).g,
-    textureSampleLevel(aux, samp, uv - shift, 0.0).b,
-  );
-}
-
-fn lens_window(uv: vec2<f32>, power: f32) -> f32 {
-  return pow(max(1.0 - length(vec2<f32>(0.5) - uv) / 0.72, 0.0), power);
-}
-
 @fragment
 fn fs_flare(in: VsOut) -> @location(0) vec4<f32> {
-  let uv = in.uv;
-  var c = tap(uv).rgb * ch.dir.x;
-  let to_centre = vec2<f32>(0.5) - uv;
-  let gv = to_centre * 0.44;
-  let gdir = to_centre / max(length(to_centre), 1e-4);
-  var ghosts = vec3<f32>(0.0);
-  for (var k: i32 = 1; k <= 3; k = k + 1) {
-    let o = uv + gv * f32(k);
-    ghosts += ghost_tap(o, gdir * 0.005 * f32(k)) * lens_window(o, 5.0) * (1.2 / f32(k));
-  }
-  let ho = uv + gdir * 0.34;
-  ghosts += ghost_tap(ho, gdir * 0.012) * lens_window(ho, 6.0) * 0.12;
-  c += ghosts * ch.dir.y;
-  return vec4<f32>(c, 1.0);
+  return vec4<f32>(tap(in.uv).rgb * ch.dir.x, 1.0);
 }
