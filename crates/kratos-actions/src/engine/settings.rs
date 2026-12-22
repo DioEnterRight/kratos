@@ -333,6 +333,9 @@ impl CapabilityEngine {
                     said.push(out.summary);
                 }
                 k if kratos_core::sense::KEYS.contains(&k) => {
+                    if let Some(held) = self.sense_hold(k, value, confirmed)? {
+                        return Ok(held);
+                    }
                     said.push(self.sense_setting(k, value)?);
                     data.insert(key.clone(), value.clone());
                 }
