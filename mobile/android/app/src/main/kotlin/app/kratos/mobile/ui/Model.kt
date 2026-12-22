@@ -99,7 +99,8 @@ class Assistant(private val app: KratosApp) {
             add(false, "Stopped.")
         }
         app.speaker.stop()
-        if (_target.value == Target.PC) app.link.cancel()
+        // always: with no key, "This phone" hands the question to the PC
+        app.link.cancel()
     }
 
     fun askPcOnly(text: String) {

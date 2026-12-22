@@ -9,6 +9,7 @@ import app.kratos.mobile.brain.Speaker
 import app.kratos.mobile.link.LinkManager
 import app.kratos.mobile.store.Store
 import app.kratos.mobile.ui.Assistant
+import app.kratos.mobile.svc.LinkService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +36,8 @@ class KratosApp : Application() {
         brain = Brain(store, device, gemini, link)
         assistant = Assistant(this)
         scope.launch { link.events.collect { assistant.pcEvent(it.title, it.text) } }
+        // unpaired from either side: nothing left for the background link to do
+        scope.launch { store.paired.collect { if (it == null) LinkService.sync(this@KratosApp, false) } }
         link.start()
     }
 }

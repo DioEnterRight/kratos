@@ -60,7 +60,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import app.kratos.mobile.brain.AppVisibility
@@ -245,7 +244,8 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
             AlertDialog(
                 onDismissRequest = { app.assistant.shared.value = null },
                 title = { Text("Shared with KRATOS") },
-                text = { Text(text, maxLines = 4, overflow = TextOverflow.Ellipsis) },
+                // all of it, so nothing is accepted unseen
+                text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(text) } },
                 confirmButton = {
                     TextButton({
                         app.assistant.shared.value = null

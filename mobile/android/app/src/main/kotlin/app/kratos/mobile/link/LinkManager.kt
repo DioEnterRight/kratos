@@ -134,13 +134,16 @@ class LinkManager(
             var connected = false
             var lastReason = UNREACHABLE
             for (host in p.hosts) {
-                val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) { handle(it) }
+                // the wait only starts over once the PC has said something real on this link
+                val proven = java.util.concurrent.atomic.AtomicBoolean(false)
+                val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) {
+                    if (it.optString("t") != "error") proven.set(true)
+                    handle(it)
+                }
                 s.start()
                 try {
                     withTimeout(10_000) { s.ready.await() }
                     session = s
-                    connected = true
-                    backoff = 1_000L
                     _status.value = LinkStatus.Online(host)
                     sendHi()
                     watch(s)
@@ -153,6 +156,7 @@ class LinkManager(
                     lastReason = UNREACHABLE
                     s.close()
                 } finally {
+                    if (proven.get()) connected = true
                     s.close() // also runs when the loop is cancelled: never leave a socket behind
                     if (session === s) { session = null; _pc.value = null }
                     failPending()
@@ -161,6 +165,7 @@ class LinkManager(
             }
             if (store.paired.value == null) return
             _status.value = LinkStatus.Offline(lastReason)
+            if (connected) backoff = 1_000L
             withTimeoutOrNull(backoff) { wake.receive() }
             if (!connected) backoff = (backoff * 2).coerceAtMost(30_000L)
         }

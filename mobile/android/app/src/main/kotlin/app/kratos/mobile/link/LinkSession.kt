@@ -1,6 +1,13 @@
 package app.kratos.mobile.link
 
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+import java.util.concurrent.atomic.AtomicLong
+import java.net.Socket
+import java.net.InetAddress
+import java.io.InputStream
+import java.io.IOException
+import java.io.FilterInputStream
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -21,7 +28,47 @@ fun newLinkHttp(): OkHttpClient = OkHttpClient.Builder()
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .writeTimeout(10, TimeUnit.SECONDS)
     .retryOnConnectionFailure(false)
+    // no compression: a tiny compressed frame could unpack into far more than the limits allow
+    .addInterceptor { chain ->
+        val res = chain.proceed(chain.request().newBuilder().removeHeader(WS_EXTENSIONS).build())
+        if (res.header(WS_EXTENSIONS) != null) throw IOException("compression was not asked for")
+        res
+    }
     .build()
+
+private const val WS_EXTENSIONS = "Sec-WebSocket-Extensions"
+/** Room for the upgrade response and the PC's hello. */
+private const val PRE_AUTH_BYTES = 16L * 1024
+/** One sealed frame, its header and whatever was read ahead. */
+private const val SEALED_BYTES = MAX_FRAME + 64L * 1024
+
+/**
+ * Bytes read since the last whole message. OkHttp collects a message in memory before handing it
+ * over, so a size limit has to sit underneath it, on the socket.
+ */
+private class InputBudget {
+    @Volatile var limit = PRE_AUTH_BYTES
+    private val used = AtomicLong()
+    fun take(n: Int) { if (n > 0 && used.addAndGet(n.toLong()) > limit) throw IOException("message too large") }
+    fun delivered() = used.set(0)
+}
+
+private class CappedSockets(private val budget: InputBudget) : SocketFactory() {
+    override fun createSocket(): Socket = object : Socket() {
+        override fun getInputStream(): InputStream {
+            val raw = super.getInputStream()
+            return object : FilterInputStream(raw) {
+                override fun read(): Int = super.read().also { if (it >= 0) budget.take(1) }
+                override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { budget.take(it) }
+            }
+        }
+    }
+    // OkHttp only ever asks for an unconnected socket
+    override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(host: InetAddress, port: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+}
 
 fun linkUrl(host: String, port: Int): String = "ws://${if (host.contains(':') && !host.startsWith("[")) "[$host]" else host}:$port/link"
 
@@ -44,6 +91,9 @@ class LinkSession(
     val verified: Boolean get() = ch != null
     @Volatile private var ws: WebSocket? = null
     private val sendLock = Any()
+    /** Set by close() and by any failure: whatever is still buffered is dropped, not acted on. */
+    @Volatile private var dead = false
+    private val budget = InputBudget()
 
     fun start() {
         val request = try {
@@ -52,7 +102,7 @@ class LinkSession(
             finish(LinkException("link", NOT_A_CODE))
             return
         }
-        ws = http.newWebSocket(request, object : WebSocketListener() {
+        ws = http.newBuilder().socketFactory(CappedSockets(budget)).build().newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 ws = webSocket
                 lastRx = System.nanoTime()
@@ -61,13 +111,15 @@ class LinkSession(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 lastRx = System.nanoTime()
-                if (ch != null) return // text frames after the handshake are ignored
+                budget.delivered()
+                if (dead || ch != null) return // text frames after the handshake are ignored
                 // a handshake is a few hundred bytes: anything big is not one, and is not parsed
                 if (text.length > MAX_HELLO) return fail(LinkException("auth", linkErrorText("auth")))
                 try {
                     val j = try { JSONObject(text) } catch (e: JSONException) { throw LinkException("version", linkErrorText("version")) }
                     val c = hs.complete(j)
                     ch = c
+                    budget.limit = SEALED_BYTES
                     webSocket.send(hs.authJson(c))
                     ready.complete(Unit)
                 } catch (e: LinkException) {
@@ -79,6 +131,8 @@ class LinkSession(
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 lastRx = System.nanoTime()
+                budget.delivered()
+                if (dead) return
                 val c = ch ?: return fail(LinkException("auth", linkErrorText("")))
                 if (bytes.size > MAX_FRAME) return fail(LinkException("auth", linkErrorText("")))
                 try {
@@ -110,6 +164,7 @@ class LinkSession(
     }
 
     private fun fail(e: LinkException) {
+        dead = true
         try { ws?.close(1008, "x") } catch (_: Exception) {}
         ws?.cancel()
         finish(e)
@@ -129,8 +184,10 @@ class LinkSession(
     }
 
     fun close() {
+        dead = true
         try { ws?.close(1000, null) } catch (_: Exception) {}
         finish(null)
+        ws?.cancel()
     }
 
     fun silentForMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastRx)
