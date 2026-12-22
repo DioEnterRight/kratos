@@ -23,7 +23,7 @@ const SWITCHES: &[(&str, bool, &[&str])] = &[
             "turn the sounds off",
             "disable sounds",
             "no more beeps",
-            "stop beeping",
+            "no beeping",
             "sounds band karo",
             "sound effects off",
             "beep band karo",
@@ -50,9 +50,9 @@ const SWITCHES: &[(&str, bool, &[&str])] = &[
     ),
     ("clipboard_guard", false, &["clipboard guard off", "turn off clipboard guard", "clipboard guard band karo"]),
     ("clipboard_guard", true, &["clipboard guard on", "turn on clipboard guard", "clipboard guard chalu karo"]),
-    ("habit_offers", false, &["stop suggesting phrases", "stop suggesting shortcuts", "suggestion mat do", "habit suggestions off"]),
+    ("habit_offers", false, &["no more phrase suggestions", "don't suggest shortcuts", "suggestion mat do", "habit suggestions off"]),
     ("habit_offers", true, &["suggest phrases again", "habit suggestions on"]),
-    ("etas", false, &["time estimates off", "stop telling me how long"]),
+    ("etas", false, &["time estimates off", "don't tell me how long"]),
     ("etas", true, &["time estimates on", "tell me how long things take"]),
     ("away_card", false, &["away summary off", "no summary when i come back"]),
     ("away_card", true, &["away summary on", "summarise when i come back"]),
@@ -73,26 +73,29 @@ const MISSED: &[&str] = &[
 /// "throw this to the other screen", "isko dusri screen pe bhejo", "move it to screen 2".
 fn throw(t: &str) -> Option<Intent> {
     let words: Vec<&str> = t.split_whitespace().collect();
+    // a command, not a sentence that happens to mention a screen
+    if words.len() > 9 {
+        return None;
+    }
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
-    if !has(&["screen", "monitor", "display"])
-        || has(&["mouse", "cursor", "pointer", "file", "folder", "brightness", "record", "screenshot"])
-    {
+    if has(&["mouse", "cursor", "pointer", "file", "folder", "brightness", "record", "screenshot"]) {
         return None;
     }
     let verb = has(&["throw", "move", "send", "push", "put", "shift", "fling"])
-        || has(&["bhejo", "bhej", "daalo", "dalo", "phenko", "fenko", "shift", "lejao"])
+        || has(&["bhejo", "bhej", "daalo", "dalo", "phenko", "fenko", "lejao"])
         || t.contains("le jao");
     if !verb {
         return None;
     }
-    let number =
-        words.windows(2).find_map(|w| matches!(w[0], "screen" | "monitor" | "display").then(|| w[1].parse::<u64>().ok()).flatten());
-    let other = has(&["other", "next", "second", "another", "dusri", "doosri", "dusre", "doosre", "agli", "agle"]);
+    // the word that picks the screen sits right beside "screen"
+    let screen = |w: &str| matches!(w, "screen" | "monitor" | "display");
+    let number = words.windows(2).find_map(|w| screen(w[0]).then(|| w[1].parse::<u64>().ok()).flatten());
+    let hindi = words.windows(2).any(|w| matches!(w[0], "dusri" | "doosri" | "dusre" | "doosre" | "agli" | "agle") && screen(w[1]));
+    let other = hindi || words.windows(2).any(|w| matches!(w[0], "other" | "next" | "second" | "another") && screen(w[1]));
     let subject = has(&["this", "it", "window", "ye", "yeh", "isko", "ise", "isse"]) || words.first().is_some_and(|w| *w == "throw");
-    // "dusri screen pe bhejo" needs no subject
-    let hindi = has(&["dusri", "doosri", "dusre", "doosre", "agli", "agle"]);
     match number {
         Some(n) if subject => cap("desktop_control", json!({ "op": "throw", "screen": n })),
+        // "dusri screen pe bhejo" needs no subject
         None if other && (subject || hindi) => cap("desktop_control", json!({ "op": "throw" })),
         _ => None,
     }
@@ -153,8 +156,21 @@ mod tests {
             assert_eq!(call(intent), ("desktop_control", json!({"op": "throw"})), "{said}");
         }
         assert_eq!(call(p("move this to screen 2")).1, json!({"op": "throw", "screen": 2}));
-        for not in ["move the mouse to the other screen", "what is on my other screen", "send the file to the other screen folder"] {
+        for not in [
+            "move the mouse to the other screen",
+            "what is on my other screen",
+            "send the file to the other screen folder",
+            "put it on the screen share for the next call",
+            "move this to the list of things on the screen next week",
+        ] {
             assert!(!matches!(intent(not), Some(Intent::Capability { id: "desktop_control", .. })), "{not}");
+        }
+    }
+
+    #[test]
+    fn no_phrase_is_taken_for_a_stop_word() {
+        for said in SWITCHES.iter().flat_map(|(_, _, ways)| ways.iter()).chain(MISSED) {
+            assert_eq!(kratos_core::stop_command(said), None, "{said}");
         }
     }
 

@@ -68,9 +68,6 @@ impl super::Sense {
     fn back(&self, e: &CapabilityEngine, since: i64, now: i64) {
         let mut report = AwayReport { away_secs: u64::try_from(now - since).unwrap_or(0), ..AwayReport::default() };
         report.noticed = std::mem::take(&mut super::lock(&self.away).noticed);
-        if !self.config().away_card {
-            return;
-        }
         for plan in e.plans.list(PLANS).unwrap_or_default() {
             let ended = plan.finished_at.is_some_and(|t| t >= since);
             match plan.status.as_str() {
@@ -100,7 +97,11 @@ impl super::Sense {
         if let Some(pending) = e.ctx.gate.pending_view() {
             report.waiting.push(format!("Approval: {}", pending.summary));
         }
+        // kept either way: "what did I miss" answers with the card switched off too
         super::lock(&self.away).last = Some(report.clone());
+        if !self.config().away_card {
+            return;
+        }
         let Some(headline) = report.headline() else { return };
         e.ctx.bus.feed(FeedKind::Proactive, "While you were away", report.detail(), None, None);
         e.ctx.bus.emit(KratosEvent::Sense { note: SenseNote::AwayCard { report } });
@@ -161,5 +162,12 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].noticed, vec!["Disk C: 6% free.".to_string()]);
         assert!(e.invoke("proactive", &serde_json::json!({"op": "away"})).summary.contains("Disk C"));
+
+        // card switched off: nothing is pushed, but the question still has an answer
+        e.sense = super::super::Sense::new(kratos_core::sense::SenseConfig { away_card: false, away_after_mins: 2, ..Default::default() });
+        e.sense.noticed_while_away("Headset 10%.");
+        e.sense.observe_presence(&e, &SystemEvent::Returned { idle_secs: 600 });
+        assert!(cards(&events).is_empty());
+        assert!(e.sense.away_answer().contains("Headset"));
     }
 }
