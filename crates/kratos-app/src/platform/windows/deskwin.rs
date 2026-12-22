@@ -219,3 +219,19 @@ pub(super) fn recycle(path: &str) -> Result<Value> {
     }
     Ok(json!({ "ok": true }))
 }
+
+#[cfg(test)]
+mod probe {
+    /// Read-only, on demand: `cargo test -p kratos-app -- --ignored reads_this_desktop`.
+    /// Prints counts and kinds only, never titles or text.
+    #[test]
+    #[ignore = "reads the real desktop"]
+    fn reads_this_desktop() {
+        let listed = super::list(true).expect("windows");
+        let all = listed["windows"].as_array().or_else(|| listed.as_array()).expect("array");
+        let count = |key: &str| all.iter().filter(|w| w[key].as_str().is_some_and(|s| !s.is_empty())).count();
+        println!("windows {} exe {} folder {} url {}", all.len(), count("exe"), count("folder"), count("url"));
+        let spot = crate::platform::windows::pointat::element_at(200, 200).expect("element");
+        println!("element kind {} window {} named {}", spot["kind"], !spot["window"].is_null(), spot["name"].as_str() != Some(""));
+    }
+}
