@@ -1159,6 +1159,18 @@ pub fn is_go_ahead(text: &str) -> bool {
     matches!(t, "do it" | "do that" | "go ahead" | "go" | "proceed" | "yes" | "click it" | "press it" | "kar do" | "haan kar do")
 }
 
+/// "No, use Edge instead": the owner changes the target of what was just asked.
+/// A bare "no" (which answers a confirmation) is not one.
+pub fn is_correction(text: &str) -> bool {
+    const OPENINGS: &[&str] =
+        &["no use ", "no open ", "no do ", "no i meant ", "i meant ", "no not ", "not that ", "actually use ", "actually open ", "nahi "];
+    let t: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = t.strip_prefix("kratos ").unwrap_or(&t);
+    let words = t.split(' ').count();
+    words >= 2 && (OPENINGS.iter().any(|o| t.starts_with(o)) || (words <= 12 && t.ends_with(" instead")))
+}
+
 /// "Show me how", "guide me": the owner wants to do it with their own hands.
 pub fn is_guide_request(text: &str) -> bool {
     const PHRASES: &[&str] = &[
@@ -1500,5 +1512,20 @@ mod tests {
         assert_eq!(id_op(&p("open visual studio code")), ("open_app", "open".into()));
         assert!(!is_reflex(&p("start as many timers as you like")));
         assert!(!is_reflex(&p("run echo hi and then note it down")));
+    }
+}
+
+#[cfg(test)]
+mod correction_tests {
+    #[test]
+    fn corrections_are_told_apart_from_answers() {
+        for yes in ["No, use Edge instead", "actually use notepad", "KRATOS, open the other one instead.", "I meant the second file"] {
+            assert!(super::is_correction(yes), "{yes}");
+        }
+        for no in
+            ["no", "no thanks", "instead", "use edge", "what did you do instead of the thing I asked you about earlier this morning then"]
+        {
+            assert!(!super::is_correction(no), "{no}");
+        }
     }
 }

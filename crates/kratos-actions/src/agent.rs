@@ -91,6 +91,8 @@ pub struct Agent {
     /// The engine's stop generation when the running turn began: a soft
     /// stop bumps it and the turn ends at its next check.
     turn_stops: AtomicU64,
+    /// A spoken or typed correction ended the running turn.
+    corrected: AtomicBool,
     /// Long-term memory capture, extraction and consolidation.
     pub memory: crate::memory_pipeline::MemoryPipeline,
     /// The configuration in force: starts as the engine's and follows every
@@ -485,6 +487,7 @@ impl Agent {
             turn: Mutex::new(()),
             style: Mutex::new(kratos_core::persona::normalize(&engine_style).to_string()),
             turn_stops: AtomicU64::new(0),
+            corrected: AtomicBool::new(false),
             live_cfg,
             trail: crate::selflearn::NavTrail::default(),
         }
@@ -546,6 +549,20 @@ impl Agent {
             h.push(ChatMessage::assistant("Stopped."));
         }
         self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started)
+    }
+
+    /// "No, use Edge instead": a correction over a running turn ends it (what
+    /// it did stays done). Returns whether `text` is a correction. For the
+    /// owner's own words only; call it as soon as they arrive, even if the
+    /// turn for them is still queued.
+    pub fn correct_running(&self, text: &str) -> bool {
+        let correction = intent::is_correction(text);
+        if correction && matches!(self.turn.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            self.corrected.store(true, Ordering::SeqCst);
+            self.engine.ctx.gate.cancel_run();
+            let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
+        }
+        correction
     }
 
     /// Feedback ("do it faster next time"): remembered as a preference and
@@ -1083,11 +1100,16 @@ How you work:\n\
         let _origin = kratos_core::autopilot::enter(source.origin());
         kratos_core::latency::begin(text);
         kratos_core::latency::mark(kratos_core::latency::Stage::Intent);
+        let correction = matches!(source, Source::Voice | Source::Hud) && self.correct_running(text);
         let _turn = if matches!(intent, Intent::Halt | Intent::Resume) {
             None
         } else {
             Some(self.turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
         };
+        // (this turn's own correction has done its work once it has the lock)
+        if _turn.is_some() {
+            self.corrected.store(false, Ordering::SeqCst);
+        }
         let bus = self.engine.ctx.bus.clone();
         let gate = self.engine.ctx.gate.clone();
         let address = self.engine.address();
@@ -1157,7 +1179,7 @@ How you work:\n\
             intent
         };
         // Reflex: unambiguous direct commands run without a model round-trip.
-        let reply = if intent::is_reflex(&intent) {
+        let reply = if intent::is_reflex(&intent) && !(correction && self.brain.has_language_model()) {
             match intent {
                 Intent::Reply(t) => t,
                 Intent::Feedback => self.take_feedback(text),
@@ -1186,7 +1208,17 @@ How you work:\n\
         };
 
         let halted = gate.mode() == SafetyMode::Stopped;
-        let reply = if self.soft_stopped() { "Stopped.".to_string() } else { reply };
+        let reply = if self.corrected.swap(false, Ordering::SeqCst) {
+            // goes into the history, so the corrected turn starts from here
+            format!(
+                "Changing course. {}",
+                if actions.is_empty() { "Nothing was done yet.".into() } else { Self::fallback_summary(&actions, &address) }
+            )
+        } else if self.soft_stopped() {
+            "Stopped.".to_string()
+        } else {
+            reply
+        };
         let reply = if gate.mode() == SafetyMode::PausedPhysical {
             format!("Paused — you took the controls, {address}. {reply}").trim().to_string()
         } else {

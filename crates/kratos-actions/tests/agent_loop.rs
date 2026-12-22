@@ -246,3 +246,54 @@ fn an_unreachable_model_falls_back_to_the_offline_engine_mid_conversation() {
     assert!(reply.pending.is_some(), "the offline engine still routes through the confirmation gate: {}", reply.text);
     assert!(!reply.text.contains("**"));
 }
+
+/// First turn: one timer, then a model call that is still out when the
+/// correction arrives, then a second timer that must never start.
+struct Slow {
+    round: Mutex<u32>,
+    out: std::sync::mpsc::Sender<()>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Brain for Slow {
+    fn label(&self) -> String {
+        "slow".into()
+    }
+    fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        let timer = |label: &str| calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600, "label": label}))]);
+        let round = {
+            let mut r = self.round.lock().unwrap();
+            *r += 1;
+            *r
+        };
+        match round {
+            1 => timer("first"),
+            2 => {
+                self.out.send(()).ok();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                timer("never")
+            }
+            _ => {
+                *self.seen.lock().unwrap() = messages.iter().map(|m| m.content.clone()).collect();
+                text("Done the other way.")
+            }
+        }
+    }
+}
+
+#[test]
+fn a_correction_ends_the_running_turn_and_keeps_what_was_done() {
+    let (out, waiting) = std::sync::mpsc::channel();
+    let brain = Arc::new(Slow { round: Mutex::new(0), out, seen: Mutex::new(Vec::new()) });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
+    std::thread::scope(|s| {
+        let first = s.spawn(|| agent.handle("please set up the timers I talked about", Source::Hud));
+        waiting.recv_timeout(std::time::Duration::from_secs(30)).expect("the second model call");
+        let second = agent.handle("no, use one labelled other instead", Source::Hud);
+        assert_eq!(second.text, "Done the other way.");
+        assert!(first.join().unwrap().text.starts_with("Changing course."));
+    });
+    assert_eq!(agent.engine.timers().len(), 1, "the done step stays, the cancelled one never runs");
+    let seen = brain.seen.lock().unwrap();
+    assert!(seen.iter().any(|m| m.starts_with("Changing course.")), "the next turn knows what happened: {seen:?}");
+}

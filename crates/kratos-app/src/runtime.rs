@@ -926,6 +926,7 @@ impl KratosRuntime {
                             return true;
                         }
                         if self.busy.load(Ordering::SeqCst) {
+                            self.agent.correct_running(&text);
                             self.bus.feed(FeedKind::Info, "Queued", truncate(&text, 120), None, None);
                         }
                         if jobs.send(Job::Directive(text)).is_err() {
