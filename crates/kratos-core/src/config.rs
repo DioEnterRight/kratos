@@ -28,6 +28,8 @@ pub struct KratosConfig {
     pub proactive: crate::proactive::ProactiveConfig,
     /// Scheduled and event-triggered routines.
     pub routines: crate::proactive::RoutinesConfig,
+    /// Natural pause, sounds, estimates, habits, clipboard guard, throw.
+    pub sense: crate::sense::SenseConfig,
     /// Named "workspace matrix" presets: `[workspaces.coding]`, ...
     pub workspaces: BTreeMap<String, WorkspacePreset>,
     /// External MCP servers: `[[connectors]]` (see `crate::connectors`).
@@ -744,6 +746,7 @@ impl Default for KratosConfig {
             persona: PersonaConfig::default(),
             proactive: crate::proactive::ProactiveConfig::default(),
             routines: crate::proactive::RoutinesConfig::default(),
+            sense: crate::sense::SenseConfig::default(),
             workspaces: default_workspaces(),
             connectors: Vec::new(),
         }
@@ -881,6 +884,7 @@ impl KratosConfig {
         }
         self.proactive.validate().map_err(crate::KratosError::Config)?;
         self.routines.validate().map_err(crate::KratosError::Config)?;
+        self.sense.validate().map_err(crate::KratosError::Config)?;
         if self.safety.deadband_px < 0.0 || self.safety.double_esc_ms == 0 || self.safety.confirm_ttl_secs == 0 {
             return Err(crate::KratosError::Config("invalid [safety] values".into()));
         }

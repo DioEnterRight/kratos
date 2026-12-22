@@ -181,6 +181,14 @@ pub(super) fn front_app_window() -> Option<HWND> {
     entries().into_iter().next().map(|e| e.hwnd)
 }
 
+/// The app window that has the keyboard; the front-most one when that is
+/// KRATOS itself or the shell (neither is ever listed).
+pub(super) fn focused_app_window() -> Option<HWND> {
+    let list = entries();
+    let pos = list.iter().position(|e| e.info.focused).unwrap_or(0);
+    list.into_iter().nth(pos).map(|e| e.hwnd)
+}
+
 /// Visible frame of a window (UI Automation target info).
 pub(super) fn frame_area(hwnd: HWND) -> Area {
     frame_of(hwnd)
@@ -269,7 +277,7 @@ fn work_area_of(hwnd: HWND) -> Area {
 }
 
 /// Move/resize a window so its *visible* frame fills `target`.
-fn place(hwnd: HWND, target: Area) -> bool {
+pub(super) fn place(hwnd: HWND, target: Area) -> bool {
     // SAFETY: restore first so a maximized window can be resized; the
     // asynchronous SetWindowPos never blocks on a hung application.
     unsafe {
