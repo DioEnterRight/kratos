@@ -19,6 +19,7 @@ pub mod proactive;
 pub mod reasoning;
 pub mod safety;
 pub mod settings;
+pub mod task;
 pub mod tool_lane;
 pub mod types;
 pub mod voicelock;

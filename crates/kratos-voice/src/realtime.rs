@@ -101,6 +101,8 @@ pub struct LiveConfig {
     pub endpoint_base: String,
     /// End-of-speech silence in ms (`[voice].patience_ms`).
     pub silence_ms: u32,
+    /// Handle of the session to carry on (`sessionResumptionUpdate.newHandle`).
+    pub resume: Option<String>,
 }
 
 impl LiveConfig {
@@ -116,6 +118,7 @@ impl LiveConfig {
             tools: Vec::new(),
             endpoint_base: LIVE_ENDPOINT.to_string(),
             silence_ms: kratos_core::config::PATIENCE_DEFAULT_MS,
+            resume: None,
         }
     }
 
@@ -160,6 +163,11 @@ pub fn setup_message(cfg: &LiveConfig) -> Value {
             }
         }
     });
+    // asking for resumption makes the server send handles
+    setup["sessionResumption"] = match &cfg.resume {
+        Some(handle) => json!({ "handle": handle }),
+        None => json!({}),
+    };
     if !cfg.system_prompt.trim().is_empty() {
         setup["systemInstruction"] = json!({ "parts": [{ "text": cfg.system_prompt }] });
     }
@@ -241,6 +249,10 @@ pub enum LiveEvent {
     Interrupted,
     /// The server will close soon; reconnect before the deadline.
     GoAway,
+    /// A handle a later session can resume this one with.
+    Resumption {
+        handle: String,
+    },
     Closed,
 }
 
@@ -307,6 +319,12 @@ pub fn parse_server_message(value: &Value) -> Vec<LiveEvent> {
     }
     if let Some(ids) = value.pointer("/toolCallCancellation/ids").and_then(Value::as_array) {
         events.push(LiveEvent::ToolCancel { ids: ids.iter().filter_map(|v| v.as_str().map(str::to_string)).collect() });
+    }
+    if let Some(update) = value.get("sessionResumptionUpdate") {
+        let handle = update.get("newHandle").and_then(Value::as_str).unwrap_or("");
+        if update.get("resumable").and_then(Value::as_bool) == Some(true) && !handle.is_empty() {
+            events.push(LiveEvent::Resumption { handle: handle.to_string() });
+        }
     }
     if value.get("goAway").is_some() {
         events.push(LiveEvent::GoAway);
