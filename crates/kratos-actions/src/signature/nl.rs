@@ -150,9 +150,58 @@ fn pointed(t: &str) -> Option<Intent> {
     Some(cap("desktop_control", json!({ "op": "this", "verb": verb })))
 }
 
+/// The name in "the physics desk", "desk physics".
+fn desk_name(words: &str) -> Option<String> {
+    let words = words.trim();
+    let name = words.strip_suffix(" desk").or_else(|| words.strip_prefix("desk "))?;
+    let name = super::desks::key(name);
+    (!name.is_empty() && name.split(' ').count() <= 3).then_some(name)
+}
+
+/// Saved desks: save, open, list, delete, go back.
+fn desk(t: &str) -> Option<Intent> {
+    let go = |args: Value| Some(cap("workspace_matrix", args));
+    match t {
+        "list desks" | "list my desks" | "my desks" | "show my desks" | "what desks do i have" | "desks dikhao" | "mere desks dikhao" => {
+            return go(json!({ "op": "desks" }))
+        }
+        "take me back" | "take me back to before" | "previous desk" | "wapas le chalo" | "pehle wale desk pe le chalo" => {
+            return go(json!({ "op": "desk_back" }))
+        }
+        _ => {}
+    }
+    for prefix in ["save this desk as ", "save the desk as ", "save desk as ", "save my desk as ", "save this as desk ", "save desk "] {
+        if let Some(name) = t.strip_prefix(prefix) {
+            let name = super::desks::key(name);
+            return (!name.is_empty()).then(|| cap("workspace_matrix", json!({ "op": "desk_save", "name": name })));
+        }
+    }
+    for suffix in [" naam se desk save karo", " desk save karo"] {
+        if let Some(rest) = t.strip_suffix(suffix) {
+            let rest = rest.strip_prefix("ye ").or_else(|| rest.strip_prefix("isko ")).unwrap_or(rest);
+            let name = super::desks::key(rest);
+            return (!name.is_empty()).then(|| cap("workspace_matrix", json!({ "op": "desk_save", "name": name })));
+        }
+    }
+    let (t, tidy) = [" and minimize the rest", " and minimise the rest", " and hide the rest", " and minimize everything else"]
+        .iter()
+        .find_map(|s| t.strip_suffix(s).map(|head| (head, true)))
+        .unwrap_or((t, false));
+    for prefix in ["open ", "load ", "switch to ", "restore "] {
+        if let Some(name) = t.strip_prefix(prefix).and_then(desk_name) {
+            return go(json!({ "op": "desk_open", "name": name, "minimize_others": tidy }));
+        }
+    }
+    if let Some(name) = t.strip_suffix(" kholo").and_then(desk_name) {
+        return go(json!({ "op": "desk_open", "name": name }));
+    }
+    let delete = ["delete ", "remove ", "forget "].iter().find_map(|p| t.strip_prefix(p)).or_else(|| t.strip_suffix(" delete karo"));
+    delete.and_then(desk_name).and_then(|name| go(json!({ "op": "desk_delete", "name": name })))
+}
+
 /// A local intent for one of the signature features, if `t` asks for one.
 pub fn intent_for(t: &str) -> Option<Intent> {
-    if let Some(intent) = rewind(t).or_else(|| pointed(t)) {
+    if let Some(intent) = rewind(t).or_else(|| pointed(t)).or_else(|| desk(t)) {
         return Some(intent);
     }
     let op = |op: &str| Some(cap("macro_protocol", json!({ "op": op })));
@@ -205,6 +254,24 @@ mod tests {
         }
         assert_eq!(route("move this to the other screen").1["to"], "other_screen");
         assert!(intent_for("what is this song").is_none());
+    }
+
+    #[test]
+    fn desk_phrases() {
+        for (t, op, name) in [
+            ("save this desk as physics", "desk_save", "physics"),
+            ("Kratos, open physics desk", "desk_open", "physics"),
+            ("switch to my coding desk", "desk_open", "coding"),
+            ("physics desk kholo", "desk_open", "physics"),
+            ("delete the physics desk", "desk_delete", "physics"),
+        ] {
+            let (id, args) = route(t);
+            assert_eq!((id, args["op"].as_str(), args["name"].as_str()), ("workspace_matrix", Some(op), Some(name)), "{t}");
+        }
+        assert_eq!(route("list desks").1["op"], "desks");
+        assert_eq!(route("take me back").1["op"], "desk_back");
+        assert_eq!(route("open physics desk and minimize the rest").1["minimize_others"], true);
+        assert!(intent_for("open anydesk").is_none() && intent_for("delete this file").is_none());
     }
 
     #[test]
