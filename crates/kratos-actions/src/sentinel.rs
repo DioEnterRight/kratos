@@ -111,12 +111,18 @@ impl AlertPolicy {
         }
         self.last.insert(alert.key.clone(), now);
         self.window.push_back(now);
-        let quiet = self.cfg.quiet_window().is_some_and(|w| in_window(w, moment.minute_of_day));
-        if !self.cfg.speak || moment.dnd || quiet || moment.busy_screen {
-            Delivery::Toast
-        } else {
+        if self.may_speak(moment) {
             Delivery::Speak
+        } else {
+            Delivery::Toast
         }
+    }
+
+    /// Speech is on and nothing asks for silence (quiet hours, do-not-disturb,
+    /// full screen or presentation).
+    pub fn may_speak(&self, moment: Moment) -> bool {
+        let quiet = self.cfg.quiet_window().is_some_and(|w| in_window(w, moment.minute_of_day));
+        self.cfg.speak && !moment.dnd && !quiet && !moment.busy_screen
     }
 
     /// Forget a key so the condition may alert again (it cleared).

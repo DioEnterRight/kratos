@@ -17,6 +17,7 @@ pub mod moments;
 pub mod persona;
 pub mod proactive;
 pub mod safety;
+pub mod sense;
 pub mod settings;
 pub mod tool_lane;
 pub mod types;

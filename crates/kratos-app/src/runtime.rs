@@ -39,6 +39,7 @@ use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
 use kratos_core::connectors::ConnectorRequest;
+use kratos_core::sense::pause::{Notice, Urgency};
 use kratos_core::settings::{apply_to_toml, validate_update};
 use kratos_core::{
     Action, AssistantMode, CapabilityOutcome, EventBus, FeedKind, KratosConfig, KratosError, KratosEvent, LiveStats, SafetyGate,
@@ -484,6 +485,7 @@ impl KratosRuntime {
         self.agent.set_style(&cfg.persona.style);
         self.agent.memory.configure(&cfg.memory);
         self.engine.proactive.reconfigure(&cfg);
+        self.engine.sense.set_config(cfg.sense.clone());
         self.engine.set_auto_draw(cfg.hud.auto_draw);
         self.speak_replies.store(cfg.voice.enabled && cfg.voice.speak_replies, Ordering::SeqCst);
         let cfg = Arc::new(cfg);
@@ -592,6 +594,11 @@ impl KratosRuntime {
         self.bus.caption(Speaker::User, text, false);
         let line = self.lock.reflex(word);
         self.announce(line, self.speak_replies());
+    }
+
+    /// KRATOS is in the middle of a spoken exchange.
+    pub fn voice_busy(&self) -> bool {
+        self.voice().is_some_and(|v| v.status().is_busy())
     }
 
     /// Nothing is running, listening, speaking or awaiting a confirmation and
@@ -1124,8 +1131,9 @@ impl KratosRuntime {
             Chore::Telemetry => {
                 let snapshot = self.engine.snapshot();
                 if let Some(alert) = vitals.observe(&snapshot, Instant::now()) {
-                    self.bus.toast(ToastLevel::Warning, alert.clone());
-                    self.bus.feed(FeedKind::Proactive, "Vitals", alert, Some(false), None);
+                    self.bus.feed(FeedKind::Proactive, "Vitals", alert.clone(), Some(false), None);
+                    let notice = Notice { text: alert, urgency: Urgency::Normal, speak: false };
+                    self.engine.sense.notify(&self.engine, notice);
                 }
                 self.bus.emit(KratosEvent::Telemetry { snapshot });
             }

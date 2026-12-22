@@ -120,6 +120,8 @@ pub struct CapabilityEngine {
     pub(crate) effects: crate::effect::EffectState,
     /// Routines, proactive alerts, sentinels and KRATOS do-not-disturb.
     pub proactive: crate::routines::ProactiveHub,
+    /// Natural pause, sounds, estimates, habits and friends.
+    pub sense: crate::sense::Sense,
     /// The app's SETTINGS save path for the `kratos_settings` tool.
     pub(crate) settings_port: RwLock<Option<Arc<dyn settings::SettingsPort>>>,
     /// Live `[safety].confirm_destructive` (the settings tool changes it).
@@ -332,12 +334,14 @@ impl CapabilityEngine {
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));
         let plans = crate::plans::PlanHub::new(ctx.config.resolved_memory_db(&ctx.config_path));
         let draw = draw::DrawState::new(&ctx.config.hud);
+        let sense = crate::sense::Sense::new(ctx.config.sense.clone());
         Self {
             mind,
             plans,
             ctx,
             connectors,
             proactive,
+            sense,
             telemetry: Mutex::new(Telemetry::new()),
             timers: Mutex::new(Vec::new()),
             next_timer: AtomicU64::new(1),
