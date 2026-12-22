@@ -7,7 +7,9 @@ val releaseKeystore: String? = System.getenv("KRATOS_KEYSTORE_FILE")?.takeIf { i
 
 android {
     namespace = "app.kratos.mobile"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 } // Compose 1.13 needs 37.1 or later
+    }
 
     defaultConfig {
         applicationId = "app.kratos.mobile"
