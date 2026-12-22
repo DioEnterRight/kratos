@@ -99,7 +99,10 @@ if ($hudRan) {
     else { Write-Host '::warning::KRATOS was not running 5 s after the upgrade restarted it' }
 }
 
-Write-Host '== uninstall (while running)'
+Write-Host '== uninstall (while running, with a full access task)'
+# Stands in for `kratos full-access on`. The runner is an administrator, so removal must succeed.
+$action = New-ScheduledTaskAction -Execute $exe -Argument '--elevated'
+Register-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -Action $action -Force | Out-Null
 $uninstaller = Join-Path $app 'unins000.exe'
 Assert (Test-Path $uninstaller) 'uninstaller present'
 # unins000.exe continues in a temporary copy of itself, so wait for the result, not the process.
@@ -112,6 +115,7 @@ Assert (-not (Test-Path $arpKey)) 'Apps list entry removed'
 Assert (-not (Test-Path $startMenu)) 'Start menu shortcut removed'
 Assert (-not (Test-Path $desktop)) 'desktop shortcut removed'
 Assert ($null -eq (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).Kratos) 'Run entry removed'
+Assert ($null -eq (Get-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -ErrorAction SilentlyContinue)) 'full access task removed'
 Assert (@(Installed-Processes).Count -eq 0) 'no process left'
 Assert (Test-Path $sentinel) "user data kept: $data"
 Write-Host 'installer: install, upgrade and uninstall passed'

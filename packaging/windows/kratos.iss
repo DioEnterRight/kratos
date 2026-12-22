@@ -109,7 +109,7 @@ const
   RunValue = 'Kratos';
 
 var
-  HudWasRunning, HadStartupTask: Boolean;
+  HudWasRunning, HadStartupTask, FullAccessLeft: Boolean;
 
 function RegisterWindowMessage(Name: String): LongWord;
   external 'RegisterWindowMessageW@user32.dll stdcall';
@@ -243,28 +243,62 @@ begin
     Result := StillRunningMessage;
 end;
 
-{ Full access is a scheduled task that starts KRATOS as administrator. Remove it when it
-  points at this installation; KRATOS itself asks for the administrator approval. }
-procedure RemoveFullAccess(const Dir: String);
+{ Full access is a scheduled task that starts KRATOS as administrator. }
+function FullAccessPointsAt(const Dir: String): Boolean;
 var
   Service, Task: Variant;
   Xml: String;
-  ResultCode: Integer;
 begin
+  Result := False;
   try
     Service := CreateOleObject('Schedule.Service');
     Service.Connect();
     Task := Service.GetFolder('\KRATOS').GetTask('FullAccess');
     Xml := Task.Xml;
+    Result := Pos(Lowercase(AddBackslash(Dir)), Lowercase(Xml)) > 0;
   except
-    Exit;
+    { no such task }
   end;
-  if Pos(Lowercase(AddBackslash(Dir)), Lowercase(Xml)) = 0 then
+end;
+
+{ Remove the task when it points at this installation. schtasks succeeds when the uninstaller
+  already has the rights; otherwise an interactive uninstall lets KRATOS ask for approval.
+  A silent one never prompts: it records what is left and carries on. }
+procedure RemoveFullAccess(const Dir: String);
+var
+  ResultCode: Integer;
+begin
+  if not FullAccessPointsAt(Dir) then
     Exit;
-  if UninstallSilent then
-    Log('Full access task left in place: removing it needs an administrator prompt.')
-  else
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /F /TN "KRATOS\FullAccess"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if FullAccessPointsAt(Dir) and not UninstallSilent then
     Exec(AddBackslash(Dir) + 'kratos.exe', 'full-access off', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  FullAccessLeft := FullAccessPointsAt(Dir);
+  if FullAccessLeft then
+    Log('Full access task KRATOS\FullAccess was not removed: that needs administrator rights.')
+  else
+    Log('Full access task removed.');
+end;
+
+{ The last thing the user can read after an uninstall that had to leave the task behind. }
+procedure ReportLeftover;
+var
+  Note, Data: String;
+begin
+  Note := 'KRATOS was uninstalled, but the scheduled task KRATOS\FullAccess is still registered.' + #13#10 +
+    'Remove it from a terminal opened as administrator:' + #13#10#13#10 +
+    '    schtasks /Delete /F /TN "KRATOS\FullAccess"';
+  Data := ExpandConstant('{userappdata}\Kratos');
+  if DirExists(Data) then
+  begin
+    if SaveStringToFile(Data + '\uninstall-note.txt', Note + #13#10, False) then
+      Log('Leftover hint written to ' + Data + '\uninstall-note.txt')
+    else
+      Log('Could not write the leftover hint.');
+  end;
+  Log(Note);
+  if not UninstallSilent then
+    MsgBox(Note, mbInformation, MB_OK);
 end;
 
 procedure RemoveStartupEntry(const Dir: String);
@@ -305,4 +339,6 @@ begin
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(Data, True, True, True);
   end;
+  if (CurUninstallStep = usPostUninstall) and FullAccessLeft then
+    ReportLeftover;
 end;
