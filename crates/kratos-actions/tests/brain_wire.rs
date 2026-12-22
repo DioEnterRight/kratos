@@ -512,3 +512,17 @@ fn a_model_switch_mid_turn_survives_signatures_of_the_first_model() {
     assert_eq!(signature(1), "from-the-first-model");
     assert_eq!(signature(2), GEMINI_DUMMY_SIGNATURE);
 }
+
+#[test]
+fn a_model_the_api_does_not_serve_is_skipped() {
+    let gone = Reply::json(404, json!({ "error": { "code": 404, "message": "models/gemini-gone is not found for API version v1beta" } }));
+    let answer = |text: &str| {
+        Reply::ok(json!({ "candidates": [{ "finishReason": "STOP", "content": { "role": "model", "parts": [{ "text": text }] } }] }))
+    };
+    let server = MockServer::start(vec![gone, answer("one"), answer("two")]);
+    let brain = gemini(&server, "gemini-gone").with_alternates(&["gemini-3.8-flash"]);
+    assert_eq!(brain.chat(&convo(), &tools()).unwrap().text, "one");
+    assert_eq!(brain.chat(&convo(), &tools()).unwrap().provider, "gemini · gemini-3.8-flash");
+    let paths: Vec<String> = server.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths.len(), 3, "the missing model is not asked again: {paths:?}");
+}

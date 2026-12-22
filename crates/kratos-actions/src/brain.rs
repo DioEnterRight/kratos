@@ -319,9 +319,16 @@ fn http_error(label: &str, status: u16, delay: Option<Duration>, body: &str) -> 
 /// Longest delay a request is retried in-line instead of falling back.
 const INLINE_RETRY_LIMIT: Duration = Duration::from_secs(3);
 
-/// Gemini models with their own free-tier quota, tried after the configured
-/// one is rate limited (limits are counted per model).
-pub const GEMINI_ALTERNATES: &[&str] = &["gemini-flash-lite-latest", "gemini-3.1-flash-lite"];
+/// The Gemini model used when the owner names none. Free tier.
+pub const GEMINI_DEFAULT: &str = "gemini-helium";
+
+/// Free-tier Gemini models, each with its own quota, tried in this order when
+/// the configured one is rate limited or not served (limits are counted per
+/// model). Best first, the light ones last. Paid-only models never go here.
+pub const GEMINI_ALTERNATES: &[&str] = &["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+
+/// How long a model the API does not serve is left alone.
+const NOT_SERVED_PAUSE: Duration = Duration::from_secs(24 * 3600);
 
 /// A wait at least this long is reported as a used-up quota, not a busy minute.
 const QUOTA_WAIT: Duration = Duration::from_secs(300);
@@ -833,8 +840,9 @@ pub struct GeminiRest {
     thinking_ok: AtomicBool,
     /// Other models tried when `model` is rate limited.
     alternates: Vec<String>,
-    /// Rate-limited models and when each may be used again.
-    cooling: Mutex<Vec<(String, Instant)>>,
+    /// Skipped models: until when, and whether that is for a quota (else the
+    /// API does not serve the model).
+    cooling: Mutex<Vec<(String, Instant, bool)>>,
 }
 
 /// `Schema` fields the Gemini API accepts (OpenAPI 3.0 subset). Anything else
@@ -995,14 +1003,14 @@ impl GeminiRest {
     /// Remaining cool-down of `model`, if any.
     fn cooling_for(&self, model: &str) -> Option<Duration> {
         let cooling = self.cooling.lock().unwrap_or_else(|p| p.into_inner());
-        let until = cooling.iter().find(|(m, _)| m == model)?.1;
+        let until = cooling.iter().find(|(m, _, _)| m == model)?.1;
         Some(until.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero())
     }
 
-    fn cool(&self, model: &str, pause: Duration) {
+    fn cool(&self, model: &str, pause: Duration, quota: bool) {
         let mut cooling = self.cooling.lock().unwrap_or_else(|p| p.into_inner());
-        cooling.retain(|(m, _)| m != model);
-        cooling.push((model.to_string(), Instant::now() + pause));
+        cooling.retain(|(m, _, _)| m != model);
+        cooling.push((model.to_string(), Instant::now() + pause, quota));
     }
 
     /// The configured model, else the first alternate that is not cooling down.
@@ -1012,7 +1020,13 @@ impl GeminiRest {
 
     /// Every model is cooling down: say what is true about the shortest wait.
     fn exhausted(&self) -> KratosError {
-        let wait = std::iter::once(&self.model).chain(&self.alternates).filter_map(|m| self.cooling_for(m)).min().unwrap_or_default();
+        let limited: Vec<String> = {
+            let cooling = self.cooling.lock().unwrap_or_else(|p| p.into_inner());
+            cooling.iter().filter(|c| c.2).map(|c| c.0.clone()).collect()
+        };
+        let Some(wait) = limited.iter().filter_map(|m| self.cooling_for(m)).min() else {
+            return KratosError::Backend("Gemini serves none of the configured models".into());
+        };
         let secs = wait.as_secs().max(1);
         KratosError::Backend(if wait >= QUOTA_WAIT {
             format!("the Gemini {QUOTA_USED_UP}, back in about {} (retry after {secs}s)", coarse_wait(wait))
@@ -1040,7 +1054,7 @@ impl GeminiRest {
     /// ask for a low thinking level so spoken replies stay fast.
     fn modern(model: &str) -> bool {
         let m = model.to_lowercase();
-        m.contains("gemini-3") || m.contains("gemini-4") || m.ends_with("-latest")
+        !(m.contains("gemini-1") || m.contains("gemini-2"))
     }
 
     /// Output budget: thinking tokens count against `maxOutputTokens`, so a
@@ -1246,13 +1260,25 @@ impl Brain for GeminiRest {
                     }
                 }
                 if status == 429 && !self.alternates.is_empty() {
-                    self.cool(&model, rate_pause(delay, &text, chrono::Utc::now()));
+                    self.cool(&model, rate_pause(delay, &text, chrono::Utc::now()), true);
                     let Some(next) = self.ready_model() else { return Err(self.exhausted()) };
                     tracing::warn!("Gemini model {model} is rate limited; using {next}");
                     model = next;
                     thinking = self.thinking_ok.load(Ordering::Relaxed);
                     (waited, signed) = (false, false);
                     continue;
+                }
+                // A retired or unknown model: the next one, not a dead turn.
+                let unserved = status == 404 || (status == 400 && lower.contains("not supported for generatecontent"));
+                if unserved && !self.alternates.is_empty() {
+                    self.cool(&model, NOT_SERVED_PAUSE, false);
+                    if let Some(next) = self.ready_model() {
+                        tracing::warn!("Gemini does not serve {model}; using {next}");
+                        model = next;
+                        thinking = self.thinking_ok.load(Ordering::Relaxed);
+                        (waited, signed) = (false, false);
+                        continue;
+                    }
                 }
                 return Err(http_error("Gemini", status, delay, &text));
             }
@@ -1423,6 +1449,10 @@ pub struct FallbackBrain {
     quota_until: Mutex<Vec<Option<Instant>>>,
     /// The owner has been told once since a model last answered.
     quota_told: AtomicBool,
+    /// `brain.expert_model`, tried first on hard turns, and when it may be
+    /// tried again after a failure.
+    expert: RwLock<Option<Arc<dyn Brain>>>,
+    expert_down: Mutex<Option<Instant>>,
 }
 
 impl FallbackBrain {
@@ -1435,6 +1465,8 @@ impl FallbackBrain {
             cooldown: Duration::from_secs(45),
             quota_until: Mutex::new(vec![None; n]),
             quota_told: AtomicBool::new(false),
+            expert: RwLock::new(None),
+            expert_down: Mutex::new(None),
         }
     }
 
@@ -1489,6 +1521,36 @@ impl FallbackBrain {
             *quota = vec![None; n];
         }
         self.quota_told.store(false, Ordering::Relaxed);
+        if let (Ok(mut mine), Ok(mut down)) = (self.expert.write(), self.expert_down.lock()) {
+            *mine = other.expert.read().ok().and_then(|e| e.clone());
+            *down = None;
+        }
+    }
+
+    /// The owner's strong model for hard turns.
+    pub fn set_expert(&self, brain: Option<Arc<dyn Brain>>) {
+        if let Ok(mut e) = self.expert.write() {
+            *e = brain;
+        }
+    }
+
+    /// The expert's answer to a hard agent turn, when one is set and well.
+    fn ask_expert(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Option<BrainReply> {
+        if tools.is_empty() || !is_hard(messages) {
+            return None;
+        }
+        let expert = self.expert.read().ok()?.clone()?;
+        if self.expert_down.lock().ok()?.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        match expert.chat(messages, tools) {
+            Ok(reply) => Some(reply),
+            Err(err) => {
+                tracing::warn!(brain = %expert.label(), error = %err, "the expert model failed; using the usual chain");
+                *self.expert_down.lock().ok()? = Some(Instant::now() + cooldown_for(&err, self.cooldown));
+                None
+            }
+        }
     }
 
     fn set_quota(&self, slot: usize, until: Option<Instant>) {
@@ -1575,6 +1637,12 @@ impl Brain for FallbackBrain {
     }
 
     fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
+        if let Some(reply) = self.ask_expert(messages, tools) {
+            if let Ok(mut last) = self.last_used.lock() {
+                *last = reply.provider.clone();
+            }
+            return Ok(reply);
+        }
         let mut errors = Vec::new();
         let chain = self.chain();
         for (i, brain) in chain.iter().enumerate() {
@@ -1627,6 +1695,40 @@ impl Brain for FallbackBrain {
         }
         Err(KratosError::Backend(format!("every brain failed: {}", errors.join(" | "))))
     }
+}
+
+/// Is the turn in flight one worth the strong model: the owner asked for care,
+/// wrote a long brief, or the task has already taken many tool steps.
+fn is_hard(messages: &[ChatMessage]) -> bool {
+    const ASKS: &[&str] =
+        &["think hard", "think deeply", "think carefully", "strong model", "expert model", "deep dive", "step by step", "soch samajh"];
+    const WORK: &[&str] = &["analyze ", "analyse ", "debug ", "refactor ", "research ", "investigate "];
+    let Some(at) = messages.iter().rposition(|m| m.role == Role::User) else { return false };
+    let text = messages[at].content.to_lowercase();
+    let steps = messages[at + 1..].iter().filter(|m| m.role == Role::Tool).count();
+    steps >= 8 || text.chars().count() > 400 || ASKS.iter().chain(WORK).any(|w| text.contains(w))
+}
+
+/// `brain.expert_model` as `(provider, model)`: "provider:model", or a bare
+/// model of the configured provider (under `auto`, by the model's family).
+fn expert_choice(b: &BrainConfig) -> Option<(String, String)> {
+    const KNOWN: &[&str] = &["ollama", "lmstudio", "openai", "deepseek", "openrouter", "groq", "gemini"];
+    let spec = b.expert_model.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    if let Some((provider, model)) = spec.split_once(':') {
+        if KNOWN.contains(&provider.to_ascii_lowercase().as_str()) && !model.is_empty() {
+            return Some((provider.to_ascii_lowercase(), model.to_string()));
+        }
+    }
+    let provider = match b.provider.to_ascii_lowercase().as_str() {
+        "auto" | "gemini_live" if spec.starts_with("gemini") => "gemini".to_string(),
+        "auto" => "openai".to_string(),
+        "gemini_live" => "gemini".to_string(),
+        other => other.to_string(),
+    };
+    Some((provider, spec.to_string()))
 }
 
 /// Resolve the configured provider into a brain chain ending in the offline
@@ -1700,7 +1802,7 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
         }
         "gemini" | "gemini_live" => {
             if let Some(k) = gemini_key.clone() {
-                chain.push(Arc::new(GeminiRest::new(&pick_model("gemini-flash-latest"), k, b).with_alternates(GEMINI_ALTERNATES)));
+                chain.push(Arc::new(GeminiRest::new(&pick_model(GEMINI_DEFAULT), k, b).with_alternates(GEMINI_ALTERNATES)));
             }
         }
         _ => {
@@ -1712,7 +1814,7 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
                 chain.push(Arc::new(OpenAiCompatible::new("ollama", &b.base_url, local_model_choice(b), None, b)));
             }
             if let Some(k) = gemini_key.clone() {
-                chain.push(Arc::new(GeminiRest::new("gemini-flash-latest", k, b).with_alternates(GEMINI_ALTERNATES)));
+                chain.push(Arc::new(GeminiRest::new(GEMINI_DEFAULT, k, b).with_alternates(GEMINI_ALTERNATES)));
             }
             if let Some(k) = secrets.get("OPENAI_API_KEY") {
                 chain.push(Arc::new(OpenAiCompatible::new("openai", "https://api.openai.com/v1", "gpt-4o-mini", Some(k.to_string()), b)));
@@ -1737,7 +1839,19 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
     let mut seen = std::collections::BTreeSet::new();
     chain.retain(|brain| seen.insert(brain.label()));
     chain.push(Arc::new(OfflineBrain::new(ctx)));
-    Arc::new(FallbackBrain::new(chain))
+    let brain = FallbackBrain::new(chain);
+    if let Some((provider, model)) = expert_choice(b) {
+        // the same wiring as a chain that has only this provider and model
+        let mut only = cfg.clone();
+        only.brain.expert_model.clear();
+        only.brain.fallback_provider.clear();
+        only.brain.local_model = true;
+        only.brain.provider = provider;
+        only.brain.model = model;
+        let first = build_brain(&only, secrets).chain().first().cloned();
+        brain.set_expert(first.filter(|f| !f.label().starts_with("offline")));
+    }
+    Arc::new(brain)
 }
 
 /// Ask a vision-capable brain about an image.
@@ -1968,6 +2082,37 @@ mod tests {
         assert_eq!(problem.plain, "Ollama isn't running, so I can't use the local model.");
         assert!(problem.detail.contains("is not running at http://127.0.0.1:9"), "{}", problem.detail);
         assert_eq!(short_tag("qwen3.5:4b-q4_K_M"), "qwen3.5:4b");
+    }
+
+    #[test]
+    fn the_expert_model_is_only_for_hard_turns_and_only_when_set() {
+        struct Named(&'static str);
+        impl Brain for Named {
+            fn label(&self) -> String {
+                self.0.into()
+            }
+            fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+                Ok(BrainReply { text: self.0.into(), tool_calls: vec![], provider: self.0.into(), raw: None, latency_ms: 0.0 })
+            }
+        }
+        let brain = FallbackBrain::new(vec![Arc::new(Named("usual"))]);
+        let tools = [ToolSpec { name: "t".into(), description: String::new(), parameters: json!({}) }];
+        let ask = |text: &str| brain.chat(&[ChatMessage::user(text)], &tools).unwrap().provider;
+        assert_eq!(ask("think hard about this"), "usual", "no expert set");
+        brain.set_expert(Some(Arc::new(Named("strong"))));
+        assert_eq!(ask("open notepad"), "usual");
+        assert_eq!(ask("think hard about this"), "strong");
+        assert_eq!(brain.chat(&[ChatMessage::user("debug it")], &[]).unwrap().provider, "usual", "background calls");
+
+        let mut b = BrainConfig::default();
+        assert_eq!(expert_choice(&b), None);
+        b.expert_model = "gemini-4-carbon".into();
+        assert_eq!(expert_choice(&b), Some(("gemini".into(), "gemini-4-carbon".into())));
+        b.expert_model = "openrouter:vendor/model".into();
+        assert_eq!(expert_choice(&b), Some(("openrouter".into(), "vendor/model".into())));
+        b.provider = "ollama".into();
+        b.expert_model = "qwen3.5:9b".into();
+        assert_eq!(expert_choice(&b), Some(("ollama".into(), "qwen3.5:9b".into())));
     }
 
     #[test]
