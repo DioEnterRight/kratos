@@ -23,6 +23,7 @@ mod desktop;
 mod draw;
 mod knowledge;
 mod phone;
+mod phone_gate;
 mod pointer;
 mod security;
 mod settings;
@@ -50,6 +51,7 @@ pub use autonomy::ChronosState;
 pub use connectors::{connector_host, CREDENTIAL_NAMES};
 pub(crate) use desktop::run_action_for;
 pub use phone::{PhoneAnswer, PhonePort};
+pub(crate) use phone_gate::APPROVE_ON_PC;
 pub use security::SentryHandle;
 pub use settings::{colour_hex, colour_names, SettingsPort, SETTABLE};
 
@@ -425,7 +427,9 @@ impl CapabilityEngine {
     /// unless this call already carries one. Honours
     /// `[safety].confirm_destructive`.
     pub(crate) fn confirm(&self, confirmed: bool, id: &str, args: &Value, summary: String, reason: String) -> Option<CapabilityOutcome> {
-        if confirmed || !self.confirm_destructive() || self.autopilot_approves(id, args, &summary, &reason) {
+        // "stop asking before reversible actions" is for the person at this PC, never for a phone
+        let relaxed = !self.confirm_destructive() && kratos_core::autopilot::current() != kratos_core::autopilot::Origin::Phone;
+        if confirmed || relaxed || self.autopilot_approves(id, args, &summary, &reason) {
             return None;
         }
         Some(self.file_confirmation(id, args, summary, reason))
@@ -489,6 +493,11 @@ impl CapabilityEngine {
         // Head *and* tail survive (a padded payload cannot hide past a cut),
         // and bidi / zero-width tricks are stripped before the card renders.
         let summary = kratos_core::safety::display_for_confirmation(&summary, 600);
+        let reason = if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
+            format!("Asked from your phone. {reason}")
+        } else {
+            reason
+        };
         if PROBE.with(Cell::get) {
             return CapabilityOutcome {
                 ok: false,
@@ -518,6 +527,15 @@ impl CapabilityEngine {
         let args = normalize_args(args);
         if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped {
             return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+        }
+        // every call a phone's task makes, however it was phrased or whichever tool made it
+        if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
+            let port = self.phone_port.read().ok().and_then(|p| p.clone());
+            let (screen, clipboard) = port.map_or((false, false), |p| (p.may_see_screen(), p.may_use_clipboard()));
+            if let Some(why) = phone_gate::refusal(id, &args, screen, clipboard) {
+                self.ctx.bus.feed(FeedKind::Safety, "Refused for a phone", why, Some(false), None);
+                return CapabilityOutcome::error(why);
+            }
         }
         if id.trim() == kratos_core::autopilot::SETTINGS_TOOL {
             return self.kratos_settings(&args, confirmed);

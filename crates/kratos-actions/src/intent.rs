@@ -1063,6 +1063,55 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
 
 /// The paired phone, in English and Hinglish. Deliberately narrow: whole
 /// requests only, so "remind me to call from my phone" stays a reminder.
+/// The whole request is a "go ahead": yes, confirm, haan, do it, release the
+/// hard stop, turn on autopilot. Said from a phone it is always refused.
+pub fn is_consent(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let devanagari = |c: char| ('\u{900}'..='\u{97f}').contains(&c);
+    let words: Vec<&str> = lower.split(|c: char| !(c.is_alphanumeric() || devanagari(c))).filter(|w| !w.is_empty()).collect();
+    let Some(first) = words.first() else { return false };
+    let has = |w: &str| words.contains(&w);
+    // raising what I may do alone, however long the sentence
+    let raises = has("autopilot") || lower.contains("auto pilot") || lower.contains("full access");
+    if raises && !["off", "disable", "stop", "band", "what"].iter().any(|w| has(w)) {
+        return true;
+    }
+    if matches!(*first, "confirm" | "confirmed" | "approve" | "approved" | "authorize" | "authorise") {
+        return true;
+    }
+    const YES: &[&str] = &[
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "y",
+        "ok",
+        "okay",
+        "sure",
+        "proceed",
+        "allow",
+        "accept",
+        "haan",
+        "haa",
+        "ha",
+        "han",
+        "\u{939}\u{93e}\u{901}",
+        "\u{939}\u{93e}\u{902}",
+    ];
+    const FILLER: &[&str] = &[
+        "go", "ahead", "do", "it", "that", "this", "the", "them", "all", "please", "now", "kratos", "ji", "kar", "karo", "de", "dijiye",
+        "theek", "thik", "hai", "chalo", "hard", "stop", "resume", "release", "unlock", "controls", "confirm", "approve",
+    ];
+    let only_consent = words.len() <= 8 && words.iter().all(|w| YES.contains(w) || FILLER.contains(w));
+    let phrase = words.join(" ");
+    let asks = words.iter().any(|w| YES.contains(w))
+        || has("resume")
+        || has("release")
+        || has("unlock")
+        || ["do it", "do that", "go ahead", "kar do", "kar de", "kar dijiye", "theek hai", "thik hai"].iter().any(|p| phrase.contains(p));
+    only_consent && asks
+}
+
 fn phone_intent(t: &str) -> Option<Value> {
     let t = ["please ", "can you ", "could you ", "kratos ", "zara "]
         .iter()
