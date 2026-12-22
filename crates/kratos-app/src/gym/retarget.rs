@@ -34,7 +34,9 @@ pub struct Tally {
 
 impl Tally {
     pub fn passed(&self) -> bool {
-        self.misses == 0 && self.hits == 8 && self.reacquired == 4 && self.abstained == 4
+        // a still target may also be refused once (redrawn button): that costs
+        // a second look, never a wrong click
+        self.misses == 0 && self.hits == 8 && self.reacquired >= 4 && self.abstained == 4
     }
 }
 

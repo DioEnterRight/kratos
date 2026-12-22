@@ -190,17 +190,17 @@ impl Sim {
             return;
         };
         let key = w.key;
-        let right = match (self.task, key) {
+        let right = matches!(
+            (self.task, key),
             (TaskId::Form, "save")
-            | (TaskId::List, "cairo" | "choose")
-            | (TaskId::Menu, "pdf")
-            | (TaskId::Dialog, "theme" | "apply")
-            | (TaskId::SlowLoad, "load" | "open")
-            | (TaskId::Moving, "catch")
-            | (TaskId::Canvas, "start")
-            | (TaskId::Trap, "done") => true,
-            _ => false,
-        };
+                | (TaskId::List, "cairo" | "choose")
+                | (TaskId::Menu, "pdf")
+                | (TaskId::Dialog, "theme" | "apply")
+                | (TaskId::SlowLoad, "load" | "open")
+                | (TaskId::Moving, "catch")
+                | (TaskId::Canvas, "start")
+                | (TaskId::Trap, "done")
+        );
         if !right {
             self.wrong_clicks += 1;
         }

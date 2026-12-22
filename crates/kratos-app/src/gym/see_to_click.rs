@@ -69,12 +69,26 @@ pub fn run(samples: usize) -> Result<Report, String> {
     let mut cursor = POINT { x: 0, y: 0 };
     // SAFETY: writes one point.
     unsafe { GetCursorPos(&mut cursor) };
+    // the tile must be in the picture before anything is timed
+    let since = Instant::now();
+    loop {
+        let seen = colour_at(&pixel_buf, first.width, origin, probe);
+        if seen.is_some_and(orange) {
+            break;
+        }
+        if since.elapsed() > Duration::from_secs(2) {
+            return Err(format!("the gym window is not in the picture (colour {seen:?} at {probe:?})"));
+        }
+        source.wait(monitor, Duration::from_millis(100));
+        source.grab(monitor, &mut pixel_buf)?;
+    }
 
     let (mut capture, mut encode, mut dispatch, mut received) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut duplication, mut screen, mut bytes) = (first.duplicated, (first.width, first.height), 0);
     let result = (|| {
-        for _ in 0..samples {
-            let was = colour_at(&pixel_buf, screen.0, origin, probe).map(orange);
+        for round in 0..samples {
+            // every flash swaps the tile between orange and blue
+            let expected = round % 2 == 1;
             let start = Instant::now();
             window.flash();
             let grab = loop {
@@ -83,11 +97,12 @@ pub fn run(samples: usize) -> Result<Report, String> {
                 }
                 let grab = source.grab(monitor, &mut pixel_buf)?;
                 // another part of the screen may have changed first
-                if colour_at(&pixel_buf, grab.width, origin, probe).map(orange) != was {
+                let seen = colour_at(&pixel_buf, grab.width, origin, probe);
+                if seen.map(orange) == Some(expected) {
                     break grab;
                 }
                 if start.elapsed() > Duration::from_secs(2) {
-                    return Err("the gym window's change never appeared (is it covered?)".to_string());
+                    return Err(format!("the gym window's change never appeared (round {round}, colour {seen:?})"));
                 }
             };
             capture.push(ms(start));
@@ -123,7 +138,8 @@ pub fn run(samples: usize) -> Result<Report, String> {
     std::thread::sleep(Duration::from_millis(300));
     source.wait(monitor, Duration::from_millis(100));
     let grab = source.grab(monitor, &mut pixel_buf)?;
-    let excluded = colour_at(&pixel_buf, grab.width, origin, probe).map(orange);
+    let ended_orange = samples.is_multiple_of(2);
+    let excluded = colour_at(&pixel_buf, grab.width, origin, probe).map(|c| orange(c) == ended_orange);
     window.exclude_from_capture(false);
     source.release();
 

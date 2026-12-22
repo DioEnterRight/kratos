@@ -254,6 +254,7 @@ impl Eyes {
         self.bus.emit(KratosEvent::Eyes { state, note: note.to_string() });
     }
 
+    #[cfg(test)]
     pub fn view(&self) -> EyesState {
         self.lock().view.0
     }

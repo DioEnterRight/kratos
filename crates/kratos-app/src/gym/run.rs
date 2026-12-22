@@ -320,7 +320,7 @@ pub fn run_task(stage: &Arc<Stage>, hooks: Arc<dyn PlatformHooks>, brain: Arc<Me
 
 /// A real provider behind the call cap, only ever built on request.
 pub fn real_model(provider: &str, max_calls: u32) -> Result<(Arc<Metered>, KratosConfig, Secrets)> {
-    let (mut config, _) = KratosConfig::load(None).map_err(kratos_core::KratosError::from)?;
+    let (mut config, _) = KratosConfig::load(None)?;
     config.brain.provider = provider.to_string();
     config.brain.fallback_provider = "none".into();
     let path = crate::commands::resolve_config_path(None);

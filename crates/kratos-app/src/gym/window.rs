@@ -274,6 +274,13 @@ impl GymWindow {
                 Ok((hwnd, font, origin)) => {
                     let stage = Arc::new(Stage::new(Arc::new(Mutex::new(sim)), origin));
                     STATE.set(Some(State { stage: stage.clone(), flash: false, font }));
+                    // the first paint ran before the state existed: paint again,
+                    // or the canvas stays blank
+                    // SAFETY: the window made above, on its own thread.
+                    unsafe {
+                        InvalidateRect(hwnd, std::ptr::null(), 1);
+                        UpdateWindow(hwnd);
+                    }
                     let _ = ready.send(Ok((hwnd as isize, stage)));
                     // SAFETY: the ordinary message loop of this thread's window.
                     unsafe {
