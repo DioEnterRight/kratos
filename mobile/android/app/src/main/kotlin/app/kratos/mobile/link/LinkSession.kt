@@ -13,6 +13,7 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONException
 import org.json.JSONObject
 
+private const val MAX_HELLO = 2048
 const val UNREACHABLE = "Could not reach the PC. Check that both are on the same Wi-Fi."
 
 fun newLinkHttp(): OkHttpClient = OkHttpClient.Builder()
@@ -39,11 +40,19 @@ class LinkSession(
     @Volatile var lastRx: Long = System.nanoTime()
         private set
     @Volatile private var ch: Channel? = null
+    /** The PC proved it knows the key; only then are its words its own. */
+    val verified: Boolean get() = ch != null
     @Volatile private var ws: WebSocket? = null
     private val sendLock = Any()
 
     fun start() {
-        ws = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+        val request = try {
+            Request.Builder().url(url).build()
+        } catch (e: IllegalArgumentException) {
+            finish(LinkException("link", NOT_A_CODE))
+            return
+        }
+        ws = http.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 ws = webSocket
                 lastRx = System.nanoTime()
@@ -53,6 +62,8 @@ class LinkSession(
             override fun onMessage(webSocket: WebSocket, text: String) {
                 lastRx = System.nanoTime()
                 if (ch != null) return // text frames after the handshake are ignored
+                // a handshake is a few hundred bytes: anything big is not one, and is not parsed
+                if (text.length > MAX_HELLO) return fail(LinkException("auth", linkErrorText("auth")))
                 try {
                     val j = try { JSONObject(text) } catch (e: JSONException) { throw LinkException("version", linkErrorText("version")) }
                     val c = hs.complete(j)
@@ -142,13 +153,16 @@ object LinkOps {
                 withTimeout(10_000) { s.ready.await() }
                 s.send(Msg.pair(deviceName, "android", appVersion))
                 val m = withTimeout(10_000) { got.await() }
-                if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), linkErrorText(m.optString("code", "error"), m.optString("text")))
+                if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").ifBlank { linkErrorText(m.optString("code", "error")) })
                 val key = B64.dec(m.getString("key"))
-                if (key.size != 32) throw LinkException("auth", linkErrorText("auth"))
-                return PairResult(m.getString("id"), key, m.optString("name").ifBlank { link.name }, host)
+                val id = m.getString("id")
+                if (key.size != 32 || id.isEmpty() || id.length > 64) throw LinkException("auth", linkErrorText("auth"))
+                return PairResult(id, key, cleanName(m.optString("name"), link.name), host)
             } catch (e: LinkException) {
-                last = e
-                if (e.code in setOf("expired", "auth", "unknown", "busy", "storage", "version")) throw e
+                // Only a PC that proved it holds the secret may end the search: anything else that
+                // answers on one of the addresses must not stop the real PC from being tried.
+                if (e.code != "net" && s.verified) throw e
+                if (last.code == "net") last = e
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
                 last = LinkException("net", UNREACHABLE)
             } finally {

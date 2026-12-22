@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import app.kratos.mobile.link.ALL_DO_OPS
+import app.kratos.mobile.link.DEFAULT_DO_OPS
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -56,7 +57,7 @@ data class Settings(
     val spoken: Boolean = true,
     val lang: String = "system", // system | en | hi
     val background: Boolean = false,
-    val allowedOps: Set<String> = ALL_DO_OPS.toSet(),
+    val allowedOps: Set<String> = DEFAULT_DO_OPS,
 )
 
 object Accents {
@@ -77,7 +78,7 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
     val hasGeminiKey: StateFlow<Boolean> = _hasGeminiKey
 
     private fun loadSettings(): Settings {
-        val ops = sp.getString("ops", null)?.split(',')?.filter { it in ALL_DO_OPS }?.toSet() ?: ALL_DO_OPS.toSet()
+        val ops = sp.getString("ops", null)?.split(',')?.filter { it in ALL_DO_OPS }?.toSet() ?: DEFAULT_DO_OPS
         return Settings(
             accent = sp.getInt("accent", 0).coerceIn(0, Accents.colors.size - 1),
             spoken = sp.getBoolean("spoken", true),

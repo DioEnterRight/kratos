@@ -65,7 +65,7 @@ fun Panel(modifier: Modifier = Modifier, radius: Int = 20, high: Boolean = false
 @Composable
 fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(title, Modifier.padding(start = 4.dp).semantics { heading() }, color = K.sub, style = T.tiny)
+        Text(title, Modifier.semantics { heading() }, color = K.sub, style = T.tiny)
         Panel(Modifier.fillMaxWidth()) { Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), content = content) }
     }
 }
@@ -169,7 +169,7 @@ fun ToggleRow(title: String, sub: String? = null, checked: Boolean, onChange: (B
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(title, color = K.text, style = T.body)
             if (sub != null) Text(sub, color = K.sub, style = T.small)
         }

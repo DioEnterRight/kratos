@@ -13,12 +13,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -29,7 +30,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -61,6 +61,7 @@ import androidx.core.content.ContextCompat
 import app.kratos.mobile.KratosApp
 import app.kratos.mobile.link.LinkStatus
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(app: KratosApp, onOpenPc: () -> Unit) {
     val ctx = LocalContext.current
@@ -179,7 +180,7 @@ fun HomeScreen(app: KratosApp, onOpenPc: () -> Unit) {
                 if (msgs.isEmpty()) {
                     val ideas = if (toPc) listOf("What is on my screen?", "Open Chrome", "Mute the volume")
                     else listOf("Battery", "5 minute timer", "Torch on", "What can you do")
-                    Row(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         for (s in ideas) Chip(s, { a.submit(s, if (toPc) Target.PC else Target.PHONE) })
                     }
                 } else {

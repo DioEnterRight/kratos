@@ -194,7 +194,7 @@ class LinkManager(
             "event" -> {
                 val e = PcEvent(m.optString("kind", "info"), m.optString("title", "KRATOS"), m.optString("text"))
                 _events.tryEmit(e)
-                scope.launch(Dispatchers.Default) { device.notify(e.title, e.text) }
+                if ("notify" in store.settings.value.allowedOps) scope.launch(Dispatchers.Default) { device.notify(e.title, e.text) }
             }
             "unpaired" -> scope.launch(Dispatchers.Main) { unpair() }
             "do" -> scope.launch(Dispatchers.Default) {

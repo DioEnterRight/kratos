@@ -18,6 +18,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,10 +64,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import app.kratos.mobile.brain.AppVisibility
-import app.kratos.mobile.brain.Device
 import app.kratos.mobile.link.LinkException
 import app.kratos.mobile.link.LinkStatus
 import app.kratos.mobile.link.MAX_CLIP
+import app.kratos.mobile.link.NOT_A_CODE
 import app.kratos.mobile.link.PairingLink
 import app.kratos.mobile.link.PairingLinks
 import app.kratos.mobile.store.Accents
@@ -109,7 +111,6 @@ class MainActivity : ComponentActivity() {
 
     private fun handle(intent: Intent?) {
         val app = application as KratosApp
-        if (intent?.getBooleanExtra(Device.EXTRA_STOP_RING, false) == true) app.device.stopRing()
         when (intent?.action) {
             Intent.ACTION_VIEW -> intent.dataString?.let { incoming.value = it }
             Intent.ACTION_ASSIST, ACTION_TALK -> { goTo.value = TAB_HOME; app.assistant.talkRequest.value = true }
@@ -163,8 +164,9 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
         }
     }
     fun offer(text: String) {
-        val link = PairingLinks.parse(text)
-        if (link == null) bad = "That is not a KRATOS pairing link. Make a new one on the PC and try again." else { bad = null; pending = link }
+        // loopback addresses only mean something while developing
+        val link = PairingLinks.parse(text, loopback = BuildConfig.DEBUG)
+        if (link == null) bad = NOT_A_CODE else { bad = null; pending = link }
     }
     LaunchedEffect(incoming.value) { incoming.value?.let { offer(it); incoming.value = null } }
     LaunchedEffect(goTo.value) { goTo.value?.let { tab = it; goTo.value = null } }
@@ -209,7 +211,14 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
             AlertDialog(
                 onDismissRequest = { if (!busy) pending = null },
                 title = { Text("Pair with ${link.name}?") },
-                text = { Text("This phone and ${link.name} will be able to control each other. Continue only if you have just started pairing on that PC.") },
+                text = {
+                    val current = app.store.paired.value
+                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("This phone and ${link.name} will be able to control each other. Continue only if you have just started pairing on that PC.")
+                        if (current != null) Text("This replaces your link with ${current.pcName}.", color = K.warn)
+                        Text("Addresses\n" + link.hosts.joinToString("\n"), color = K.sub, style = T.small)
+                    }
+                },
                 confirmButton = {
                     TextButton(enabled = !busy, onClick = {
                         haptic()
@@ -240,7 +249,7 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
                     TextButton({
                         app.assistant.shared.value = null
                         tab = TAB_HOME
-                        app.assistant.submit(text)
+                        app.assistant.askAbout(text)
                     }) { Text("Ask about it") }
                 },
                 dismissButton = {

@@ -97,7 +97,7 @@ fun SettingsScreen(app: KratosApp, onLink: (String) -> Unit, askNotifications: (
                     PairActions(onLink)
                 }
             } else {
-                Column(Modifier.padding(vertical = 8.dp)) {
+                Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(pc.pcName, color = K.text, style = T.body)
                     val line = when (val st = status) {
                         is LinkStatus.Online -> "Linked"
@@ -122,7 +122,7 @@ fun SettingsScreen(app: KratosApp, onLink: (String) -> Unit, askNotifications: (
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("What the PC may do here", color = K.text, style = T.body)
                         Text("${s.allowedOps.size} of ${ALL_DO_OPS.size} allowed", color = K.sub, style = T.small)
                     }
@@ -150,7 +150,7 @@ fun SettingsScreen(app: KratosApp, onLink: (String) -> Unit, askNotifications: (
                     val pages = listOf(Settings.ACTION_VOICE_INPUT_SETTINGS, Settings.ACTION_SETTINGS)
                     for (page in pages) if (runCatching { ctx.startActivity(Intent(page)) }.isSuccess) break
                 }.padding(vertical = 8.dp),
-                verticalArrangement = Arrangement.Center,
+                verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
             ) {
                 Text("Use KRATOS as your phone's assistant", color = K.text, style = T.body)
                 Text("Opens system settings. Choose KRATOS as the digital assistant, if your phone offers it.", color = K.sub, style = T.small)

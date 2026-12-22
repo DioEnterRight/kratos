@@ -14,7 +14,7 @@ class LinkE2eTest {
     @Test fun pairThenEveryRequestAgainstTheRustServer() = runBlocking {
         val url = System.getenv("KRATOS_LINK_URL").orEmpty()
         assumeTrue("KRATOS_LINK_URL not set", url.isNotBlank())
-        val link = PairingLinks.parse(url)!!
+        val link = PairingLinks.parse(url, loopback = true)!!
         val http = newLinkHttp()
         val r = LinkOps.pair(http, link, "CI phone", "0.0.0")
         assertEquals(32, r.key.size)

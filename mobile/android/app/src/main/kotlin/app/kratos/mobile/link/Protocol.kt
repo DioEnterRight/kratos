@@ -16,13 +16,51 @@ val ALL_DO_OPS = listOf(
     "clip_set", "clip_get", "battery", "volume", "timer", "alarm", "dial",
 )
 
+/** What a PC may do before the person switches anything: the clipboard and links start off. */
+val DEFAULT_DO_OPS = ALL_DO_OPS.toSet() - setOf("clip_set", "clip_get", "open_url")
+
+const val NOT_A_CODE = "That is not a KRATOS pairing code. Make a new one on the PC and try again."
+private const val MAX_HOSTS = 8
+private const val MAX_ID = 64
+
+/** A name from outside, without control or direction-changing characters. */
+fun cleanName(raw: String, fallback: String = "PC"): String =
+    raw.filter { !it.isISOControl() && Character.getType(it) != Character.FORMAT.toInt() }.trim().take(64).ifEmpty { fallback }
+
+/**
+ * A pairing code may only point into the local network: private, link-local or carrier-grade NAT
+ * (Tailscale) addresses, unique-local IPv6, or an mDNS name. Loopback is for tests.
+ */
+object Hosts {
+    private val v4 = Regex("(0|[1-9]\\d{0,2})\\.(0|[1-9]\\d{0,2})\\.(0|[1-9]\\d{0,2})\\.(0|[1-9]\\d{0,2})")
+    private val mdns = Regex("([A-Za-z0-9]([A-Za-z0-9_\\-]{0,61}[A-Za-z0-9])?\\.)+[Ll][Oo][Cc][Aa][Ll]")
+    private val v6chars = Regex("[0-9A-Fa-f:]{2,39}")
+
+    fun allowed(host: String, loopback: Boolean = false): Boolean {
+        if (host.length > 253) return false
+        v4.matchEntire(host)?.let { m ->
+            val o = m.groupValues.drop(1).map { it.toInt() }
+            if (o.any { it > 255 }) return false
+            return o[0] == 10 || (o[0] == 172 && o[1] in 16..31) || (o[0] == 192 && o[1] == 168) ||
+                (o[0] == 169 && o[1] == 254) || (o[0] == 100 && o[1] in 64..127) || (loopback && o[0] == 127)
+        }
+        if (mdns.matches(host)) return true
+        val bare = if (host.startsWith("[") && host.endsWith("]")) host.substring(1, host.length - 1) else host
+        if (!v6chars.matches(bare) || bare.count { it == ':' } < 2) return false
+        // a literal with colons is parsed, never looked up
+        val b = try { java.net.InetAddress.getByName(bare).address } catch (e: Exception) { return false }
+        if (b.size != 16) return false
+        if (loopback && b.take(15).all { it.toInt() == 0 } && b[15].toInt() == 1) return true
+        val first = b[0].toInt() and 0xff
+        return (first and 0xfe) == 0xfc || (first == 0xfe && (b[1].toInt() and 0xc0) == 0x80)
+    }
+}
+
 data class PairingLink(val id: String, val key: ByteArray, val port: Int, val hosts: List<String>, val name: String)
 
 object PairingLinks {
-    private val hostOk = Regex("^[A-Za-z0-9._\\-]{1,253}$|^\\[[0-9A-Fa-f:.]{2,45}]$")
-
     /** Returns null when the text is not a valid v1 pairing link. */
-    fun parse(text: String): PairingLink? {
+    fun parse(text: String, loopback: Boolean = false): PairingLink? {
         val t = text.trim()
         val prefix = "kratos://pair?"
         if (!t.startsWith(prefix, ignoreCase = true)) return null
@@ -39,13 +77,13 @@ object PairingLinks {
             }
         }
         if (q["v"] != "1") return null
-        val id = q["i"]?.takeIf { it.isNotBlank() && it.length <= 128 } ?: return null
+        val id = q["i"]?.takeIf { it.isNotBlank() && it.length <= MAX_ID } ?: return null
         val key = try { B64.dec(q["k"] ?: return null) } catch (e: IllegalArgumentException) { return null }
         if (key.size != 32) return null
         val port = (q["p"] ?: DEFAULT_PORT.toString()).toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
         val hosts = (q["h"] ?: "").split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        if (hosts.isEmpty() || hosts.size > 16 || hosts.any { !hostOk.matches(it) }) return null
-        val name = (q["n"] ?: "PC").trim().take(64).ifEmpty { "PC" }
+        if (hosts.isEmpty() || hosts.size > MAX_HOSTS || hosts.any { !Hosts.allowed(it, loopback) }) return null
+        val name = cleanName(q["n"] ?: "PC")
         return PairingLink(id, key, port, hosts, name)
     }
 }
@@ -53,8 +91,11 @@ object PairingLinks {
 /** An answer to show in the transcript; `ok` false means it did not do what was asked. */
 data class Reply(val text: String, val ok: Boolean = true)
 
-/** The PC's handshake errors carry only a code; this is what a person reads. */
-fun linkErrorText(code: String, text: String = ""): String = text.ifBlank {
+/**
+ * A handshake error is not authenticated, so anything on the network could have written it: only
+ * the code is read, and these are the words for it.
+ */
+fun linkErrorText(code: String): String =
     when (code) {
         "version" -> "This app and the PC are different versions. Update both."
         "unknown" -> "The PC does not know this phone. Pair again."
@@ -63,7 +104,6 @@ fun linkErrorText(code: String, text: String = ""): String = text.ifBlank {
         "busy" -> "The PC is busy. Trying again shortly."
         else -> "The link to the PC failed. Try again."
     }
-}
 
 class Channel(val send: FrameCipher, val recv: FrameCipher, val phoneMac: ByteArray)
 
@@ -83,7 +123,7 @@ class PhoneHandshake(
     fun complete(pc: JSONObject): Channel {
         if (pc.optString("t") == "error") {
             val code = pc.optString("code", "error")
-            throw LinkException(code, linkErrorText(code, pc.optString("text")))
+            throw LinkException(code, linkErrorText(code))
         }
         if (pc.optString("t") != "hello") throw LinkException("version", linkErrorText("version"))
         val pcEpk: ByteArray
@@ -96,6 +136,7 @@ class PhoneHandshake(
         } catch (e: Exception) {
             throw LinkException("auth", linkErrorText("auth"))
         }
+        if (pcNonce.size != 16 || pcMac.size != 32) throw LinkException("auth", linkErrorText("auth"))
         val shared = Crypto.ecdh(eph.priv, pcEpk)
         val th = Crypto.transcriptHash(mode, id, eph.epk, nonce, pcEpk, pcNonce)
         val keys = Crypto.deriveKeys(psk, shared, th)

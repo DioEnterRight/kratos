@@ -71,10 +71,12 @@ if [ -n "$LINK_SERVER" ] && [ -x "$LINK_SERVER" ]; then
     adb shell "am start -W -a android.intent.action.VIEW -d '$link' -n $PKG/.MainActivity" >/dev/null
     shot pair-confirm
     tap "Pair"; shot pc-linked 8
+    scroll_down; shot pc-linked-end
+    adb shell input swipe 500 600 500 1900 200; adb shell input swipe 500 600 500 1900 200; sleep 1
+    # from here on the window is secure: these two shots must come out black
     tap "Show the PC screen"; shot pc-screen-preview 5
     tap "Open the PC screen full size"; shot pc-screen-full 3
     adb shell input keyevent KEYCODE_BACK
-    scroll_down; shot pc-linked-end
     screen home; shot home-linked 6
     tap "PC"; tap "Ask your PC"; adb shell input text "open%schrome"; tap "Send"; shot home-pc-reply 6
     screen settings; shot settings-linked

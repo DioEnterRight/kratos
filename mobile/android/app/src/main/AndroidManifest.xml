@@ -60,6 +60,8 @@
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
 
+        <receiver android:name=".brain.StopRingReceiver" android:exported="false" />
+
         <service
             android:name=".svc.LinkService"
             android:exported="false"

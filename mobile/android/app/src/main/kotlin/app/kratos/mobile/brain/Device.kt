@@ -5,6 +5,7 @@ import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -23,6 +24,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -30,7 +32,7 @@ import android.provider.AlarmClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
-import app.kratos.mobile.MainActivity
+import app.kratos.mobile.KratosApp
 import app.kratos.mobile.R
 import java.time.LocalDate
 import java.time.LocalTime
@@ -44,6 +46,11 @@ import org.json.JSONObject
 data class Outcome(val ok: Boolean, val text: String, val data: JSONObject? = null)
 
 object AppVisibility { @Volatile var visible: Boolean = false }
+
+/** Text from elsewhere may be a password: keyboards and previews must not show it. */
+fun sensitiveClip(text: String): ClipData = ClipData.newPlainText("KRATOS", text).apply {
+    description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+}
 
 /** Everything the phone can do to itself. Used by local intents, Gemini function calls and PC `do` ops. */
 class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
@@ -60,7 +67,6 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         const val CH_LINK = "kratos_link"
         private var nid = 1000
         private const val RING_ID = 78
-        const val EXTRA_STOP_RING = "kratos.stop_ring"
         private const val HELP = "Try: open WhatsApp, 5 minute timer, alarm 7 am, torch on, volume 40, battery, 12 x 7, " +
             "navigate to the station, play lofi, wifi settings, what time is it. Hinglish works too."
     }
@@ -76,7 +82,11 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
 
     fun notify(title: String, text: String, tap: Intent? = null): Outcome {
         if (!canNotify()) return Outcome(false, "Turn on notifications for KRATOS first.")
+        // on a locked screen only "new alert" shows: the words may be private
+        val cover = NotificationCompat.Builder(ctx, CH_ALERTS)
+            .setSmallIcon(R.drawable.ic_stat).setContentTitle("KRATOS").setContentText("New alert").build()
         val b = NotificationCompat.Builder(ctx, CH_ALERTS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(cover)
             .setSmallIcon(R.drawable.ic_stat).setContentTitle(title.take(80)).setContentText(text.take(300))
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(600))).setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -86,13 +96,13 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
     }
 
     /** Starts an activity when the app is visible; otherwise offers a tap-to-open notification (Android blocks background launches). */
-    private fun launch(i: Intent, done: String, title: String): Outcome {
+    private fun launch(i: Intent, done: String, title: String, tapText: String = "Tap to continue."): Outcome {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             if (AppVisibility.visible || Build.VERSION.SDK_INT < 29) {
                 ctx.startActivity(i); Outcome(true, done)
             } else {
-                val n = notify(title, "Tap to continue.", i)
+                val n = notify(title, tapText, i)
                 if (n.ok) Outcome(true, "$done (tap the notification)") else Outcome(false, "Open KRATOS first, or turn on its notifications.")
             }
         } catch (e: ActivityNotFoundException) {
@@ -107,7 +117,9 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         val uri = Uri.parse(url.trim()).normalizeScheme()
         // * and # make dialer codes, which can act on the phone by themselves
         if (uri.scheme == "tel" && uri.schemeSpecificPart.any { it == '*' || it == '#' }) return Outcome(false, "I do not open dialer codes.")
-        return launch(Intent(Intent.ACTION_VIEW, uri), "Opening it.", "Open link")
+        // the person sees where it goes before tapping
+        val where = uri.host ?: uri.schemeSpecificPart.substringBefore('?').take(60)
+        return launch(Intent(Intent.ACTION_VIEW, uri), "Opening $where.", "Open link", "Tap to open $where")
     }
 
     fun navigate(place: String): Outcome {
@@ -122,7 +134,8 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))), "Searching.", "Search")
 
     fun dial(number: String?): Outcome {
-        val i = if (number.isNullOrBlank()) Intent(Intent.ACTION_DIAL) else Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(number)))
+        val digits = Intents.dialable(number)
+        val i = if (digits.isEmpty()) Intent(Intent.ACTION_DIAL) else Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(digits)))
         return launch(i, "Dialer opened. I never place calls myself.", "Dialer")
     }
 
@@ -215,7 +228,7 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
 
     fun clipSet(text: String): Outcome {
         val cm = ctx.getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText("KRATOS", text))
+        cm.setPrimaryClip(sensitiveClip(text))
         return Outcome(true, "Copied.")
     }
 
@@ -257,9 +270,8 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
             p.start()
         } catch (e: Exception) { /* best effort: the vibration may still be running */ }
         if (canNotify()) {
-            val stop = PendingIntent.getActivity(
-                ctx, RING_ID,
-                Intent(ctx, MainActivity::class.java).putExtra(EXTRA_STOP_RING, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            val stop = PendingIntent.getBroadcast(
+                ctx, RING_ID, Intent(ctx, StopRingReceiver::class.java),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val n = NotificationCompat.Builder(ctx, CH_ALERTS)
@@ -332,8 +344,15 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
             "volume" -> volume(args.optInt("level", -1).takeIf { it in 0..100 } ?: return Outcome(false, "Volume goes from 0 to 100."), 0)
             "timer" -> timer(args.optInt("seconds"), args.optString("label"))
             "alarm" -> alarm(args.optInt("hour", -1), args.optInt("minute", -1), args.optString("label"))
-            "dial" -> dial(args.optString("number").filter { it.isDigit() || it == '+' || it == '*' || it == '#' }.ifEmpty { null })
+            "dial" -> dial(args.optString("number"))
             else -> Outcome(false, "This phone cannot do that.")
         }
+    }
+}
+
+/** The "Stop" on the ringing notification. Not exported: only this app can send it. */
+class StopRingReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        (context.applicationContext as KratosApp).device.stopRing()
     }
 }

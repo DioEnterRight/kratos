@@ -1,18 +1,20 @@
 package app.kratos.mobile.ui
 
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.view.WindowManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,6 +30,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -53,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import app.kratos.mobile.KratosApp
+import app.kratos.mobile.brain.sensitiveClip
 import app.kratos.mobile.link.LinkException
 import app.kratos.mobile.link.LinkStatus
 import app.kratos.mobile.link.MAX_CLIP
@@ -85,6 +89,7 @@ fun brainName(raw: String): String {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PcScreen(app: KratosApp, onLink: (String) -> Unit) {
     val ctx = LocalContext.current
@@ -124,6 +129,13 @@ fun PcScreen(app: KratosApp, onLink: (String) -> Unit) {
     fun ask() {
         app.assistant.askPcOnly(q)
         q = ""
+    }
+    // the PC's screen stays out of screenshots, screen recordings and the recent-apps preview
+    val window = LocalActivity.current?.window
+    val showing = shot != null
+    DisposableEffect(showing) {
+        if (showing) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { if (showing) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
     // never keep a picture of a PC this phone is no longer linked to
     LaunchedEffect(paired?.id) { shot = null; viewing = false; live = false }
@@ -203,7 +215,7 @@ fun PcScreen(app: KratosApp, onLink: (String) -> Unit) {
 
                 Field(q, { q = it }, "Ask your PC", Modifier.fillMaxWidth(), action = ImeAction.Send, onDone = { ask() },
                     trailing = { RoundButton(Glyph.Send, "Send to your PC", { ask() }, filled = true, enabled = !busy && q.isNotBlank()) })
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (s in listOf("What is on my screen?", "Open Chrome", "Mute the volume")) Chip(s, { app.assistant.askPcOnly(s) }, enabled = !busy)
                 }
                 if (busy) Text("Waiting for your PC", color = K.sub, style = T.small)
@@ -223,7 +235,7 @@ fun PcScreen(app: KratosApp, onLink: (String) -> Unit) {
                                 note = try {
                                     val t = app.link.clipGet()
                                     if (t.isBlank()) "The PC clipboard is empty." else {
-                                        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("PC", t))
+                                        ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(sensitiveClip(t))
                                         "Copied to this phone."
                                     }
                                 } catch (e: LinkException) { e.message.orEmpty() }

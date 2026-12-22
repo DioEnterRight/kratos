@@ -237,6 +237,9 @@ object Intents {
     }
 
     /** Only http(s), tel, mailto and geo may ever be opened. */
+    /** Digits and a leading plus only: * and # make dialer codes, which can act on the phone by themselves. */
+    fun dialable(number: String?): String = number.orEmpty().filter { it.isDigit() || it == '+' }
+
     fun safeUrl(url: String): Boolean {
         val u = url.trim().lowercase()
         return Regex("^(https?://|tel:|mailto:|geo:)\\S+$").matches(u)

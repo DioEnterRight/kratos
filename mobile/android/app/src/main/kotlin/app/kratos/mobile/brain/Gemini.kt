@@ -60,22 +60,22 @@ class Gemini(
             .put(fn("get_date", "Current local date."))
     }
 
-    suspend fun ask(text: String): String = withContext(Dispatchers.IO) {
+    suspend fun ask(text: String, tools: Boolean = true): String = withContext(Dispatchers.IO) {
         val key = keyProvider() ?: throw GeminiException("Add a Gemini key in Settings first.")
         val turn = JSONArray(history.toString())
         try {
             turn.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text))))
             var last = ""
             for (round in 0 until 5) {
-                val content = call(key, turn)
+                val content = call(key, turn, tools)
                 turn.put(content) // verbatim: it carries the thought signatures the next round needs
                 val parts = content.optJSONArray("parts") ?: JSONArray()
                 val all = (0 until parts.length()).map { parts.getJSONObject(it) }
-                val calls = all.filter { it.has("functionCall") }
+                val calls = if (tools) all.filter { it.has("functionCall") } else emptyList()
                 if (calls.isEmpty()) {
                     val out = all.filterNot { it.optBoolean("thought") }.mapNotNull { it.optString("text").ifBlank { null } }.joinToString(" ").trim()
                     if (out.isEmpty()) throw GeminiException("Gemini had no answer. Try saying it another way.")
-                    history = trimmed(turn)
+                    if (tools) history = trimmed(turn) // shared text does not stay in the conversation
                     return@withContext out
                 }
                 val replies = JSONArray()
@@ -108,10 +108,10 @@ class Gemini(
         return turns
     }
 
-    private fun call(key: String, contents: JSONArray): JSONObject {
+    private fun call(key: String, contents: JSONArray, tools: Boolean): JSONObject {
         while (true) {
             try {
-                return call(key, contents, models.first())
+                return call(key, contents, tools, models.first())
             } catch (e: ModelGone) {
                 if (models.size == 1) throw GeminiException("Gemini is not answering this version of the app. Update KRATOS.")
                 models = models.drop(1)
@@ -119,12 +119,12 @@ class Gemini(
         }
     }
 
-    private fun call(key: String, contents: JSONArray, model: String): JSONObject {
-        val body = JSONObject()
+    private fun call(key: String, contents: JSONArray, tools: Boolean, model: String): JSONObject {
+        val payload = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM))))
             .put("contents", contents)
-            .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", declarations)))
-            .toString()
+        if (tools) payload.put("tools", JSONArray().put(JSONObject().put("functionDeclarations", declarations)))
+        val body = payload.toString()
         val req = Request.Builder()
             .url("$base$model:generateContent")
             .header("x-goog-api-key", key)

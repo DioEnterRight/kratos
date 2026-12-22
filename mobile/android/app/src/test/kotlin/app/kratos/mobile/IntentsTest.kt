@@ -93,6 +93,12 @@ class IntentsTest {
         assertNull(calc("2 +"))
     }
 
+    @Test fun dialerCodesCannotBeDialled() {
+        assertEquals("06", Intents.dialable("*#06#"))
+        assertEquals("+919876543210", Intents.dialable("+91 98765-43210"))
+        assertEquals("", Intents.dialable(null))
+    }
+
     @Test fun onlySafeLinks() {
         for (u in listOf("https://a.com", "tel:123", "mailto:a@b.c", "geo:1,2")) assertTrue(u, Intents.safeUrl(u))
         for (u in listOf("javascript:alert(1)", "file:///sdcard/x", "intent://x#Intent;end", "content://x", "ftp://x", "http:// x")) assertFalse(u, Intents.safeUrl(u))

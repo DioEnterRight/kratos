@@ -78,6 +78,18 @@ class Assistant(private val app: KratosApp) {
         }
     }
 
+    /** Shared text: talked about, never obeyed. */
+    fun askAbout(text: String) {
+        if (_thinking.value) return
+        add(true, text.take(600))
+        _thinking.value = true
+        job = app.scope.launch {
+            val reply = app.brain.askAbout(text)
+            add(false, reply.text, !reply.ok)
+            _thinking.value = false
+        }
+    }
+
     /** Stop whatever is running: the answer being fetched, the speech, and the PC's task. */
     fun stop() {
         job?.cancel()

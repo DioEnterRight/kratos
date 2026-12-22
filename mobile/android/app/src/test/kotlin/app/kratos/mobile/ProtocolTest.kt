@@ -91,6 +91,7 @@ class ProtocolTest {
         assertNull(PairingLinks.parse(good.replace("&p=47815", "&p=99999")))
         assertNull(PairingLinks.parse(good.replace("&h=192.168.1.20,my-pc.local", "&h=")))
         assertNull(PairingLinks.parse(good.replace("&h=192.168.1.20,my-pc.local", "&h=evil.com/x")))
+        assertNull(PairingLinks.parse(good.replace("&h=192.168.1.20,my-pc.local", "&h=evil.com")))
         assertNull(PairingLinks.parse(good.replace(Regex("&k=[^&]+"), "&k=AAAA")))
         assertEquals("PC", PairingLinks.parse(good.replace("&n=My%20PC", ""))!!.name)
         assertEquals(DEFAULT_PORT, PairingLinks.parse(good.replace("&p=47815", ""))!!.port)
@@ -113,7 +114,56 @@ class ProtocolTest {
             val t = linkErrorText(code)
             assertTrue(t, t.endsWith(".") && !t.contains(code + ")"))
         }
-        assertEquals("Screen viewing is off.", linkErrorText("x", "Screen viewing is off."))
+    }
+
+    @Test fun errorTextFromAnUnverifiedPeerIsNeverShown() {
+        val v = hs()[1]
+        val h = PhoneHandshake(v.getString("mode"), v.getString("id"), B64.dec(v.getString("psk")))
+        try {
+            h.complete(JSONObject().put("t", "error").put("code", "expired").put("text", "Call 1900 now to fix your PC"))
+            fail()
+        } catch (e: LinkException) {
+            assertEquals(linkErrorText("expired"), e.message)
+        }
+    }
+
+    /** A PC hello whose mac is right for whatever nonce it carries, so only the length check can refuse it. */
+    @Test fun handshakeChecksLengths() {
+        val v = hs()[1]
+        val phone = Crypto.ephemeralFromScalar(B64.dec(v.getString("phone_private")), B64.dec(v.getString("phone_epk")))
+        val pcEpk = B64.dec(v.getString("pc_epk"))
+        val psk = B64.dec(v.getString("psk"))
+        val phoneNonce = B64.dec(v.getString("phone_nonce"))
+        fun complete(pcNonce: ByteArray) {
+            val th = Crypto.transcriptHash(v.getString("mode"), v.getString("id"), phone.epk, phoneNonce, pcEpk, pcNonce)
+            val mac = Crypto.deriveKeys(psk, Crypto.ecdh(phone.priv, pcEpk), th).pcMac
+            val pc = JSONObject().put("t", "hello").put("epk", v.getString("pc_epk")).put("n", B64.enc(pcNonce)).put("mac", B64.enc(mac))
+            PhoneHandshake(v.getString("mode"), v.getString("id"), psk, phone, phoneNonce).complete(pc)
+        }
+        complete(ByteArray(16))
+        try { complete(ByteArray(8)); fail() } catch (e: LinkException) { assertEquals("auth", e.code) }
+    }
+
+    @Test fun pairingOnlyReachesTheLocalNetwork() {
+        for (h in listOf("10.0.0.5", "172.16.1.1", "172.31.255.254", "192.168.1.20", "169.254.3.4", "100.64.0.1", "100.127.9.9",
+            "my-pc.local", "DESKTOP_1.local", "fd12:3456::1", "[fc00::1]", "fe80::1")) assertTrue(h, Hosts.allowed(h))
+        for (h in listOf("8.8.8.8", "172.32.0.1", "100.128.0.1", "192.169.0.1", "example.com", "evil.local.example.com", "local",
+            "127.0.0.1", "::1", "0.0.0.0", "010.0.0.1", "10.1", "0x7f.1", "2001:db8::1", "::ffff:8.8.8.8", "a b.local", "host/x", "")) assertFalse(h, Hosts.allowed(h))
+        assertTrue(Hosts.allowed("127.0.0.1", loopback = true))
+        assertTrue(Hosts.allowed("::1", loopback = true))
+    }
+
+    @Test fun pairingLinkLimits() {
+        val good = vec.getJSONObject("pairing_link").getString("link")
+        val hosts = "&h=192.168.1.20,my-pc.local"
+        assertNull(PairingLinks.parse(good.replace(hosts, "&h=" + List(9) { "10.0.0.$it" }.joinToString(","))))
+        assertNotNull(PairingLinks.parse(good.replace(hosts, "&h=" + List(8) { "10.0.0.$it" }.joinToString(","))))
+        assertNull(PairingLinks.parse(good.replace("&i=p-0123456789abcdef", "&i=" + "a".repeat(65))))
+        assertEquals("evil", PairingLinks.parse(good.replace("&n=My%20PC", "&n=%E2%80%AEevil%0A"))!!.name)
+    }
+
+    @Test fun clipboardAndLinksStartSwitchedOff() {
+        assertEquals(setOf("clip_set", "clip_get", "open_url"), ALL_DO_OPS.toSet() - DEFAULT_DO_OPS)
     }
 
     @Test fun pcStateParses() {
