@@ -373,9 +373,7 @@ impl ScreenSource for DesktopSource {
         if ready {
             if let Some(d) = self.duplication.as_mut() {
                 match d.read(pixels) {
-                    Ok(()) => {
-                        return Ok(Grab { area: d.area, monitor, width: d.area.w as u32, height: d.area.h as u32, duplicated: true })
-                    }
+                    Ok(()) => return Ok(Grab { area: d.area, monitor, width: d.area.w as u32, height: d.area.h as u32, duplicated: true }),
                     Err(e) => self.failed(e),
                 }
             }
@@ -408,7 +406,12 @@ impl ScreenSource for DesktopSource {
                 String::new()
             };
             let see_through = style & (WS_EX_LAYERED | WS_EX_TRANSPARENT | NO_REDIRECTION) != 0;
-            out.push(Shown { opaque: !see_through && !title.is_empty(), foreground: h == front, rect, facts: WindowFacts { exe, title, accessible } });
+            out.push(Shown {
+                opaque: !see_through && !title.is_empty(),
+                foreground: h == front,
+                rect,
+                facts: WindowFacts { exe, title, accessible },
+            });
         }
         Ok(out)
     }

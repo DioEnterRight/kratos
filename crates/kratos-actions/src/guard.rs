@@ -154,6 +154,17 @@ impl ActionGuard {
         Verdict::Allow
     }
 
+    /// Take back the newest launch record of the app `id`/`args` opens, so
+    /// that the fuller form of the same request ("… on youtube") may run.
+    pub fn forgive_launch(&self, id: &str, args: &Value) {
+        let Some(app) = launched_app(id, args) else { return };
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(at) = s.launches.iter().rposition(|(_, a, _)| *a == app) {
+                s.launches.remove(at);
+            }
+        }
+    }
+
     /// Launch rate limiter, applied to every launch whatever asked for it.
     pub fn check_launch(&self, id: &str, args: &Value, now: Instant) -> Verdict {
         let Some(app) = launched_app(id, args) else { return Verdict::Allow };

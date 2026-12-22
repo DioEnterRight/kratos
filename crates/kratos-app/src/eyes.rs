@@ -303,11 +303,6 @@ impl Eyes {
         let _ = std::fs::write(marker, "shown\n");
     }
 
-    /// Whether a session is open and a picture can be expected.
-    pub fn active(&self) -> bool {
-        !self.lock().sessions.is_empty()
-    }
-
     /// The owner is speaking: the picture that goes with their words matters.
     /// Call as often as partial transcripts arrive; it counts once per utterance.
     pub fn owner_speaking(&self) {
@@ -667,8 +662,8 @@ mod tests {
         assert!(matches!(step(&eyes, &world, now + 100), Next::Sleep(d) if !d.is_zero()));
         assert_eq!(world.grabs.load(Ordering::SeqCst), grabs);
         assert!(live.pending().is_none());
-        // the slot reopens: the newest picture goes
-        step(&eyes, &world, now + 2_100);
+        // the idle slot reopens: the newest picture goes
+        step(&eyes, &world, now + 4_100);
         let second = live.pending().expect("changed screen");
         assert!(second.id > first.id);
         // nothing changes: nothing is sent
@@ -776,11 +771,51 @@ mod tests {
         let (bus, events) = EventBus::channel();
         let world = Arc::new(World::default());
         let w = world.clone();
-        let eyes = Eyes::new(EyesConfig::default(), bus, Box::new(|| None), Box::new(move || Box::new(Fake(w.clone()))), Some(marker.clone()));
+        let eyes =
+            Eyes::new(EyesConfig::default(), bus, Box::new(|| None), Box::new(move || Box::new(Fake(w.clone()))), Some(marker.clone()));
         drop(session(&eyes));
         drop(session(&eyes));
         let toasts = events.try_iter().filter(|e| matches!(e, KratosEvent::Toast { .. })).count();
         assert_eq!(toasts, 1);
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn screen_click_runs_one_guarded_click_at_the_point_seen() {
+        let world = Arc::new(World::default());
+        let (eyes, _) = eyes_with(&world, EyesConfig::default(), Arc::default());
+        let mut live = session(&eyes);
+        let now = eyes.now_ms();
+        step(&eyes, &world, now);
+        let frame = live.pending().expect("the opening frame");
+        live.session.sent(frame.id, std::time::Duration::ZERO);
+        let done = Arc::new(AtomicBool::new(false));
+        // stands in for the capture thread while the click checks the screen
+        let looking = {
+            let (eyes, world, done) = (eyes.clone(), world.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut at = now;
+                while !done.load(Ordering::SeqCst) {
+                    at += 2_000;
+                    step(&eyes, &world, at);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+        };
+        let mut calls = Vec::new();
+        let args = serde_json::json!({ "x": 500, "y": 500, "label": "Send", "double": true });
+        let out = crate::seeing::screen_click(&eyes, &args, |name, call| {
+            calls.push((name.to_string(), call.clone()));
+            serde_json::json!({ "ok": true })
+        });
+        done.store(true, Ordering::SeqCst);
+        looking.join().unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "capability");
+        assert_eq!(calls[0].1["id"], "desktop_control");
+        assert_eq!(calls[0].1["args"]["op"], "double_click");
+        assert_eq!(calls[0].1["args"]["target"], "Send", "the gate judges the label");
+        assert!(calls[0].1["args"]["x"].is_i64() && calls[0].1["args"]["y"].is_i64());
     }
 }

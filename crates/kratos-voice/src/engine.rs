@@ -36,11 +36,11 @@
 use crate::audio::{self, CaptureHandle, StreamingPlayer};
 use crate::dsp::{self, Downsampler, JarvisFx, VadEvent, VoiceActivityDetector, VoicePreset, REPLY_RATE, STREAM_RATE};
 use crate::realtime::{self, LiveConfig, LiveEvent, LiveSink, TranscriptSource, VoiceRoute};
-use crate::vision::{self, LiveEyes, VideoFrame};
 use crate::speaker::Verdict;
 use crate::spectrum::{SpectrumAnalyzer, FFT_SIZE};
 use crate::speech;
 use crate::uplink_lock::{UplinkLock, VoiceLockConfig};
+use crate::vision::{self, LiveEyes, VideoFrame};
 use kratos_core::{
     AssistantMode, EventBus, FeedKind, KratosConfig, KratosEvent, SafetyGate, SafetyMode, Secrets, Speaker, ToastLevel, SPECTRUM_BINS,
 };

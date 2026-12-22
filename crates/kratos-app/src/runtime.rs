@@ -28,8 +28,11 @@
 //! Every worker sleeps on a condition variable or a channel timeout, so an
 //! idle KRATOS wakes about once per second and shutdown is immediate.
 
+use crate::early::EarlyStart;
+use crate::eyes::Eyes;
 use crate::link::{HudCommand, HudInfo};
 use crate::platform::{self, HotkeyEvent};
+use crate::seeing;
 use anyhow::Context;
 use kratos_actions::agent::tools;
 use kratos_actions::brain::{gemini_schema, ToolCall};
@@ -46,6 +49,7 @@ use kratos_core::{
 };
 use kratos_memory::Cerebro;
 use kratos_voice::engine::{FastClaim, RouteProbe, SystemSttGuard, SystemSttSink, VoiceCommand, VoiceEngine, VoiceHost, VoiceSettings};
+use kratos_voice::vision::LiveEyes;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1521,11 +1525,70 @@ pub struct AppVoiceHost {
     /// Voice settings saved from the SETTINGS panel after boot (OneCore voice,
     /// rate, pitch); `None` = the boot configuration.
     config: Option<Arc<KratosConfig>>,
+    /// Live screen vision for voice sessions.
+    eyes: Arc<Eyes>,
+    early: Arc<EarlyStart>,
+}
+
+fn build_eyes(agent: &Arc<Agent>, lock: &Arc<PresentationLock>) -> Arc<Eyes> {
+    let gate = agent.engine.ctx.gate.clone();
+    let sealed = lock.clone();
+    let blocked: Box<dyn Fn() -> Option<&'static str> + Send + Sync> = Box::new(move || {
+        if gate.mode() == SafetyMode::Stopped {
+            Some("KRATOS is stopped")
+        } else if sealed.is_locked() {
+            Some("KRATOS is locked")
+        } else {
+            None
+        }
+    });
+    // tests say nothing and write no marker file
+    let notice = (!cfg!(test)).then(|| kratos_core::config::user_data_dir().join("eyes-notice.seen"));
+    let cfg = agent.engine.config().eyes.clone();
+    Eyes::new(cfg, agent.engine.ctx.bus.clone(), blocked, Box::new(platform::screen_source), notice)
+}
+
+/// Run one Live tool call through the agent and every safety gate.
+pub(crate) fn run_tool(agent: &Arc<Agent>, name: &str, args: &Value) -> Value {
+    let engine = &agent.engine;
+    let gate = &engine.ctx.gate;
+    let mode = gate.mode();
+    if mode == SafetyMode::Stopped {
+        return json!({ "ok": false, "summary": "Hard stop is latched. Resume from the HUD before I act again.", "needs_confirmation": false });
+    }
+    // Fence the call as a run (physical takeover pauses it) unless a typed
+    // turn is already running: a second begin_run would fence that turn.
+    let own_run = matches!(mode, SafetyMode::Idle | SafetyMode::AwaitingConfirmation) && gate.begin_run().is_some();
+    engine.ctx.bus.mode(AssistantMode::Executing);
+    // memory_recall / memory_save / memory_forget run as cerebro_memory calls
+    let (name, args) = crate::memory::live_tool_route(name, args).unwrap_or_else(|| (name.to_string(), args.clone()));
+    let (name, args) = (name.as_str(), &args);
+    let call = ToolCall { id: "gemini-live".into(), name: name.to_string(), arguments: args.clone() };
+    let traced = kratos_core::latency::LatencyLog::global().begin_if_idle(&format!("live {name}"));
+    // the realtime voice model acts on what the user just said
+    let (result, out) = {
+        let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
+        agent.execute_tool(&call)
+    };
+    if traced {
+        kratos_core::latency::finish();
+    }
+    if own_run {
+        gate.end_run();
+    }
+    // The model's spoken answer lags the launch: say it on screen now.
+    if out.ok {
+        if let Some(line) = launch_caption(name, args) {
+            engine.ctx.bus.caption(Speaker::Kratos, line, true);
+        }
+    }
+    serde_json::from_str(&result).unwrap_or_else(|_| json!({ "ok": false, "summary": result }))
 }
 
 impl AppVoiceHost {
     pub fn new(agent: Arc<Agent>, lock: Arc<PresentationLock>) -> Self {
-        Self { agent, lock, config: None }
+        let eyes = build_eyes(&agent, &lock);
+        Self { agent, lock, config: None, eyes, early: Arc::default() }
     }
 
     /// Use `config`'s voice settings instead of the boot configuration's.
@@ -1560,44 +1623,48 @@ impl VoiceHost for AppVoiceHost {
             return line;
         }
         self.lock.set(false);
+        self.eyes.heard(text);
         crate::speculate::commit_final(&self.agent, text);
+        if let Some(line) = seeing::adopt_final(&self.agent, &self.early, text) {
+            return line;
+        }
         self.agent.handle(text, Source::Voice).text
     }
 
     fn tool_call(&self, name: &str, args: &Value) -> Value {
-        let engine = &self.agent.engine;
-        let gate = &engine.ctx.gate;
-        let mode = gate.mode();
-        if mode == SafetyMode::Stopped {
-            return json!({ "ok": false, "summary": "Hard stop is latched. Resume from the HUD before I act again.", "needs_confirmation": false });
-        }
-        // Fence the call as a run (physical takeover pauses it) unless a typed
-        // turn is already running: a second begin_run would fence that turn.
-        let own_run = matches!(mode, SafetyMode::Idle | SafetyMode::AwaitingConfirmation) && gate.begin_run().is_some();
-        engine.ctx.bus.mode(AssistantMode::Executing);
-        // memory_recall / memory_save / memory_forget run as cerebro_memory calls
-        let (name, args) = crate::memory::live_tool_route(name, args).unwrap_or_else(|| (name.to_string(), args.clone()));
-        let (name, args) = (name.as_str(), &args);
-        let call = ToolCall { id: "gemini-live".into(), name: name.to_string(), arguments: args.clone() };
-        let traced = kratos_core::latency::LatencyLog::global().begin_if_idle(&format!("live {name}"));
-        // the realtime voice model acts on what the user just said
-        let (result, out) = {
-            let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
-            self.agent.execute_tool(&call)
+        // what was started while the owner was still speaking is not run again
+        let (id, inner) = match name {
+            "capability" => (args.get("id").and_then(Value::as_str).unwrap_or(""), args.get("args").cloned().unwrap_or(Value::Null)),
+            "desktop_action" => {
+                let action = args.get("action").cloned().unwrap_or(Value::Null);
+                let opens = action.get("type").and_then(Value::as_str) == Some("open_app");
+                (if opens { "open_app" } else { "" }, action)
+            }
+            // the app pack's "open" is the same launch by another name
+            "app_action" if matches!(args.get("action").and_then(Value::as_str), Some("open" | "launch")) => {
+                ("open_app", json!({ "app": args.get("app") }))
+            }
+            other => (other, args.clone()),
         };
-        if traced {
-            kratos_core::latency::finish();
+        if let Some(done) = self.early.adopt(id, &inner, Instant::now()) {
+            return done;
         }
-        if own_run {
-            gate.end_run();
-        }
-        // The model's spoken answer lags the launch: say it on screen now.
-        if out.ok {
-            if let Some(line) = launch_caption(name, args) {
-                engine.ctx.bus.caption(Speaker::Kratos, line, true);
+        let mut result = if name == seeing::SCREEN_CLICK {
+            seeing::screen_click(&self.eyes, args, |name, args| run_tool(&self.agent, name, args))
+        } else {
+            run_tool(&self.agent, name, args)
+        };
+        // something on screen may have changed: get its picture out now
+        if name == seeing::SCREEN_CLICK || kratos_core::tool_lane::lane(name, args) == kratos_core::tool_lane::Lane::Effect {
+            if let (Some(seen), Some(map)) = (self.eyes.after_action(), result.as_object_mut()) {
+                map.insert("screen".into(), seen.into());
             }
         }
-        serde_json::from_str(&result).unwrap_or_else(|_| json!({ "ok": false, "summary": result }))
+        result
+    }
+
+    fn live_eyes(&self) -> Option<LiveEyes> {
+        self.eyes.open_session()
     }
 
     fn tool_declarations(&self) -> Vec<Value> {
@@ -1609,6 +1676,9 @@ impl VoiceHost for AppVoiceHost {
             d["parameters"] = gemini_schema(&d["parameters"]);
             d
         }));
+        if self.agent.engine.config().eyes.enabled {
+            decls.push(seeing::screen_click_declaration());
+        }
         decls
     }
 
@@ -1619,6 +1689,7 @@ impl VoiceHost for AppVoiceHost {
             "You are speaking live over a real-time audio link: call tools instead of describing what you would do. {LIVE_TOOL_RULES} {}",
             crate::memory::LIVE_MEMORY_RULES
         );
+        let rules = if self.agent.engine.config().eyes.enabled { format!("{rules} {}", seeing::RULES) } else { rules };
         format!("{}\n{}", self.agent.system_prompt_with("", &rules), kratos_core::persona::instruction(&self.agent.style()))
     }
 
@@ -1646,7 +1717,10 @@ impl VoiceHost for AppVoiceHost {
     }
 
     fn speculate(&self, partial: &str) {
+        self.eyes.heard(partial);
+        self.eyes.owner_speaking();
         crate::speculate::observe_partial(&self.agent, partial);
+        seeing::observe_partial(&self.agent, &self.lock, &self.early, partial);
     }
 
     fn fast_path_claim(&self, text: &str) -> Option<FastClaim> {
@@ -1694,6 +1768,7 @@ impl VoiceHost for AppVoiceHost {
     /// log (and the HUD's turn counter) include voice exchanges. Credentials
     /// spoken aloud never reach the log.
     fn on_live_turn(&self, user: &str, reply: &str) {
+        self.early.end_sentence();
         // logged by memory mode, then the memory pipeline learns from it
         crate::memory::on_live_turn(&self.agent, user, reply);
         // A live exchange is user activity; a spoken lock phrase still seals
@@ -1928,7 +2003,6 @@ impl PresentationLock {
         }
     }
 
-    #[cfg(test)]
     pub fn is_locked(&self) -> bool {
         self.state.lock().map(|state| state.0).unwrap_or(false)
     }
@@ -2495,7 +2569,8 @@ mod tests {
                 "draw",
                 "memory_recall",
                 "memory_save",
-                "memory_forget"
+                "memory_forget",
+                "screen_click"
             ]
         );
         assert_eq!(decls[6]["parameters"]["properties"]["id"]["type"], "integer");
@@ -2517,6 +2592,22 @@ mod tests {
         let refused = host.tool_call("capability", &json!({ "id": "system_monitor" }));
         assert_eq!(refused["ok"], false);
         assert!(refused["summary"].as_str().unwrap_or("").contains("Hard stop"));
+    }
+
+    #[test]
+    fn an_early_start_is_never_run_a_second_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, hooks, _) = runtime(dir.path());
+        let host = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone());
+        let opened = || hooks.calls().iter().filter(|c| c.starts_with("open:") && c.contains("notepad")).count();
+        host.speculate("open notepad");
+        let until = Instant::now() + Duration::from_secs(5);
+        while opened() == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(opened(), 1, "started while still speaking: {:?}", hooks.calls());
+        host.handle_utterance("open notepad");
+        assert_eq!(opened(), 1, "the finished sentence adopts it: {:?}", hooks.calls());
     }
 
     #[test]

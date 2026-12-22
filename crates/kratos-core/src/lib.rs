@@ -25,7 +25,8 @@ pub mod wakeprefs;
 
 pub use config::{KratosConfig, Secrets};
 pub use events::{
-    ActiveContext, EventBus, EyesState, FeedEntry, FeedKind, KratosEvent, LiveLevels, LiveStats, Speaker, ToastLevel, WakeSource, SPECTRUM_BINS,
+    ActiveContext, EventBus, EyesState, FeedEntry, FeedKind, KratosEvent, LiveLevels, LiveStats, Speaker, ToastLevel, WakeSource,
+    SPECTRUM_BINS,
 };
 pub use safety::{stop_command, ConfirmTicket, PendingConfirmation, SafetyGate, SafetyMode, StopWord};
 pub use settings::{SecretValue, SettingsSnapshot, SettingsUpdate};
