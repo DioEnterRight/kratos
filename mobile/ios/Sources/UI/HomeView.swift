@@ -8,7 +8,7 @@ struct HomeView: View {
     @State private var input = ""
     @FocusState private var focused: Bool
 
-    private static let examples = ["What time is it", "Battery level", "Timer 5 minutes", "Torch on"]
+    private static let examples = ["What time is it", "18% of 2400", "Timer 5 minutes", "Torch on"]
 
     private var accent: Color { model.settings.accent.color }
     private var empty: Bool { model.assistant.messages.isEmpty }
@@ -54,7 +54,6 @@ struct HomeView: View {
                     }
                 }
             }
-            .toolbarBackground(Theme.background, for: .navigationBar)
         }
         .sensoryFeedback(trigger: model.assistant.messages.count) { _, _ -> SensoryFeedback? in
             guard let last = model.assistant.messages.last, last.role == .assistant else { return nil }
@@ -71,11 +70,13 @@ struct HomeView: View {
 
     private func hero(height: CGFloat) -> some View {
         VStack(spacing: 4) {
-            OrbView(phase: phase, accent: accent, frozen: model.frozenOrb)
+            OrbView(phase: phase, accent: accent, frozen: model.frozenOrb, meter: model.voice.meter)
                 .frame(height: height)
                 .frame(maxWidth: .infinity)
+                .contentShape(Circle())
                 .onTapGesture {
-                    if model.voice.speaking { model.voice.stopSpeaking() }
+                    // The orb is the biggest button: it hushes, or listens like the microphone.
+                    if model.voice.speaking { model.voice.stopSpeaking() } else { toggleListening() }
                 }
             Text(phase.label)
                 .font(.title2.weight(.semibold))
@@ -125,6 +126,13 @@ struct HomeView: View {
                 }
             }
             .scrollDismissesKeyboard(.interactively)
+            // Text fades out under the orb instead of being cut by a hard edge.
+            .mask {
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 16)
+                    Color.black.ignoresSafeArea(edges: .bottom)
+                }
+            }
             .onAppear {
                 if let last = model.assistant.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
             }
@@ -173,7 +181,8 @@ struct HomeView: View {
                 TargetSwitch(target: target)
             }
             HStack(spacing: 8) {
-                TextField(model.link.pc != nil && model.assistant.target == .pc ? "Ask the PC" : "Ask anything", text: $input)
+                TextField("Message", text: $input, prompt: Text(model.link.pc != nil && model.assistant.target == .pc ? "Ask the PC" : "Ask anything")
+                    .foregroundStyle(Theme.placeholder))
                     .focused($focused)
                     .submitLabel(.send)
                     .onSubmit(send)
@@ -187,7 +196,7 @@ struct HomeView: View {
         }
         .padding(.horizontal, Theme.margin)
         .padding(.vertical, 8)
-        .background(Theme.background)
+        .background(.bar)
     }
 
     /// Microphone, or send while there is text, or stop while listening.
@@ -195,18 +204,7 @@ struct HomeView: View {
         let listening = model.voice.listening
         let sends = !listening && !trimmed.isEmpty
         return Button {
-            if sends {
-                send()
-            } else if listening {
-                model.voice.stop()
-            } else {
-                focused = false
-                Task {
-                    await model.voice.start(localeID: model.settings.language.localeID) { text in
-                        Task { await model.assistant.submit(text) }
-                    }
-                }
-            }
+            if sends { send() } else { toggleListening() }
         } label: {
             Image(systemName: listening ? "stop.fill" : (sends ? "arrow.up" : "mic.fill"))
                 .contentTransition(.symbolEffect(.replace))
@@ -215,10 +213,23 @@ struct HomeView: View {
                 .frame(width: 56, height: 56)
                 .background(accent, in: Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle())
         .sensoryFeedback(.impact(weight: .medium), trigger: listening)
         .accessibilityLabel(listening ? "Stop listening" : (sends ? "Send" : "Speak"))
         .accessibilityIdentifier("mic")
+    }
+
+    private func toggleListening() {
+        if model.voice.listening {
+            model.voice.stop()
+            return
+        }
+        focused = false
+        Task {
+            await model.voice.start(localeID: model.settings.language.localeID) { text in
+                Task { await model.assistant.submit(text) }
+            }
+        }
     }
 
     private func send() {

@@ -8,6 +8,7 @@ enum PhoneAction: Equatable {
     case brightness(Int)
     case time
     case date
+    case calculate(String)
     case openURL(URL)
     case search(String)
     case openApp(String)
@@ -134,6 +135,7 @@ enum IntentParser {
         if match(s, "\\b(today'?s date|what('s| is)? the date|what day|which day|aaj (ki )?(kya )?(date|tarikh)|tarikh|kaun sa din|date (kya|batao))\\b") != nil {
             return .date
         }
+        if let sum = Calculator.answer(raw) { return .calculate(sum) }
         if let m = match(s, "\\b(?:call|dial|phone laga|ring)\\s+(\\+?[\\d][\\d\\s\\-]{4,})") ?? match(s, "(\\+?[\\d][\\d\\s\\-]{4,})\\s+(?:ko\\s+)?(?:call|dial)") {
             return .dial(clean(m[1]))
         }

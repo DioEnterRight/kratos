@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 struct PairingLink: Equatable, Identifiable {
     var id: String
@@ -7,7 +8,8 @@ struct PairingLink: Equatable, Identifiable {
     var hosts: [String]
     var name: String
 
-    static func parse(_ raw: String) -> PairingLink? {
+    /// `allowLoopback` is for tests against a server on the same machine; the app never sets it.
+    static func parse(_ raw: String, allowLoopback: Bool = false) -> PairingLink? {
         guard let c = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
               c.scheme?.lowercased() == "kratos", c.host?.lowercased() == "pair" else { return nil }
         var q: [String: String] = [:]
@@ -18,9 +20,32 @@ struct PairingLink: Equatable, Identifiable {
               let hostList = q["h"]
         else { return nil }
         let hosts = hostList.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        let ok = hosts.allSatisfy { $0.range(of: "^[A-Za-z0-9._:\\-\\[\\]]{1,255}$", options: .regularExpression) != nil }
+        let ok = hosts.allSatisfy { isLocal(host: $0, allowLoopback: allowLoopback) }
         guard !hosts.isEmpty, hosts.count <= 8, ok else { return nil }
         return PairingLink(id: id, key: key, port: port, hosts: hosts, name: String((q["n"] ?? "PC").prefix(60)))
+    }
+
+    /// A host on this network: a private, link-local, carrier-grade NAT (VPN) or unique-local IP literal,
+    /// or a `.local` name. A pairing link must never be able to point the phone at the internet.
+    static func isLocal(host: String, allowLoopback: Bool = false) -> Bool {
+        guard host.utf8.count <= 255 else { return false }
+        if host.range(of: "^([A-Za-z0-9_\\-]{1,63}\\.)+local$", options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        if host.range(of: "^\\d{1,3}(\\.\\d{1,3}){3}$", options: .regularExpression) != nil {
+            let parts = host.split(separator: ".").compactMap { UInt8($0) }
+            guard parts.count == 4 else { return false }
+            let (a, b) = (parts[0], parts[1])
+            if a == 127 { return allowLoopback }
+            return a == 10 || (a == 172 && (16...31).contains(b)) || (a == 192 && b == 168)
+                || (a == 169 && b == 254) || (a == 100 && (64...127).contains(b))
+        }
+        let bare = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        guard bare.range(of: "^[0-9A-Fa-f:.]+$", options: .regularExpression) != nil,
+              let v6 = IPv6Address(bare) else { return false }
+        let bytes = [UInt8](v6.rawValue)
+        if allowLoopback, bytes == [UInt8](repeating: 0, count: 15) + [1] { return true }
+        return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
     }
 }
 

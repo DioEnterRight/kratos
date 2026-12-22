@@ -33,12 +33,13 @@ final class KeychainStore: SecretStore {
         return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess ? out as? Data : nil
     }
 
+    /// Updates in place so a failed write keeps what was stored before.
     @discardableResult func set(_ data: Data, for account: String) -> Bool {
-        delete(account)
-        var q = query(account)
-        q[kSecValueData as String] = data
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+        let values: [String: Any] = [kSecValueData as String: data,
+                                     kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        let status = SecItemUpdate(query(account) as CFDictionary, values as CFDictionary)
+        if status != errSecItemNotFound { return status == errSecSuccess }
+        return SecItemAdd(query(account).merging(values) { $1 } as CFDictionary, nil) == errSecSuccess
     }
 
     func delete(_ account: String) { SecItemDelete(query(account) as CFDictionary) }

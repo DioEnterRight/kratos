@@ -1,10 +1,31 @@
 import AVFoundation
 import Foundation
 import Observation
+import os
 import Speech
+
+/// Loudness of the microphone (0...1): written on the audio thread, read by the orb each frame.
+final class AudioMeter: Sendable {
+    private let store = OSAllocatedUnfairLock(initialState: Float(0))
+
+    var level: Float { store.withLock { $0 } }
+
+    func reset() { store.withLock { $0 = 0 } }
+
+    func push(_ buffer: AVAudioPCMBuffer) {
+        guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+        var sum: Float = 0
+        for i in 0..<Int(buffer.frameLength) { sum += samples[i] * samples[i] }
+        let decibels = 10 * log10(max(sum / Float(buffer.frameLength), 1e-10))
+        // Speech sits roughly between -50 and -10 dBFS.
+        let value = min(1, max(0, (decibels + 50) / 40))
+        store.withLock { $0 = value }
+    }
+}
 
 /// Audio/recognition plumbing kept off the main actor (tap and result callbacks run on other threads).
 final class SpeechCore: @unchecked Sendable {
+    let meter = AudioMeter()
     private let engine = AVAudioEngine()
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -28,7 +49,10 @@ final class SpeechCore: @unchecked Sendable {
             if error != nil { onFail() }
         }
         node.removeTap(onBus: 0)
-        node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak req] buffer, _ in req?.append(buffer) }
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak req, meter = self.meter] buffer, _ in
+            req?.append(buffer)
+            meter.push(buffer)
+        }
         engine.prepare()
         try engine.start()
     }
@@ -40,6 +64,7 @@ final class SpeechCore: @unchecked Sendable {
         }
         request?.endAudio()
         request = nil
+        meter.reset()
     }
 
     func cancel() {
@@ -61,6 +86,7 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
     var failure: String?
 
     @ObservationIgnored private let core = SpeechCore()
+    var meter: AudioMeter { core.meter }
     @ObservationIgnored private let synth = AVSpeechSynthesizer()
     @ObservationIgnored private var onFinalText: ((String) -> Void)?
     @ObservationIgnored private var delivered = true

@@ -86,6 +86,12 @@ final class LinkFlowTests: XCTestCase {
         XCTAssertTrue(r.ok)
         let refused = try await mgr.ask("fail")
         XCTAssertFalse(refused.ok)
+        do {
+            _ = try await mgr.ask(String(repeating: "a", count: LinkManager.maxAsk + 1))
+            XCTFail("an oversized ask was sent")
+        } catch {
+            XCTAssertEqual(error as? LinkError, .tooLarge)
+        }
         try await waitFor(5, "did") { pc.didReceived.count == 1 }
         XCTAssertEqual(pc.didReceived[0]["id"] as? Int, 7)
         XCTAssertEqual(pc.didReceived[0]["ok"] as? Bool, true)
@@ -114,6 +120,35 @@ final class LinkFlowTests: XCTestCase {
             _ = try await withTimeout(0.2, onTimeout: { a.close() }) { try await a.receive() }
             XCTFail("nothing was sent")
         } catch {}
+    }
+
+    func testPairReportsAFailedSave() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: ReadOnlyStore(), deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        let link = PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a", "b"], name: "Fake")
+        do {
+            try await mgr.pair(link)
+            XCTFail("a pairing that was not saved succeeded")
+        } catch {
+            XCTAssertEqual(error as? LinkError, .storage)
+        }
+        XCTAssertNil(mgr.pc)
+    }
+
+    func testUnauthenticatedErrorTextIsIgnored() async throws {
+        let (a, b) = MemoryTransport.pair()
+        try await b.send(text: #"{"t":"error","code":"Call 555 now","text":"Your phone is infected"}"#)
+        do {
+            _ = try await Handshake.client(a, mode: "device", id: "d", psk: randomBytes(32))
+            XCTFail("an error frame was accepted")
+        } catch {
+            XCTAssertEqual(error as? LinkError, .server("error"))
+            XCTAssertEqual((error as? LinkError)?.errorDescription, "The PC could not do that.")
+        }
     }
 
     func testPairFailsWithWrongSecret() async throws {

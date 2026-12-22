@@ -4,6 +4,7 @@ import UIKit
 struct PCView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
     @State private var ask = ""
     @State private var screen: UIImage?
     @State private var screenBusy = false
@@ -31,7 +32,6 @@ struct PCView: View {
             }
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("PC")
-            .toolbarBackground(Theme.background, for: .navigationBar)
         }
         .onAppear { if model.demo, link.pc != nil, screen == nil { screen = Self.demoScreen() } }
         .alert("Hard stop the PC?", isPresented: $confirmHard) {
@@ -42,6 +42,13 @@ struct PCView: View {
         }
         .fullScreenCover(isPresented: $showScreen) {
             if let screen { ScreenViewer(image: screen) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Nothing from the PC is kept once KRATOS leaves the screen.
+            if phase == .background {
+                showScreen = false
+                if !model.demo { screen = nil }
+            }
         }
     }
 
@@ -133,7 +140,7 @@ struct PCView: View {
         if b.contains("gemini") { return "Gemini" }
         if b.contains("claude") { return "Claude" }
         if b.contains("gpt") || b.contains("openai") { return "OpenAI" }
-        if b.contains("ollama") || b.contains("llama") || b.contains("local") { return "a model on the PC" }
+        if b.contains("ollama") || b.contains("llama") || b.contains("local") { return "runs on the PC" }
         return brain
     }
 
@@ -148,7 +155,7 @@ struct PCView: View {
                 stat("Memory", "\(s.ram)%")
             }
             if !s.brain.isEmpty {
-                Text("Thinking with \(Self.modelName(s.brain))").font(.footnote).foregroundStyle(.secondary)
+                Text("Model: \(Self.modelName(s.brain))").font(.footnote).foregroundStyle(.secondary)
             }
             if s.halted {
                 Label("Hard stop is on. Release it at the PC.", systemImage: "hand.raised.fill")
@@ -181,7 +188,7 @@ struct PCView: View {
         Card {
             Text("Ask the PC").font(.headline)
             HStack(spacing: 8) {
-                TextField("Open Chrome", text: $ask)
+                TextField("Ask the PC", text: $ask, prompt: Text("Open Chrome").foregroundStyle(Theme.placeholder))
                     .focused($focused)
                     .submitLabel(.send)
                     .onSubmit(sendAsk)
@@ -195,7 +202,7 @@ struct PCView: View {
                         .frame(width: 48, height: 48)
                         .background(accent, in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressStyle())
                 .opacity(canAsk ? 1 : 0.4)
                 .disabled(!canAsk)
                 .accessibilityLabel("Send to PC")
@@ -251,7 +258,7 @@ struct PCView: View {
         .padding(.horizontal, Theme.margin)
         .padding(.top, 8)
         .padding(.bottom, 4)
-        .background(Theme.background)
+        .background(.bar)
         .sensoryFeedback(.warning, trigger: stops)
     }
 
@@ -290,7 +297,12 @@ struct PCView: View {
                     .accessibilityLabel("Refresh")
                 }
             }
-            if let screen {
+            if let screen, scenePhase != .active {
+                // The app switcher takes its picture now: show none of the PC.
+                RoundedRectangle(cornerRadius: Theme.control, style: .continuous)
+                    .fill(Theme.field)
+                    .aspectRatio(screen.size, contentMode: .fit)
+            } else if let screen {
                 Button { showScreen = true } label: {
                     Image(uiImage: screen)
                         .resizable()
@@ -361,8 +373,8 @@ struct PCView: View {
             if text.isEmpty {
                 note = "The PC clipboard is empty."
             } else {
-                UIPasteboard.general.string = text
-                note = "Copied from the PC."
+                DeviceActions.copyFromPC(text)
+                note = "Copied from the PC. It clears after 10 minutes."
             }
         } catch {
             note = (error as? LinkError)?.errorDescription ?? "Could not read the PC clipboard."
@@ -420,9 +432,12 @@ struct ScreenViewer: View {
     let image: UIImage
     @Environment(\.dismiss) private var dismiss
 
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         NavigationStack {
             ZoomableImage(image: image)
+                .opacity(scenePhase == .active ? 1 : 0)
                 .ignoresSafeArea(edges: .bottom)
                 .background(Color.black.ignoresSafeArea())
                 .navigationTitle("PC screen")

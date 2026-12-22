@@ -20,7 +20,7 @@ struct SettingsView: View {
             Form {
                 Section {
                     if editingKey || !s.hasGeminiKey {
-                        SecureField("Paste your API key", text: $key)
+                        SecureField("API key", text: $key, prompt: Text("Paste your API key").foregroundStyle(Theme.placeholder))
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                         Button("Save key") {
@@ -40,17 +40,19 @@ struct SettingsView: View {
                         Button("Remove key", role: .destructive) { s.setGeminiKey("") }
                     }
                 } header: {
-                    Text("Gemini, optional")
+                    Text("Gemini, optional").textCase(nil)
                 } footer: {
                     Text("Adds open questions and conversation. Without it, timers, the torch, battery, calls, apps and sites still work. The key stays in this iPhone's Keychain and is sent only to Google.")
                 }
 
-                Section("Appearance and voice") {
+                Section {
                     accentRow(selection: $s.accent)
                     Toggle("Spoken replies", isOn: $s.spoken)
                     Picker("Language", selection: $s.language) {
                         ForEach(AppLanguage.allCases) { Text($0.title).tag($0) }
                     }
+                } header: {
+                    Text("Appearance and voice").textCase(nil)
                 }
 
                 Section {
@@ -67,7 +69,7 @@ struct SettingsView: View {
                         Button("Pair a PC") { model.showPair = true }
                     }
                 } header: {
-                    Text("PC link")
+                    Text("PC link").textCase(nil)
                 } footer: {
                     Text("iPhone pauses the link while KRATOS is in the background. It reconnects when you come back.")
                 }
@@ -77,15 +79,15 @@ struct SettingsView: View {
                         Toggle(opTitles[op] ?? op, isOn: Binding(get: { s.isAllowed(op) }, set: { s.setAllowed(op, $0) }))
                     }
                 } header: {
-                    Text("What the PC may do here")
+                    Text("What the PC may do here").textCase(nil)
                 } footer: {
-                    Text("Links, the torch, ringing and the clipboard work only while KRATOS is open. Timers and alarms arrive as notifications. The PC can never run code on this iPhone.")
+                    Text("Links and the clipboard start off. They, the torch and ringing work only while KRATOS is open. Timers and alarms arrive as notifications. The PC can never run code on this iPhone.")
                 }
 
                 Section {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0")
                 } header: {
-                    Text("About")
+                    Text("About").textCase(nil)
                 } footer: {
                     Text("No account and no analytics.")
                 }
@@ -94,7 +96,6 @@ struct SettingsView: View {
             .background(Theme.background.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("Settings")
-            .toolbarBackground(Theme.background, for: .navigationBar)
         }
     }
 

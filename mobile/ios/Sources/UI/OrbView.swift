@@ -43,12 +43,15 @@ private final class OrbMotion {
     var angle = 0.6
     var beat = 1.7
     var clock = 0.0
+    var level = 0.0
     private var last: Double?
 
-    func advance(to now: Double, target: OrbLook) {
+    func advance(to now: Double, target: OrbLook, heard: Double) {
         let dt = min(max(now - (last ?? now), 0), 0.1)
         last = now
         look.ease(toward: target, by: 1 - exp(-dt * 6))
+        // Fast attack, slower release, so syllables read as pulses.
+        level += (heard - level) * (1 - exp(-dt * (heard > level ? 24 : 8)))
         angle += look.speed * dt
         beat += look.rate * dt
         clock += dt
@@ -56,6 +59,7 @@ private final class OrbMotion {
 
     func settle(_ target: OrbLook) {
         look = target
+        level = 0
         last = nil
     }
 }
@@ -65,18 +69,24 @@ struct OrbView: View {
     var phase: OrbPhase
     var accent: Color
     var frozen = false
+    var meter: AudioMeter? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var motion = OrbMotion()
 
-    private static let points: [SIMD3<Double>] = (0..<320).map { i in
-        let n = 320.0
-        let y = 1 - 2 * (Double(i) + 0.5) / n
-        let r = (1 - y * y).squareRoot()
-        let a = Double(i) * 2.399963229728653
-        return SIMD3(cos(a) * r, y, sin(a) * r)
+    private static func sphere(_ count: Int) -> [SIMD3<Double>] {
+        (0..<count).map { i in
+            let y = 1 - 2 * (Double(i) + 0.5) / Double(count)
+            let r = (1 - y * y).squareRoot()
+            let a = Double(i) * 2.399963229728653
+            return SIMD3(cos(a) * r, y, sin(a) * r)
+        }
     }
+
+    private static let shell = sphere(360)
+    /// A smaller shell turning the other way gives the sphere depth.
+    private static let inner = sphere(120)
 
     var body: some View {
         let still = reduceMotion || frozen
@@ -86,7 +96,8 @@ struct OrbView: View {
                 if still {
                     motion.settle(target)
                 } else {
-                    motion.advance(to: timeline.date.timeIntervalSinceReferenceDate, target: target)
+                    motion.advance(to: timeline.date.timeIntervalSinceReferenceDate, target: target,
+                                   heard: Double(meter?.level ?? 0))
                 }
                 draw(&context, size: size)
             }
@@ -100,40 +111,32 @@ struct OrbView: View {
     private func draw(_ context: inout GraphicsContext, size: CGSize) {
         let m = motion.look
         let t = motion.clock
+        let voice = motion.level * m.listen
         let centre = CGPoint(x: size.width / 2, y: size.height / 2)
         let half = min(size.width, size.height) / 2
-        let radius = half * 0.62 * (1 + m.amp * sin(motion.beat))
+        let radius = half * 0.62 * (1 + m.amp * sin(motion.beat) + 0.16 * voice)
 
-        let halo = CGRect(x: centre.x - half, y: centre.y - half, width: half * 2, height: half * 2)
-        context.fill(Path(ellipseIn: halo), with: .radialGradient(
-            Gradient(colors: [accent.opacity(m.glow), accent.opacity(m.glow * 0.35), .clear]),
+        let glow = m.glow + 0.22 * voice
+        context.fill(circle(centre, half), with: .radialGradient(
+            Gradient(colors: [accent.opacity(glow), accent.opacity(glow * 0.35), .clear]),
             center: centre, startRadius: 0, endRadius: half))
 
-        let ca = cos(motion.angle), sa = sin(motion.angle)
-        // A fixed tilt so the poles are not dead centre top and bottom.
-        let ct = cos(0.35), st = sin(0.35)
-        let scale = half / 110
         context.blendMode = .plusLighter
-        for p in Self.points {
-            let x = p.x * ca + p.z * sa
-            let z0 = -p.x * sa + p.z * ca
-            let y = p.y * ct - z0 * st
-            let z = p.y * st + z0 * ct
-            var r = radius
-            if m.speak > 0.01 { r *= 1 + 0.07 * m.speak * sin(t * 9 + p.y * 6 + p.x * 4) }
-            if m.listen > 0.01 { r *= 1 + 0.035 * m.listen * sin(t * 6 + p.y * 9) }
-            let depth = (z + 1) / 2
-            let dot = (0.9 + 2.2 * depth) * scale
-            let at = CGPoint(x: centre.x + x * r, y: centre.y + y * r)
-            context.fill(Path(ellipseIn: CGRect(x: at.x - dot / 2, y: at.y - dot / 2, width: dot, height: dot)),
-                         with: .color(accent.opacity(0.10 + 0.90 * depth * depth)))
-        }
+        let scale = max(half / 110, 0.85)
+        dots(Self.inner, in: &context, centre: centre, radius: radius * 0.56, angle: -motion.angle * 1.6,
+             scale: scale * 0.8, strength: 0.55, ripple: 0)
+        dots(Self.shell, in: &context, centre: centre, radius: radius, angle: motion.angle,
+             scale: scale, strength: 1, ripple: voice)
 
-        // A soft core gives the sphere a centre of light.
-        let core = radius * 0.55
-        context.fill(Path(ellipseIn: CGRect(x: centre.x - core, y: centre.y - core, width: core * 2, height: core * 2)),
-                     with: .radialGradient(Gradient(colors: [accent.opacity(0.22 + m.glow * 0.4), .clear]),
-                                           center: centre, startRadius: 0, endRadius: core))
+        // The reactor: a white-hot centre inside an accent bloom.
+        let core = radius * (0.50 + 0.10 * voice)
+        context.fill(circle(centre, core), with: .radialGradient(
+            Gradient(colors: [accent.opacity(0.30 + glow * 0.4), accent.opacity(0.08), .clear]),
+            center: centre, startRadius: 0, endRadius: core))
+        let spark = radius * (0.17 + 0.06 * voice)
+        context.fill(circle(centre, spark), with: .radialGradient(
+            Gradient(colors: [.white.opacity(0.75), accent.opacity(0.45), .clear]),
+            center: centre, startRadius: 0, endRadius: spark))
         context.blendMode = .normal
 
         if m.think > 0.01 {
@@ -146,9 +149,34 @@ struct OrbView: View {
             }
         }
         if m.listen > 0.01 {
-            let g = radius * (1.24 + 0.05 * sin(t * 3.2))
-            context.stroke(Path(ellipseIn: CGRect(x: centre.x - g, y: centre.y - g, width: g * 2, height: g * 2)),
-                           with: .color(accent.opacity(0.40 * m.listen)), lineWidth: 1.5)
+            context.stroke(circle(centre, radius * (1.20 + 0.04 * sin(t * 3.2) + 0.14 * voice)),
+                           with: .color(accent.opacity((0.30 + 0.35 * voice) * m.listen)), lineWidth: 1.5)
+        }
+    }
+
+    private func circle(_ centre: CGPoint, _ radius: Double) -> Path {
+        Path(ellipseIn: CGRect(x: centre.x - radius, y: centre.y - radius, width: radius * 2, height: radius * 2))
+    }
+
+    private func dots(_ points: [SIMD3<Double>], in context: inout GraphicsContext, centre: CGPoint, radius: Double,
+                      angle: Double, scale: Double, strength: Double, ripple: Double) {
+        let m = motion.look
+        let t = motion.clock
+        let ca = cos(angle), sa = sin(angle)
+        // A fixed tilt so the poles are not dead centre top and bottom.
+        let ct = cos(0.35), st = sin(0.35)
+        for p in points {
+            let x = p.x * ca + p.z * sa
+            let z0 = -p.x * sa + p.z * ca
+            let y = p.y * ct - z0 * st
+            let z = p.y * st + z0 * ct
+            var r = radius
+            if m.speak > 0.01 { r *= 1 + 0.07 * m.speak * sin(t * 9 + p.y * 6 + p.x * 4) }
+            if m.listen > 0.01 { r *= 1 + (0.03 * m.listen + 0.10 * ripple) * sin(t * 6 + p.y * 9) }
+            let depth = (z + 1) / 2
+            let dot = (0.9 + 2.2 * depth) * scale
+            context.fill(Path(ellipseIn: CGRect(x: centre.x + x * r - dot / 2, y: centre.y + y * r - dot / 2, width: dot, height: dot)),
+                         with: .color(accent.opacity((0.10 + 0.90 * depth * depth) * strength)))
         }
     }
 }

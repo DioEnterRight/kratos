@@ -11,7 +11,8 @@ struct PairSheet: View {
         NavigationStack {
             Group {
                 if let p = model.link.pendingPairing {
-                    ConfirmPairView(link: p)
+                    // A second link must not inherit the first one's progress or error.
+                    ConfirmPairView(link: p).id(p.id)
                 } else {
                     scanner
                 }
@@ -34,8 +35,14 @@ struct PairSheet: View {
                 }
                 .frame(height: 280)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.card, style: .continuous))
+                .overlay {
+                    ViewfinderCorners()
+                        .stroke(model.settings.accent.color, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+                        .frame(width: 184, height: 184)
+                        .allowsHitTesting(false)
+                }
                 .accessibilityLabel("Camera, looking for the pairing code")
-                TextField("Or paste the pairing link", text: $pasted)
+                TextField("Pairing link", text: $pasted, prompt: Text("Or paste the pairing link").foregroundStyle(Theme.placeholder))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
@@ -84,12 +91,13 @@ struct ConfirmPairView: View {
                     point("iphone", "The PC can do a few safe things here, like a timer or the torch. You can switch each one off.")
                     point("lock", "Only continue if this is your own PC and you just asked for the code.")
                 }
-                if let old = model.link.pc, old.name != link.name {
+                if let old = model.link.pc {
                     Text("This replaces the pairing with \(old.name).").font(.footnote).foregroundStyle(.orange)
                 }
-                if let host = link.hosts.first {
-                    Text("Found at \(host)").font(.footnote).foregroundStyle(.secondary)
-                }
+                Text((link.hosts.count == 1 ? "Address " : "Addresses ") + link.hosts.joined(separator: ", "))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                 if let error { Text(error).font(.subheadline).foregroundStyle(.orange).multilineTextAlignment(.center) }
             }
             .padding(.horizontal, 24)

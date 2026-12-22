@@ -35,6 +35,13 @@ final class MemoryTransport: LinkTransport {
     }
 }
 
+/// A Keychain that refuses writes.
+final class ReadOnlyStore: SecretStore {
+    func get(_ account: String) -> Data? { nil }
+    @discardableResult func set(_ data: Data, for account: String) -> Bool { false }
+    func delete(_ account: String) {}
+}
+
 /// The PC role of KRATOS Link v1, just enough for tests.
 final class FakePC: @unchecked Sendable {
     let pairingId = "p-test"

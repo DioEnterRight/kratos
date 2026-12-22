@@ -5,6 +5,8 @@ enum Theme {
     static let background = Color(red: 0.035, green: 0.037, blue: 0.043)
     static let surface = Color.white.opacity(0.06)
     static let field = Color.white.opacity(0.09)
+    /// Placeholder text on a field still passes 4.5:1.
+    static let placeholder = Color(white: 0.64)
     /// White on this passes 4.5:1.
     static let danger = Color(red: 0.80, green: 0.16, blue: 0.17)
     static let margin: CGFloat = 16
@@ -84,5 +86,29 @@ struct QuietButtonStyle: ButtonStyle {
                 .scaleEffect(configuration.isPressed ? 0.97 : 1)
                 .animation(.snappy(duration: 0.18), value: configuration.isPressed)
         }
+    }
+}
+
+/// Round icon buttons: feedback on touch down.
+struct PressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .animation(.snappy(duration: 0.18), value: configuration.isPressed)
+    }
+}
+
+/// Corner marks over the camera, showing where to hold the code.
+struct ViewfinderCorners: Shape {
+    func path(in rect: CGRect) -> Path {
+        let arm = min(rect.width, rect.height) * 0.18
+        var path = Path()
+        for (corner, dx, dy) in [(CGPoint(x: rect.minX, y: rect.minY), 1.0, 1.0), (CGPoint(x: rect.maxX, y: rect.minY), -1.0, 1.0),
+                                 (CGPoint(x: rect.minX, y: rect.maxY), 1.0, -1.0), (CGPoint(x: rect.maxX, y: rect.maxY), -1.0, -1.0)] {
+            path.move(to: CGPoint(x: corner.x, y: corner.y + dy * arm))
+            path.addLine(to: corner)
+            path.addLine(to: CGPoint(x: corner.x + dx * arm, y: corner.y))
+        }
+        return path
     }
 }

@@ -27,6 +27,21 @@ final class PairingTests: XCTestCase {
         XCTAssertNil(PairingLink.parse(good.replacingOccurrences(of: "h=192.168.1.2", with: "h=evil.com/x")))
         XCTAssertNil(PairingLink.parse(good.replacingOccurrences(of: key, with: "AAAA")))
         XCTAssertNil(PairingLink.parse("not a link"))
+        // Only hosts on this network.
+        for host in ["8.8.8.8", "evil.example.com", "localhost", "127.0.0.1", "172.32.0.1", "100.128.0.1",
+                     "192.169.0.1", "2001:db8::1", "::1", "pc.local.example.com", "0x0a000001", "10.0.0.1.5"] {
+            XCTAssertNil(PairingLink.parse(good.replacingOccurrences(of: "h=192.168.1.2", with: "h=\(host)")), host)
+        }
+        for host in ["10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.0.4", "169.254.10.1", "100.64.0.1",
+                     "100.127.9.9", "fd12:3456::1", "fe80::1", "My-PC.local", "my_pc.local"] {
+            XCTAssertNotNil(PairingLink.parse(good.replacingOccurrences(of: "h=192.168.1.2", with: "h=\(host)")), host)
+        }
+        // One stray host spoils the link.
+        XCTAssertNil(PairingLink.parse(good.replacingOccurrences(of: "h=192.168.1.2", with: "h=192.168.1.2,8.8.8.8")))
+        XCTAssertNotNil(PairingLink.parse(good.replacingOccurrences(of: "h=192.168.1.2", with: "h=127.0.0.1"), allowLoopback: true))
+        let nine = (1...9).map { "10.0.0.\($0)" }.joined(separator: ",")
+        XCTAssertNil(PairingLink.parse(good.replacingOccurrences(of: "h=192.168.1.2", with: "h=\(nine)")))
+        XCTAssertNil(PairingLink.parse(good.replacingOccurrences(of: "i=abc", with: "i=" + String(repeating: "a", count: 65))))
         XCTAssertEqual(PairingLink.parse("  " + good + "\n")?.name, "PC")
     }
 

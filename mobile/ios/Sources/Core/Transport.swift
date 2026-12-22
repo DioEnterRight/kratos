@@ -57,7 +57,7 @@ enum Handshake {
         try await t.send(text: JSON.encode(["t": "hello", "v": 1, "mode": mode, "id": id,
                                             "epk": B64.url(epk), "n": B64.url(nonce)]))
         guard case .text(let s) = try await t.receive(), let o = JSON.parse(s) else { throw LinkError.proto("hello") }
-        if o["t"] as? String == "error" { throw LinkError.server(o["code"] as? String ?? "error") }
+        if o["t"] as? String == "error" { throw LinkError.handshake(code: o["code"]) }
         guard o["t"] as? String == "hello",
               let pcEpk = (o["epk"] as? String).flatMap(B64.fromURL), pcEpk.count == 65,
               let pcN = (o["n"] as? String).flatMap(B64.fromURL), pcN.count == 16,

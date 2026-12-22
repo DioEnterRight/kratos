@@ -55,7 +55,7 @@ final class Settings {
         accent = Accent(rawValue: defaults.string(forKey: "accent") ?? "") ?? .cyan
         spoken = defaults.object(forKey: "spoken") as? Bool ?? true
         language = AppLanguage(rawValue: defaults.string(forKey: "language") ?? "") ?? .system
-        allowedOps = Set((defaults.array(forKey: "ops") as? [String]) ?? DeviceActions.supportedOps)
+        allowedOps = Set((defaults.array(forKey: "ops") as? [String]) ?? DeviceActions.defaultOps)
         hasGeminiKey = store.get(Self.keyAccount) != nil
     }
 

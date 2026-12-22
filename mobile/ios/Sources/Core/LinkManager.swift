@@ -17,6 +17,7 @@ final class LinkManager {
     }
 
     static let account = "pc"
+    static let maxAsk = 4000
 
     private(set) var status: Status = .unpaired
     private(set) var pc: PairedPC?
@@ -127,20 +128,26 @@ final class LinkManager {
                 try c.send(["t": "pair", "name": deviceName, "platform": "ios", "app": appVersion])
                 let m = try await withTimeout(10, onTimeout: { c.close() }) { try await c.receive() }
                 if m["t"] as? String == "error" { throw LinkError.server(m["code"] as? String ?? "error") }
-                guard m["t"] as? String == "paired", let id = m["id"] as? String, let key = m["key"] as? String,
-                      B64.fromURL(key)?.count == 32 else { throw LinkError.proto("paired") }
+                guard m["t"] as? String == "paired", let id = m["id"] as? String, !id.isEmpty, id.count <= 64,
+                      let key = m["key"] as? String, B64.fromURL(key)?.count == 32 else { throw LinkError.proto("paired") }
                 let p = PairedPC(deviceId: id, key: key, hosts: l.hosts, port: l.port,
-                                 name: (m["name"] as? String) ?? l.name)
+                                 name: String(((m["name"] as? String) ?? l.name).prefix(60)))
+                // Saved first: a pairing that would vanish on the next launch is a failure, said now.
+                guard let saved = try? JSONEncoder().encode(p), store.set(saved, for: Self.account) else {
+                    throw LinkError.storage
+                }
                 runTask?.cancel()
                 runTask = nil
                 teardown()
-                store.set((try? JSONEncoder().encode(p)) ?? Data(), for: Self.account)
                 pc = p
                 pendingPairing = nil
                 state = nil
                 lastError = nil
                 start()
                 return
+            } catch LinkError.storage {
+                t.close()
+                throw LinkError.storage
             } catch {
                 t.close()
                 last = error
@@ -310,6 +317,7 @@ final class LinkManager {
 
     /// `ok` is false when the PC refused or needs approval at the PC.
     func ask(_ text: String) async throws -> (text: String, ok: Bool) {
+        guard text.count <= Self.maxAsk else { throw LinkError.tooLarge }
         let m = try await request("ask", ["text": text], timeout: 120)
         return (m["text"] as? String ?? "", m["ok"] as? Bool ?? true)
     }

@@ -45,7 +45,10 @@ final class AppModel {
             guard let self else { return ActionResult(ok: false, text: "unavailable") }
             return await self.actions.runDo(op: op, args: args, allowed: self.settings.allowedOps)
         }
-        l.onEvent = { e in Notifier.show(title: e.title, body: e.text) }
+        l.onEvent = { [weak s] e in
+            guard s?.isAllowed("notify") == true else { return }
+            Notifier.show(title: e.title, body: e.text)
+        }
         actions.speak = { [weak self] t in
             guard let self else { return }
             self.voice.speak(t, language: self.settings.language)
@@ -65,6 +68,7 @@ final class AppModel {
         guard !started else { return }
         started = true
         UNUserNotificationCenter.current().delegate = NotificationDelegate.shared
+        Notifier.register()
         guard !demo else { return }
         link.start()
         monitor.pathUpdateHandler = { [weak self] path in

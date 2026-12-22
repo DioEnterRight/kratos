@@ -11,6 +11,14 @@ enum LinkError: Error, Equatable, LocalizedError {
     case refused(String)
     case proto(String)
     case unpaired
+    case storage
+
+    /// An error frame before the handshake is unauthenticated: keep only codes the protocol names.
+    static func handshake(code: Any?) -> LinkError {
+        let known = ["version", "unknown", "expired", "auth", "busy"]
+        guard let code = code as? String, known.contains(code) else { return .server("error") }
+        return .server(code)
+    }
 
     /// Plain words for people; codes and protocol detail stay out of the UI.
     var errorDescription: String? {
@@ -32,6 +40,7 @@ enum LinkError: Error, Equatable, LocalizedError {
         case .tooLarge: return "That is too large to send."
         case .refused(let why): return why
         case .unpaired: return "The PC removed this phone."
+        case .storage: return "This iPhone could not save the pairing. Unlock it, show a new code and try again."
         }
     }
 }

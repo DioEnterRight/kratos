@@ -3,6 +3,7 @@ import AudioToolbox
 import Foundation
 import Observation
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 struct ActionResult {
@@ -17,6 +18,8 @@ final class DeviceActions {
     nonisolated static let allowedURLSchemes: Set<String> = ["http", "https", "tel", "mailto", "geo"]
     /// `do` ops this build can run; the user can switch each one off.
     nonisolated static let supportedOps = ["notify", "say", "ring", "open_url", "torch", "clip_set", "clip_get", "battery", "timer", "alarm", "dial"]
+    /// On until switched off. The clipboard and links reach further, so the user turns those on.
+    nonisolated static let defaultOps = supportedOps.filter { !["open_url", "clip_set", "clip_get"].contains($0) }
 
     /// True while a PC-requested ring is sounding; the UI offers a stop button.
     private(set) var ringing = false
@@ -43,6 +46,7 @@ final class DeviceActions {
             f.dateStyle = .full
             f.timeStyle = .none
             return ActionResult(ok: true, text: f.string(from: Date()))
+        case .calculate(let sum): return ActionResult(ok: true, text: sum)
         case .openURL(let u):
             let r = await open(u)
             guard r.ok, let host = u.host else { return r }
@@ -60,7 +64,7 @@ final class DeviceActions {
             let r = await open(u)
             return r.ok ? ActionResult(ok: true, text: "Opened the call sheet for \(num). Tap Call to dial.") : r
         case .notify(let title, let text):
-            let ok = await schedule(title: title, body: text, after: 1)
+            let ok = await schedule(title: title, body: text, after: 1, category: Notifier.fromPC)
             return ActionResult(ok: ok, text: ok ? "Notified." : "Notifications are off for KRATOS.")
         case .say(let t):
             speak(t)
@@ -68,7 +72,7 @@ final class DeviceActions {
         case .ring(let on): return ring(on)
         case .clipSet(let t):
             guard isActive else { return ActionResult(ok: false, text: "Open KRATOS on the phone to use the clipboard.") }
-            UIPasteboard.general.string = t
+            Self.copyFromPC(t)
             return ActionResult(ok: true, text: "Clipboard set.")
         case .clipGet:
             guard isActive else { return ActionResult(ok: false, text: "Open KRATOS on the phone to use the clipboard.") }
@@ -122,6 +126,12 @@ final class DeviceActions {
         return u
     }
 
+    /// Text from the PC is not handed to other devices (Universal Clipboard) and does not linger.
+    static func copyFromPC(_ text: String) {
+        UIPasteboard.general.setItems([[UTType.plainText.identifier: text]],
+                                      options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)])
+    }
+
     // MARK: pieces
 
     private func open(_ u: URL) async -> ActionResult {
@@ -141,11 +151,12 @@ final class DeviceActions {
         return ActionResult(ok: ok, text: ok ? "Opening \(name.capitalized)." : "Could not open \(name).")
     }
 
-    private func schedule(title: String, body: String, after seconds: TimeInterval) async -> Bool {
-        await add(title: title, body: body, trigger: UNTimeIntervalNotificationTrigger(timeInterval: max(1, seconds), repeats: false))
+    private func schedule(title: String, body: String, after seconds: TimeInterval, category: String) async -> Bool {
+        await add(title: title, body: body, category: category,
+                  trigger: UNTimeIntervalNotificationTrigger(timeInterval: max(1, seconds), repeats: false))
     }
 
-    private func add(title: String, body: String, trigger: UNNotificationTrigger) async -> Bool {
+    private func add(title: String, body: String, category: String = Notifier.reminder, trigger: UNNotificationTrigger) async -> Bool {
         let center = UNUserNotificationCenter.current()
         let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
         guard granted else { return false }
@@ -153,6 +164,7 @@ final class DeviceActions {
         c.title = title
         c.body = body
         c.sound = .default
+        c.categoryIdentifier = category
         do {
             try await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: trigger))
             return true

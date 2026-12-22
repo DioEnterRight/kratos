@@ -8,7 +8,7 @@ final class EndToEndTests: XCTestCase {
         guard let raw = ProcessInfo.processInfo.environment["KRATOS_LINK_URL"], !raw.isEmpty else {
             throw XCTSkip("KRATOS_LINK_URL not set")
         }
-        let link = try XCTUnwrap(PairingLink.parse(raw), "KRATOS_LINK_URL is not a kratos://pair link")
+        let link = try XCTUnwrap(PairingLink.parse(raw, allowLoopback: true), "KRATOS_LINK_URL is not a kratos://pair link")
         let mgr = LinkManager(store: MemoryStore(), deviceName: "iOS e2e", appVersion: "e2e")
         var ops: [String] = []
         mgr.capabilities = { DeviceActions.supportedOps }

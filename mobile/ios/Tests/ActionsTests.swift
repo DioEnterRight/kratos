@@ -46,6 +46,11 @@ final class ActionsTests: XCTestCase {
         let store = MemoryStore()
         let s = Settings(defaults: d, store: store)
         XCTAssertFalse(s.hasGeminiKey)
+        // The clipboard and links are off until the user turns them on.
+        XCTAssertFalse(s.isAllowed("clip_get"))
+        XCTAssertFalse(s.isAllowed("clip_set"))
+        XCTAssertFalse(s.isAllowed("open_url"))
+        XCTAssertTrue(s.isAllowed("battery"))
         s.setGeminiKey("  abc ")
         XCTAssertEqual(s.geminiKey, "abc")
         XCTAssertTrue(s.hasGeminiKey)
