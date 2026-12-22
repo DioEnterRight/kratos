@@ -1278,15 +1278,10 @@ impl HudState {
                 }
             }
             KratosEvent::Phone { view, open } => {
-                if open && !self.settings.open {
+                if self.settings.apply_phone(*view, open) {
+                    self.open_settings();
                     self.push_effect(Effect::Summon);
                 }
-                self.settings.apply_phone(*view, open);
-                if self.settings.open {
-                    self.unlock();
-                    self.line.focused = false;
-                }
-                self.drain_settings();
             }
             KratosEvent::Routines { view } => {
                 if self.settings.apply_routines(*view) {

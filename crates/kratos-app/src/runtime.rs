@@ -1504,6 +1504,8 @@ pub fn vault_load(hooks: &dyn PlatformHooks, name: &str) -> Option<String> {
         .system_control("secret_load", &json!({ "name": name }))
         .ok()
         .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_string))
+        // an empty value is no key
+        .filter(|v| !v.is_empty())
 }
 
 /// Fill every configured secret name the environment left unset from the vault.

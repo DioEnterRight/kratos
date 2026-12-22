@@ -13,17 +13,19 @@ use crate::hud::text::{FontFace, TextStyle};
 use crate::hud::theme::{mix, Rgb};
 use crate::hud::ui::BuildOutput;
 
-const BACK: Rgb = [0.043, 0.051, 0.072];
-const PRIMARY: Rgb = [0.95, 0.96, 0.98];
-const SECONDARY: Rgb = [0.70, 0.73, 0.80];
-const FAINT: Rgb = [0.48, 0.51, 0.58];
+// Colours are linear light (blending happens before the sRGB encode), so the
+// alphas for hairlines and washes are far smaller than they would be in sRGB.
+const BACK: Rgb = [0.0044, 0.0054, 0.0100];
+const PRIMARY: Rgb = [0.87, 0.89, 0.955];
+const SECONDARY: Rgb = [0.42, 0.46, 0.57];
+const FAINT: Rgb = [0.20, 0.22, 0.30];
 
 fn alpha(c: &Ctx) -> f32 {
     c.st.settings.appear.value.clamp(0.0, 1.0)
 }
 
 fn frame(c: &Ctx) -> Frame {
-    Frame { width: c.l.width, height: c.l.height, unit: c.l.text_k, dpi: c.l.dpi }
+    Frame { floor: c.l.capsule.y, ..Frame::window(c.l.width, c.l.height, c.l.dpi) }
 }
 
 fn style(ink: &Ink, font: Font, color: [f32; 4]) -> TextStyle {
@@ -119,14 +121,26 @@ impl Paint<'_, '_> {
         let a = self.a * dim;
         let col = if danger { self.c.alert } else { self.c.acc };
         let radius = (face.h * 0.5).min(12.0 * self.u);
-        let base = if selected { 0.30 } else { 0.07 };
-        p.fill(face, radius, rgba(mix(col, WHITE, 0.15), (base + 0.10 * hover) * a));
+        let base = if selected { 0.20 } else { 0.008 };
+        p.fill(face, radius, rgba(if selected || danger { col } else { PRIMARY }, (base + 0.025 * hover) * a));
         if held > 0.0 {
             p.fill(Rect::new(face.x, face.y, (face.w * held).max(radius), face.h), radius, rgba(col, 0.55 * a));
         }
-        let edge = if selected { 0.95 } else { 0.30 + 0.35 * hover };
-        p.ring_rect(face, radius, 1.0_f32.max(self.u), rgba(mix(col, WHITE, 0.3), edge * a));
-        let color = if danger { mix(self.c.alert, WHITE, 0.45) } else { PRIMARY };
+        let edge = if selected {
+            0.85
+        } else if danger {
+            0.22 + 0.4 * hover
+        } else {
+            0.05 + 0.20 * hover
+        };
+        p.ring_rect(face, radius, 1.0_f32.max(self.u), rgba(if selected || danger { col } else { PRIMARY }, edge * a));
+        let color = if danger {
+            mix(self.c.alert, WHITE, 0.3)
+        } else if selected {
+            PRIMARY
+        } else {
+            mix(SECONDARY, PRIMARY, 0.6 + 0.4 * hover)
+        };
         self.centred(ink, text, face, Font::Button, color, dim * if selected { 1.0 } else { 0.92 });
     }
 
@@ -145,7 +159,7 @@ impl Paint<'_, '_> {
                     r.right() - 12.0 * u,
                     b.rect.bottom() + 4.0 * u,
                     1.0_f32.max(u),
-                    rgba(c.acc, 0.22 * self.a),
+                    rgba(c.acc, 0.10 * self.a),
                     0.0,
                 );
             } else {
@@ -165,16 +179,16 @@ impl Paint<'_, '_> {
             self.lines(ink, &b.lines, b.rect, b.font, color, 1.0);
         }
         if !heading {
-            p.rule(r.x + 12.0 * u, r.bottom() - 0.5, r.right() - 12.0 * u, r.bottom() - 0.5, 1.0, rgba(PRIMARY, 0.07 * self.a), 0.0);
+            p.rule(r.x + 12.0 * u, r.bottom() - 0.5, r.right() - 12.0 * u, r.bottom() - 0.5, 1.0, rgba(PRIMARY, 0.014 * self.a), 0.0);
         }
 
         let focus = panel.focus.filter(|f| f.0 == row.id).map(|f| f.1);
         match (&row.control, placed.frame) {
             (Control::Field { editing, text, secret, .. }, Some(f)) => {
                 let empty = secret.map_or(text.is_empty(), |n| n == 0);
-                p.fill(f, 12.0 * u, rgba([0.0; 3], 0.35 * self.a));
+                p.fill(f, 12.0 * u, rgba(PRIMARY, 0.006 * self.a));
                 let hv = self.hover(SettingsHit::Row(row.id, 0));
-                let edge = if *editing { 0.95 } else { 0.22 + 0.3 * hv };
+                let edge = if *editing { 0.9 } else { 0.05 + 0.15 * hv };
                 p.ring_rect(f, 12.0 * u, 1.0_f32.max(u), rgba(if *editing { c.acc } else { PRIMARY }, edge * self.a * dim));
                 if let Some(b) = &placed.value {
                     self.lines(ink, &b.lines, b.rect, b.font, if empty { FAINT } else { PRIMARY }, dim);
@@ -184,12 +198,12 @@ impl Paint<'_, '_> {
                 }
             }
             (Control::Multiline { editing, text, .. }, Some(f)) => {
-                p.fill(f, 12.0 * u, rgba([0.0; 3], 0.35 * self.a));
+                p.fill(f, 12.0 * u, rgba(PRIMARY, 0.006 * self.a));
                 p.ring_rect(
                     f,
                     12.0 * u,
                     1.0_f32.max(u),
-                    rgba(if *editing { c.acc } else { PRIMARY }, if *editing { 0.95 } else { 0.22 } * self.a),
+                    rgba(if *editing { c.acc } else { PRIMARY }, if *editing { 0.9 } else { 0.05 } * self.a),
                 );
                 if let Some(b) = &placed.value {
                     self.lines(ink, &b.lines, b.rect, b.font, if text.is_empty() { FAINT } else { PRIMARY }, dim);
@@ -203,8 +217,8 @@ impl Paint<'_, '_> {
                 }
             }
             (Control::Stepper(_), Some(f)) => {
-                p.fill(f, 12.0 * u, rgba([0.0; 3], 0.28 * self.a));
-                p.ring_rect(f, 12.0 * u, 1.0_f32.max(u), rgba(PRIMARY, 0.18 * self.a * dim));
+                p.fill(f, 12.0 * u, rgba(PRIMARY, 0.006 * self.a));
+                p.ring_rect(f, 12.0 * u, 1.0_f32.max(u), rgba(PRIMARY, 0.045 * self.a * dim));
                 if let Some(b) = &placed.value {
                     self.centred(ink, &b.lines, b.rect, b.font, PRIMARY, dim);
                 }
@@ -214,7 +228,7 @@ impl Paint<'_, '_> {
                 let knob = f.x + f.w * (*at as f32 + 0.5) / n as f32;
                 let h = (4.0 * u).max(3.0);
                 let track = Rect::new(f.x, f.cy() - h * 0.5, f.w, h);
-                p.fill(track, h * 0.5, rgba(PRIMARY, 0.14 * self.a * dim));
+                p.fill(track, h * 0.5, rgba(PRIMARY, 0.04 * self.a * dim));
                 p.fill(Rect::new(f.x, track.y, knob - f.x, h), h * 0.5, rgba(c.acc, 0.85 * self.a * dim));
                 p.glow(knob, f.cy(), 12.0 * u, rgba(c.acc, 0.25 * self.a * dim));
                 let size = 18.0 * u;
@@ -239,8 +253,8 @@ impl Paint<'_, '_> {
                 Control::Toggle(on) => {
                     let f = part.face;
                     let col = if *on { c.acc } else { PRIMARY };
-                    p.fill(f, f.h * 0.5, rgba(col, (if *on { 0.45 } else { 0.10 } + 0.08 * hv) * self.a * dim));
-                    p.ring_rect(f, f.h * 0.5, 1.0_f32.max(u), rgba(col, if *on { 0.95 } else { 0.40 } * self.a * dim));
+                    p.fill(f, f.h * 0.5, rgba(col, (if *on { 0.55 } else { 0.015 } + 0.04 * hv) * self.a * dim));
+                    p.ring_rect(f, f.h * 0.5, 1.0_f32.max(u), rgba(col, if *on { 0.9 } else { 0.12 } * self.a * dim));
                     let d = f.h - 8.0 * u;
                     let kx = if *on { f.right() - f.h * 0.5 } else { f.x + f.h * 0.5 };
                     let knob = if *on { mix(c.acc, WHITE, 0.8) } else { SECONDARY };
@@ -271,7 +285,7 @@ impl Paint<'_, '_> {
                 Control::Slider { .. } => {}
                 Control::Stepper(_) => {
                     if hv > 0.01 {
-                        p.fill(part.face, 10.0 * u, rgba(PRIMARY, 0.12 * hv * self.a));
+                        p.fill(part.face, 10.0 * u, rgba(PRIMARY, 0.03 * hv * self.a));
                     }
                     self.centred(ink, &part.text, part.face, Font::Title, self.accent, dim);
                     if focused {
@@ -343,7 +357,7 @@ impl Paint<'_, '_> {
         ink.set_clip(Some(s.rail));
         let x = s.rail.x + 10.0 * u;
         if let (Some((first, _)), Some((last, _))) = (s.tabs.first(), s.tabs.last()) {
-            p.rule(x, first.cy(), x, last.cy(), 1.0_f32.max(u), rgba(c.acc, 0.25 * self.a), 2.0 * u);
+            p.rule(x, first.cy(), x, last.cy(), 1.0_f32.max(u), rgba(c.acc, 0.14 * self.a), 2.0 * u);
         }
         // the marker slides between sections
         let at = panel.rail.value.clamp(0.0, s.tabs.len().saturating_sub(1) as f32);
@@ -353,13 +367,13 @@ impl Paint<'_, '_> {
             let y = here.cy() + (next - here.cy()) * t;
             p.glow(x, y, 16.0 * u, rgba(c.acc, 0.45 * self.a));
             p.rule(x, y - 12.0 * u, x, y + 12.0 * u, (3.0 * u).max(2.0), rgba(mix(c.acc, WHITE, 0.6), self.a), 6.0 * u);
-            p.fill(Rect::new(x + 6.0 * u, y - here.h * 0.42, s.rail.w - 22.0 * u, here.h * 0.84), 10.0 * u, rgba(c.acc, 0.10 * self.a));
+            p.fill(Rect::new(x + 6.0 * u, y - here.h * 0.42, s.rail.w - 22.0 * u, here.h * 0.84), 10.0 * u, rgba(c.acc, 0.06 * self.a));
         }
         for (index, (r, lines)) in s.tabs.iter().enumerate() {
             let hit = SettingsHit::Rail(index as u8);
             let hv = self.hover(hit);
             let chosen = index == panel.section.index() && panel.search.is_empty();
-            p.rule(x - 3.0 * u, r.cy(), x + 3.0 * u, r.cy(), 1.0_f32.max(u), rgba(c.acc, 0.5 * self.a), 0.0);
+            p.rule(x - 3.0 * u, r.cy(), x + 3.0 * u, r.cy(), 1.0_f32.max(u), rgba(c.acc, 0.18 * self.a), 0.0);
             let color = if chosen { PRIMARY } else { mix(SECONDARY, PRIMARY, hv) };
             let st = style(ink, Font::Rail, rgba(color, self.a));
             let lh = ink.lh(&st);
@@ -385,7 +399,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     }
     let panel: &SettingsPanel = &c.st.settings;
     let u = c.l.text_k;
-    let paint = Paint { c, a, u, accent: mix(c.acc, WHITE, 0.55) };
+    let paint = Paint { c, a, u, accent: mix(c.acc, WHITE, 0.16) };
     let rows = panel.rows();
     let titles: Vec<&str> = Section::ALL.iter().map(|s| s.title()).collect();
     let mut measure = InkMeasure(ink);
@@ -413,13 +427,13 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
 
     // the screen behind is out of reach while Settings is open
     let whole = Rect::new(0.0, 0.0, c.l.width, c.l.height);
-    p.fill(whole, 0.0, rgba([0.0; 3], 0.45 * a));
+    p.fill(whole, 0.0, rgba([0.0; 3], 0.75 * a));
     let sheet = s.sheet;
     out.regions.push(Region::screen(Hit::Settings(SettingsHit::Sheet), sheet));
     p.shade(sheet.cx(), sheet.bottom(), sheet.w * 0.45, 0.2, rgba([0.0; 3], 0.45 * a));
-    p.fill(sheet, 20.0 * u, rgba(BACK, 0.95 * a));
-    p.ring_rect(sheet, 20.0 * u, 1.0_f32.max(u), rgba(c.acc, 0.28 * a));
-    p.streak(sheet.x + 40.0 * u, sheet.y + 1.0, sheet.right() - 40.0 * u, sheet.y + 1.0, 1.0_f32.max(u), rgba(WHITE, 0.30 * a), 6.0 * u);
+    p.fill(sheet, 20.0 * u, rgba(BACK, 0.99 * a));
+    p.ring_rect(sheet, 20.0 * u, 1.0_f32.max(u), rgba(c.acc, 0.20 * a));
+    p.streak(sheet.x + 40.0 * u, sheet.y + 1.0, sheet.right() - 40.0 * u, sheet.y + 1.0, 1.0_f32.max(u), rgba(WHITE, 0.05 * a), 3.0 * u);
 
     paint.lines(ink, &s.title.lines, s.title.rect, Font::Title, paint.accent, 1.0);
     paint.rail(p, ink, out, &s);
@@ -427,14 +441,14 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let hv = paint.hover(SettingsHit::Close);
     let col = mix(SECONDARY, c.alert, hv);
     let mark = Rect::centered(s.close.cx(), s.close.cy(), 16.0 * u, 16.0 * u);
-    p.fill(s.close.inset(4.0 * u), 10.0 * u, rgba(col, 0.12 * hv * a));
+    p.fill(s.close.inset(4.0 * u), 10.0 * u, rgba(col, 0.06 * hv * a));
     p.icon(mark, Icon::Cross, (1.6 * u).max(1.2), rgba(col, a));
     out.regions.push(Region::screen(Hit::Settings(SettingsHit::Close), s.close));
 
     let field = s.search.inset(3.0 * u);
     let searching = !panel.search.is_empty();
-    p.fill(field, field.h * 0.5, rgba([0.0; 3], 0.35 * a));
-    let edge = if searching { 0.9 } else { 0.18 + 0.3 * paint.hover(SettingsHit::Search) };
+    p.fill(field, field.h * 0.5, rgba(PRIMARY, 0.006 * a));
+    let edge = if searching { 0.9 } else { 0.045 + 0.15 * paint.hover(SettingsHit::Search) };
     p.ring_rect(field, field.h * 0.5, 1.0_f32.max(u), rgba(if searching { c.acc } else { PRIMARY }, edge * a));
     let shown = if searching { panel.search.clone() } else { "Type to find a setting".to_string() };
     let st = style(ink, Font::Label, rgba(if searching { PRIMARY } else { FAINT }, a));
@@ -471,6 +485,6 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
         let h = (s.column.h * s.column.h / total).max(32.0 * u);
         let y = s.column.y + (s.column.h - h) * (panel.scroll.get() / s.max_scroll).clamp(0.0, 1.0);
         let w = (4.0 * u).max(3.0);
-        p.fill(Rect::new(s.column.right() + 6.0 * u, y, w, h), w * 0.5, rgba(c.acc, 0.5 * a));
+        p.fill(Rect::new(s.column.right() + 6.0 * u, y, w, h), w * 0.5, rgba(c.acc, 0.35 * a));
     }
 }

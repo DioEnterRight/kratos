@@ -97,13 +97,15 @@ pub struct Frame {
     pub height: f32,
     pub unit: f32,
     pub dpi: f32,
+    /// The sheet stays above this line (the command bar, with its Stop button).
+    pub floor: f32,
 }
 
 impl Frame {
     /// The frame of a window, with the unit the HUD uses for text.
     pub fn window(width: f32, height: f32, dpi: f32) -> Self {
         let k = (width / 1600.0).min(height / 900.0);
-        Self { width, height, unit: k.max(0.82 * dpi), dpi }
+        Self { width, height, unit: k.max(0.82 * dpi), dpi, floor: height }
     }
 
     /// Smallest target: 44 reference px, never under 44 px on screen.
@@ -182,7 +184,8 @@ fn block(m: &mut dyn Measure, lines: Vec<String>, font: Font, x: f32, y: f32, w:
 }
 
 /// Buttons side by side, wrapping. Returns the parts and the height used.
-fn buttons(m: &mut dyn Measure, frame: &Frame, labels: &[String], first: u8, x: f32, y: f32, width: f32, right: bool) -> (Vec<Part>, f32) {
+fn buttons(m: &mut dyn Measure, frame: &Frame, labels: &[String], first: u8, area: Rect, right: bool) -> (Vec<Part>, f32) {
+    let (x, y, width) = (area.x, area.y, area.w);
     let (u, t) = (frame.unit, frame.target());
     let mut parts = Vec::new();
     let (mut cx, mut cy) = (x, y);
@@ -247,7 +250,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
 
     if let Control::Disclosure(open) = row.control {
         let text = if open { "Less" } else { "More" };
-        let (parts, h) = buttons(m, frame, &[text.to_string()], 0, x0, cy, inner, false);
+        let (parts, h) = buttons(m, frame, &[text.to_string()], 0, Rect::new(x0, cy, inner, 0.0), false);
         out.parts = parts;
         out.rect.h = h + 20.0 * u;
         return out;
@@ -311,7 +314,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
             bottom = bottom.max(sy + h);
         }
         Control::Segments { options, .. } => {
-            let (parts, h) = buttons(m, frame, options, 0, x0, below, inner, false);
+            let (parts, h) = buttons(m, frame, options, 0, Rect::new(x0, below, inner, 0.0), false);
             out.parts = parts;
             bottom = below + h;
         }
@@ -320,7 +323,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
                 Some(bx) => (bx, y + 8.0 * u, side.unwrap_or(inner)),
                 None => (x0, below, inner),
             };
-            let (parts, h) = buttons(m, frame, labels, 0, bx, by, bw, beside_x.is_some());
+            let (parts, h) = buttons(m, frame, labels, 0, Rect::new(bx, by, bw, 0.0), beside_x.is_some());
             out.parts = parts;
             bottom = bottom.max(by + h);
         }
@@ -369,7 +372,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
             out.parts.push(Part { part: 0, rect: box_rect, face: box_rect, text: Vec::new() });
             bottom = box_rect.bottom();
             if !labels.is_empty() {
-                let (parts, h) = buttons(m, frame, labels, 1, x0, bottom + 6.0 * u, inner, false);
+                let (parts, h) = buttons(m, frame, labels, 1, Rect::new(x0, bottom + 6.0 * u, inner, 0.0), false);
                 out.parts.extend(parts);
                 bottom += 6.0 * u + h;
             }
@@ -396,7 +399,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
             bottom = c.rect.bottom();
             out.counter = Some(c);
             if !labels.is_empty() {
-                let (parts, h) = buttons(m, frame, labels, 1, x0, bottom + 6.0 * u, inner, false);
+                let (parts, h) = buttons(m, frame, labels, 1, Rect::new(x0, bottom + 6.0 * u, inner, 0.0), false);
                 out.parts.extend(parts);
                 bottom += 6.0 * u + h;
             }
@@ -440,8 +443,9 @@ pub fn sheet(frame: &Frame) -> (Rect, f32, f32) {
     let rail_w = RAIL * u;
     let column_w = (COLUMN_MAX * u).min(frame.width - 2.0 * margin - rail_w - pad * 3.0);
     let w = rail_w + column_w + pad * 3.0;
-    let h = (frame.height - 2.0 * margin).min(900.0 * u);
-    (Rect::new(((frame.width - w) * 0.5).round(), ((frame.height - h) * 0.5).round(), w.round(), h.round()), rail_w, column_w)
+    let floor = frame.floor.min(frame.height);
+    let h = (floor - 2.0 * margin).min(900.0 * u);
+    (Rect::new(((frame.width - w) * 0.5).round(), ((floor - h) * 0.5).round(), w.round(), h.round()), rail_w, column_w)
 }
 
 /// The whole screen. `scroll` is in reference px; `selected` keeps the rail's

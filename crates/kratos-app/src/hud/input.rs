@@ -218,7 +218,8 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
     if pressed {
         state.note_activity();
         // Settings is modal: it takes the keyboard while it is open
-        if state.settings.open || state.settings.enroll.open {
+        // (an approval card on top keeps its own keys)
+        if (state.settings.open || state.settings.enroll.open) && !state.confirm_pending() {
             if let Some(consumed) = settings_key(state, key, text, pressed, repeat, mods) {
                 return consumed;
             }

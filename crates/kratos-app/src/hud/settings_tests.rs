@@ -290,14 +290,17 @@ fn every_section_fits_at_every_size_and_scale() {
     ];
     for mut p in [panel(), stressed()] {
         p.more = [true; 11];
-        for (w, h, dpi) in sizes {
-            let frame = Frame::window(w, h, dpi);
+        for ((w, h, dpi), floor) in sizes.into_iter().flat_map(|size| [(size, 1.0), (size, 0.86)]) {
+            let frame = Frame { floor: h * floor, ..Frame::window(w, h, dpi) };
             for section in Section::ALL {
                 p.go(section);
                 let (rows, s) = lay(&p, frame, frame.unit);
                 let at = format!("{w}x{h}@{dpi} {}", section.id());
                 assert!(!rows.is_empty(), "{at}: empty section");
-                assert!(s.sheet.x >= 0.0 && s.sheet.right() <= w && s.sheet.y >= 0.0 && s.sheet.bottom() <= h, "{at}: sheet off screen");
+                assert!(
+                    s.sheet.x >= 0.0 && s.sheet.right() <= w && s.sheet.y >= 0.0 && s.sheet.bottom() <= frame.floor,
+                    "{at}: sheet off screen"
+                );
                 assert!(s.column.w >= (330.0 * frame.unit).min(360.0 * dpi), "{at}: column {} px", s.column.w);
                 assert!(!overlaps(&s.search, &s.close) && !overlaps(&s.search, &s.column), "{at}: header");
                 for (r, lines) in &s.tabs {
@@ -527,4 +530,16 @@ fn typed_words_open_the_right_section() {
     assert_eq!(combo_label(true, false, true, false, "K").as_deref(), Some("Ctrl+Shift+K"));
     assert_eq!(combo_label(false, false, false, false, "K"), None);
     assert_eq!(combo_label(true, false, false, false, "Ctrl"), None);
+}
+
+#[test]
+fn a_late_phone_reply_never_pulls_the_screen_back() {
+    let mut p = panel();
+    p.go(Section::Phone);
+    p.go(Section::Voice);
+    assert!(!p.apply_phone(PhoneView::default(), true));
+    assert_eq!(p.section, Section::Voice);
+    // one nobody asked for does come forward
+    assert!(p.apply_phone(PhoneView::default(), true));
+    assert_eq!(p.section, Section::Phone);
 }

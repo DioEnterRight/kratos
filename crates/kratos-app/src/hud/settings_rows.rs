@@ -38,7 +38,7 @@ pub enum Target {
     Instructions,
     Lesson(i64),
     ServerName,
-    ServerTarget,
+    ServerAddress,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -359,6 +359,13 @@ impl SettingsPanel {
         rows
     }
 }
+
+fn custom(c: &ConnectorStatus) -> bool {
+    matches!(c.kind.as_str(), "stdio" | "http") || c.kind == CUSTOM_API_KIND
+}
+
+/// Which connectors a group shows.
+type Belongs = fn(&ConnectorStatus) -> bool;
 
 struct Build<'a> {
     panel: &'a SettingsPanel,
@@ -814,7 +821,7 @@ impl Build<'_> {
                 desc,
                 vec![
                     ("Replace", Do::Edit(target.clone())),
-                    ("Remove", send(HudCommand::Secret { name: account.env.clone(), value: None })),
+                    ("Hold to remove", send(HudCommand::Secret { name: account.env.clone(), value: None })),
                 ],
             )
             .hold(1)
@@ -930,7 +937,8 @@ impl Build<'_> {
         if item.tools > 0 {
             desc.push_str(&format!(", {}", plural(item.tools as u64, "tool", "tools")));
         }
-        if item.state == ConnState::Error && !item.detail.is_empty() {
+        if item.state == ConnState::Error && !item.detail.is_empty() && item.detail.chars().count() <= 80 {
+            // longer details are raw error text; those belong in the log
             desc.push_str(&format!(". {}", item.detail));
         } else if matches!(item.state, ConnState::Available | ConnState::NeedsSetup) && !item.needs.is_empty() {
             desc.push_str(&format!(". Needs {}", item.needs));
@@ -938,7 +946,7 @@ impl Build<'_> {
         let mut buttons = vec![(label, act)];
         let removable = matches!(item.kind.as_str(), "stdio" | "http") || custom;
         if removable {
-            buttons.push(("Remove", send(HudCommand::Connector(ConnectorRequest::Remove(item.id.clone())))));
+            buttons.push(("Hold to remove", send(HudCommand::Connector(ConnectorRequest::Remove(item.id.clone())))));
         }
         let mut row = Row::buttons(&format!("connector.{}", item.id), &item.name, &desc, buttons);
         if removable {
@@ -961,12 +969,11 @@ impl Build<'_> {
         if p.busy {
             self.push(Row::info("connectors.busy", "Working", "Finish signing in in your browser if a page opened."));
         }
-        let custom = |c: &ConnectorStatus| matches!(c.kind.as_str(), "stdio" | "http") || c.kind == CUSTOM_API_KIND;
-        let groups: [(&str, &str, Box<dyn Fn(&ConnectorStatus) -> bool>); 4] = [
-            ("connectors.on", "Connected", Box::new(move |c: &ConnectorStatus| c.kind != "catalog" && c.kind != "ui" && !custom(c))),
-            ("connectors.mine", "Added by you", Box::new(custom)),
-            ("connectors.learned", "Apps KRATOS learned", Box::new(|c: &ConnectorStatus| c.kind == "ui")),
-            ("connectors.available", "Available", Box::new(|c: &ConnectorStatus| c.kind == "catalog")),
+        let groups: [(&str, &str, Belongs); 4] = [
+            ("connectors.on", "Connected", |c: &ConnectorStatus| c.kind != "catalog" && c.kind != "ui" && !custom(c)),
+            ("connectors.mine", "Added by you", custom),
+            ("connectors.learned", "Apps KRATOS learned", |c: &ConnectorStatus| c.kind == "ui"),
+            ("connectors.available", "Available", |c: &ConnectorStatus| c.kind == "catalog"),
         ];
         if !snapshot.items.iter().any(|c| c.state == ConnState::Connected) {
             self.push(Row::info("connectors.none", "Nothing connected yet.", "Pick one below."));
@@ -985,9 +992,9 @@ impl Build<'_> {
             self.push(Row::heading("connectors.add", "Add a server"));
             let name = p.draft(&Target::ServerName).unwrap_or_default().to_string();
             self.field(Target::ServerName, "connectors.name", "Name", "", name.clone(), "my-server");
-            let target = p.draft(&Target::ServerTarget).unwrap_or_default().to_string();
+            let target = p.draft(&Target::ServerAddress).unwrap_or_default().to_string();
             self.field(
-                Target::ServerTarget,
+                Target::ServerAddress,
                 "connectors.target",
                 "Command or address",
                 "A program to run, or an https:// address.",
@@ -1080,7 +1087,7 @@ impl Build<'_> {
                     &name,
                     &lesson.subject,
                     &format!("{}\n{used}", lesson.lesson),
-                    vec![("Edit", Do::Edit(target)), ("Delete", send(HudCommand::Learn(LearnRequest::Delete(lesson.id))))],
+                    vec![("Edit", Do::Edit(target)), ("Hold to delete", send(HudCommand::Learn(LearnRequest::Delete(lesson.id))))],
                 )
                 .hold(1);
                 self.push(row);
@@ -1187,7 +1194,7 @@ impl Build<'_> {
                         vec![
                             ("Run now", send(HudCommand::Routines(RoutinesCommand::Run(r.id)))),
                             (pause, send(HudCommand::Routines(RoutinesCommand::SetEnabled { id: r.id, on: !r.enabled }))),
-                            ("Delete", send(HudCommand::Routines(RoutinesCommand::Delete(r.id)))),
+                            ("Hold to delete", send(HudCommand::Routines(RoutinesCommand::Delete(r.id)))),
                         ],
                     )
                     .hold(2);
@@ -1257,7 +1264,7 @@ impl Build<'_> {
                     ));
                 }
                 expired => {
-                    let title = if expired.is_some() { "Code expired, make a new one" } else { "Pair a phone" };
+                    let title = if expired.is_some() { "Code expired, make a new one" } else { "Add a phone" };
                     self.push(Row::buttons("phone.pair", title, "", vec![("Pair a phone", send(HudCommand::Phone(PhoneCommand::Pair)))]));
                 }
             }
@@ -1272,7 +1279,7 @@ impl Build<'_> {
                     &format!("phone.{}", phone.id),
                     &phone.name,
                     &desc,
-                    vec![("Unpair", send(HudCommand::Phone(PhoneCommand::Remove(phone.id.clone()))))],
+                    vec![("Hold to unpair", send(HudCommand::Phone(PhoneCommand::Remove(phone.id.clone()))))],
                 )
                 .hold(0),
             );

@@ -218,6 +218,8 @@ pub struct SettingsPanel {
     /// Autopilot, mirrored from the safety gate (never saved).
     pub autopilot: bool,
     pub phone: Option<PhoneView>,
+    /// We asked for the phone view; its reply must not pull the screen back.
+    asked_phone: bool,
     pub enroll: EnrollSheet,
     /// A connector's "Set up" jumped to Accounts: offer the way back.
     pub back: bool,
@@ -266,6 +268,7 @@ impl SettingsPanel {
             busy: false,
             autopilot: false,
             phone: None,
+            asked_phone: false,
             enroll: EnrollSheet::default(),
             back: false,
             about: About::default(),
@@ -424,7 +427,10 @@ impl SettingsPanel {
                 self.send(HudCommand::Memory(MemoryRequest::Search(query)));
             }
             Section::Routines => self.send(HudCommand::Routines(RoutinesCommand::Refresh)),
-            Section::Phone => self.send(HudCommand::Phone(PhoneCommand::Open)),
+            Section::Phone => {
+                self.asked_phone = true;
+                self.send(HudCommand::Phone(PhoneCommand::Open));
+            }
             _ => {}
         }
     }
@@ -511,14 +517,16 @@ impl SettingsPanel {
         }
     }
 
-    pub fn apply_phone(&mut self, view: PhoneView, open: bool) {
+    /// Returns true when the screen should come forward.
+    pub fn apply_phone(&mut self, view: PhoneView, open: bool) -> bool {
         self.phone = Some(view);
-        // the answer to our own Open arrives with `open` set; only come forward
-        // when something else asked
-        if open && !(self.open && self.section == Section::Phone) {
+        // the answer to our own request arrives with `open` set too
+        let forward = open && !std::mem::take(&mut self.asked_phone);
+        if forward {
             self.show();
             self.go(Section::Phone);
         }
+        forward
     }
 
     // ----- time --------------------------------------------------------------------------------
@@ -744,7 +752,7 @@ impl SettingsPanel {
                 Target::Instructions => self.string(INSTRUCTIONS_KEY),
                 Target::MemorySearch => self.memory.as_ref().map(|m| m.query.clone()).unwrap_or_default(),
                 Target::Lesson(id) => self.snapshot.learnings.iter().find(|l| l.id == *id).map(|l| l.lesson.clone()).unwrap_or_default(),
-                Target::Hotkey(_) | Target::Secret(_) | Target::ServerName | Target::ServerTarget => String::new(),
+                Target::Hotkey(_) | Target::Secret(_) | Target::ServerName | Target::ServerAddress => String::new(),
             },
         };
         self.notes.remove(&row);
@@ -776,7 +784,7 @@ impl SettingsPanel {
         let Some(Edit { row, target, text }) = self.edit.clone() else { return };
         match self.accept(row, &target, &text) {
             Ok(()) => {
-                if !matches!(target, Target::ServerName | Target::ServerTarget) {
+                if !matches!(target, Target::ServerName | Target::ServerAddress) {
                     self.drop_draft(&target);
                 }
                 if let Some(mut e) = self.edit.take() {
@@ -844,7 +852,7 @@ impl SettingsPanel {
                 }
                 self.send(HudCommand::Learn(LearnRequest::Edit { id: *id, lesson: trimmed.to_string() }));
             }
-            Target::ServerName | Target::ServerTarget => self.set_draft(target.clone(), trimmed.to_string()),
+            Target::ServerName | Target::ServerAddress => self.set_draft(target.clone(), trimmed.to_string()),
         }
         Ok(())
     }
@@ -929,13 +937,13 @@ impl SettingsPanel {
             Do::AddServer => {
                 self.blur();
                 let name = self.draft(&Target::ServerName).unwrap_or_default().trim().to_string();
-                let target = self.draft(&Target::ServerTarget).unwrap_or_default().trim().to_string();
+                let target = self.draft(&Target::ServerAddress).unwrap_or_default().trim().to_string();
                 if name.is_empty() || target.is_empty() {
                     self.notes.insert(row, (Tone::Error, "Give the server a name and a command or address.".into()));
                 } else if !self.busy {
                     self.busy = true;
                     self.drop_draft(&Target::ServerName);
-                    self.drop_draft(&Target::ServerTarget);
+                    self.drop_draft(&Target::ServerAddress);
                     self.notes.remove(&row);
                     self.send(HudCommand::Connector(ConnectorRequest::AddCustom { name, target }));
                 }
