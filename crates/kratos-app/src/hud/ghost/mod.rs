@@ -1,5 +1,8 @@
 //! The KRATOS ghost cursor: a second, glowing pointer that shows what KRATOS
-//! is doing with the mouse and keyboard.
+//! is doing with the mouse and keyboard. It moves in a shallow arc that slows
+//! into the target, dips when it presses, rings the control it means to use
+//! (solid when it was found by name, dashed when it is a guess) and draws the
+//! coming steps as a faint numbered path.
 //!
 //! Before every injected click, move, drag, scroll or keystroke the action
 //! engine emits [`KratosEvent::AgentPointer`](kratos_core::KratosEvent). The
@@ -53,6 +56,11 @@ const MAX_SIDE: i32 = 1400;
 const FRAME: Duration = Duration::from_micros(8_333);
 /// Pointer size relative to the 32 px design grid of `hud::cursor`.
 const POINTER_SCALE: f32 = 1.2;
+/// The arc bows out by this share of the distance, up to [`BEND_MAX`] px.
+const BEND: f32 = 0.14;
+const BEND_MAX: f32 = 90.0;
+/// How long the pointer dips when a click lands.
+const PRESS_SECS: f32 = 0.18;
 
 /// A critically damped 2-D spring, stepped exactly (frame-rate independent).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,11 +203,14 @@ pub struct Ghost {
     trail_age: f32,
     /// Seconds since the ghost appeared (dots animation).
     clock: f32,
-    /// The current target's certainty and the steps still to come.
-    #[allow(dead_code)] // contract: read by the ring and plan passes
+    /// The current target's certainty (`aimed` once it was told) and the
+    /// steps still to come.
     aim: Aim,
-    #[allow(dead_code)]
+    aimed: bool,
     plan: Vec<PlanStep>,
+    /// The arc of this glide: its sideways bow and the straight distance.
+    bend: [f32; 2],
+    span: f32,
 }
 
 impl Default for Ghost {
@@ -225,7 +236,10 @@ impl Ghost {
             trail_age: 0.0,
             clock: 0.0,
             aim: Aim::default(),
+            aimed: false,
             plan: Vec::new(),
+            bend: [0.0; 2],
+            span: 0.0,
         }
     }
 
@@ -233,6 +247,7 @@ impl Ghost {
     #[allow(dead_code)] // contract: called by the presence layer
     pub fn set_aim(&mut self, aim: Aim) {
         self.aim = aim;
+        self.aimed = true;
     }
 
     /// The steps after the current one, in order; empty removes the plan.
@@ -248,7 +263,43 @@ impl Ghost {
 
     #[cfg(test)]
     pub fn position(&self) -> [f32; 2] {
-        self.spring.pos
+        self.shown()
+    }
+
+    /// Where the pointer is drawn: the spring's straight run bowed into an arc.
+    fn shown(&self) -> [f32; 2] {
+        if self.span <= 1.0 {
+            return self.spring.pos;
+        }
+        let done = (1.0 - self.spring.distance() / self.span).clamp(0.0, 1.0);
+        let k = (std::f32::consts::PI * done).sin();
+        [self.spring.pos[0] + self.bend[0] * k, self.spring.pos[1] + self.bend[1] * k]
+    }
+
+    /// Starts a glide from where the pointer is drawn now to `target`.
+    fn glide(&mut self, target: [f32; 2]) {
+        // taking over mid-flight: carry on from the pixel on screen
+        self.spring.pos = self.shown();
+        self.spring.target = target;
+        let d = [target[0] - self.spring.pos[0], target[1] - self.spring.pos[1]];
+        self.span = d[0].hypot(d[1]);
+        self.bend = [0.0; 2];
+        // a drag follows its real path
+        if self.span > 24.0 && !self.dragging {
+            let reach = (self.span * BEND).min(BEND_MAX) / self.span;
+            // perpendicular, bowing upwards
+            let side = if d[0] >= 0.0 { 1.0 } else { -1.0 };
+            self.bend = [d[1] * reach * side, -d[0] * reach * side];
+        }
+    }
+
+    /// 0..1..0 while a click is pressing.
+    fn press(&self) -> f32 {
+        self.ripples
+            .iter()
+            .filter(|r| (0.0..PRESS_SECS).contains(&r.age))
+            .map(|r| (std::f32::consts::PI * r.age / PRESS_SECS).sin())
+            .fold(0.0, f32::max)
     }
 
     /// Takes a step. `pointer_now` is where the real pointer is (the ghost
@@ -265,6 +316,7 @@ impl Ghost {
         if hidden {
             let from = if ev.kind.is_keyboard() { ev.at } else { pointer_now.unwrap_or(ev.at) };
             self.spring = Spring::at([from[0] as f32, from[1] as f32]);
+            self.span = 0.0;
             self.ripples.clear();
             self.trail.clear();
             self.dragging = false;
@@ -273,9 +325,10 @@ impl Ghost {
         }
         // keystrokes go where the focus is: a visible ghost stays put
         if !(ev.kind.is_keyboard() && !hidden) {
-            self.spring.target = target;
+            self.glide(target);
         }
-        self.label = ev.label.clone();
+        self.aimed = false;
+        self.label = sentence(&ev.label);
         self.typing = matches!(ev.kind, PointerKind::Type { .. });
         self.mini = match &ev.kind {
             PointerKind::Type { .. } => Some("typing".into()),
@@ -381,7 +434,7 @@ impl Ghost {
         if !self.visible() || self.alpha <= 0.0 {
             return None;
         }
-        let pos = self.spring.pos;
+        let pos = self.shown();
         let ip = [pos[0].round() as i32, pos[1].round() as i32];
         let mon = monitor_for(monitors, ip);
         let s = mon.scale;
@@ -397,6 +450,10 @@ impl Ghost {
         }
         if self.scroll.is_some() {
             bbox = union(bbox, [pos[0] - 14.0 * s, pos[1] - 52.0 * s, pos[0] + 14.0 * s, pos[1] + 52.0 * s]);
+        }
+        let aim = self.aim_rect(s);
+        if let Some(r) = aim {
+            bbox = union(bbox, [r[0] - 8.0 * s, r[1] - 8.0 * s, r[2] + 8.0 * s, r[3] + 8.0 * s]);
         }
         let chip = self.chip_rect(painter, pos, s, mon.rect);
         if let Some((rect, _, mini)) = &chip {
@@ -414,6 +471,12 @@ impl Ghost {
         let local = |p: [f32; 2]| [p[0] - origin[0] as f32, p[1] - origin[1] as f32];
         let acc = accent.map(srgb_to_linear);
         let a = self.alpha;
+        if let Some(r) = aim {
+            let [x0, y0] = local([r[0], r[1]]);
+            let [x1, y1] = local([r[2], r[3]]);
+            let radius = if self.aim.rect.is_some() { 9.0 * s } else { (x1 - x0) * 0.5 };
+            paint_aim(&mut c, [x0, y0, x1, y1], radius, self.aim.identified, acc, s, a);
+        }
         self.paint_trail(&mut c, &local, acc, s, a);
         for r in &self.ripples {
             paint_ripple(&mut c, local(r.at), r, acc, s, a);
@@ -421,7 +484,7 @@ impl Ghost {
         if let Some((dir, age)) = self.scroll {
             paint_chevrons(&mut c, local(pos), dir, age, acc, s, a);
         }
-        paint_pointer(&mut c, local(pos), acc, u, a);
+        paint_pointer(&mut c, local(pos), acc, u * (1.0 - 0.16 * self.press()), a);
         if let Some((rect, text, mini)) = chip {
             let r = [rect[0] - origin[0] as f32, rect[1] - origin[1] as f32, rect[2] - origin[0] as f32, rect[3] - origin[1] as f32];
             paint_chip(&mut c, painter, r, &text, acc, s, a, true);
@@ -430,6 +493,60 @@ impl Ghost {
                 let shown = if self.typing { typing_text(word, self.clock) } else { word.clone() };
                 paint_chip(&mut c, painter, m, &shown, acc, s, a * 0.92, false);
             }
+        }
+        Some((c, origin))
+    }
+
+    /// The ring around the control being used: its rectangle when known, else
+    /// a circle on the target. It closes in as the pointer arrives.
+    fn aim_rect(&self, s: f32) -> Option<[f32; 4]> {
+        if !self.aimed {
+            return None;
+        }
+        let far = if self.span > 1.0 { (self.spring.distance() / self.span).clamp(0.0, 1.0) } else { 0.0 };
+        let pad = (5.0 + 14.0 * far) * s;
+        Some(match self.aim.rect {
+            Some(r) => {
+                let [l, t, r, b] = r.map(|v| v as f32);
+                [l - pad, t - pad, r + pad, b + pad]
+            }
+            None => {
+                let [x, y] = self.spring.target;
+                let reach = 11.0 * s + pad;
+                [x - reach, y - reach, x + reach, y + reach]
+            }
+        })
+    }
+
+    /// The coming steps as a faint numbered path: the bitmap and its screen
+    /// origin. It depends on the plan alone, so it has its own window and is
+    /// painted only when the plan changes. Steps farther than [`MAX_SIDE`]
+    /// from the next one are left out.
+    pub fn paint_plan(&self, painter: &Painter, accent: [f32; 3], monitors: &[Monitor]) -> Option<(Canvas, [i32; 2])> {
+        let points: Vec<[f32; 2]> = self.plan.iter().map(|p| [p.at[0] as f32, p.at[1] as f32]).collect();
+        let here = *points.first()?;
+        let mon = monitor_for(monitors, [here[0] as i32, here[1] as i32]);
+        let s = mon.scale;
+        let mut bbox = [here[0], here[1], here[0], here[1]];
+        for (p, step) in points.iter().zip(&self.plan) {
+            let label = step.label.as_str();
+            let w = if label.is_empty() { 0.0 } else { painter.body_width(label, 11.0 * s) + 20.0 * s };
+            bbox = union(bbox, [p[0] - 60.0 * s, p[1] - 60.0 * s, p[0] + 60.0 * s + w, p[1] + 60.0 * s]);
+        }
+        let want = [bbox[0].floor() as i32, bbox[1].floor() as i32, bbox[2].ceil() as i32, bbox[3].ceil() as i32];
+        let near =
+            [here[0] as i32 - MAX_SIDE / 2, here[1] as i32 - MAX_SIDE / 2, here[0] as i32 + MAX_SIDE / 2, here[1] as i32 + MAX_SIDE / 2];
+        let rect = intersect(want, near).and_then(|r| intersect(r, desktop_bounds(monitors, mon.rect)))?;
+        let origin = [rect[0], rect[1]];
+        let mut c = Canvas::new((rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32);
+        let local = |p: [f32; 2]| [p[0] - origin[0] as f32, p[1] - origin[1] as f32];
+        let acc = accent.map(srgb_to_linear);
+        for pair in points.windows(2) {
+            paint_leg(&mut c, local(pair[0]), local(pair[1]), acc, s);
+        }
+        for (i, step) in self.plan.iter().enumerate() {
+            let at = local(points[i]);
+            paint_waypoint(&mut c, painter, at, i + 2, &step.label, acc, s);
         }
         Some((c, origin))
     }
@@ -475,6 +592,80 @@ impl Ghost {
             soft_fill(c, bounds, acc, 0.22 * k * fade * a, 4.0 * s, |x, y| seg_dist([x, y], p, q) - r);
             c.fill_sdf(bounds, mix(acc, [1.0; 3], 0.35), 0.85 * k * fade * a, |x, y| seg_dist([x, y], p, q) - r);
         }
+    }
+}
+
+/// "click Search" → "Click Search".
+fn sentence(label: &str) -> String {
+    let mut chars = label.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The ring around a control: solid when it was found by name, dashed when it
+/// is a guess. A dark keyline under it keeps it visible on any background.
+fn paint_aim(c: &mut Canvas, r: [f32; 4], radius: f32, identified: bool, acc: [f32; 3], s: f32, a: f32) {
+    let b = [r[0] - 8.0 * s, r[1] - 8.0 * s, r[2] + 8.0 * s, r[3] + 8.0 * s];
+    let period = 11.0 * s;
+    // x + y advances along every side, so the dashes run all the way round
+    let dash = |x: f32, y: f32| -> f32 {
+        if identified {
+            return 0.0;
+        }
+        let phase = ((x + y) / period).rem_euclid(1.0);
+        ((phase - 0.5).abs() - 0.27).max(0.0) * period
+    };
+    let edge = |x: f32, y: f32| round_box([x, y], r, radius).abs();
+    c.fill_sdf(b, [0.004; 3], 0.85 * a, |x, y| (edge(x, y) - 2.0 * s).max(dash(x, y)));
+    soft_fill(c, b, acc, 0.16 * a, 3.5 * s, |x, y| (edge(x, y) - 0.8 * s).max(dash(x, y)));
+    c.fill_sdf(b, mix(acc, [1.0; 3], 0.15), a, |x, y| (edge(x, y) - 1.0 * s).max(dash(x, y)));
+}
+
+/// One leg of the flight plan: a gently curved row of dots.
+fn paint_leg(c: &mut Canvas, from: [f32; 2], to: [f32; 2], acc: [f32; 3], s: f32) {
+    let d = [to[0] - from[0], to[1] - from[1]];
+    let len = d[0].hypot(d[1]);
+    if len < 44.0 * s {
+        return;
+    }
+    let side = if d[0] >= 0.0 { 1.0 } else { -1.0 };
+    let bow = (len * BEND).min(BEND_MAX) / len;
+    let mid = [(from[0] + to[0]) * 0.5 + d[1] * bow * side, (from[1] + to[1]) * 0.5 - d[0] * bow * side];
+    let step = 11.0 * s;
+    let n = (len / step) as usize;
+    for i in 1..n {
+        let t = i as f32 / n as f32;
+        // keep clear of the waypoints at both ends
+        if t * len < 18.0 * s || (1.0 - t) * len < 18.0 * s {
+            continue;
+        }
+        let q = |a: f32, m: f32, b: f32| (1.0 - t) * (1.0 - t) * a + 2.0 * (1.0 - t) * t * m + t * t * b;
+        let p = [q(from[0], mid[0], to[0]), q(from[1], mid[1], to[1])];
+        let r = 1.7 * s;
+        let b = [p[0] - r - 4.0, p[1] - r - 4.0, p[0] + r + 4.0, p[1] + r + 4.0];
+        let dist = |x: f32, y: f32| ((x - p[0]).powi(2) + (y - p[1]).powi(2)).sqrt() - r;
+        c.fill_sdf(b, [0.004; 3], 0.40, |x, y| dist(x, y) - 1.2 * s);
+        c.fill_sdf(b, mix(acc, [1.0; 3], 0.5), 0.70, dist);
+    }
+}
+
+/// A numbered waypoint of the flight plan with its short label.
+fn paint_waypoint(c: &mut Canvas, painter: &Painter, at: [f32; 2], number: usize, label: &str, acc: [f32; 3], s: f32) {
+    let r = 10.0 * s;
+    let b = [at[0] - r - 8.0 * s, at[1] - r - 8.0 * s, at[0] + r + 8.0 * s, at[1] + r + 8.0 * s];
+    let dist = |x: f32, y: f32| ((x - at[0]).powi(2) + (y - at[1]).powi(2)).sqrt() - r;
+    soft_fill(c, b, [0.0; 3], 0.22, 3.0 * s, dist);
+    c.fill_sdf(b, [0.010, 0.011, 0.016], 0.86, dist);
+    c.fill_sdf(b, mix(acc, [1.0; 3], 0.35), 0.80, |x, y| (dist(x, y) + 0.7 * s).abs() - 0.7 * s);
+    let text = number.to_string();
+    let px = 11.0 * s;
+    let w = painter.body_width(&text, px);
+    painter.body_text(c, &text, px, (at[0] - w * 0.5).round(), (at[1] + px * 0.36).round(), [1.0; 3], 0.92);
+    if !label.is_empty() {
+        let w = painter.body_width(label, px) + 14.0 * s;
+        let chip = [at[0] + r + 5.0 * s, at[1] - 9.0 * s, at[0] + r + 5.0 * s + w, at[1] + 9.0 * s];
+        let around = [chip[0] - 4.0, chip[1] - 4.0, chip[2] + 4.0, chip[3] + 4.0];
+        c.fill_sdf(around, [0.010, 0.011, 0.016], 0.74, |x, y| round_box([x, y], chip, 9.0 * s));
+        painter.body_text(c, label, px, (chip[0] + 7.0 * s).round(), (at[1] + px * 0.36).round(), [1.0; 3], 0.85);
     }
 }
 
@@ -631,6 +822,10 @@ pub struct GhostOverlay {
     ghost: Ghost,
     painter: Painter,
     window: crate::platform::LayeredOverlay,
+    /// The flight plan's window (created with the first plan).
+    plan_window: Option<crate::platform::LayeredOverlay>,
+    plan_dirty: bool,
+    plan_shown: bool,
     monitors: Vec<Monitor>,
     accent: [f32; 3],
     last: Option<Instant>,
@@ -652,6 +847,9 @@ impl GhostOverlay {
             ghost: Ghost::new(),
             painter: Painter::new(),
             window,
+            plan_window: None,
+            plan_dirty: false,
+            plan_shown: false,
             monitors: Vec::new(),
             accent,
             last: None,
@@ -671,6 +869,7 @@ impl GhostOverlay {
             self.monitors = monitors;
         }
         self.stale_monitors = false;
+        self.plan_dirty = true;
     }
 
     /// The monitor layout should be refreshed before the next frame.
@@ -700,7 +899,38 @@ impl GhostOverlay {
     /// See [`Ghost::set_plan`].
     #[allow(dead_code)] // contract: called by the presence layer
     pub fn set_plan(&mut self, plan: Vec<PlanStep>) {
-        self.ghost.set_plan(plan);
+        if self.ghost.plan != plan {
+            self.ghost.set_plan(plan);
+            self.plan_dirty = true;
+        }
+    }
+
+    fn hide_plan(&mut self) {
+        if let Some(w) = self.plan_window.as_mut().filter(|_| self.plan_shown) {
+            w.hide();
+        }
+        self.plan_shown = false;
+        self.plan_dirty = true;
+    }
+
+    fn present_plan(&mut self) {
+        if !std::mem::take(&mut self.plan_dirty) {
+            return;
+        }
+        match self.ghost.paint_plan(&self.painter, self.accent, &self.monitors) {
+            Some((canvas, origin)) => {
+                if self.plan_window.is_none() {
+                    self.plan_window = crate::platform::LayeredOverlay::create("KratosAgentPlan");
+                }
+                if let Some(w) = self.plan_window.as_mut() {
+                    self.plan_shown = w.present(origin, canvas.width, canvas.height, &canvas.to_bgra8_srgb());
+                }
+            }
+            None => {
+                self.hide_plan();
+                self.plan_dirty = false;
+            }
+        }
     }
 
     /// Animates and presents one frame; returns when the next frame is due
@@ -717,6 +947,7 @@ impl GhostOverlay {
         for seq in self.ghost.step(dt) {
             ArrivalBoard::global().mark_arrived(seq);
         }
+        self.present_plan();
         match self.ghost.paint(&self.painter, self.accent, &self.monitors) {
             Some((canvas, origin)) => {
                 let bgra = canvas.to_bgra8_srgb();
@@ -727,6 +958,7 @@ impl GhostOverlay {
                     self.window.hide();
                     self.shown = false;
                 }
+                self.hide_plan();
                 return None;
             }
         }
@@ -782,6 +1014,45 @@ mod tests {
             b.step(0.001);
         }
         assert!((a.pos[0] - b.pos[0]).abs() < 0.05 && (a.vel[0] - b.vel[0]).abs() < 0.5);
+    }
+
+    #[test]
+    fn the_glide_is_an_arc_that_ends_on_the_target_and_survives_a_retarget() {
+        let mut g = Ghost::new();
+        g.push(&ev(1, [700, 400], PointerKind::Move), Some([100, 400]));
+        let mut highest = 400.0f32;
+        for _ in 0..12 {
+            g.step(1.0 / 120.0);
+            highest = highest.min(g.position()[1]);
+        }
+        assert!(highest < 380.0, "a level move bows upwards, reached {highest}");
+        // a new step mid-flight carries on from the pixel on screen
+        let before = g.position();
+        g.push(&ev(2, [300, 100], PointerKind::Click), None);
+        let after = g.position();
+        assert!((before[0] - after[0]).abs() < 0.01 && (before[1] - after[1]).abs() < 0.01, "{before:?} {after:?}");
+        for _ in 0..40 {
+            g.step(1.0 / 120.0);
+        }
+        let at = g.position();
+        assert!((at[0] - 300.0).abs() < 2.5 && (at[1] - 100.0).abs() < 2.5, "{at:?}");
+    }
+
+    #[test]
+    fn a_click_presses_the_pointer_and_a_plan_paints_numbered_steps() {
+        let mut g = Ghost::new();
+        assert_eq!(g.press(), 0.0);
+        g.push(&ev(1, [500, 400], PointerKind::Click), Some([500, 400]));
+        g.step(1.0 / 120.0);
+        g.step(PRESS_SECS / 2.0);
+        assert!(g.press() > 0.8, "{}", g.press());
+        let painter = Painter::new();
+        assert!(g.paint_plan(&painter, [0.9, 0.2, 0.2], &[]).is_none(), "no plan, nothing to paint");
+        g.set_plan(vec![PlanStep { at: [800, 500], label: "Open result".into() }]);
+        let (canvas, origin) = g.paint_plan(&painter, [0.9, 0.2, 0.2], &[]).expect("plan");
+        let at = [(800 - origin[0]) as u32, (500 - origin[1]) as u32];
+        assert!(canvas.alpha_at(at[0] - 8, at[1]) > 0.5, "the waypoint disc");
+        assert_eq!(sentence("click Search"), "Click Search");
     }
 
     #[test]

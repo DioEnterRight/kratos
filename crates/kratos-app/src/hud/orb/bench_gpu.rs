@@ -142,6 +142,7 @@ fn bench_gpu_frames() {
             |sim| {
                 let input: OrbInput = sim.orb_input();
                 let frame = StageFrame {
+                    satellites: Default::default(),
                     center: [side as f32 * 0.5; 2],
                     orb_radius: side as f32 * ORB_FRACTION,
                     window_radius: side as f32 * 0.5,

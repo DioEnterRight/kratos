@@ -89,6 +89,28 @@ fn approval() -> Vec<KratosEvent> {
     events
 }
 
+fn working() -> Vec<KratosEvent> {
+    let steps = [
+        ("Listed 214 files", StepState::Done),
+        ("Moving 86 photos", StepState::Doing),
+        ("Move documents", StepState::Waiting),
+        ("Check the result", StepState::Waiting),
+    ];
+    let mut events = typical();
+    events.extend([
+        KratosEvent::Task {
+            task: Some(Box::new(TaskView {
+                id: 1 | 1 << 63,
+                goal: "Sort the Downloads folder".into(),
+                steps: steps.iter().map(|(label, state)| Step { label: (*label).into(), state: *state }).collect(),
+                state: TaskState::Working,
+            })),
+        },
+        KratosEvent::Mode { mode: AssistantMode::Executing },
+    ]);
+    events
+}
+
 fn with(mut events: Vec<KratosEvent>, more: impl IntoIterator<Item = KratosEvent>) -> Vec<KratosEvent> {
     events.extend(more);
     events
@@ -103,6 +125,7 @@ fn render_states() {
         ("empty", base()),
         ("idle", typical()),
         ("stress", stress()),
+        ("working", working()),
         ("approval", approval()),
         ("listening", with(typical(), [KratosEvent::Mode { mode: AssistantMode::Listening }])),
         ("offline", with(typical(), [KratosEvent::Health { issues: vec![Issue::Offline] }])),
@@ -115,7 +138,7 @@ fn render_states() {
     let only = std::env::var("KRATOS_RENDER_ONLY").unwrap_or_default();
     for (name, events) in states {
         for (width, height) in [(1280u32, 720u32), (1600, 900), (2560, 1440)] {
-            if (name != "idle" && name != "stress") && width != 1600 {
+            if matches!(name, "empty" | "nokey" | "stopped") && width != 1600 {
                 continue;
             }
             if !only.is_empty() && !only.split(',').any(|o| o == name) {

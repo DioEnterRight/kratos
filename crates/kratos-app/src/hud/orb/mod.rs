@@ -31,6 +31,7 @@ mod overlay;
 pub(crate) mod paint;
 mod panel;
 mod pill;
+mod pill_view;
 pub(crate) mod render;
 mod stage;
 mod store;

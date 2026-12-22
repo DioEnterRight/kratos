@@ -530,12 +530,6 @@ pub const CAPTION_WORDS: usize = 6;
 pub const CAPTION_CHARS: usize = 34;
 /// How long a caption stays, and its fades.
 pub const CAPTION_SECS: f32 = 6.0;
-pub const CAPTION_FADE_IN: f32 = 0.2;
-pub const CAPTION_FADE_OUT: f32 = 0.6;
-/// Caption pill height and text size (logical px).
-pub const CAPTION_H: f32 = 20.0;
-pub const CAPTION_PX: f32 = 11.5;
-pub const CAPTION_PAD: f32 = 10.0;
 
 const FILLERS: [&str; 24] = [
     "i'd be happy to",
@@ -665,54 +659,75 @@ pub fn live_tail(partial: &str) -> String {
     }
 }
 
-/// Caption opacity `age` seconds after it last changed.
-pub fn caption_alpha(age: f32) -> f32 {
-    if !age.is_finite() || age < 0.0 {
-        return 0.0;
-    }
-    let fade_in = (age / CAPTION_FADE_IN).min(1.0);
-    let fade_out = 1.0 - ((age - CAPTION_SECS) / CAPTION_FADE_OUT).clamp(0.0, 1.0);
-    fade_in * fade_out
-}
-
-/// The collapsed window while a caption shows under (or over) the orb.
+/// The collapsed window while the pill shows beside the orb.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaptionGeom {
     /// The window, screen px.
     pub window: [i32; 4],
     /// The orb's collapsed square origin (screen px).
     pub square: [i32; 2],
-    /// Orb centre and the caption pill `[x0, y0, x1, y1]`, window px.
+    /// Orb centre and the pill `[x0, y0, x1, y1]`, window px.
     pub orb: [f32; 2],
     pub pill: [f32; 4],
 }
 
+/// How close (logical px) the pill may come to the control being used.
+const AVOID_GAP: f32 = 48.0;
+
+/// Distance between two rectangles; 0 when they overlap.
+fn rect_gap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let dx = (b[0] - a[2]).max(a[0] - b[2]).max(0.0);
+    let dy = (b[1] - a[3]).max(a[1] - b[3]).max(0.0);
+    dx.hypot(dy)
+}
+
 impl CaptionGeom {
-    /// Places a `text_w` px wide caption centred under the orb (over it when
-    /// there is no room below), kept inside `work`.
-    pub fn compute(work: [i32; 4], square: [i32; 2], side: u32, scale: f32, text_w: f32) -> Self {
+    /// Places a `size` px pill centred under the orb, else over it, else to
+    /// its left or right: the first of those that stays inside `work` and
+    /// clear of `avoid` (screen px), or the one farthest from it.
+    pub fn place(work: [i32; 4], square: [i32; 2], side: u32, scale: f32, size: [f32; 2], avoid: Option<[i32; 4]>) -> Self {
         let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let sidef = side.max(1) as f32;
         let c = [square[0] as f32 + sidef * 0.5, square[1] as f32 + sidef * 0.5];
-        let h = (CAPTION_H * s).round();
-        let w = (text_w.max(0.0) + 2.0 * CAPTION_PAD * s).round().min((work[2] - work[0]) as f32);
-        let gap = sidef * 0.40;
-        let below = c[1] + gap + h <= work[3] as f32 - 2.0 * s;
-        let y0 = if below { c[1] + gap } else { c[1] - gap - h }.round();
-        let lo = work[0] as f32 + 4.0 * s;
-        let hi = work[2] as f32 - 4.0 * s - w;
-        let x0 = if hi < lo { lo } else { (c[0] - w * 0.5).clamp(lo, hi) }.round();
-        let pill = [x0, y0, x0 + w, y0 + h];
-        let l = (square[0] as f32).min(pill[0]).floor() as i32;
-        let t = (square[1] as f32).min(pill[1]).floor() as i32;
-        let r = (square[0] as f32 + sidef).max(pill[2]).ceil() as i32;
-        let b = (square[1] as f32 + sidef).max(pill[3]).ceil() as i32;
-        let (ox, oy) = (l as f32, t as f32);
-        Self { window: [l, t, r, b], square, orb: [c[0] - ox, c[1] - oy], pill: [pill[0] - ox, pill[1] - oy, pill[2] - ox, pill[3] - oy] }
+        let [l, t, r, b] = work.map(|v| v as f32);
+        let edge = 4.0 * s;
+        let w = size[0].max(1.0).min(r - l - 2.0 * edge);
+        let h = size[1].max(1.0);
+        let (gap_y, gap_x) = (sidef * 0.40, sidef * 0.44);
+        let keep = |x: f32, lo: f32, hi: f32| if hi < lo { lo } else { x.clamp(lo, hi) };
+        let across = keep(c[0] - w * 0.5, l + edge, r - edge - w).round();
+        let level = keep(c[1] - h * 0.5, t + edge, b - edge - h).round();
+        let spots = [
+            [across, (c[1] + gap_y).round()],
+            [across, (c[1] - gap_y - h).round()],
+            [(c[0] - gap_x - w).round(), level],
+            [(c[0] + gap_x).round(), level],
+        ]
+        .map(|[x, y]| [x, y, x + w, y + h]);
+        let fits = |p: &[f32; 4]| p[0] >= l + edge - 0.5 && p[2] <= r - edge + 0.5 && p[1] >= t && p[3] <= b - 2.0 * s;
+        let clear = |p: &[f32; 4]| avoid.map_or(f32::MAX, |a| rect_gap(*p, a.map(|v| v as f32)));
+        let pill = spots
+            .iter()
+            .find(|p| fits(p) && clear(p) >= AVOID_GAP * s)
+            .or_else(|| spots.iter().filter(|p| fits(p)).max_by(|a, b| clear(a).total_cmp(&clear(b))))
+            .copied()
+            .unwrap_or(spots[0]);
+        let m = super::pill_view::SHADOW * s;
+        let wl = (square[0] as f32).min(pill[0] - m).floor() as i32;
+        let wt = (square[1] as f32).min(pill[1] - m).floor() as i32;
+        let wr = (square[0] as f32 + sidef).max(pill[2] + m).ceil() as i32;
+        let wb = (square[1] as f32 + sidef).max(pill[3] + m).ceil() as i32;
+        let (ox, oy) = (wl as f32, wt as f32);
+        Self {
+            window: [wl, wt, wr, wb],
+            square,
+            orb: [c[0] - ox, c[1] - oy],
+            pill: [pill[0] - ox, pill[1] - oy, pill[2] - ox, pill[3] - oy],
+        }
     }
 
-    /// Region: the orb's disc ∪ the caption pill.
-    pub fn region(&self, side: u32) -> WindowShape {
+    /// Region: the orb's disc ∪ the pill, grown by `margin` px for its shadow.
+    pub fn region(&self, side: u32, margin: i32) -> WindowShape {
         let half = side as f32 * 0.5;
         let e = [
             (self.orb[0] - half).floor() as i32,
@@ -720,8 +735,13 @@ impl CaptionGeom {
             (self.orb[0] + half).ceil() as i32,
             (self.orb[1] + half).ceil() as i32,
         ];
-        let p = [self.pill[0].floor() as i32, self.pill[1].floor() as i32, self.pill[2].ceil() as i32, self.pill[3].ceil() as i32];
-        WindowShape { ellipses: vec![e], round_rects: vec![(p, p[3] - p[1])], polygons: Vec::new() }
+        let p = [
+            self.pill[0].floor() as i32 - margin,
+            self.pill[1].floor() as i32 - margin,
+            self.pill[2].ceil() as i32 + margin,
+            self.pill[3].ceil() as i32 + margin,
+        ];
+        WindowShape { ellipses: vec![e], round_rects: vec![(p, (p[3] - p[1]).min((p[2] - p[0]) / 2))], polygons: Vec::new() }
     }
 }
 
@@ -930,31 +950,30 @@ mod tests {
     }
 
     #[test]
-    fn caption_fades_in_holds_and_fades_out() {
-        assert_eq!(caption_alpha(0.0), 0.0);
-        assert_eq!(caption_alpha(1.0), 1.0);
-        assert_eq!(caption_alpha(CAPTION_SECS), 1.0);
-        assert!(caption_alpha(CAPTION_SECS + CAPTION_FADE_OUT * 0.5) > 0.4);
-        assert!(caption_alpha(CAPTION_SECS + CAPTION_FADE_OUT) < 1e-4);
-        assert_eq!(caption_alpha(f32::NAN), 0.0);
-    }
-
-    #[test]
-    fn the_caption_sits_under_the_orb_and_stays_on_screen() {
+    fn the_pill_sits_under_the_orb_stays_on_screen_and_avoids_the_target() {
         // corner orb at 125 %: below it there is the 30 px margin
         let side = 150;
         let sq = [1920 - 30 - 150, 1032 - 30 - 150];
-        let g = CaptionGeom::compute(WORK, sq, side, 1.25, 200.0);
-        let pill_screen = [g.pill[0] + g.window[0] as f32, g.pill[1] + g.window[1] as f32, g.pill[2] + g.window[0] as f32];
-        assert!(pill_screen[2] <= 1920.0 - 4.0 * 1.25 + 0.5, "kept off the right edge: {pill_screen:?}");
-        assert!(pill_screen[1] > sq[1] as f32 + 75.0, "below the orb centre");
-        assert!(g.window[3] <= 1032, "{:?}", g.window);
+        let size = [220.0, 38.0];
+        let g = CaptionGeom::place(WORK, sq, side, 1.25, size, None);
+        let on_screen = |g: &CaptionGeom| {
+            let (x, y) = (g.window[0] as f32, g.window[1] as f32);
+            [g.pill[0] + x, g.pill[1] + y, g.pill[2] + x, g.pill[3] + y]
+        };
+        let pill = on_screen(&g);
+        assert!(pill[2] <= 1920.0 - 4.0 * 1.25 + 0.5, "kept off the right edge: {pill:?}");
+        assert!(pill[1] > sq[1] as f32 + 75.0, "below the orb centre");
         // the orb keeps its place in screen space
         assert_eq!([g.orb[0] + g.window[0] as f32, g.orb[1] + g.window[1] as f32], [sq[0] as f32 + 75.0, sq[1] as f32 + 75.0]);
         // no room below → above
-        let top = CaptionGeom::compute([0, 0, 1920, 1032], [800, 1032 - 150], 150, 1.25, 100.0);
+        let top = CaptionGeom::place(WORK, [800, 1032 - 150], 150, 1.25, size, None);
         assert!(top.pill[3] <= top.orb[1]);
-        let r = g.region(side);
+        // the control being used is under the pill's usual spot → it moves away
+        let target = [sq[0] + 20, sq[1] + 130, sq[0] + 20, sq[1] + 130];
+        let moved = on_screen(&CaptionGeom::place(WORK, sq, side, 1.25, size, Some(target)));
+        let gap = rect_gap(moved, target.map(|v| v as f32));
+        assert!(gap >= AVOID_GAP * 1.25, "{moved:?} is {gap} px from the target");
+        let r = g.region(side, 18);
         assert_eq!((r.ellipses.len(), r.round_rects.len()), (1, 1));
     }
 

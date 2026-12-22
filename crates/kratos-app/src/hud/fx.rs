@@ -87,12 +87,15 @@ struct ChainPass {
     stage: Stage,
     group: wgpu::BindGroup,
     target: wgpu::TextureView,
-    _uniform: wgpu::Buffer,
+    buffer: wgpu::Buffer,
+    uniform: ChainUniform,
 }
 
 /// Size-dependent targets and the bind groups that only reference them.
 struct Targets {
     size: (u32, u32),
+    /// The passes' uniforms have been written.
+    written: bool,
     bloom0: wgpu::TextureView,
     up0: wgpu::TextureView,
     flare: wgpu::TextureView,
@@ -266,14 +269,13 @@ struct ChainInput<'a> {
 
 fn chain_pass(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, input: ChainInput<'_>) -> ChainPass {
     let uniform = ChainUniform { texel: [1.0 / input.src_size.0.max(1) as f32, 1.0 / input.src_size.1.max(1) as f32], dir: input.dir };
-    let buffer = wgpu::util::DeviceExt::create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("kratos-fx-chain"),
-            contents: bytemuck::bytes_of(&uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
-        },
-    );
+    // written at every render: mapping at creation panics on a lost device
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kratos-fx-chain"),
+        size: std::mem::size_of::<ChainUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("kratos-fx-chain"),
         layout,
@@ -284,7 +286,7 @@ fn chain_pass(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &w
             wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
         ],
     });
-    ChainPass { stage: input.stage, group, target: input.target.clone(), _uniform: buffer }
+    ChainPass { stage: input.stage, group, target: input.target.clone(), buffer, uniform }
 }
 
 impl FxRenderer {
@@ -478,7 +480,7 @@ impl FxRenderer {
         });
         let [bloom0, ..] = down;
         let [up0, ..] = up;
-        Targets { size, bloom0, up0, flare, base, lens_passes, frost_passes, glass_group }
+        Targets { size, written: false, bloom0, up0, flare, base, lens_passes, frost_passes, glass_group }
     }
 
     /// Rebuilds the internal targets for a new output size (no-op when unchanged).
@@ -551,6 +553,11 @@ impl FxRenderer {
         let t = &self.targets;
         let p = &self.pipelines;
         draw(encoder, "kratos-fx-prefilter", &t.bloom0, &p.prefilter, &bound.group);
+        if !t.written {
+            for pass in t.lens_passes.iter().chain(&t.frost_passes) {
+                queue.write_buffer(&pass.buffer, 0, bytemuck::bytes_of(&pass.uniform));
+            }
+        }
         for pass in &t.lens_passes {
             draw(encoder, "kratos-fx-lens", &pass.target, p.chain(pass.stage), &pass.group);
         }

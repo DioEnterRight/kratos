@@ -82,10 +82,23 @@ fn approach(value: f32, target: f32, rate: f32, dt: f32) -> f32 {
     value + (target - value) * (1.0 - (-rate * dt).exp())
 }
 
+impl Satellite {
+    pub fn phase(&self) -> TaskPhase {
+        self.phase
+    }
+
+    /// Completion 0..1, when the task knows it.
+    pub fn progress(&self) -> Option<f32> {
+        self.progress
+    }
+}
+
 /// The satellites of the running tasks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Orbit {
     pub sats: [Satellite; MAX_TASKS],
+    /// A satellite is still launching, fading or gliding into place.
+    pub settling: bool,
 }
 
 impl Orbit {
@@ -111,6 +124,7 @@ impl Orbit {
         }
         let shown = self.sats.iter().filter(|s| s.used).count().max(1);
         let mut rank = 0;
+        self.settling = false;
         for sat in &mut self.sats {
             if !sat.used {
                 continue;
@@ -138,6 +152,9 @@ impl Orbit {
                 sat.angle = wrap(sat.angle, TAU);
                 sat.radius = approach(sat.radius, radius, if docking { 3.5 } else { 5.0 }, dt);
                 sat.alpha = approach(sat.alpha, alpha, 8.0, dt);
+                self.settling |= (sat.radius - radius).abs() > 0.01
+                    || (sat.alpha - alpha).abs() > 0.02
+                    || (attention && turn_toward(sat.angle, 0.55).abs() > 0.03);
             }
             rank += 1;
             if !sat.listed && sat.alpha < 0.01 {
@@ -147,7 +164,7 @@ impl Orbit {
     }
 
     /// Visible satellites.
-    fn visible(&self) -> impl Iterator<Item = &Satellite> {
+    pub fn visible(&self) -> impl Iterator<Item = &Satellite> {
         self.sats.iter().filter(|s| s.used && s.alpha >= 0.01)
     }
 
