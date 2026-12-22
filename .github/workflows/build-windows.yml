@@ -16,10 +16,15 @@ name: Build Windows
 
 on:
   push:
-    branches: [main, master, feat/release]
+    branches: [main, master, feat/int]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Run the release job up to checksums and the version guard; publish nothing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -471,7 +476,10 @@ jobs:
   release:
     name: Publish the GitHub release
     needs: [checks, version, build, installer]
-    if: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+    # A tag publishes only when everything passed; a dry run does not wait for the checks.
+    if: >-
+      ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' && needs.installer.result == 'success' &&
+      ((needs.checks.result == 'success' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.dry_run) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -482,6 +490,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: kratos-windows-x64
@@ -501,9 +512,16 @@ jobs:
           cp build/kratos.exe build/kratos.com build/THIRD-PARTY-NOTICES.txt setup/kratos-setup.exe dist/
           cd dist
           sha256sum kratos-setup.exe kratos.exe kratos.com THIRD-PARTY-NOTICES.txt > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Dry run of the publish step
+        if: ${{ inputs.dry_run }}
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: bash scripts/publish-release.sh --dry-run "v$VERSION" notes/release-notes.md dist/*
 
       - name: Attest build provenance
+        if: ${{ github.ref_type == 'tag' && !inputs.dry_run }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -512,18 +530,9 @@ jobs:
             dist/kratos.com
 
       - name: Create or update the release
+        if: ${{ github.ref_type == 'tag' && !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          pre=false
-          [[ "$VERSION" == *-* ]] && pre=true
-          # A phone workflow may have created the release already, or be creating it right now.
-          gh release view "$TAG" >/dev/null 2>&1 ||
-            gh release create "$TAG" --verify-tag --prerelease=$pre --title "KRATOS $VERSION" --notes-file notes/release-notes.md ||
-            gh release view "$TAG" >/dev/null
-          gh release edit "$TAG" --prerelease=$pre --title "KRATOS $VERSION" --notes-file notes/release-notes.md
-          gh release upload "$TAG" dist/* --clobber
-          gh release view "$TAG" --json url,assets --jq '.url, (.assets[] | "\(.name)  \(.size)")' | tee -a "$GITHUB_STEP_SUMMARY"
+        run: bash scripts/publish-release.sh "$TAG" notes/release-notes.md dist/* | tee -a "$GITHUB_STEP_SUMMARY"
