@@ -1,0 +1,23 @@
+# Supply-chain policy, checked in CI with cargo-deny.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+yanked = "deny"
+unmaintained = "workspace"
+ignore = [
+    # Unmaintained notice only, no known vulnerability. Replace chrono with jiff or time after 0.2.6.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no vulnerability; migration planned" },
+]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "CDLA-Permissive-2.0", "ISC", "Unicode-3.0", "Zlib"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
