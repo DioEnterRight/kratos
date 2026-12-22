@@ -14,6 +14,15 @@ final class PairingTests: XCTestCase {
         XCTAssertEqual(l.name, p["name"] as? String)
     }
 
+    func testNamesCarryNoTricks() {
+        XCTAssertEqual(cleanName("My\u{202E}PC\n\u{0007}\u{200B}\u{2028} home "), "MyPC home")
+        XCTAssertEqual(cleanName("\u{202E}\n"), "PC")
+        XCTAssertEqual(cleanName(String(repeating: "a", count: 90)).count, 64)
+        let key = B64.url(Data(repeating: 7, count: 32))
+        let link = PairingLink.parse("kratos://pair?v=1&i=abc&k=\(key)&p=1&h=10.0.0.2&n=Home%E2%80%AE%0APC")
+        XCTAssertEqual(link?.name, "HomePC")
+    }
+
     func testRejectsBadLinks() {
         let key = B64.url(Data(repeating: 7, count: 32))
         let good = "kratos://pair?v=1&i=abc&k=\(key)&p=47815&h=192.168.1.2&n=PC"

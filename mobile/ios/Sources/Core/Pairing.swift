@@ -22,7 +22,7 @@ struct PairingLink: Equatable, Identifiable {
         let hosts = hostList.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let ok = hosts.allSatisfy { isLocal(host: $0, allowLoopback: allowLoopback) }
         guard !hosts.isEmpty, hosts.count <= 8, ok else { return nil }
-        return PairingLink(id: id, key: key, port: port, hosts: hosts, name: String((q["n"] ?? "PC").prefix(60)))
+        return PairingLink(id: id, key: key, port: port, hosts: hosts, name: cleanName(q["n"] ?? ""))
     }
 
     /// A host on this network: a private, link-local, carrier-grade NAT (VPN) or unique-local IP literal,
@@ -50,6 +50,15 @@ struct PairingLink: Equatable, Identifiable {
         if allowLoopback, bytes == [UInt8](repeating: 0, count: 15) + [1] { return true }
         return bytes[0] & 0xfe == 0xfc || (bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80)
     }
+}
+
+/// A name from outside, without control, newline or direction-changing characters.
+func cleanName(_ raw: String, fallback: String = "PC") -> String {
+    let banned: Set<Unicode.GeneralCategory> = [.control, .format, .lineSeparator, .paragraphSeparator]
+    var kept = String.UnicodeScalarView()
+    kept.append(contentsOf: raw.unicodeScalars.filter { !banned.contains($0.properties.generalCategory) })
+    let name = String(String(kept).trimmingCharacters(in: .whitespaces).prefix(64))
+    return name.isEmpty ? fallback : name
 }
 
 func linkURL(host: String, port: Int) -> URL? {

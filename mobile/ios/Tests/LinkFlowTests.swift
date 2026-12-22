@@ -86,6 +86,27 @@ final class LinkFlowTests: XCTestCase {
         mgr.stop()
     }
 
+    func testCancelledPairingKeepsNothing() async throws {
+        let pc = FakePC()
+        let store = MemoryStore()
+        let mgr = LinkManager(store: store, deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        let link = PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a"], name: "Fake")
+        let attempt = Task { try await mgr.pair(link) }
+        attempt.cancel()
+        do {
+            try await attempt.value
+            XCTFail("a cancelled pairing succeeded")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertNil(mgr.pc)
+        XCTAssertNil(store.get(LinkManager.account))
+    }
+
     func testPairReconnectAskAndDo() async throws {
         let pc = FakePC()
         let mgr = LinkManager(store: MemoryStore(), deviceName: "Test iPhone", appVersion: "t", factory: { _ in

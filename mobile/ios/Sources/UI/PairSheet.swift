@@ -73,6 +73,7 @@ struct ConfirmPairView: View {
     let link: PairingLink
     @State private var busy = false
     @State private var error: String?
+    @State private var pairing: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
@@ -109,7 +110,7 @@ struct ConfirmPairView: View {
         }
         .safeAreaInset(edge: .bottom) {
             Button {
-                Task { await pair() }
+                pairing = Task { await pair() }
             } label: {
                 HStack(spacing: 8) {
                     if busy { ProgressView().tint(.black) }
@@ -123,6 +124,8 @@ struct ConfirmPairView: View {
             .padding(.vertical, 12)
             .background(Theme.background)
         }
+        // Cancel, a swipe down or a newer link: nothing may be paired behind the user's back.
+        .onDisappear { pairing?.cancel() }
     }
 
     private func point(_ symbol: String, _ text: String) -> some View {
@@ -145,6 +148,7 @@ struct ConfirmPairView: View {
             try await model.link.pair(link)
             haptic.notificationOccurred(.success)
             model.showPair = false
+        } catch is CancellationError {
         } catch let failure as LinkError where failure != .timeout && failure != .closed {
             haptic.notificationOccurred(.error)
             error = failure.errorDescription

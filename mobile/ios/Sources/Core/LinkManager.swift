@@ -117,6 +117,7 @@ final class LinkManager {
         /// An answer from a KRATOS PC ("expired", bad key) says more than a later unreachable host.
         var refusal: LinkError?
         for host in l.hosts {
+            try Task.checkCancellation()
             guard let url = linkURL(host: host, port: l.port) else { continue }
             let t = factory(url)
             do {
@@ -131,7 +132,9 @@ final class LinkManager {
                 guard m["t"] as? String == "paired", let id = m["id"] as? String, !id.isEmpty, id.count <= 64,
                       let key = m["key"] as? String, B64.fromURL(key)?.count == 32 else { throw LinkError.proto("paired") }
                 let p = PairedPC(deviceId: id, key: key, hosts: l.hosts, port: l.port,
-                                 name: String(((m["name"] as? String) ?? l.name).prefix(60)))
+                                 name: cleanName(m["name"] as? String ?? "", fallback: l.name))
+                // The user backed out while the PC was answering: keep nothing.
+                try Task.checkCancellation()
                 // Saved first: a pairing that would vanish on the next launch is a failure, said now.
                 guard let saved = try? JSONEncoder().encode(p), store.set(saved, for: Self.account) else {
                     throw LinkError.storage
@@ -150,6 +153,8 @@ final class LinkManager {
                 throw LinkError.storage
             } catch {
                 t.close()
+                // A cancel closes the socket, so it arrives here as some other error.
+                if Task.isCancelled { throw CancellationError() }
                 last = error
                 if let e = error as? LinkError {
                     switch e {
