@@ -31,6 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: TEMPORARY - PC side from feat/phone for the e2e
+        working-directory: .
+        run: |
+          git fetch --depth 1 origin feat/phone
+          git checkout FETCH_HEAD -- Cargo.toml Cargo.lock crates rust-toolchain.toml
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
