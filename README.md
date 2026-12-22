@@ -6,7 +6,7 @@ KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written e
 - a tool-calling **brain** that chains local and cloud models and always ends with an offline intent engine,
 - realtime **voice** — Gemini Live native audio with function calling, or a local Whisper route — with a J.A.R.V.I.S. DSP chain,
 - **Cerebro** memory (SQLite + FTS5 + 384-D vectors + entity links),
-- **52 native capabilities** (desktop control, files, system, web, media, network, camera, integrations),
+- **53 native capabilities** (desktop control, files, system, web, media, network, camera, integrations),
 - **Prometheus**: fuel-metered WebAssembly plugins the brain can write for itself,
 - an **MCP server** so other AI clients can use the same capabilities,
 - hardware-gated **safety brakes**: `Esc Esc` hard stop, physical-takeover pause, local press-and-hold confirmations.
@@ -45,7 +45,7 @@ No Electron, no WebView, no Python or Node in the product.
 
 1. `cargo fmt --check` (informational), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`;
 2. `cargo build --release -p kratos-app`;
-3. smoke tests of the built exe: `--version`, `capabilities --json` (must list 52), `doctor --json`, `bench --json`, `ask "what time is it" --json`;
+3. smoke tests of the built exe: `--version`, `capabilities --json` (must list 53), `doctor --json`, `bench --json`, `ask "what time is it" --json`;
 4. `kratos snapshot --out hud.png` — one offscreen HUD frame (the runner has no GPU, so this uses the WARP software adapter and may be skipped);
 5. uploads the artifact **`kratos-windows-x64`**: `kratos.exe`, its SHA-256 and `hud.png` when the snapshot succeeded.
 
@@ -71,7 +71,7 @@ From PowerShell the same exe is a CLI. Subcommands attach to your terminal and p
 ```powershell
 .\kratos.exe doctor                     # health report; missing API keys are warnings, not failures
 .\kratos.exe ask "what time is it"      # one agent turn, printed
-.\kratos.exe capabilities               # the 52 capabilities, grouped
+.\kratos.exe capabilities               # the 53 capabilities, grouped
 Start-Process .\kratos.exe              # open the HUD without tying up the terminal
 ```
 
@@ -159,7 +159,7 @@ Keep `[safety].confirm_destructive = true`: setting it to `false` removes the co
 
 Every directive — typed, spoken, from the CLI, MCP or Telegram — goes to the same agent. Common commands are answered by the offline intent engine without a model ("open spotify", "volume 30", "set a timer for 10 minutes", "remind me to call mom at 6 pm", "system status", "what's using my cpu", "read my screen", "lock the pc", "coding mode", "scan wifi", "clean temp files", …). Everything else goes to the model chain with two tools:
 
-- `capability` — `{ "id": <one of the 52 ids>, "args": { "op": …, … } }`
+- `capability` — `{ "id": <one of the 53 ids>, "args": { "op": …, … } }`
 - `desktop_action` — one low-level action (`move`, `click`, `type`, `hotkey`, `focus_window`, …) when no capability fits.
 
 The agent runs up to `[brain].max_tool_rounds` (6) tool rounds per directive, keeps `history_turns` (12) turns in the prompt and puts live context (foreground app, system vitals, relevant Cerebro memories, the capability manual) into the system prompt. `persona_notes` adds standing instructions.
@@ -540,7 +540,7 @@ Bundled examples (written when the plugin folder is empty): `rot13` and `wordcou
 | `kratos` / `kratos run [--mode M] [--minimized]` | Open the HUD (single instance; a second launch focuses the first). |
 | `kratos doctor [--json]` | Health report: version, target, config, data/log/plugin folders, brain chain, voice route and devices, memory, plugins, Windows backend checks. Exits non-zero when a check fails; missing keys are warnings. Never prints secret values. |
 | `kratos bench [--json] [--entries N]` | Memory recall latency over `N` synthetic entries (default 2000), embedding throughput, capability lookup, telemetry latency and UI Automation (a read-only walk of the foreground window on Windows, plus compaction and name resolution). |
-| `kratos capabilities [--json] [--preview-js]` | List the 52 capabilities; `--preview-js` prints the array mirrored in `preview/app.js`. |
+| `kratos capabilities [--json] [--preview-js]` | List the 53 capabilities; `--preview-js` prints the array mirrored in `preview/app.js`. |
 | `kratos ask <text…> [--json]` | One agent turn: prints the reply and every action taken. |
 | `kratos invoke <capability> [--args JSON] [--confirm] [--json]` | Run one capability. For a destructive operation, `--confirm` prints its summary and asks `y/N` on the terminal before running it; without `--confirm` KRATOS only reports that confirmation is required. |
 | `kratos brief [--speak] [--no-weather]` | Print (and optionally speak) the proactive briefing; `--no-weather` skips the network lookup. |
@@ -593,7 +593,7 @@ The server speaks newline-delimited JSON-RPC 2.0 over stdio, negotiates MCP prot
 | `session_resume` | Always refused remotely — a stop is cleared only in the HUD. |
 | `system_snapshot` | CPU, memory, swap, processes, uptime, network throughput. |
 | `memory_remember` / `memory_search` | Write to and search Cerebro. |
-| `capabilities_list` | The 52 capabilities with groups, setup state and operations. |
+| `capabilities_list` | The 53 capabilities with groups, setup state and operations. |
 | `capability_invoke` | Run a capability by `id` with `args`; destructive operations return `needs_confirmation`. |
 | `kratos_command` | Give KRATOS a natural-language directive; it plans, runs capabilities and reports what it did. |
 
@@ -603,7 +603,7 @@ KRATOS also exposes read-only **resources** (`resources/list`, `resources/read`,
 
 | URI | Contents |
 |---|---|
-| `kratos://capabilities` | The 52-capability registry (id, name, group, setup state, usage ops) as JSON |
+| `kratos://capabilities` | The 53-capability registry (id, name, group, setup state, usage ops) as JSON |
 | `kratos://manual` | Markdown operator manual: every capability with its usage |
 | `kratos://session` | Safety mode, epoch, pending local confirmation |
 | `kratos://telemetry` | Live system snapshot (CPU, memory, disks, processes) |
@@ -717,7 +717,7 @@ crates/
   kratos-core/     config + validation, secret names, SafetyGate (tickets, hard stop, run epochs),
                    EventBus / KratosEvent / LiveLevels, shared types (Action, AssistantMode, MonitorInfo)
   kratos-memory/   Cerebro: SQLite + FTS5 + 384-D embeddings + entity links; turns, reminders, key/value
-  kratos-actions/  registry (52 capabilities), engine/ (capability handlers: desktop, knowledge, web,
+  kratos-actions/  registry (53 capabilities), engine/ (capability handlers: desktop, knowledge, web,
                    security, autonomy), agent (tool loop), brain (provider chain + offline fallback),
                    intent (offline engine), timeparse, apps (app index), prometheus (WASM),
                    telemetry, files, network, host (PlatformHooks)

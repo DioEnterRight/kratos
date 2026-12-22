@@ -1431,6 +1431,7 @@ dependencies = [
  "kratos-core",
  "kratos-mcp",
  "kratos-memory",
+ "kratos-phone",
  "kratos-voice",
  "naga",
  "pollster",

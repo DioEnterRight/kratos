@@ -228,6 +228,9 @@ impl CapabilityEngine {
         };
         let result = match op.as_str() {
             "get" | "list" | "show" | "read" => self.settings_get(),
+            "set" | "change" | "update" | "toggle" if !confirmed && autopilot::current() == Origin::Phone => {
+                Err(KratosError::Denied("a phone cannot change my settings; change them on this PC".into()))
+            }
             "set" | "change" | "update" | "toggle" => self.settings_set(&a, confirmed),
             other => Err(KratosError::Denied(format!("kratos_settings has no operation `{other}`; operations: get | set {{key, value}}"))),
         };

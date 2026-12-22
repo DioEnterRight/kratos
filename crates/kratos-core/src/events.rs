@@ -192,6 +192,11 @@ pub enum KratosEvent {
     Routines {
         view: Box<crate::proactive::RoutinesView>,
     },
+    /// The PHONE sheet's state; `open` asks the HUD to show the sheet.
+    Phone {
+        view: Box<crate::phone::PhoneView>,
+        open: bool,
+    },
 }
 
 /// What woke KRATOS ([`KratosEvent::Wake`]).
@@ -290,12 +295,15 @@ impl LiveLevels {
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
+/// Sees every event as it is emitted ([`EventBus::set_tap`]).
+pub type Tap = Box<dyn Fn(&KratosEvent) + Send>;
 
 /// Cloneable sender side of the HUD event channel.
 #[derive(Clone)]
 pub struct EventBus {
     tx: Sender<KratosEvent>,
     waker: Arc<Mutex<Option<Waker>>>,
+    tap: Arc<Mutex<Option<Tap>>>,
     pub levels: Arc<LiveLevels>,
 }
 
@@ -303,7 +311,7 @@ impl EventBus {
     /// Create a bus and the receiver the HUD (or a CLI printer) drains.
     pub fn channel() -> (Self, Receiver<KratosEvent>) {
         let (tx, rx) = channel();
-        (Self { tx, waker: Arc::new(Mutex::new(None)), levels: Arc::new(LiveLevels::default()) }, rx)
+        (Self { tx, waker: Arc::default(), tap: Arc::default(), levels: Arc::new(LiveLevels::default()) }, rx)
     }
 
     /// A bus whose receiver is dropped: every event is discarded. Used by
@@ -319,7 +327,20 @@ impl EventBus {
         }
     }
 
+    /// Also show every event to `tap` (`None` removes it). The tap runs on the
+    /// emitting thread: it must return at once and must not emit.
+    pub fn set_tap(&self, tap: Option<Tap>) {
+        if let Ok(mut slot) = self.tap.lock() {
+            *slot = tap;
+        }
+    }
+
     pub fn emit(&self, event: KratosEvent) {
+        if let Ok(slot) = self.tap.lock() {
+            if let Some(tap) = slot.as_ref() {
+                tap(&event);
+            }
+        }
         if self.tx.send(event).is_ok() {
             if let Ok(slot) = self.waker.lock() {
                 if let Some(wake) = slot.as_ref() {

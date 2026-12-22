@@ -155,6 +155,8 @@ pub struct KratosRuntime {
     last_brain: Mutex<String>,
     /// The HUD's presentation lock and the relock timer.
     lock: Arc<PresentationLock>,
+    /// The paired-phone link (listens only while `[phone]` is on).
+    pub phone: Arc<crate::phone::PhoneLink>,
 }
 
 impl KratosRuntime {
@@ -184,6 +186,7 @@ impl KratosRuntime {
             Duration::from_secs(config.safety.confirm_ttl_secs),
         ));
         let memory = open_memory(&config, &config_path)?;
+        let phone = crate::phone::PhoneLink::new(hooks.clone());
         let pruned = match memory.prune(config.memory.max_entries) {
             Ok(n) => n,
             Err(e) => {
@@ -256,7 +259,9 @@ impl KratosRuntime {
             last_stats: Mutex::new(None),
             last_brain: Mutex::new(String::new()),
             lock,
+            phone,
         });
+        runtime.phone.attach(&runtime);
         // `kratos_settings` saves through the SETTINGS panel's own path
         runtime.engine.set_settings_port(Some(Arc::new(RuntimeSettings(Arc::downgrade(&runtime)))));
         Ok(runtime)
@@ -498,6 +503,7 @@ impl KratosRuntime {
         self.agent.memory.configure(&cfg.memory);
         self.engine.proactive.reconfigure(&cfg);
         self.engine.set_auto_draw(cfg.hud.auto_draw);
+        let phone = cfg.phone.clone();
         self.speak_replies.store(cfg.voice.enabled && cfg.voice.speak_replies, Ordering::SeqCst);
         let cfg = Arc::new(cfg);
         if let Ok(mut live) = self.live_config.lock() {
@@ -527,6 +533,8 @@ impl KratosRuntime {
         if platform::hooks_running() {
             self.arm_push_to_talk();
         }
+        // after the new configuration is live: the link reads it
+        self.phone.apply(&phone);
         self.publish_brain(true);
     }
 
@@ -706,6 +714,17 @@ impl KratosRuntime {
         Some(outcome)
     }
 
+    /// Cut off speech (a Stop from somewhere other than the HUD).
+    pub fn stop_speaking(&self) {
+        self.voice_command(VoiceCommand::Stop, false);
+    }
+
+    /// Counters and the brain label after a turn that did not run on the agent worker.
+    pub fn after_turn(&self) {
+        self.publish_stats(false);
+        self.publish_brain(false);
+    }
+
     /// Re-emit the resting mode after an out-of-band safety step.
     fn settle_mode(&self) {
         let mode = match self.gate.mode() {
@@ -754,6 +773,7 @@ impl KratosRuntime {
         self.spawn("plans", crate::proactive::run_plans);
         self.start_safety_listener(true);
         self.boot(opts);
+        self.phone.activate();
     }
 
     /// The kratos.toml this runtime was started from.
@@ -1026,6 +1046,7 @@ impl KratosRuntime {
             }
             HudCommand::WakeReset => self.spawn("wake-reset", |rt| crate::wakeword::reset(&rt)),
             HudCommand::Routines(cmd) => self.spawn("routines", move |rt| crate::proactive::settings_command(&rt, cmd)),
+            HudCommand::Phone(cmd) => self.spawn("phone", move |rt| rt.phone.command(cmd)),
             HudCommand::FullAccess(on) => self.spawn("full-access", move |rt| match crate::fullaccess::switch(on) {
                 Ok((message, restart)) => {
                     rt.bus.toast(ToastLevel::Success, message);
@@ -1295,6 +1316,7 @@ impl KratosRuntime {
             return;
         }
         self.signal.trigger();
+        self.phone.shutdown();
         if let Some(voice) = self.voice() {
             voice.send(VoiceCommand::Shutdown);
         }

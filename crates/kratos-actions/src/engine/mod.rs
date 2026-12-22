@@ -1,4 +1,4 @@
-//! The capability engine: real implementations of all 52 capabilities.
+//! The capability engine: real implementations of all 53 capabilities.
 //!
 //! Every invocation flows through [`CapabilityEngine::invoke`]. Operations
 //! that can destroy data, end processes, run shell commands or speak for the
@@ -22,6 +22,7 @@ mod custom_api;
 mod desktop;
 mod draw;
 mod knowledge;
+mod phone;
 mod pointer;
 mod security;
 mod settings;
@@ -48,6 +49,7 @@ use std::time::{Duration, Instant};
 pub use autonomy::ChronosState;
 pub use connectors::{connector_host, CREDENTIAL_NAMES};
 pub(crate) use desktop::run_action_for;
+pub use phone::{PhoneAnswer, PhonePort};
 pub use security::SentryHandle;
 pub use settings::{colour_hex, colour_names, SettingsPort, SETTABLE};
 
@@ -122,6 +124,8 @@ pub struct CapabilityEngine {
     pub proactive: crate::routines::ProactiveHub,
     /// The app's SETTINGS save path for the `kratos_settings` tool.
     pub(crate) settings_port: RwLock<Option<Arc<dyn settings::SettingsPort>>>,
+    /// The app's paired-phone link for `phone_link`.
+    pub(crate) phone_port: RwLock<Option<Arc<dyn phone::PhonePort>>>,
     /// Live `[safety].confirm_destructive` (the settings tool changes it).
     pub(crate) confirm_destructive: AtomicBool,
     /// Long tasks: durable plans the runtime's plan worker drives.
@@ -355,6 +359,7 @@ impl CapabilityEngine {
             uia: uia::UiaState::default(),
             effects: crate::effect::EffectState::default(),
             settings_port: RwLock::new(None),
+            phone_port: RwLock::new(None),
             confirm_destructive,
             draw,
         }
@@ -701,6 +706,7 @@ impl CapabilityEngine {
             "game_updater" => web::games(self, &a),
             "purge_protocol" => knowledge::purge(self, &a, confirmed),
             "system_utility" => desktop::system_utility(self, &a),
+            "phone_link" => phone::phone_link(self, &a, confirmed),
             "computer_settings" if crate::sysctl::is_control_op(&a) => crate::sysctl::run(self, &a),
             "computer_settings" => desktop::settings(self, &a),
             "connectors" => connectors::connectors(self, &a, confirmed),

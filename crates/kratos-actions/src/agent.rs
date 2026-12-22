@@ -36,6 +36,8 @@ pub enum Source {
     Cli,
     Relay,
     Mcp,
+    /// A paired phone's request (remote: it can stop, never resume or approve).
+    Phone,
     /// A routine's directive step (never a local keyboard).
     Routine,
 }
@@ -54,6 +56,7 @@ impl Source {
             Source::Cli => Origin::Cli,
             Source::Relay => Origin::Relay,
             Source::Mcp => Origin::Mcp,
+            Source::Phone => Origin::Phone,
             Source::Routine => Origin::Routine,
         }
     }
