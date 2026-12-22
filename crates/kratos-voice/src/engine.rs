@@ -3825,11 +3825,9 @@ impl Worker {
             self.end_task();
             self.host.drop_task();
         }
-        if !cut {
-            if self.turn.tool_used {
-                if let Some((model, _)) = &self.ready_model {
-                    self.strikes.remove(model);
-                }
+        if !cut && self.turn.tool_used {
+            if let Some((model, _)) = &self.ready_model {
+                self.strikes.remove(model);
             }
         }
         // a turn can end while calls still run (cancelled and re-asked, or a model that does not wait)
