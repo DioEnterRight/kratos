@@ -122,8 +122,9 @@ jobs:
           $versionOut = & $com --version
           if ($LASTEXITCODE -ne 0) { throw "kratos.com --version failed (exit $LASTEXITCODE)" }
           Write-Host "version: $versionOut"
-          $direct = & $exe --version
-          if ($LASTEXITCODE -ne 0 -or "$direct" -ne "$versionOut") { throw "kratos.exe --version (direct, captured) printed '$direct' (exit $LASTEXITCODE)" }
+          # PowerShell only waits for (and captures) a GUI-subsystem program when it is piped.
+          $direct = (& $exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $direct -ne "$versionOut") { throw "kratos.exe --version (direct, captured) printed '$direct' (exit $LASTEXITCODE)" }
 
           # Exit codes must reach the shell unchanged through the launcher.
           & $com definitely-not-a-command 2>$null | Out-Null
