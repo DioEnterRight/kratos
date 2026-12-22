@@ -6,6 +6,7 @@
 
 pub mod cue;
 pub mod eta;
+pub mod habit;
 pub mod pause;
 
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,8 @@ impl Default for SenseConfig {
 pub enum SenseNote {
     /// A phone or other device has just linked.
     Linked { device: String },
+    /// The same request has been made three times: an offer to name it.
+    HabitOffer { request: String },
     /// A task that usually takes a while has started: "about 40 s, usually".
     Eta { task: String, text: String, seconds: u32 },
 }

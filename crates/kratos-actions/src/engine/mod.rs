@@ -515,12 +515,12 @@ impl CapabilityEngine {
 
     /// Invoke a capability. Destructive operations return a pending confirmation.
     pub fn invoke(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.sense.timed(self, id, args, false, || self.invoke_inner(id, args, false))
+        self.sense.around(self, id, args, false, || self.invoke_inner(id, args, false))
     }
 
     /// Invoke after the local, hardware-gated confirmation.
     pub fn invoke_confirmed(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.sense.timed(self, id, args, true, || self.invoke_inner(id, args, true))
+        self.sense.around(self, id, args, true, || self.invoke_inner(id, args, true))
     }
 
     fn invoke_inner(&self, id: &str, args: &Value, confirmed: bool) -> CapabilityOutcome {

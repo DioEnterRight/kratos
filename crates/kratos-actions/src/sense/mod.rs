@@ -6,13 +6,14 @@
 //! and only looks at the machine while something is actually waiting.
 
 mod eta;
+mod habit;
 mod settings;
 
 use crate::engine::CapabilityEngine;
 use crate::routines::SystemEvent;
 use kratos_core::sense::pause::{merge, Notice, PauseGate, Signals, Urgency, PAUSE_MS};
 use kratos_core::sense::SenseConfig;
-use kratos_core::ToastLevel;
+use kratos_core::{CapabilityOutcome, ToastLevel};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
@@ -29,6 +30,7 @@ pub struct Sense {
     focus_seq: AtomicU64,
     gate: Mutex<PauseGate>,
     timings: Mutex<std::collections::HashMap<String, Vec<u64>>>,
+    habits: Mutex<habit::Habits>,
     started: Instant,
 }
 
@@ -40,6 +42,7 @@ impl Sense {
             focus_seq: AtomicU64::new(0),
             gate: Mutex::new(PauseGate::default()),
             timings: Mutex::default(),
+            habits: Mutex::default(),
             started: Instant::now(),
         }
     }
@@ -83,6 +86,24 @@ impl Sense {
     fn screen_busy(e: &CapabilityEngine) -> bool {
         e.ctx.hooks.system_control("notification_state", &Value::Null).ok().and_then(|v| v.get("busy").and_then(Value::as_bool))
             == Some(true)
+    }
+
+    /// What the features do around one capability call.
+    pub(crate) fn around(
+        &self,
+        e: &CapabilityEngine,
+        id: &str,
+        args: &Value,
+        confirmed: bool,
+        run: impl FnOnce() -> CapabilityOutcome,
+    ) -> CapabilityOutcome {
+        // only what the request asked for, not the steps inside it
+        let top = crate::engine::depth() == 0 && !crate::engine::probing();
+        let out = self.timed(e, id, args, confirmed, run);
+        if top && !confirmed {
+            self.saw_call(id, args, out.ok && !out.needs_confirmation);
+        }
+        out
     }
 
     /// Say and toast a notice now, or hold it for a natural break.

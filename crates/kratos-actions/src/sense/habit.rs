@@ -1,0 +1,261 @@
+//! Three times is a habit: after the same request on three occasions, offer
+//! to save what it did as a skill with a short name.
+//!
+//! Only requests given to KRATOS are counted. The offer is made only when
+//! every effect of the request can be replayed exactly as a skill step, the
+//! skill is saved only after the owner names it (and approves the usual card),
+//! and "no" is remembered. Only a digest of the words is stored.
+
+use crate::engine::{Args, CapabilityEngine};
+use kratos_core::autopilot::{self, Origin};
+use kratos_core::sense::habit::{self, Answer, HabitBook};
+use kratos_core::sense::pause::{Notice, Urgency};
+use kratos_core::sense::SenseNote;
+use kratos_core::KratosEvent;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+
+/// Calls remembered between a request and its end.
+const TRAIL: usize = 64;
+/// A name is accepted this long after the offer, a bare "no" this long.
+const NAME_WINDOW_MS: u64 = 10 * 60_000;
+const NO_WINDOW_MS: u64 = 2 * 60_000;
+const BOOK: &str = "habit:book";
+
+#[derive(Debug, Clone)]
+struct Call {
+    seq: u64,
+    id: String,
+    args: Value,
+    ok: bool,
+}
+
+#[derive(Debug)]
+struct Pending {
+    steps: Vec<Value>,
+    at_ms: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Habits {
+    trail: VecDeque<Call>,
+    seq: u64,
+    consumed: u64,
+    pending: Option<Pending>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Effect {
+    /// Safe and exact to run again from a skill.
+    Replay,
+    /// Looked at something: leave it out of the skill.
+    Look,
+    /// Anything else: the request cannot be turned into a skill faithfully.
+    Other,
+}
+
+fn effect(id: &str, args: &Value) -> Effect {
+    let op = Args(args).op("");
+    match id {
+        "system_monitor" => Effect::Look,
+        "desktop_control" => match op.as_str() {
+            "app_action" => Effect::Replay,
+            "ui_snapshot" | "app_actions" | "read" | "screen" | "ocr" | "list_windows" => Effect::Look,
+            _ => Effect::Other,
+        },
+        "open_app" | "web_search" | "youtube_video" | "video_player" | "media_controller" | "audio_matrix" | "weather_report"
+        | "computer_settings" | "workspace_matrix" => match op.as_str() {
+            "list" => Effect::Look,
+            _ => Effect::Replay,
+        },
+        "browser_control" => match op.as_str() {
+            "" | "open" | "search" | "new_tab" => Effect::Replay,
+            _ => Effect::Other,
+        },
+        _ => Effect::Other,
+    }
+}
+
+fn without_nulls(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => Value::Object(map.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), without_nulls(v))).collect()),
+        Value::Array(list) => Value::Array(list.iter().filter(|v| !v.is_null()).map(without_nulls).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The skill steps for a request's calls, when all of them can be replayed.
+fn steps_of(calls: &[Call]) -> Option<Vec<Value>> {
+    let mut steps: Vec<Value> = Vec::new();
+    for c in calls {
+        match effect(&c.id, &c.args) {
+            Effect::Look => {}
+            Effect::Replay if c.ok => {
+                let step = json!({ "cap": c.id, "args": without_nulls(&c.args) });
+                if steps.last() != Some(&step) {
+                    steps.push(step);
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!steps.is_empty() && steps.len() <= crate::apppack::skills::MAX_STEPS).then_some(steps)
+}
+
+fn digest(words: &str) -> String {
+    Sha256::digest(words.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+impl super::Sense {
+    /// Note a capability call made for the owner (voice or HUD).
+    pub(crate) fn saw_call(&self, id: &str, args: &Value, ok: bool) {
+        if !matches!(autopilot::current(), Origin::Hud | Origin::Voice) || !self.config().habit_offers {
+            return;
+        }
+        let mut h = super::lock(&self.habits);
+        h.seq += 1;
+        let call = Call { seq: h.seq, id: id.trim().to_string(), args: args.clone(), ok };
+        h.trail.push_back(call);
+        if h.trail.len() > TRAIL {
+            h.trail.pop_front();
+        }
+    }
+
+    /// The owner's request `words` has been carried out: count it, and offer a
+    /// phrase on the third occasion. `at` is the time in unix seconds.
+    pub fn request_done(&self, e: &CapabilityEngine, words: &str, at: i64) {
+        let calls: Vec<Call> = {
+            let mut h = super::lock(&self.habits);
+            let from = std::mem::replace(&mut h.consumed, h.seq);
+            h.trail.iter().filter(|c| c.seq > from).cloned().collect()
+        };
+        if !self.config().habit_offers || e.mind.mode() == kratos_memory::MemoryMode::Off {
+            return;
+        }
+        // never count anything that looks like it carries a secret, or a stop word
+        if kratos_core::safety::redact_secrets(words) != words || kratos_core::stop_command(words).is_some() {
+            return;
+        }
+        let Some(key) = habit::normalize(words) else { return };
+        if crate::apppack::skills::resolve_name(&key).is_some() {
+            return;
+        }
+        let Some(steps) = steps_of(&calls) else { return };
+        let mut book: HabitBook =
+            e.ctx.memory.kv_get(BOOK).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        let offer = book.note(&digest(&key), at);
+        match serde_json::to_value(&book) {
+            Ok(v) => {
+                if let Err(err) = e.ctx.memory.kv_set(BOOK, &v) {
+                    tracing::debug!("could not keep the habit book: {err}");
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+        if !offer {
+            return;
+        }
+        super::lock(&self.habits).pending = Some(Pending { steps, at_ms: self.now_ms() });
+        e.ctx.bus.emit(KratosEvent::Sense { note: SenseNote::HabitOffer { request: words.trim().to_string() } });
+        let text = "That is the third time you have asked for this. Say \"call it\" and a name to make it one phrase, or say no.";
+        self.notify(e, Notice { text: text.to_string(), urgency: Urgency::Low, speak: true });
+    }
+
+    /// An answer to a pending offer. `None` when `words` is not one.
+    pub fn answer_offer(&self, e: &CapabilityEngine, words: &str) -> Option<String> {
+        let answer = habit::answer(words)?;
+        let pending = {
+            let mut h = super::lock(&self.habits);
+            let age = self.now_ms().saturating_sub(h.pending.as_ref()?.at_ms);
+            let window = if answer == Answer::No { NO_WINDOW_MS } else { NAME_WINDOW_MS };
+            if age > window {
+                h.pending = None;
+                return None;
+            }
+            h.pending.take()?
+        };
+        Some(match answer {
+            Answer::No => "Understood. I won't suggest it again.".to_string(),
+            Answer::Name(name) => {
+                let out = e.invoke("macro_protocol", &json!({ "op": "skill_teach", "name": name, "steps": pending.steps }));
+                if out.needs_confirmation {
+                    format!("Check the steps and hold to approve. Then \"{name}\" will do it.")
+                } else {
+                    out.summary
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sense::test_hooks::{engine, SenseHooks};
+    use std::sync::Arc;
+
+    const H: i64 = 3600;
+
+    fn ask(e: &CapabilityEngine, words: &str, at: i64) {
+        let _voice = autopilot::enter(Origin::Voice);
+        e.sense.saw_call("open_app", &json!({"op": "open", "app": "spotify", "extra": null}), true);
+        e.sense.saw_call("system_monitor", &json!({}), true);
+        e.sense.request_done(e, words, at);
+    }
+
+    #[test]
+    fn the_third_occasion_offers_once_and_a_name_asks_for_approval() {
+        let hooks = Arc::new(SenseHooks::default());
+        let (_d, e) = engine(hooks.clone(), |c| c.proactive.quiet_hours = String::new());
+        for (i, words) in ["open my focus music", "Kratos, please open my focus music", "open my focus music"].iter().enumerate() {
+            assert_eq!(hooks.spoken().len(), 0, "before the third");
+            ask(&e, words, i as i64 * H);
+        }
+        assert_eq!(hooks.spoken().len(), 1, "{:?}", hooks.spoken());
+        let _voice = autopilot::enter(Origin::Voice);
+        assert_eq!(e.sense.answer_offer(&e, "open chrome"), None, "not an answer");
+        let reply = e.sense.answer_offer(&e, "call it deep work").unwrap();
+        assert!(reply.contains("deep work"), "{reply}");
+        let card = e.ctx.gate.pending_view().expect("nothing is saved without approval");
+        assert!(card.summary.contains("deep work"), "{}", card.summary);
+        assert_eq!(e.sense.answer_offer(&e, "call it again please"), None, "one offer, one answer");
+    }
+
+    #[test]
+    fn no_is_remembered() {
+        let hooks = Arc::new(SenseHooks::default());
+        let (_d, e) = engine(hooks.clone(), |c| c.proactive.quiet_hours = String::new());
+        for i in 0..3 {
+            ask(&e, "open my focus music", i * H);
+        }
+        assert_eq!(e.sense.answer_offer(&e, "no thanks").unwrap(), "Understood. I won't suggest it again.");
+        for i in 3..9 {
+            ask(&e, "open my focus music", i * H);
+        }
+        assert_eq!(hooks.spoken().len(), 1);
+    }
+
+    #[test]
+    fn remote_requests_secrets_and_unrepeatable_work_are_never_offered() {
+        let hooks = Arc::new(SenseHooks::default());
+        let (_d, e) = engine(hooks.clone(), |c| c.proactive.quiet_hours = String::new());
+        for i in 0..4 {
+            let _relay = autopilot::enter(Origin::Relay);
+            e.sense.saw_call("open_app", &json!({"op": "open", "app": "spotify"}), true);
+            e.sense.request_done(&e, "open my focus music", i * H);
+        }
+        for i in 0..4 {
+            let _voice = autopilot::enter(Origin::Voice);
+            e.sense.saw_call("open_app", &json!({"op": "open", "app": "mail"}), true);
+            e.sense.saw_call("file_controller", &json!({"op": "delete", "path": "x"}), true);
+            e.sense.request_done(&e, "tidy my downloads folder", i * H);
+        }
+        let token = format!("ghp_{}", "a1B2".repeat(9));
+        for i in 0..4 {
+            ask(&e, &format!("open spotify with {token}"), i * H);
+        }
+        assert!(hooks.spoken().is_empty(), "{:?}", hooks.spoken());
+    }
+}

@@ -723,10 +723,15 @@ impl KratosRuntime {
 
     /// One typed directive from the HUD; the reply is spoken when enabled.
     pub fn run_directive(&self, text: &str) -> AgentReply {
+        if let Some(line) = crate::sense::claim(&self.engine, text, Origin::Hud) {
+            self.announce(&line, self.speak_replies());
+            return AgentReply { text: line, ..AgentReply::default() };
+        }
         let reply = self.agent.handle(text, Source::Hud);
         if self.speak_replies() && !reply.text.trim().is_empty() {
             self.speak(&reply.text);
         }
+        crate::sense::done(&self.engine, text);
         reply
     }
 
@@ -1574,8 +1579,13 @@ impl VoiceHost for AppVoiceHost {
             return line;
         }
         self.lock.set(false);
+        if let Some(line) = crate::sense::claim(&self.agent.engine, text, Origin::Voice) {
+            return line;
+        }
         crate::speculate::commit_final(&self.agent, text);
-        self.agent.handle(text, Source::Voice).text
+        let line = self.agent.handle(text, Source::Voice).text;
+        crate::sense::done(&self.agent.engine, text);
+        line
     }
 
     fn tool_call(&self, name: &str, args: &Value) -> Value {
@@ -1710,6 +1720,10 @@ impl VoiceHost for AppVoiceHost {
     fn on_live_turn(&self, user: &str, reply: &str) {
         // logged by memory mode, then the memory pipeline learns from it
         crate::memory::on_live_turn(&self.agent, user, reply);
+        match crate::sense::claim(&self.agent.engine, user, Origin::Voice) {
+            Some(line) => self.agent.engine.ctx.bus.toast(kratos_core::ToastLevel::Info, line),
+            None => crate::sense::done(&self.agent.engine, user),
+        }
         // A live exchange is user activity; a spoken lock phrase still seals
         // or unseals the HUD (the Live model answered it in its own words).
         let cfg = self.agent.engine.config();
