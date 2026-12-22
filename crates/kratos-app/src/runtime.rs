@@ -39,7 +39,10 @@ use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
 use kratos_core::connectors::ConnectorRequest;
-use kratos_core::settings::{apply_to_toml, validate_update};
+use kratos_core::settings::{
+    account_env, apply_to_toml, engine_fingerprint, validate_key, validate_update, write_setting, Diagnostic, Place, SettingValue,
+    ACCOUNT_SLOTS,
+};
 use kratos_core::{
     Action, AssistantMode, CapabilityOutcome, EventBus, FeedKind, KratosConfig, KratosError, KratosEvent, LiveStats, SafetyGate,
     SafetyMode, Secrets, SettingsSnapshot, SettingsUpdate, Speaker, SystemSnapshot, ToastLevel,
@@ -47,6 +50,7 @@ use kratos_core::{
 use kratos_memory::Cerebro;
 use kratos_voice::engine::{FastClaim, RouteProbe, SystemSttGuard, SystemSttSink, VoiceCommand, VoiceEngine, VoiceHost, VoiceSettings};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -143,6 +147,11 @@ pub struct KratosRuntime {
     live_config: Mutex<Arc<KratosConfig>>,
     /// Serializes settings saves.
     reload: Mutex<()>,
+    /// Settings rows waiting to be saved, in the order they were changed, and
+    /// whether a worker is draining them.
+    setting_jobs: Mutex<(VecDeque<HudCommand>, bool)>,
+    /// The last "Run checks" report (Settings › About).
+    diagnostics: Mutex<Vec<Diagnostic>>,
     speak_replies: AtomicBool,
     busy: AtomicBool,
     stopping: AtomicBool,
@@ -244,6 +253,8 @@ impl KratosRuntime {
             with_voice,
             config_path,
             reload: Mutex::new(()),
+            setting_jobs: Mutex::new((VecDeque::new(), false)),
+            diagnostics: Mutex::new(Vec::new()),
             bus,
             gate,
             memory,
@@ -379,11 +390,16 @@ impl KratosRuntime {
     /// What the SETTINGS panel shows: key presence is re-read from the
     /// environment, `.env` and the DPAPI vault (never the values).
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
-        let cfg = self.live_config();
-        let secrets = with_vault(crate::commands::env_secrets(&self.config_path), &cfg, self.engine.ctx.hooks.as_ref());
+        let live = self.live_config();
+        let hooks = self.engine.ctx.hooks.clone();
+        let secrets = with_vault(crate::commands::env_secrets(&self.config_path), &live, hooks.as_ref());
+        // alerts can also be changed by voice, which saves without a reload
+        let mut cfg = (*live).clone();
+        cfg.proactive = self.engine.proactive.proactive_config();
         let mut snap = SettingsSnapshot::from_config(
             &cfg,
-            |name| secrets.has(name),
+            // connector credentials are not in `secret_names`, so ask the vault directly too
+            |name| secrets.has(name) || vault_load(hooks.as_ref(), name).is_some(),
             &self.brain_chain(),
             &self.voice_route(),
             self.speak_replies(),
@@ -397,8 +413,153 @@ impl KratosRuntime {
         snap.wake.startup_registered = startup.active();
         // an entry made with `kratos startup enable` shows as on (saving keeps it)
         snap.wake.start_with_windows |= startup.command.is_some();
+        snap.values.insert("general.startup".into(), SettingValue::Bool(snap.wake.start_with_windows));
+        if self.with_voice {
+            let names = |list: Result<Vec<kratos_voice::audio::AudioDeviceInfo>, String>| {
+                list.map(|l| l.into_iter().map(|d| d.name).collect()).unwrap_or_default()
+            };
+            snap.input_devices = names(kratos_voice::audio::list_input_devices());
+            snap.output_devices = names(kratos_voice::audio::list_output_devices());
+        }
         snap.full_access = crate::fullaccess::cached();
+        snap.diagnostics = self.diagnostics.lock().map(|d| d.clone()).unwrap_or_default();
         snap
+    }
+
+    /// One Settings row. The file is read under the save lock and only this key
+    /// is rewritten. Returns a note worth telling the user, if any.
+    pub fn set_setting(&self, key: &str, value: &SettingValue) -> Result<Option<String>, String> {
+        if key == "safety.confirm_destructive" && value.as_bool() != Some(true) {
+            return Err("Turning confirmations off needs your hold.".into());
+        }
+        if key == "voice.voice_mode" && value.as_str() == Some("wake_word") && !crate::wakeword::exists() {
+            return Err("Record your wake phrase first.".into());
+        }
+        self.save_config_with(|existing| write_setting(existing, key, value))?;
+        Ok(match (key, value.as_bool()) {
+            ("general.startup", Some(on)) => crate::startup::register(on),
+            _ => None,
+        })
+    }
+
+    /// Store or remove one of the Settings credentials in the vault and rebuild
+    /// whatever uses it.
+    pub fn set_secret(&self, name: &str, value: Option<&kratos_core::SecretValue>) -> Result<(), String> {
+        let cfg = self.live_config();
+        if !ACCOUNT_SLOTS.iter().any(|(id, _)| account_env(&cfg, id).as_deref() == Some(name)) {
+            return Err("That is not a key Settings manages.".into());
+        }
+        let hooks = self.engine.ctx.hooks.clone();
+        match value {
+            Some(value) => {
+                let clean = validate_key(value.expose()).map_err(|e| format!("The key was not saved: {e}."))?;
+                hooks.system_control("secret_store", &json!({ "name": name, "value": clean }))
+            }
+            None => hooks.system_control("secret_remove", &json!({ "name": name })),
+        }
+        .map_err(|e| format!("Windows could not update the key: {e}"))?;
+        let _serial = self.reload.lock();
+        self.reload_with((*self.live_config()).clone(), true);
+        Ok(())
+    }
+
+    /// Save a row change on the settings worker, keeping the order of changes.
+    fn queue_setting(self: &Arc<Self>, job: HudCommand) {
+        let start = match self.setting_jobs.lock() {
+            Ok(mut jobs) => {
+                jobs.0.push_back(job);
+                !std::mem::replace(&mut jobs.1, true)
+            }
+            Err(_) => return,
+        };
+        if start {
+            self.spawn("settings", |rt| loop {
+                let job = match rt.setting_jobs.lock() {
+                    Ok(mut jobs) => {
+                        let job = jobs.0.pop_front();
+                        jobs.1 = job.is_some();
+                        job
+                    }
+                    Err(_) => None,
+                };
+                let Some(job) = job else { break };
+                rt.run_setting(job);
+                // publish once the queue is drained, so a later change never flashes back
+                if rt.setting_jobs.lock().is_ok_and(|jobs| jobs.0.is_empty()) {
+                    rt.publish_settings(false);
+                }
+            });
+        }
+    }
+
+    fn run_setting(&self, job: HudCommand) {
+        let outcome = match job {
+            HudCommand::SetSetting { key, value } => self.set_setting(&key, &value).map(|note| {
+                if let Some(note) = note {
+                    self.bus.toast(ToastLevel::Info, note);
+                }
+            }),
+            HudCommand::Secret { name, value } => {
+                let removed = value.is_none();
+                self.set_secret(&name, value.as_ref()).map(|()| {
+                    self.bus.toast(ToastLevel::Info, if removed { "Key removed." } else { "Key saved." });
+                })
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = outcome {
+            tracing::warn!("setting not saved: {e}");
+            self.bus.toast(ToastLevel::Warning, format!("Couldn't save. {e}"));
+        }
+    }
+
+    /// Settings › About › Diagnostics.
+    fn run_diagnostics(&self, copy: bool) {
+        if copy {
+            let lines: Vec<Diagnostic> = self.diagnostics.lock().map(|d| d.clone()).unwrap_or_default();
+            let mut text = format!("KRATOS {} diagnostics\n", env!("CARGO_PKG_VERSION"));
+            for d in &lines {
+                let mark = ["ok", "check", "fail"][usize::from(d.level.min(2))];
+                text.push_str(&format!("[{mark}] {}: {}\n", d.label, d.detail));
+            }
+            match self.engine.ctx.hooks.system_control("clipboard", &json!({ "op": "set", "text": text })) {
+                Ok(_) => self.bus.toast(ToastLevel::Info, "Report copied."),
+                Err(e) => self.bus.toast(ToastLevel::Warning, format!("Couldn't copy the report. {e}")),
+            }
+            return;
+        }
+        let cfg = self.live_config();
+        let hooks = self.engine.ctx.hooks.clone();
+        let secrets = with_vault(crate::commands::env_secrets(&self.config_path), &cfg, hooks.as_ref());
+        let report = crate::doctor::run(&cfg, &self.config_path, hooks.as_ref(), &secrets);
+        let lines = report
+            .checks
+            .into_iter()
+            .map(|c| Diagnostic {
+                level: match c.level {
+                    kratos_core::HealthLevel::Ok => 0,
+                    kratos_core::HealthLevel::Warn => 1,
+                    kratos_core::HealthLevel::Fail => 2,
+                },
+                label: c.label,
+                detail: c.detail,
+            })
+            .collect();
+        if let Ok(mut slot) = self.diagnostics.lock() {
+            *slot = lines;
+        }
+        self.publish_settings(false);
+    }
+
+    fn open_place(&self, place: Place) {
+        let target = match place {
+            Place::Settings => self.config_path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+            Place::Logs => crate::logging::log_dir().display().to_string(),
+            Place::SoundSettings => "ms-settings:sound".to_string(),
+        };
+        if let Err(e) = self.engine.ctx.hooks.open_target(&target, &[]) {
+            self.bus.toast(ToastLevel::Warning, format!("Couldn't open it. {e}"));
+        }
     }
 
     /// Edit kratos.toml with `edit` (current text in, new text out), write it
@@ -412,8 +573,15 @@ impl KratosRuntime {
         };
         let text = edit(existing.as_deref())?;
         write_atomically(&self.config_path, &text)?;
-        self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?);
+        self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?, false);
         Ok(())
+    }
+
+    /// Rebuild the voice engine and brain even though kratos.toml did not change
+    /// (a new voiceprint or wake recording lives outside it).
+    pub fn rebuild_engine(&self) {
+        let _serial = self.reload.lock();
+        self.reload_with((*self.live_config()).clone(), true);
     }
 
     /// Switch `[voice].voice_lock` in kratos.toml and hot-reload the voice
@@ -427,7 +595,8 @@ impl KratosRuntime {
         };
         let text = kratos_core::settings::set_voice_lock_in_toml(existing.as_deref(), on)?;
         write_atomically(&self.config_path, &text)?;
-        self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?);
+        // a re-recorded voiceprint must be loaded even when the switch did not move
+        self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?, true);
         Ok(())
     }
 
@@ -486,19 +655,25 @@ impl KratosRuntime {
         write_atomically(path, &text)?;
         let cfg = KratosConfig::from_toml(&text).map_err(|e| e.to_string())?;
         tracing::info!(keys = update.keys.len(), path = %path.display(), "settings saved");
-        self.reload_with(cfg);
+        self.reload_with(cfg, !update.keys.is_empty());
         Ok(self.voice_route())
     }
 
-    /// Rebuild secrets, the brain chain and the voice engine from `cfg`.
-    fn reload_with(&self, cfg: KratosConfig) {
+    /// Apply `cfg` to the running app. The brain chain and the voice engine are
+    /// rebuilt only when something they are built from changed (or `rebuild`
+    /// says a key or recording did), so an unrelated switch never drops a
+    /// conversation.
+    fn reload_with(&self, cfg: KratosConfig, rebuild: bool) {
+        let rebuild = rebuild || engine_fingerprint(&self.live_config()) != engine_fingerprint(&cfg);
         let hooks = self.engine.ctx.hooks.clone();
         let secrets = with_vault(crate::commands::env_secrets(&self.config_path), &cfg, hooks.as_ref());
-        let brain = build_brain(&cfg, &secrets);
-        self.brain.replace_chain(&brain);
-        #[cfg(not(test))]
-        self.brain.prewarm_background();
-        self.engine.set_vision(self.brain.vision_brain());
+        if rebuild {
+            let brain = build_brain(&cfg, &secrets);
+            self.brain.replace_chain(&brain);
+            #[cfg(not(test))]
+            self.brain.prewarm_background();
+            self.engine.set_vision(self.brain.vision_brain());
+        }
         self.agent.set_style(&cfg.persona.style);
         self.agent.memory.configure(&cfg.memory);
         self.engine.proactive.reconfigure(&cfg);
@@ -511,7 +686,7 @@ impl KratosRuntime {
         }
         // owner instructions, names and the About block follow the save in the next prompt
         self.agent.set_live_config(cfg.clone());
-        if self.with_voice {
+        if self.with_voice && rebuild {
             let next = cfg.voice.enabled.then(|| {
                 let host: Arc<dyn VoiceHost> = Arc::new(AppVoiceHost::new(self.agent.clone(), self.lock.clone()).with_config(cfg.clone()));
                 Arc::new(VoiceEngine::start(probed_voice_settings(&cfg, &secrets), host, self.bus.clone(), self.gate.clone()))
@@ -535,7 +710,7 @@ impl KratosRuntime {
         }
         // after the new configuration is live: the link reads it
         self.phone.apply(&phone);
-        self.publish_brain(true);
+        self.publish_brain(rebuild);
     }
 
     /// ", sir" — or nothing when no honorific or name is configured.
@@ -1064,6 +1239,18 @@ impl KratosRuntime {
                     rt.publish_settings(false);
                 }
             }),
+            job @ (HudCommand::SetSetting { .. } | HudCommand::Secret { .. }) => self.queue_setting(job),
+            HudCommand::SafetySwitch { key, on } => self.spawn("safety-switch", move |rt| {
+                let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Hud);
+                let args = json!({ "op": "set", "key": key, "value": on });
+                let out = rt.engine.invoke(kratos_core::autopilot::SETTINGS_TOOL, &args);
+                if !out.ok && !out.needs_confirmation {
+                    rt.bus.toast(ToastLevel::Warning, out.summary);
+                }
+                rt.publish_settings(false);
+            }),
+            HudCommand::Diagnostics { copy } => self.spawn("diagnostics", move |rt| rt.run_diagnostics(copy)),
+            HudCommand::OpenPlace(place) => self.spawn("open-place", move |rt| rt.open_place(place)),
             HudCommand::Quit => {
                 self.shutdown();
                 return false;

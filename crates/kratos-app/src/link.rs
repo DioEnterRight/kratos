@@ -66,6 +66,18 @@ pub enum HudCommand {
     Phone(kratos_core::phone::PhoneCommand),
     /// SETTINGS: the Full access switch (true = run as administrator, false = normally).
     FullAccess(bool),
+    /// One Settings row: write this key to kratos.toml (read fresh, so nothing
+    /// changed elsewhere is lost) and apply it.
+    SetSetting { key: String, value: kratos_core::settings::SettingValue },
+    /// Store (`Some`) or remove (`None`) one credential in the Windows vault.
+    Secret { name: String, value: Option<kratos_core::SecretValue> },
+    /// Autopilot or "Ask before risky changes". Lowering either one files the
+    /// usual hold-to-approve card; this command never approves anything.
+    SafetySwitch { key: String, on: bool },
+    /// Settings › About: run the health checks, or copy the last report.
+    Diagnostics { copy: bool },
+    /// Open the settings folder, the log folder or Windows sound settings.
+    OpenPlace(kratos_core::settings::Place),
     /// The HUD window is closing.
     Quit,
 }

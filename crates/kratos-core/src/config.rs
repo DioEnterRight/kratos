@@ -497,6 +497,11 @@ impl Default for WeatherConfig {
     }
 }
 
+/// `[hud].pace` values.
+pub const PACES: [&str; 3] = ["calm", "normal", "fast"];
+/// `[hud].density` values.
+pub const DENSITIES: [&str; 2] = ["calm", "full"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudConfig {
@@ -545,6 +550,10 @@ pub struct HudConfig {
     pub auto_draw: bool,
     /// Seconds those automatic marks stay before they fade.
     pub auto_draw_secs: f32,
+    /// How fast KRATOS moves the pointer and types: calm | normal | fast.
+    pub pace: String,
+    /// How much instrument detail the HUD shows: calm | full.
+    pub density: String,
 }
 
 impl Default for HudConfig {
@@ -576,6 +585,8 @@ impl Default for HudConfig {
             effect_watching: true,
             auto_draw: true,
             auto_draw_secs: crate::ink::AUTO_HOLD_SECS,
+            pace: "normal".into(),
+            density: "calm".into(),
         }
     }
 }
@@ -907,6 +918,12 @@ impl KratosConfig {
                 "hud.backdrop must be acrylic, mica, tabbed or none, not `{}`",
                 self.hud.backdrop
             )));
+        }
+        if !PACES.contains(&self.hud.pace.as_str()) {
+            return Err(crate::KratosError::Config(format!("hud.pace must be calm, normal or fast, not `{}`", self.hud.pace)));
+        }
+        if !DENSITIES.contains(&self.hud.density.as_str()) {
+            return Err(crate::KratosError::Config(format!("hud.density must be calm or full, not `{}`", self.hud.density)));
         }
         if parse_hex_color(&self.orb.color).is_none() {
             return Err(crate::KratosError::Config(format!("orb.color must look like #00E5FF, not `{}`", self.orb.color)));

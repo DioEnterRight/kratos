@@ -12,6 +12,7 @@
 
 use crate::config::{clean_instructions, parse_hex_color, KratosConfig, MAX_INSTRUCTIONS_CHARS};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Gemini Live prebuilt voices offered by the panel (the API accepts others too).
 pub const GEMINI_VOICES: [&str; 8] = ["Charon", "Puck", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"];
@@ -39,6 +40,33 @@ pub const KEY_SLOTS: [KeySlot; 4] = [
     KeySlot { id: "brave", label: "BRAVE SEARCH KEY", hint: "optional · web search · brave.com/search/api" },
     KeySlot { id: "home_assistant", label: "HOME ASSISTANT TOKEN", hint: "optional · long-lived token from your HA profile" },
 ];
+
+/// Every credential the Settings panel manages: `(id, label)`, display order.
+pub const ACCOUNT_SLOTS: [(&str, &str); 9] = [
+    ("gemini", "Gemini key"),
+    ("openai", "OpenAI key"),
+    ("brave", "Brave Search key"),
+    ("home_assistant", "Home Assistant token"),
+    ("google_id", "Google client ID"),
+    ("google_secret", "Google client secret"),
+    ("github", "GitHub token"),
+    ("spotify", "Spotify client ID"),
+    ("telegram", "Telegram bot token"),
+];
+
+/// The vault / environment name behind an [`ACCOUNT_SLOTS`] id.
+pub fn account_env(cfg: &KratosConfig, id: &str) -> Option<String> {
+    use crate::connectors as c;
+    let name = match id {
+        "google_id" => c::GOOGLE_CLIENT_ID,
+        "google_secret" => c::GOOGLE_CLIENT_SECRET,
+        "github" => c::GITHUB_TOKEN,
+        "spotify" => c::SPOTIFY_CLIENT_ID,
+        "telegram" => cfg.alerts.telegram_bot_token_env.trim(),
+        _ => return key_env(cfg, id),
+    };
+    (!name.is_empty()).then(|| name.to_string())
+}
 
 /// The vault / environment name behind a key slot, taken from the config
 /// (`[voice].gemini_key_env`, `[voice].tts_api_key_env`, `[browser].search_api_key_env`, `[iot].token_env`).
@@ -177,6 +205,38 @@ pub struct SettingsSnapshot {
     /// `[hud].effects` and the per-effect `[hud].effect_*` switches.
     #[serde(default)]
     pub effects: crate::moments::MomentToggles,
+    /// Every [`SETTINGS`] key's current value.
+    #[serde(default)]
+    pub values: BTreeMap<String, SettingValue>,
+    /// Every credential the panel manages, stored or not (never the value).
+    #[serde(default)]
+    pub accounts: Vec<KeyStatus>,
+    /// Microphones and speakers Windows offers, by name.
+    #[serde(default)]
+    pub input_devices: Vec<String>,
+    #[serde(default)]
+    pub output_devices: Vec<String>,
+    /// The last "Run checks" result.
+    #[serde(default)]
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// A folder or Windows page the About and Voice sections can open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// The folder holding kratos.toml.
+    Settings,
+    Logs,
+    SoundSettings,
+}
+
+/// One line of the diagnostics report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diagnostic {
+    /// 0 fine, 1 needs a look, 2 broken.
+    pub level: u8,
+    pub label: String,
+    pub detail: String,
 }
 
 fn default_true() -> bool {
@@ -234,6 +294,17 @@ impl SettingsSnapshot {
             instructions: cfg.owner_instructions(),
             learnings: Vec::new(),
             effects: crate::moments::MomentToggles::from_hud(&cfg.hud),
+            values: setting_values(cfg),
+            accounts: ACCOUNT_SLOTS
+                .iter()
+                .filter_map(|(id, label)| {
+                    let env = account_env(cfg, id)?;
+                    Some(KeyStatus { id: (*id).into(), label: (*label).into(), set: has_key(&env), env, hint: String::new() })
+                })
+                .collect(),
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -600,6 +671,470 @@ pub fn set_phone_in_toml(existing: Option<&str>, enabled: Option<bool>, allow_sc
     Ok(text)
 }
 
+// ---------------------------------------------------------------------------------------------
+// The key table: every `kratos.toml` value the Settings panel edits.
+// ---------------------------------------------------------------------------------------------
+
+/// One setting's value on its way between the panel and `kratos.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    List(Vec<String>),
+}
+
+impl SettingValue {
+    pub fn text(value: impl Into<String>) -> Self {
+        Self::Text(value.into())
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(i) => Some(*i as f64),
+            Self::Float(f) => Some(*f),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// How a value is checked before it is written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingKind {
+    Bool,
+    Int {
+        min: i64,
+        max: i64,
+    },
+    Float {
+        min: f64,
+        max: f64,
+    },
+    Choice(&'static [&'static str]),
+    /// Free text of at most `max` characters; empty is allowed.
+    Text {
+        max: usize,
+    },
+    /// A name that must not be empty.
+    Name {
+        max: usize,
+    },
+    /// An `http(s)://` address; `optional` also allows empty.
+    Url {
+        optional: bool,
+    },
+    Hotkey,
+    Colour,
+    WakePhrase,
+    /// `HH:MM-HH:MM`, or empty for none.
+    Hours,
+    /// Numeric chat ids.
+    Ids,
+    Instructions,
+    /// An audio device name; empty = the system default (the key is removed).
+    Device,
+    /// Minutes: 0 (off) or 5 and up.
+    Heartbeat,
+}
+
+/// When a saved value takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apply {
+    /// At once.
+    Live,
+    /// The next time KRATOS starts (it only matters at start).
+    NextStart,
+    /// Read once at launch: KRATOS must be restarted.
+    Restart,
+}
+
+/// One editable key. `key` is the `section.name` path in `kratos.toml`.
+#[derive(Debug, Clone, Copy)]
+pub struct Setting {
+    pub key: &'static str,
+    pub kind: SettingKind,
+    pub apply: Apply,
+}
+
+/// The local Ollama address: written to `[brain].base_url` and / or
+/// `fallback_base_url`, wherever Ollama is used ([`ollama_targets`]).
+pub const OLLAMA_URL_KEY: &str = "brain.ollama_url";
+/// The owner instructions (also drops the legacy `[brain].persona_notes`).
+pub const INSTRUCTIONS_KEY: &str = "persona.instructions";
+
+const fn live(key: &'static str, kind: SettingKind) -> Setting {
+    Setting { key, kind, apply: Apply::Live }
+}
+
+const fn next_start(key: &'static str, kind: SettingKind) -> Setting {
+    Setting { key, kind, apply: Apply::NextStart }
+}
+
+const fn restart(key: &'static str, kind: SettingKind) -> Setting {
+    Setting { key, kind, apply: Apply::Restart }
+}
+
+const SENS: &[&str] = &["strict", "normal", "relaxed"];
+const ON: SettingKind = SettingKind::Bool;
+
+/// Everything the panel can write. The safety brakes (`[safety].deadband_px`,
+/// `double_esc_ms`, `pause_on_physical_input`) are deliberately not here: they
+/// are shown, never loosened.
+pub const SETTINGS: &[Setting] = &[
+    // General
+    live("general.startup", ON),
+    next_start("general.startup_briefing", ON),
+    restart("general.hotkey", SettingKind::Hotkey),
+    live("general.honorific", SettingKind::Text { max: 40 }),
+    live("general.user_name", SettingKind::Text { max: 40 }),
+    next_start("general.greet_on_start", ON),
+    next_start("general.speak_on_start", ON),
+    restart("weather.place", SettingKind::Name { max: 80 }),
+    live("hud.pace", SettingKind::Choice(&crate::config::PACES)),
+    // Voice
+    live("voice.enabled", ON),
+    live("voice.voice_mode", SettingKind::Choice(&VOICE_MODES)),
+    live("voice.input_device", SettingKind::Device),
+    live("voice.output_device", SettingKind::Device),
+    live("voice.ptt_hotkey", SettingKind::Hotkey),
+    live("voice.gemini_voice", SettingKind::Name { max: 40 }),
+    live("voice.onecore_voice", SettingKind::Text { max: 120 }),
+    live("voice.speak_replies", ON),
+    live("voice.stt_provider", SettingKind::Choice(&crate::wakeprefs::STT_ROUTES)),
+    live("voice.whisper_url", SettingKind::Url { optional: true }),
+    live("general.wake_word", SettingKind::WakePhrase),
+    live("voice.wake_sensitivity", SettingKind::Choice(SENS)),
+    live("voice.voice_lock", ON),
+    live("voice.voice_lock_sensitivity", SettingKind::Choice(SENS)),
+    live("voice.voice_lock_ptt", ON),
+    live("voice.patience_ms", SettingKind::Int { min: 600, max: 2000 }),
+    live("voice.tts_rate", SettingKind::Float { min: 0.5, max: 3.0 }),
+    live("voice.tts_pitch", SettingKind::Float { min: 0.0, max: 2.0 }),
+    live("voice.barge_in", ON),
+    live("voice.tts_provider", SettingKind::Choice(&["auto", "gemini_live", "windows_sapi", "openai_tts"])),
+    live("voice.jarvis_fx", ON),
+    live("voice.fx_amount", SettingKind::Float { min: 0.0, max: 1.0 }),
+    // Brain
+    live("persona.style", SettingKind::Choice(&crate::persona::STYLES)),
+    live("brain.local_model", ON),
+    live("brain.local_model_name", SettingKind::Name { max: 120 }),
+    live(OLLAMA_URL_KEY, SettingKind::Url { optional: false }),
+    live(INSTRUCTIONS_KEY, SettingKind::Instructions),
+    live(
+        "brain.provider",
+        SettingKind::Choice(&[
+            "auto",
+            "gemini",
+            "gemini_live",
+            "openai",
+            "deepseek",
+            "openrouter",
+            "groq",
+            "ollama",
+            "lmstudio",
+            "offline",
+        ]),
+    ),
+    // Accounts and keys (the secrets themselves go to the vault, never here)
+    restart("iot.home_assistant_url", SettingKind::Url { optional: true }),
+    restart("iot.enabled", ON),
+    restart("alerts.allowed_telegram_users", SettingKind::Ids),
+    restart("alerts.relay_enabled", ON),
+    // Memory
+    live("memory.mode", SettingKind::Choice(&crate::memview::MEMORY_MODES)),
+    live("memory.auto_capture", ON),
+    // Routines and alerts
+    live("proactive.enabled", ON),
+    live("proactive.speak", ON),
+    live("proactive.quiet_hours", SettingKind::Hours),
+    live("proactive.heartbeat_minutes", SettingKind::Heartbeat),
+    live("proactive.max_alerts_per_10min", SettingKind::Int { min: 1, max: 60 }),
+    live("proactive.battery_low", SettingKind::Int { min: 5, max: 90 }),
+    live("proactive.battery_critical", SettingKind::Int { min: 1, max: 50 }),
+    live("proactive.disk_free_percent", SettingKind::Int { min: 1, max: 50 }),
+    live("proactive.cpu_temp_c", SettingKind::Float { min: 50.0, max: 110.0 }),
+    live("proactive.gpu_temp_c", SettingKind::Float { min: 50.0, max: 110.0 }),
+    live("proactive.headset_battery", SettingKind::Int { min: 5, max: 90 }),
+    live("proactive.meeting_lead_minutes", SettingKind::Int { min: 1, max: 120 }),
+    live("proactive.process_min_secs", SettingKind::Int { min: 10, max: 3600 }),
+    live("proactive.alert_battery", ON),
+    live("proactive.alert_disk", ON),
+    live("proactive.alert_thermal", ON),
+    live("proactive.alert_network", ON),
+    live("proactive.alert_headset", ON),
+    live("proactive.alert_meeting", ON),
+    live("proactive.alert_process", ON),
+    live("proactive.alert_heartbeat", ON),
+    live("proactive.alert_routine", ON),
+    // Phone
+    live("phone.port", SettingKind::Int { min: 1, max: 65535 }),
+    // Privacy and safety
+    live("safety.confirm_destructive", ON),
+    live("general.activity_log", ON),
+    restart("chronos.enabled", ON),
+    next_start("hud.lock_on_start", ON),
+    restart("hud.relock_after_secs", SettingKind::Int { min: 0, max: 86_400 }),
+    restart("safety.confirm_ttl_secs", SettingKind::Int { min: 10, max: 120 }),
+    restart("safety.excluded_from_capture", ON),
+    restart("gesture.enabled", ON),
+    restart("sentry.enabled", ON),
+    restart("prometheus.enabled", ON),
+    // Appearance
+    live("orb.color", SettingKind::Colour),
+    live("hud.density", SettingKind::Choice(&crate::config::DENSITIES)),
+    live("hud.agent_cursor", ON),
+    live("hud.auto_draw", ON),
+    live("hud.reduce_motion", ON),
+    live("hud.wake_animation", ON),
+    live("hud.effects", ON),
+    live("hud.effect_listening", ON),
+    live("hud.effect_thinking", ON),
+    live("hud.effect_executing", ON),
+    live("hud.effect_done", ON),
+    live("hud.effect_error", ON),
+    live("hud.effect_approval", ON),
+    live("hud.effect_drawing", ON),
+    live("hud.effect_halt", ON),
+    live("hud.effect_autopilot", ON),
+    live("hud.effect_watching", ON),
+    restart("orb.enabled", ON),
+    restart("orb.show", SettingKind::Choice(&["auto", "always", "never"])),
+    restart("orb.size", SettingKind::Int { min: 64, max: 512 }),
+    restart("orb.corner", SettingKind::Choice(&["bottom-right", "bottom-left", "top-right", "top-left"])),
+    restart("orb.system_cursor", ON),
+    restart("hud.auto_draw_secs", SettingKind::Float { min: 2.0, max: 30.0 }),
+    restart("hud.always_on_top", ON),
+    restart("hud.parallax", ON),
+];
+
+pub fn setting(key: &str) -> Option<&'static Setting> {
+    SETTINGS.iter().find(|s| s.key == key)
+}
+
+/// The value of one table key in `cfg`.
+pub fn read_setting(cfg: &KratosConfig, key: &str) -> Option<SettingValue> {
+    let json = serde_json::to_value(cfg).ok()?;
+    read_from(&json, cfg, setting(key)?)
+}
+
+/// Every table key's value: what the panel shows.
+pub fn setting_values(cfg: &KratosConfig) -> BTreeMap<String, SettingValue> {
+    let Ok(json) = serde_json::to_value(cfg) else { return BTreeMap::new() };
+    SETTINGS.iter().filter_map(|s| Some((s.key.to_string(), read_from(&json, cfg, s)?))).collect()
+}
+
+fn read_from(json: &serde_json::Value, cfg: &KratosConfig, s: &Setting) -> Option<SettingValue> {
+    match s.key {
+        OLLAMA_URL_KEY => return Some(SettingValue::Text(ollama_url(cfg))),
+        INSTRUCTIONS_KEY => return Some(SettingValue::Text(cfg.owner_instructions())),
+        _ => {}
+    }
+    let (section, name) = s.key.split_once('.')?;
+    let v = json.get(section)?.get(name)?;
+    Some(match s.kind {
+        SettingKind::Bool => SettingValue::Bool(v.as_bool()?),
+        SettingKind::Int { .. } | SettingKind::Heartbeat => SettingValue::Int(v.as_i64()?),
+        // f32 fields come back with binary noise (1.0499999523…)
+        SettingKind::Float { .. } => SettingValue::Float((v.as_f64()? * 10_000.0).round() / 10_000.0),
+        SettingKind::Ids => SettingValue::List(v.as_array()?.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()),
+        SettingKind::Device => SettingValue::Text(v.as_str().unwrap_or_default().to_string()),
+        _ => SettingValue::Text(v.as_str()?.to_string()),
+    })
+}
+
+/// Check and normalize a value for `key`. The error is a sentence for the row.
+pub fn check_setting(key: &str, value: &SettingValue) -> Result<SettingValue, String> {
+    use SettingValue as V;
+    let s = setting(key).ok_or_else(|| format!("`{key}` is not a setting that can be changed here."))?;
+    let wrong = || format!("`{key}` does not take that kind of value.");
+    let text = || match value {
+        V::Text(t) => Ok(t.trim().to_string()),
+        _ => Err(wrong()),
+    };
+    let plain = |t: String, max: usize| {
+        if t.chars().count() > max {
+            Err(format!("Keep it under {max} characters."))
+        } else if t.chars().any(char::is_control) {
+            Err("That has characters that cannot be saved.".to_string())
+        } else {
+            Ok(V::Text(t))
+        }
+    };
+    match s.kind {
+        SettingKind::Bool => value.as_bool().map(V::Bool).ok_or_else(wrong),
+        SettingKind::Int { min, max } => match value {
+            V::Int(i) if (min..=max).contains(i) => Ok(V::Int(*i)),
+            V::Int(_) => Err(format!("Pick a number from {min} to {max}.")),
+            _ => Err(wrong()),
+        },
+        SettingKind::Heartbeat => match value {
+            V::Int(i) if *i == 0 || (5..=1440).contains(i) => Ok(V::Int(*i)),
+            V::Int(_) => Err("Pick Off, or 5 minutes and up.".into()),
+            _ => Err(wrong()),
+        },
+        SettingKind::Float { min, max } => {
+            let f = (value.as_f64().ok_or_else(wrong)? * 100.0).round() / 100.0;
+            if (min..=max).contains(&f) {
+                Ok(V::Float(f))
+            } else {
+                Err(format!("Pick a number from {min} to {max}."))
+            }
+        }
+        SettingKind::Choice(options) => {
+            let t = text()?;
+            if options.contains(&t.as_str()) {
+                Ok(V::Text(t))
+            } else {
+                Err(format!("Pick one of {}.", options.join(", ")))
+            }
+        }
+        SettingKind::Text { max } => plain(text()?, max),
+        SettingKind::Name { max } => {
+            let t = text()?;
+            if t.is_empty() {
+                Err("This cannot be empty.".into())
+            } else {
+                plain(t, max)
+            }
+        }
+        SettingKind::Device => plain(text()?, 256),
+        SettingKind::Url { optional } => {
+            let t = text()?;
+            if optional && t.is_empty() {
+                Ok(V::Text(t))
+            } else if t.chars().count() > MAX_KEY_LEN {
+                Err(format!("Keep it under {MAX_KEY_LEN} characters."))
+            } else {
+                validate_url(&t).map(V::Text).map_err(|_| "Start the address with http:// or https://.".to_string())
+            }
+        }
+        SettingKind::Hotkey => {
+            normalize_hotkey(&text()?).map(V::Text).map_err(|_| "Use Ctrl, Alt, Shift or Win with one other key.".to_string())
+        }
+        SettingKind::Colour => {
+            let t = text()?;
+            if parse_hex_color(&t).is_none() {
+                return Err("Write the colour as #RRGGBB.".into());
+            }
+            Ok(V::Text(format!("#{}", t.trim_start_matches('#').to_ascii_uppercase())))
+        }
+        SettingKind::WakePhrase => {
+            let t = text()?.split_whitespace().collect::<Vec<_>>().join(" ");
+            if crate::wakeprefs::valid_phrase(&t) {
+                Ok(V::Text(t))
+            } else {
+                Err("Use one to three words, 2 to 24 letters.".into())
+            }
+        }
+        SettingKind::Hours => {
+            let t = text()?.replace(' ', "");
+            if t.is_empty() || t.eq_ignore_ascii_case("off") {
+                return Ok(V::Text(String::new()));
+            }
+            let clock = |c: &str| {
+                let (h, m) = c.split_once(':')?;
+                let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+                (h < 24 && m < 60).then(|| format!("{h:02}:{m:02}"))
+            };
+            match t.split_once('-').and_then(|(a, b)| Some((clock(a)?, clock(b)?))) {
+                Some((a, b)) => Ok(V::Text(format!("{a}-{b}"))),
+                None => Err("Write it like 23:00-07:00, or leave it empty.".into()),
+            }
+        }
+        SettingKind::Ids => match value {
+            V::List(ids) => {
+                let ids: Vec<String> = ids.iter().map(|i| i.trim().to_string()).filter(|i| !i.is_empty()).collect();
+                if ids.iter().all(|i| i.trim_start_matches('-').chars().all(|c| c.is_ascii_digit()) && i.len() <= 20) {
+                    Ok(V::List(ids))
+                } else {
+                    Err("Telegram user IDs are numbers, separated by commas.".into())
+                }
+            }
+            _ => Err(wrong()),
+        },
+        SettingKind::Instructions => match value {
+            V::Text(t) => validate_instructions(t).map(V::Text),
+            _ => Err(wrong()),
+        },
+    }
+}
+
+/// Write one setting into a kratos.toml document (`None` = no file yet),
+/// keeping comments, layout and every other key. The caller reads the file
+/// right before this, so a change made elsewhere (by voice, by hand) survives.
+pub fn write_setting(existing: Option<&str>, key: &str, value: &SettingValue) -> Result<String, String> {
+    use toml_edit::{value as item, DocumentMut};
+    let checked = check_setting(key, value)?;
+    let mut doc: DocumentMut = match existing {
+        Some(text) => text.parse().map_err(|e| format!("kratos.toml does not parse: {e}"))?,
+        None => DocumentMut::new(),
+    };
+    let current = match existing {
+        Some(text) => KratosConfig::from_toml(text).map_err(|e| e.to_string())?,
+        None => KratosConfig::default(),
+    };
+    if key == INSTRUCTIONS_KEY {
+        write_instructions(&mut doc, checked.as_str().unwrap_or_default())?;
+    } else {
+        let targets: Vec<(&str, &str)> = if key == OLLAMA_URL_KEY {
+            ollama_targets(&current).into_iter().map(|name| ("brain", name)).collect()
+        } else {
+            vec![key.split_once('.').ok_or_else(|| format!("bad key `{key}`"))?]
+        };
+        for (section, name) in targets {
+            let table = doc.entry(section).or_insert(toml_edit::table());
+            let table = table.as_table_like_mut().ok_or_else(|| format!("[{section}] in kratos.toml is not a table"))?;
+            let new = match &checked {
+                SettingValue::Text(t) if t.is_empty() && matches!(setting(key).map(|s| s.kind), Some(SettingKind::Device)) => {
+                    table.remove(name);
+                    continue;
+                }
+                SettingValue::Bool(b) => item(*b),
+                SettingValue::Int(i) => item(*i),
+                SettingValue::Float(f) => item(*f),
+                SettingValue::Text(t) => item(t.as_str()),
+                SettingValue::List(l) => item(l.iter().map(String::as_str).collect::<toml_edit::Array>()),
+            };
+            let mut new = new;
+            // keep the owner's trailing comment on a key we rewrite in place
+            if let (Some(old), Some(new)) = (table.get(name).and_then(|o| o.as_value()), new.as_value_mut()) {
+                *new.decor_mut() = old.decor().clone();
+            }
+            table.insert(name, new);
+        }
+    }
+    let text = doc.to_string();
+    KratosConfig::from_toml(&text).map_err(|e| format!("The new value was not accepted: {e}"))?;
+    Ok(text)
+}
+
+/// Everything the voice engine and the brain chain are built from. A save that
+/// leaves this unchanged keeps the running voice session (no reconnect, no lost
+/// conversation for flipping an unrelated switch).
+pub fn engine_fingerprint(cfg: &KratosConfig) -> String {
+    let mut voice = cfg.voice.clone();
+    voice.speak_replies = false;
+    let g = &cfg.general;
+    let names = [&g.assistant_name, &g.wake_word, &g.honorific, &g.user_name, &g.language];
+    serde_json::to_string(&(voice, &cfg.brain, &cfg.persona, names, &cfg.memory.mode, &cfg.connectors)).unwrap_or_default()
+}
+
 impl SettingsUpdate {
     /// An update that saves exactly what `snap` shows (no keys, voice lock and
     /// patience left as they are): the base for changing one setting.
@@ -817,6 +1352,124 @@ mod tests {
         assert!(KratosConfig::from_toml(&text).unwrap().phone.allow_screen);
         assert!(set_phone_in_toml(Some("phone = 3"), Some(true), None).is_err());
         assert!(KratosConfig::from_toml("[phone]\nport = 0").is_err());
+    }
+
+    /// A valid value that differs from what `cfg` holds.
+    fn sample(s: &Setting, cfg: &KratosConfig) -> SettingValue {
+        use SettingValue as V;
+        let now = read_setting(cfg, s.key).unwrap_or_else(|| panic!("{} is not in the configuration", s.key));
+        match s.kind {
+            SettingKind::Bool => V::Bool(!now.as_bool().unwrap()),
+            SettingKind::Int { max, .. } => {
+                let n = now.as_f64().unwrap() as i64;
+                V::Int(if n < max { n + 1 } else { n - 1 })
+            }
+            SettingKind::Float { min, max } => V::Float(if now == V::Float(max) { min } else { max }),
+            SettingKind::Choice(options) => V::text(*options.iter().find(|o| Some(**o) != now.as_str()).unwrap()),
+            SettingKind::Text { .. } | SettingKind::Name { .. } => V::text("Contoso"),
+            SettingKind::Device => V::text("Contoso Microphone (2)"),
+            SettingKind::Url { .. } => V::text("http://contoso.test:1234"),
+            SettingKind::Hotkey => V::text("Ctrl+Alt+K"),
+            SettingKind::Colour => V::text("#123456"),
+            SettingKind::WakePhrase => V::text("hey there"),
+            SettingKind::Hours => V::text("01:30-05:45"),
+            SettingKind::Ids => V::List(vec!["123".into(), "456".into()]),
+            SettingKind::Instructions => V::text("Answer briefly"),
+            SettingKind::Heartbeat => V::Int(45),
+        }
+    }
+
+    #[test]
+    fn every_setting_round_trips_through_kratos_toml() {
+        let cfg = KratosConfig::default();
+        let values = setting_values(&cfg);
+        for s in SETTINGS {
+            assert!(values.contains_key(s.key), "{} has no current value", s.key);
+            let value = sample(s, &cfg);
+            let text = write_setting(Some("# mine\n"), s.key, &value).unwrap_or_else(|e| panic!("{}: {e}", s.key));
+            assert!(text.contains("# mine"), "{}", s.key);
+            let back = KratosConfig::from_toml(&text).unwrap();
+            assert_eq!(read_setting(&back, s.key), Some(value), "{} did not come back:\n{text}", s.key);
+        }
+    }
+
+    #[test]
+    fn a_save_never_loses_another_setting() {
+        let start = "# my file\n[general]\nassistant_name = \"Contoso\" # keep me\n\n[voice]\ntts_rate = 1.2 # mine too\n";
+        let cfg = KratosConfig::default();
+        let mut text = start.to_string();
+        for s in SETTINGS {
+            text = write_setting(Some(&text), s.key, &sample(s, &cfg)).unwrap_or_else(|e| panic!("{}: {e}", s.key));
+        }
+        let back = KratosConfig::from_toml(&text).unwrap();
+        for s in SETTINGS {
+            assert_eq!(read_setting(&back, s.key), Some(sample(s, &cfg)), "{} was overwritten", s.key);
+        }
+        assert!(text.contains("# my file") && text.contains("# keep me") && text.contains("# mine too"), "{text}");
+        assert_eq!(back.general.assistant_name, "Contoso");
+    }
+
+    #[test]
+    fn a_change_made_by_voice_survives_the_next_panel_change() {
+        // the panel was opened on this file
+        let opened = write_setting(None, "orb.color", &SettingValue::text("#00E5FF")).unwrap();
+        // then voice changed the Gemini voice and the orb colour
+        let by_voice = write_setting(Some(&opened), "voice.gemini_voice", &SettingValue::text("Puck")).unwrap();
+        let by_voice = write_setting(Some(&by_voice), "orb.color", &SettingValue::text("#34FF7A")).unwrap();
+        // the panel writes one key on top of the file as it is now
+        let after = write_setting(Some(&by_voice), "hud.agent_cursor", &SettingValue::Bool(false)).unwrap();
+        let cfg = KratosConfig::from_toml(&after).unwrap();
+        assert_eq!(cfg.voice.gemini_voice, "Puck");
+        assert_eq!(cfg.orb.color, "#34FF7A");
+        assert!(!cfg.hud.agent_cursor);
+    }
+
+    #[test]
+    fn brakes_and_unknown_keys_are_refused_and_values_are_checked() {
+        for key in ["safety.deadband_px", "safety.double_esc_ms", "safety.pause_on_physical_input", "brain.api_key_env", "x.y"] {
+            assert!(write_setting(None, key, &SettingValue::Bool(false)).is_err(), "{key} must be refused");
+        }
+        let bad = [
+            ("voice.voice_mode", SettingValue::text("telepathy")),
+            ("voice.patience_ms", SettingValue::Int(100)),
+            ("voice.tts_rate", SettingValue::Float(9.0)),
+            ("proactive.heartbeat_minutes", SettingValue::Int(2)),
+            ("proactive.quiet_hours", SettingValue::text("late")),
+            ("iot.home_assistant_url", SettingValue::text("contoso")),
+            ("alerts.allowed_telegram_users", SettingValue::List(vec!["bob".into()])),
+            ("general.wake_word", SettingValue::text("x")),
+            ("orb.color", SettingValue::text("green")),
+            ("hud.agent_cursor", SettingValue::Int(1)),
+        ];
+        for (key, value) in bad {
+            let e = check_setting(key, &value).expect_err(key);
+            assert!(e.ends_with('.'), "{key}: {e}");
+        }
+        assert_eq!(check_setting("proactive.quiet_hours", &SettingValue::text("9:00 - 7:30")), Ok(SettingValue::text("09:00-07:30")));
+        assert_eq!(check_setting("proactive.quiet_hours", &SettingValue::text("Off")), Ok(SettingValue::text("")));
+    }
+
+    #[test]
+    fn clearing_a_device_removes_the_key() {
+        let set = write_setting(None, "voice.input_device", &SettingValue::text("Contoso Mic")).unwrap();
+        let back = write_setting(Some(&set), "voice.input_device", &SettingValue::text("")).unwrap();
+        assert!(!back.contains("input_device"), "{back}");
+        assert_eq!(KratosConfig::from_toml(&back).unwrap().voice.input_device, None);
+    }
+
+    #[test]
+    fn only_voice_and_brain_changes_need_a_new_engine() {
+        let base = KratosConfig::default();
+        let print = engine_fingerprint(&base);
+        for (key, value) in [("hud.agent_cursor", SettingValue::Bool(false)), ("voice.speak_replies", SettingValue::Bool(false))] {
+            let text = write_setting(None, key, &value).unwrap();
+            assert_eq!(engine_fingerprint(&KratosConfig::from_toml(&text).unwrap()), print, "{key}");
+        }
+        for key in ["voice.tts_rate", "persona.style", "general.wake_word", "brain.local_model"] {
+            let value = sample(setting(key).unwrap(), &base);
+            let text = write_setting(None, key, &value).unwrap();
+            assert_ne!(engine_fingerprint(&KratosConfig::from_toml(&text).unwrap()), print, "{key}");
+        }
     }
 
     #[test]
