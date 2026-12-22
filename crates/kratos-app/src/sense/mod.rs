@@ -23,5 +23,21 @@ pub fn start(rt: &Arc<KratosRuntime>) {
     // tests drive the runtime with mock hooks: they must never make a noise
     if cfg!(not(test)) {
         sound::start(rt);
+        guard_clipboard(rt);
+    }
+}
+
+fn guard_clipboard(rt: &Arc<KratosRuntime>) {
+    let (wanted, copied) = (Arc::downgrade(rt), Arc::downgrade(rt));
+    let started = crate::platform::watch_clipboard(
+        move || wanted.upgrade().is_some_and(|rt| rt.engine.sense.config().clipboard_guard),
+        move |text, idle_ms, own| {
+            if let Some(rt) = copied.upgrade() {
+                rt.engine.sense.clipboard_changed(&rt.engine, &text, idle_ms, own);
+            }
+        },
+    );
+    if let Err(e) = started {
+        tracing::warn!("clipboard guard unavailable: {e}");
     }
 }

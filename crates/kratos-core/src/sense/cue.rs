@@ -198,6 +198,7 @@ impl CueMapper {
                 fresh.then_some(Heard::Play { cue: Cue::NeedsYou, after_ms: 0 })
             }
             KratosEvent::Sense { note: SenseNote::Linked { .. } } => play(Cue::Linked, 0),
+            KratosEvent::Sense { note: SenseNote::ClipboardSwap { .. } } => play(Cue::NeedsYou, 0),
             KratosEvent::Halted { .. } => {
                 self.executed = false;
                 play(Cue::Stopped, 0)

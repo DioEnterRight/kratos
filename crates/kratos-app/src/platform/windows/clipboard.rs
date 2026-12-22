@@ -130,6 +130,7 @@ fn marked_private() -> bool {
 
 /// Replace the clipboard contents with `text`.
 pub fn set_text(text: &str) -> Result<String> {
+    super::sense::writing_clipboard(text);
     let units = wide(text);
     let bytes = units.len() * std::mem::size_of::<u16>();
     let _session = Session::open()?;

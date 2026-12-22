@@ -59,6 +59,8 @@ impl Default for SenseConfig {
 pub enum SenseNote {
     /// A phone or other device has just linked.
     Linked { device: String },
+    /// A copied payment address was replaced by another (values masked).
+    ClipboardSwap { what: String, was: String, now: String },
     /// What happened while the owner was away.
     AwayCard { report: away::AwayReport },
     /// The same request has been made three times: an offer to name it.

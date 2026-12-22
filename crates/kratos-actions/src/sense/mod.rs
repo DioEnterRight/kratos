@@ -6,6 +6,7 @@
 //! and only looks at the machine while something is actually waiting.
 
 mod away;
+pub mod clip;
 mod eta;
 mod habit;
 mod settings;
@@ -13,8 +14,8 @@ mod settings;
 use crate::engine::CapabilityEngine;
 use crate::routines::SystemEvent;
 use kratos_core::sense::pause::{merge, Notice, PauseGate, Signals, Urgency, PAUSE_MS};
-use kratos_core::sense::SenseConfig;
-use kratos_core::{CapabilityOutcome, ToastLevel};
+use kratos_core::sense::{SenseConfig, SenseNote};
+use kratos_core::{CapabilityOutcome, FeedKind, KratosEvent, ToastLevel};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
@@ -33,6 +34,7 @@ pub struct Sense {
     timings: Mutex<std::collections::HashMap<String, Vec<u64>>>,
     habits: Mutex<habit::Habits>,
     away: Mutex<away::Away>,
+    clip: Mutex<clip::ClipGuard>,
     started: Instant,
 }
 
@@ -46,6 +48,7 @@ impl Sense {
             timings: Mutex::default(),
             habits: Mutex::default(),
             away: Mutex::default(),
+            clip: Mutex::default(),
             started: Instant::now(),
         }
     }
@@ -107,6 +110,26 @@ impl Sense {
             self.saw_call(id, args, out.ok && !out.needs_confirmation);
         }
         out
+    }
+
+    /// The clipboard changed; `idle_ms` is the time since the last input and
+    /// `own` marks a write KRATOS made itself.
+    pub fn clipboard_changed(&self, e: &CapabilityEngine, text: &str, idle_ms: u64, own: bool) {
+        let swap = {
+            let on = self.config().clipboard_guard;
+            let mut guard = lock(&self.clip);
+            if own || !on {
+                guard.forget();
+            }
+            on.then(|| guard.observe(text, self.now_ms(), idle_ms)).flatten()
+        };
+        let Some(swap) = swap else { return };
+        let what = swap.kind.noun();
+        let line = format!("The {what} you copied has been replaced. Do not paste it. Copy it again and check for unwanted software.");
+        let detail = format!("You copied {}. The clipboard now holds {}.", swap.was, swap.now);
+        e.ctx.bus.feed(FeedKind::Safety, "Clipboard changed by itself", detail, Some(false), None);
+        e.ctx.bus.emit(KratosEvent::Sense { note: SenseNote::ClipboardSwap { what: what.to_string(), was: swap.was, now: swap.now } });
+        self.notify(e, Notice { text: line, urgency: Urgency::Critical, speak: true });
     }
 
     /// Say and toast a notice now, or hold it for a natural break.

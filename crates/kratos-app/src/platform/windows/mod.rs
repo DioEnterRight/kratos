@@ -30,6 +30,7 @@ pub mod onecore_tts;
 mod power;
 pub(crate) mod secrets;
 mod sense;
+pub use sense::watch_clipboard;
 mod shell;
 pub mod speech_rec;
 mod sysctl;
@@ -320,6 +321,8 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
         }
         "notification_state" => sysctl::notification_state(),
         "input_idle" => sense::input_idle(),
+        "active_app_window" => sense::active_app_window(),
+        "place_window" => sense::place_window(arg),
         "audio_devices" => {
             let list = audio::endpoints()?;
             Ok(json!(list.iter().map(|(name, output)| json!({ "name": name, "output": output })).collect::<Vec<_>>()))
