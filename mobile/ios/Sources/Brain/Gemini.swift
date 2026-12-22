@@ -43,10 +43,11 @@ struct GeminiClient {
     static let system = """
     You are KRATOS, a terse voice assistant on an iPhone. Answer in at most two short sentences, in the user's language \
     (English, Hindi or Hinglish). Use the tools to act on the phone. Never claim an action succeeded unless a tool said so. \
-    Timers and alarms are notifications, not Clock alarms. If you cannot do something, say so plainly.
+    Timers and alarms are notifications, not Clock alarms. You cannot control a computer from here: for that, \
+    tell the user to choose PC above the text field. If you cannot do something, say so plainly.
     """
 
-    static func tools(canAskPC: Bool) -> [[String: Any]] {
+    static func tools() -> [[String: Any]] {
         func fn(_ name: String, _ desc: String, _ props: [String: Any] = [:], required: [String] = []) -> [String: Any] {
             var f: [String: Any] = ["name": name, "description": desc]
             if !props.isEmpty { f["parameters"] = ["type": "OBJECT", "properties": props, "required": required] as [String: Any] }
@@ -55,7 +56,8 @@ struct GeminiClient {
         let s: [String: Any] = ["type": "STRING"]
         let n: [String: Any] = ["type": "NUMBER"]
         let b: [String: Any] = ["type": "BOOLEAN"]
-        var f: [[String: Any]] = [
+        // No tool reaches the PC: only the user's own words go there, never model-written text.
+        let f: [[String: Any]] = [
             fn("set_timer", "Start a countdown timer (local notification).", ["seconds": n, "label": s], required: ["seconds"]),
             fn("set_alarm", "Set an alarm at a clock time (local notification).", ["hour": n, "minute": n, "label": s], required: ["hour", "minute"]),
             fn("torch", "Turn the flashlight on or off.", ["on": b], required: ["on"]),
@@ -67,17 +69,16 @@ struct GeminiClient {
             fn("dial", "Open the call sheet for a phone number (never calls by itself).", ["number": s], required: ["number"]),
             fn("set_brightness", "Set screen brightness 0-100.", ["percent": n], required: ["percent"]),
         ]
-        if canAskPC { f.append(fn("ask_pc", "Ask the linked PC to do something on the computer.", ["text": s], required: ["text"])) }
         return [["functionDeclarations": f]]
     }
 
-    static func body(turns: [[String: Any]], canAskPC: Bool, now: Date = Date()) -> [String: Any] {
+    static func body(turns: [[String: Any]], now: Date = Date()) -> [String: Any] {
         let f = ISO8601DateFormatter()
         f.timeZone = .current
         // Thinking tokens count against maxOutputTokens, so the cap leaves room beyond the short answer.
         return ["systemInstruction": ["parts": [["text": system + "\nLocal date and time: \(f.string(from: now))."]]],
                 "contents": turns,
-                "tools": tools(canAskPC: canAskPC),
+                "tools": tools(),
                 "generationConfig": ["maxOutputTokens": 2048]]
     }
 
@@ -103,20 +104,20 @@ struct GeminiClient {
         throw GeminiError.empty
     }
 
-    func generate(key: String, turns: [[String: Any]], canAskPC: Bool) async throws -> GeminiReply {
+    func generate(key: String, turns: [[String: Any]]) async throws -> GeminiReply {
         var req = URLRequest(url: URL(string: Self.endpoint)!)
         req.httpMethod = "POST"
         req.timeoutInterval = 30
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
-        req.httpBody = try JSONSerialization.data(withJSONObject: Self.body(turns: turns, canAskPC: canAskPC))
+        req.httpBody = try JSONSerialization.data(withJSONObject: Self.body(turns: turns))
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 200
         if status >= 400, JSON.parse(data)?["error"] == nil { throw GeminiError.api(status, "request failed") }
         return try Self.parse(data)
     }
 
-    /// Maps a tool call onto a phone action. `ask_pc` is handled by the caller.
+    /// Maps a tool call onto a phone action.
     static func action(for c: GeminiCall) -> PhoneAction? {
         func num(_ k: String) -> Int? { (c.args[k] as? NSNumber)?.intValue }
         func str(_ k: String) -> String? { c.args[k] as? String }

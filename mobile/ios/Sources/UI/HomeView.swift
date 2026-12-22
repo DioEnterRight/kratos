@@ -179,6 +179,16 @@ struct HomeView: View {
                 .font(.footnote.weight(.semibold))
                 .frame(minHeight: 44)
             }
+            if model.assistant.busy {
+                Button {
+                    model.assistant.stop()
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                }
+                .buttonStyle(QuietButtonStyle(fill: false))
+                .accessibilityIdentifier("stop")
+            }
             if model.link.pc != nil {
                 TargetSwitch(target: target)
             }

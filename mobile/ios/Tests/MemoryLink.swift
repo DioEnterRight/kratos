@@ -49,6 +49,8 @@ final class FakePC: @unchecked Sendable {
     var devices: [String: Data] = [:]
     var didReceived: [[String: Any]] = []
     var hiCaps: [String] = []
+    var asked: [String] = []
+    var cancels = 0
     var sendTamperedAfterHi = false
 
     func accept(_ t: LinkTransport) { Task { try? await self.serve(t) } }
@@ -99,7 +101,10 @@ final class FakePC: @unchecked Sendable {
                 try c.send(["t": "do", "id": 7, "op": "battery", "args": [String: Any]()])
             case "ask":
                 let text = m["text"] as? String ?? ""
-                try c.send(["t": "reply", "id": m["id"] ?? 0, "text": "echo: \(text)", "ok": text != "fail"])
+                asked.append(text)
+                // "slow" is never answered, for Stop.
+                if text != "slow" { try c.send(["t": "reply", "id": m["id"] ?? 0, "text": "echo: \(text)", "ok": text != "fail"]) }
+            case "cancel": cancels += 1
             case "did": didReceived.append(m)
             case "ping": try c.send(["t": "pong"])
             default: break

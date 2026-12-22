@@ -63,6 +63,29 @@ final class LinkFlowTests: XCTestCase {
         }
     }
 
+    func testStopCancelsAWaitingAsk() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        try await mgr.pair(PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a"], name: "Fake"))
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        let settings = Settings(defaults: UserDefaults(suiteName: "stop-test")!, store: MemoryStore())
+        settings.spoken = false
+        let assistant = Assistant(settings: settings, link: mgr, actions: DeviceActions())
+        let waiting = Task { await assistant.submit("slow", to: .pc) }
+        try await waitFor(5, "the ask") { pc.asked == ["slow"] }
+        XCTAssertTrue(assistant.busy)
+        XCTAssertTrue(assistant.stop())
+        XCTAssertFalse(assistant.busy)
+        await waiting.value
+        XCTAssertEqual(assistant.messages.map(\.text), ["slow", "Stopped."])
+        try await waitFor(5, "cancel at the PC") { pc.cancels == 1 }
+        mgr.stop()
+    }
+
     func testPairReconnectAskAndDo() async throws {
         let pc = FakePC()
         let mgr = LinkManager(store: MemoryStore(), deviceName: "Test iPhone", appVersion: "t", factory: { _ in

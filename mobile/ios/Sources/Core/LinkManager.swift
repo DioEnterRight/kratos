@@ -301,7 +301,12 @@ final class LinkManager {
         var o = fields
         o["t"] = t
         o["id"] = id
-        return try await withCheckedThrowingContinuation { (k: CheckedContinuation<[String: Any], Error>) in
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (k: CheckedContinuation<[String: Any], Error>) in
+            if Task.isCancelled {
+                k.resume(throwing: CancellationError())
+                return
+            }
             pending[id] = k
             do { try c.send(o) } catch {
                 pending[id] = nil
@@ -311,6 +316,11 @@ final class LinkManager {
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
                 if let k = self?.pending.removeValue(forKey: id) { k.resume(throwing: LinkError.timeout) }
+            }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.pending.removeValue(forKey: id)?.resume(throwing: CancellationError())
             }
         }
     }

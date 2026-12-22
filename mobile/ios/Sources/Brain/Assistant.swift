@@ -19,9 +19,9 @@ struct ChatMessage: Identifiable, Equatable {
 @MainActor @Observable
 final class Assistant {
     var messages: [ChatMessage] = []
-    /// Requests in flight. A slow PC ask must not block "torch off".
-    private(set) var inFlight = 0
-    var busy: Bool { inFlight > 0 }
+    /// Requests in flight, so Stop can cancel them. A slow PC ask must not block "torch off".
+    private var running: [UUID: (task: Task<Void, Never>, target: Target)] = [:]
+    var busy: Bool { !running.isEmpty }
     var target: Target = .phone
     /// Last answer on the PC tab.
     var pcReply: ChatMessage?
@@ -53,18 +53,41 @@ final class Assistant {
         let tgt = t ?? (link.pc == nil ? .phone : target)
         let history = messages
         messages.append(ChatMessage(role: .user, text: text, target: tgt))
-        inFlight += 1
-        let a = await route(text, tgt, history: history)
-        inFlight -= 1
-        let m = ChatMessage(role: .assistant, text: a.text, target: a.from, isError: a.isError)
-        messages.append(m)
-        if tgt == .pc { pcReply = m }
-        if settings.spoken, !a.isError { speak(a.text) }
+        let id = UUID()
+        let task = Task {
+            let a = await route(text, tgt, history: history)
+            // Stopped or cleared: the late answer is dropped.
+            guard !Task.isCancelled else { return }
+            let m = ChatMessage(role: .assistant, text: a.text, target: a.from, isError: a.isError)
+            messages.append(m)
+            if tgt == .pc { pcReply = m }
+            if settings.spoken, !a.isError { speak(a.text) }
+        }
+        running[id] = (task, tgt)
+        await task.value
+        running[id] = nil
+    }
+
+    /// Cancels what this iPhone is waiting for and tells the PC to stop. False when the PC was not told.
+    @discardableResult func stop() -> Bool {
+        if let waiting = running.values.first {
+            let m = ChatMessage(role: .assistant, text: "Stopped.", target: waiting.target)
+            messages.append(m)
+            if running.values.contains(where: { $0.target == .pc }) { pcReply = m }
+            cancelRunning()
+        }
+        return link.cancel()
     }
 
     func clear() {
+        cancelRunning()
         messages = []
         pcReply = nil
+    }
+
+    private func cancelRunning() {
+        running.values.forEach { $0.task.cancel() }
+        running = [:]
     }
 
     private func route(_ text: String, _ tgt: Target, history: [ChatMessage]) async -> Answer {
@@ -88,6 +111,8 @@ final class Assistant {
     }
 
     private func askPC(_ text: String) async -> Answer {
+        // A cancelled Gemini request surfaces as a network error: it must not fall through to the PC.
+        guard !Task.isCancelled else { return Answer(text: "") }
         guard linked else {
             return Answer(text: link.pc == nil ? "No PC is paired. Pair one in Settings." : "The PC is not connected right now.",
                           isError: true, from: .pc)
@@ -114,7 +139,7 @@ final class Assistant {
         for _ in 0..<4 {
             let r: GeminiReply
             do {
-                r = try await gemini.generate(key: key, turns: turns, canAskPC: linked)
+                r = try await gemini.generate(key: key, turns: turns)
             } catch {
                 // Actions already ran: report them instead of pretending nothing happened.
                 if done.isEmpty { throw error }
@@ -124,17 +149,9 @@ final class Assistant {
             turns.append(["role": "model", "parts": r.rawParts])
             var out: [[String: Any]] = []
             for c in r.calls {
+                try Task.checkCancellation()
                 var res = ActionResult(ok: false, text: "Unknown tool.")
-                if c.name == "ask_pc", linked, let q = c.args["text"] as? String {
-                    do {
-                        let pc = try await link.ask(q)
-                        res = ActionResult(ok: pc.ok, text: pc.text)
-                    } catch {
-                        res = ActionResult(ok: false, text: "The PC did not answer.")
-                    }
-                } else if let a = GeminiClient.action(for: c) {
-                    res = await actions.run(a)
-                }
+                if let a = GeminiClient.action(for: c) { res = await actions.run(a) }
                 done.append(res.text)
                 var fr: [String: Any] = ["name": c.name, "response": ["ok": res.ok, "result": res.text]]
                 if let id = c.id { fr["id"] = id }

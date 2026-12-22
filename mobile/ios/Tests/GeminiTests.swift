@@ -4,7 +4,7 @@ import XCTest
 final class GeminiTests: XCTestCase {
     func testRequestBody() throws {
         let turns: [[String: Any]] = [["role": "user", "parts": [["text": "hi"]]]]
-        let body = GeminiClient.body(turns: turns, canAskPC: true)
+        let body = GeminiClient.body(turns: turns)
         let data = try JSONSerialization.data(withJSONObject: body)
         let o = try XCTUnwrap(JSON.parse(data))
         XCTAssertNotNil(o["systemInstruction"])
@@ -13,9 +13,9 @@ final class GeminiTests: XCTestCase {
         let decls = try XCTUnwrap(tools[0]["functionDeclarations"] as? [[String: Any]])
         let names = decls.compactMap { $0["name"] as? String }
         XCTAssertTrue(names.contains("set_timer"))
-        XCTAssertTrue(names.contains("ask_pc"))
-        let without = GeminiClient.tools(canAskPC: false)
-        XCTAssertFalse((without[0]["functionDeclarations"] as? [[String: Any]] ?? []).contains { $0["name"] as? String == "ask_pc" })
+        // Model-written text must never command the PC.
+        XCTAssertFalse(names.contains { $0.contains("pc") })
+        XCTAssertNil(GeminiClient.action(for: GeminiCall(name: "ask_pc", args: ["text": "delete everything"])))
         XCTAssertFalse(GeminiClient.endpoint.contains("key="), "the key must travel in a header")
         XCTAssertTrue(GeminiClient.endpoint.hasSuffix(":generateContent"))
     }
