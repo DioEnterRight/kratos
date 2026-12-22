@@ -50,6 +50,8 @@ pub struct Signature {
     task: Mutex<TaskClock>,
     /// Receipts of recent tasks (loaded on first use).
     book: Mutex<Option<receipts::Book>>,
+    /// Steps of the current request, for playbooks.
+    pub(crate) run: Mutex<crate::selflearn::playbooks::Pending>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +79,7 @@ impl Signature {
             clips: Mutex::default(),
             task: Mutex::default(),
             book: Mutex::default(),
+            run: Mutex::default(),
         }
     }
 
@@ -107,7 +110,7 @@ impl Signature {
     }
 
     /// The running task's number and words, starting a fresh one after a gap.
-    fn task_now(&self) -> (u64, String) {
+    pub(crate) fn task_now(&self) -> (u64, String) {
         let now = kratos_core::unix_ms();
         let mut task = lock(&self.task);
         if task.id == 0 || now.saturating_sub(task.last_ms) > TASK_GAP_MS {
@@ -151,6 +154,7 @@ pub(crate) fn after(e: &CapabilityEngine, mark: Mark, args: &Value, out: &Capabi
     // the call may have just switched rewind off
     let pre = mark.pre.filter(|_| out.ok && e.signature.rewind_on.load(Ordering::Relaxed));
     let lines = pre.map(|pre| rewind::commit(e, pre, args, out)).unwrap_or_default();
+    crate::selflearn::playbooks::note(e, &mark.cap, args, out, &lines);
     if e.signature.receipts_on.load(Ordering::Relaxed) {
         receipts::note(e, &mark.cap, args, out, &lines);
     }
@@ -227,7 +231,10 @@ pub(crate) fn undo_organize(e: &CapabilityEngine, legacy: &Path) -> Result<Capab
 pub(crate) fn is_op(cap: &str, a: &Args) -> bool {
     let op = a.op("");
     match cap {
-        "macro_protocol" => matches!(op.as_str(), "rewind" | "changes" | "history_clear" | "receipt"),
+        "macro_protocol" => matches!(
+            op.as_str(),
+            "rewind" | "changes" | "history_clear" | "receipt" | "playbooks" | "playbook_run" | "playbook_reject" | "playbook_delete"
+        ),
         "workspace_matrix" => {
             matches!(op.as_str(), "desk_save" | "desk_open" | "desks" | "desk_delete" | "desk_back" | "cloak" | "uncloak")
         }
@@ -252,8 +259,11 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
         };
     }
     match a.op("").as_str() {
+        "playbooks" | "playbook_run" | "playbook_reject" | "playbook_delete" => crate::selflearn::playbooks::run(e, a),
         "receipt" => receipts::run(e),
         "rewind" => {
+            // taking a run back is a rejection of how it was done
+            crate::selflearn::playbooks::reject(e);
             let n = a.u64("n").unwrap_or(1).max(1);
             let scope = match a.str("scope").as_deref() {
                 Some("minutes") => Scope::Minutes(n),

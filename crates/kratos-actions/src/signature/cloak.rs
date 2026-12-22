@@ -49,9 +49,8 @@ pub(crate) fn cloak(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
     }
     let hooks = e.ctx.hooks.as_ref();
     let visible: Vec<Win> = world::windows(hooks, false)?.into_iter().filter(|w| w.state != WinState::Minimized).collect();
-    let mut hidden = Hidden::default();
     // written before anything is touched, so an interruption can still be undone
-    hidden.windows = visible.iter().map(Win::bare).collect();
+    let mut hidden = Hidden { windows: visible.iter().map(Win::bare).collect(), ..Hidden::default() };
     store(e, &hidden)?;
 
     hidden.windows =

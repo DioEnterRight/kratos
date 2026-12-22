@@ -232,6 +232,11 @@ pub fn intent_for(t: &str) -> Option<Intent> {
         | "kya kiya"
         | "tumne kya kiya"
         | "kya kiya tumne" => op("receipt"),
+        "no not that" | "no, not that" | "not that" | "that was wrong" | "that's wrong" | "galat hai" | "aise nahi" => {
+            op("playbook_reject")
+        }
+        "show playbooks" | "show my playbooks" | "list playbooks" | "what have you learned to do" | "kya kya seekha" => op("playbooks"),
+        "forget all playbooks" | "delete all playbooks" | "forget your playbooks" => op("playbook_delete"),
         "clear history"
         | "clear your history"
         | "clear the history"

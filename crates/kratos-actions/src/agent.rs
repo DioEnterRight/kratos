@@ -1124,6 +1124,7 @@ How you work:\n\
         self.turn_stops.store(self.engine.guard.stop_generation(), Ordering::SeqCst);
         self.engine.guard.set_utterance(text);
         self.engine.signature.begin_task(text);
+        let known = crate::selflearn::playbooks::begin(&self.engine, text);
         let Some(epoch) = gate.begin_run() else {
             let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);
@@ -1143,6 +1144,13 @@ How you work:\n\
             Intent::Capability { id: "desktop_control", args: json!({ "op": "do_it" }) }
         } else {
             intent
+        };
+        // a saved playbook answers only what would otherwise go to the model
+        let intent = match known {
+            Some(args) if !intent::is_reflex(&intent) && matches!(source, Source::Voice | Source::Hud) => {
+                Intent::Capability { id: "macro_protocol", args }
+            }
+            _ => intent,
         };
         // Reflex: unambiguous direct commands run without a model round-trip.
         let reply = if intent::is_reflex(&intent) {

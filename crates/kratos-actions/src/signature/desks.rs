@@ -103,7 +103,7 @@ fn item_of(w: &Win, monitors: &[MonitorInfo]) -> Item {
 
 /// The connected screen that stands in for `saved`; `true` when it is not the
 /// same one.
-pub fn screen_for<'a>(saved: Screen, monitors: &'a [MonitorInfo]) -> Option<(&'a MonitorInfo, bool)> {
+pub fn screen_for(saved: Screen, monitors: &[MonitorInfo]) -> Option<(&MonitorInfo, bool)> {
     let same_size = |m: &&MonitorInfo| m.bounds.width == saved.width && m.bounds.height == saved.height;
     if let Some(m) = monitors.iter().find(|m| m.index == saved.index && m.primary == saved.primary) {
         return Some((m, false));

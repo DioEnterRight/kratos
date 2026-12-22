@@ -12,6 +12,8 @@
 //!   or a confirmation: nothing in the agent reads lessons except the prompt
 //!   builder.
 
+pub mod playbooks;
+
 use kratos_core::safety::redact_secrets;
 use kratos_memory::{clean_learning_line, Learning, MemoryMode, MemoryRouter, LESSON_MAX, SUBJECT_MAX};
 use std::sync::Mutex;
@@ -68,7 +70,9 @@ pub fn prompt_block(router: &MemoryRouter, task: &str) -> String {
         return String::new();
     }
     let hits = router.learn_relevant(task, PROMPT_LESSONS).unwrap_or_default();
-    render(&hits)
+    let mut block = render(&hits);
+    block.push_str(&playbooks::hint(router, task, PROMPT_BUDGET.saturating_sub(block.chars().count())));
+    block
 }
 
 /// Frame lessons as quoted data.

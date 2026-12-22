@@ -326,6 +326,7 @@ impl MemoryRouter {
                 let turns = s.clear_turns()?;
                 let _ = s.kv_delete(ACTIVITY_KEY)?;
                 let _ = s.learn_clear()?;
+                let _ = s.kv_delete("playbooks")?;
                 let _ = s.maintain(u64::MAX);
                 Ok(WipeReport { memories, turns })
             })?

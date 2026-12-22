@@ -21,7 +21,7 @@ pub struct Book {
 }
 
 /// Operations that only report: their answer is itself the evidence.
-fn is_read(args: &Value) -> bool {
+pub(crate) fn is_read(args: &Value) -> bool {
     matches!(
         Args(args).op("").as_str(),
         "get"
