@@ -35,7 +35,11 @@ mod stage;
 mod store;
 
 #[cfg(test)]
+mod bench_gpu;
+#[cfg(test)]
 mod gallery;
+#[cfg(test)]
+mod sim;
 
 pub use confirm::OrbPending;
 #[cfg(target_os = "windows")]
