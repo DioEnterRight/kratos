@@ -72,7 +72,7 @@ speak_on_start = true
 #        → OpenAI (if OPENAI_API_KEY exists) → offline.
 provider = "auto"
 # Model for the primary provider. Left at "llama3.2", cloud providers use their own
-# default (gpt-4o-mini, deepseek-chat, openai/gpt-4o-mini, llama-3.3-70b-versatile, gemini-helium).
+# default (gpt-4o-mini, deepseek-chat, openai/gpt-4o-mini, llama-3.3-70b-versatile, gemini-4-hydrogen).
 model = "llama3.2"
 # OpenAI-compatible base URL for local providers (Ollama: :11434/v1, LM Studio: :1234/v1).
 # Left at the Ollama default, cloud providers use their official endpoints.

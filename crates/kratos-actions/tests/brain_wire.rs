@@ -526,3 +526,16 @@ fn a_model_the_api_does_not_serve_is_skipped() {
     let paths: Vec<String> = server.requests().iter().map(|r| r.path.clone()).collect();
     assert_eq!(paths.len(), 3, "the missing model is not asked again: {paths:?}");
 }
+
+#[test]
+fn an_overloaded_model_hands_the_turn_to_the_next() {
+    let busy = || {
+        Reply::json(503, json!({ "error": { "code": 503, "message": "This model is currently experiencing high demand." } }))
+            .header("retry-after", "0")
+    };
+    let answer =
+        Reply::ok(json!({ "candidates": [{ "finishReason": "STOP", "content": { "role": "model", "parts": [{ "text": "here" }] } }] }));
+    let server = MockServer::start(vec![busy(), busy(), answer]);
+    let brain = gemini(&server, "gemini-3.8-flash").with_alternates(&["gemini-3.6-flash"]);
+    assert_eq!(brain.chat(&convo(), &tools()).unwrap().provider, "gemini · gemini-3.6-flash");
+}

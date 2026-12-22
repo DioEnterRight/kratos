@@ -320,15 +320,18 @@ fn http_error(label: &str, status: u16, delay: Option<Duration>, body: &str) -> 
 const INLINE_RETRY_LIMIT: Duration = Duration::from_secs(3);
 
 /// The Gemini model used when the owner names none. Free tier.
-pub const GEMINI_DEFAULT: &str = "gemini-helium";
+pub const GEMINI_DEFAULT: &str = "gemini-4-hydrogen";
 
 /// Free-tier Gemini models, each with its own quota, tried in this order when
 /// the configured one is rate limited or not served (limits are counted per
 /// model). Best first, the light ones last. Paid-only models never go here.
-pub const GEMINI_ALTERNATES: &[&str] = &["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+pub const GEMINI_ALTERNATES: &[&str] =
+    &["gemini-3.8-flash", "gemini-3.6-flash", "gemini-helium", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
 
 /// How long a model the API does not serve is left alone.
 const NOT_SERVED_PAUSE: Duration = Duration::from_secs(24 * 3600);
+/// And how long one that answers "high demand" (503) is skipped.
+const OVERLOADED_PAUSE: Duration = Duration::from_secs(60);
 
 /// A wait at least this long is reported as a used-up quota, not a busy minute.
 const QUOTA_WAIT: Duration = Duration::from_secs(300);
@@ -1025,7 +1028,7 @@ impl GeminiRest {
             cooling.iter().filter(|c| c.2).map(|c| c.0.clone()).collect()
         };
         let Some(wait) = limited.iter().filter_map(|m| self.cooling_for(m)).min() else {
-            return KratosError::Backend("Gemini serves none of the configured models".into());
+            return KratosError::Backend("Gemini has no configured model available right now".into());
         };
         let secs = wait.as_secs().max(1);
         KratosError::Backend(if wait >= QUOTA_WAIT {
@@ -1268,12 +1271,18 @@ impl Brain for GeminiRest {
                     (waited, signed) = (false, false);
                     continue;
                 }
-                // A retired or unknown model: the next one, not a dead turn.
-                let unserved = status == 404 || (status == 400 && lower.contains("not supported for generatecontent"));
-                if unserved && !self.alternates.is_empty() {
-                    self.cool(&model, NOT_SERVED_PAUSE, false);
+                // A retired, unknown or overloaded model: the next one, not a
+                // dead turn.
+                let pause = match status {
+                    404 => Some(NOT_SERVED_PAUSE),
+                    400 if lower.contains("not supported for generatecontent") => Some(NOT_SERVED_PAUSE),
+                    503 => Some(OVERLOADED_PAUSE),
+                    _ => None,
+                };
+                if let Some(pause) = pause.filter(|_| !self.alternates.is_empty()) {
+                    self.cool(&model, pause, false);
                     if let Some(next) = self.ready_model() {
-                        tracing::warn!("Gemini does not serve {model}; using {next}");
+                        tracing::warn!("Gemini model {model} answered {status}; using {next}");
                         model = next;
                         thinking = self.thinking_ok.load(Ordering::Relaxed);
                         (waited, signed) = (false, false);

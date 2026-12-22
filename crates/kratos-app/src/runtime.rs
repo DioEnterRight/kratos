@@ -2173,6 +2173,65 @@ pub(crate) mod testkit {
 mod tests {
     use super::testkit::*;
     use super::*;
+
+    /// Run by hand (`cargo test -p kratos-app live_gemini -- --ignored --nocapture`):
+    /// which Gemini models the stored key is offered, whether each answers a
+    /// tool call, and how fast. Prints names and timings only, never the key.
+    #[test]
+    #[ignore = "calls the real Gemini API with the key saved in the vault"]
+    fn live_gemini_model_check() {
+        use kratos_actions::brain::{GEMINI_ALTERNATES, GEMINI_API_BASE, GEMINI_DEFAULT};
+        let cfg = KratosConfig::default();
+        let secrets = with_vault(Secrets::default(), &cfg, &platform::NativeHooks::new());
+        let key = secrets.get(&cfg.voice.gemini_key_env).expect("no Gemini key saved on this PC").to_string();
+        let listed: Value = reqwest::blocking::Client::new()
+            .get(format!("{GEMINI_API_BASE}/models?pageSize=200"))
+            .header("x-goog-api-key", &key)
+            .send()
+            .and_then(|r| r.json())
+            .expect("the models list");
+        for m in listed["models"].as_array().into_iter().flatten() {
+            let name = m["name"].as_str().unwrap_or("").trim_start_matches("models/");
+            let chats = m["supportedGenerationMethods"].as_array().is_some_and(|s| s.iter().any(|v| v == "generateContent"));
+            if name.starts_with("gemini") && chats {
+                println!("listed {name} · {}", m["version"].as_str().unwrap_or("?"));
+            }
+        }
+        // one tool call per candidate, twice: does it call the tool, how fast,
+        // and which model version answered
+        let body = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "Call report_status with status \"ok\" now." }] }],
+            "tools": [{ "functionDeclarations": [{ "name": "report_status", "description": "Report the status.",
+                "parameters": { "type": "OBJECT", "properties": { "status": { "type": "STRING" } } } }] }],
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": "low" } },
+        });
+        let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(45)).build().expect("client");
+        let candidates =
+            std::iter::once(GEMINI_DEFAULT).chain(GEMINI_ALTERNATES.iter().copied()).chain(["gemini-4-hydrogen", "gemini-flash-latest"]);
+        for model in candidates.collect::<Vec<_>>().repeat(2) {
+            let started = std::time::Instant::now();
+            let sent =
+                client.post(format!("{GEMINI_API_BASE}/models/{model}:generateContent")).header("x-goog-api-key", &key).json(&body).send();
+            let ms = started.elapsed().as_millis();
+            match sent {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let v: Value = r.json().unwrap_or_default();
+                    let called = v
+                        .pointer("/candidates/0/content/parts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|p| p.iter().any(|x| x.get("functionCall").is_some()));
+                    let note = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
+                    let version = v["modelVersion"].as_str().unwrap_or("-");
+                    println!("probe {model}: {status} tool_call={called} · {ms} ms · {version} {}", kratos_actions::truncate(note, 90));
+                }
+                Err(e) => {
+                    let why = std::error::Error::source(&e).map(ToString::to_string).unwrap_or_default();
+                    println!("probe {model}: no answer (timeout={} connect={}) after {ms} ms {why}", e.is_timeout(), e.is_connect());
+                }
+            }
+        }
+    }
     use kratos_core::{Button, ConfirmView, MediaAction};
 
     const WAIT: Duration = Duration::from_secs(5);
