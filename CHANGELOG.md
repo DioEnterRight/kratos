@@ -4,6 +4,12 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+### Added
+- Live eyes: while a Gemini Live session runs, KRATOS streams the screen (only when it changes, at most one frame a second; desktop duplication, GDI fallback). Password managers, private windows and banking pages are blacked out or withheld; "don't look" pauses it; nothing is stored. `screen_click` clicks what the model sees and is refused when that spot changed. Settings: `[eyes]`.
+- Early start: "open Chrome" or "open github.com" starts while you are still talking, once; a change of mind cancels it. Setting: `[eyes].early_start`.
+- `kratos gym`: practice tasks on KRATOS's own windows, scored from the window itself (`--provider` to try a real model, capped; `--simulate` for no desktop).
+- `kratos bench --see-to-click`: local see-and-click timings.
+
 ## 0.2.5 — 2026-12-21
 
 ### Added

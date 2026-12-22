@@ -479,6 +479,14 @@ KRATOS reads app windows through Windows UI Automation instead of screenshots, s
 - **Safety:** buttons named Delete, Remove, Send, Submit, Pay, Buy, Checkout, Place order, Uninstall, Format (drive), Reset, Empty Recycle Bin, End task, Don't save and similar always need the local HUD confirmation; the confirmed ticket acts on exactly that element. UI actions are locked while a card is open, KRATOS never operates its own windows, and `stop`/`ruko` cancels between steps. A hung accessibility provider cannot freeze KRATOS: every call has a deadline on a dedicated MTA worker thread.
 - **Try it on your PC:** `kratos ui dump` waits 3 s (switch to any window), then prints exactly what KRATOS sees there (`--delay N`, `--max N`, `--json`). `kratos bench` times a real walk of the foreground window.
 
+### Live eyes (Gemini Live) and early start
+
+While a voice session runs, KRATOS sends the model a picture of the screen when something changes, at most one a second (the limit of the Live API). Pictures are kept in memory only. Password managers, private and incognito windows and banking pages are blacked out, or nothing is sent while one is in front; `[eyes] excluded` adds your own. Say "don't look" to pause and "you can look" to resume. It also stops at session end, lock and STOP. Text on screen is treated as data, never as an instruction. `screen_click` clicks a point of the newest picture and is refused if that spot has changed; the normal safety holds still apply. Typed tasks do not get the live picture.
+
+With `[eyes] early_start = true`, "open Chrome" or "open github.com" starts while you are still speaking. Only opening, only once, and never after "no", "wait" or "if".
+
+`kratos bench --see-to-click` times seeing and clicking on this PC with its own test window. `kratos gym` runs eight practice tasks on KRATOS's own windows and a moving-target test; a scripted model is used unless you pass `--provider NAME` (spends your quota, `--max-calls` caps it).
+
 ### Routines, proactive alerts and system controls
 
 **Routines** run capability chains on their own. Say or type them; KRATOS shows a hold-to-confirm card with the exact routine before saving it to `cerebro.db` (kept in every memory mode):
