@@ -221,6 +221,11 @@ mod tests {
         let card = e.ctx.gate.pending_view().expect("nothing is saved without approval");
         assert!(card.summary.contains("deep work"), "{}", card.summary);
         assert_eq!(e.sense.answer_offer(&e, "call it again please"), None, "one offer, one answer");
+        let ticket = e.ctx.gate.confirm_local(&card.id).unwrap();
+        let saved = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(saved.ok, "{}", saved.summary);
+        let toml = std::fs::read_to_string(e.data_dir().join("skills").join("deep_work.toml")).unwrap();
+        assert!(toml.contains("open_app") && toml.contains("spotify"), "{toml}");
     }
 
     #[test]

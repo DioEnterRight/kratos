@@ -98,6 +98,18 @@ fn throw(t: &str) -> Option<Intent> {
     }
 }
 
+/// Should a spoken command skip the model? Only the calls these phrases make.
+pub fn is_fast(id: &str, args: &Value) -> bool {
+    let op = args.get("op").and_then(Value::as_str).unwrap_or("");
+    let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+    match id {
+        "desktop_control" => op == "throw",
+        "proactive" => op == "away",
+        "kratos_settings" => SWITCHES.iter().any(|(k, _, _)| *k == key),
+        _ => false,
+    }
+}
+
 /// The fast path for the sense features. `t` is the cleaned, lower-case text.
 pub(crate) fn intent(t: &str) -> Option<Intent> {
     let t = t.trim_end_matches(['.', '!', '?']);

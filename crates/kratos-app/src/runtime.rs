@@ -1692,7 +1692,9 @@ impl VoiceHost for AppVoiceHost {
             Intent::Feedback => Some(FastClaim { id: "feedback".into(), target: String::new() }),
             Intent::Capability { id, args }
                 if intent::is_reflex(&parsed)
-                    && (FAST_PATH_IDS.contains(id) || kratos_actions::apppack::router::is_pack_intent(id, args)) =>
+                    && (FAST_PATH_IDS.contains(id)
+                        || kratos_actions::apppack::router::is_pack_intent(id, args)
+                        || kratos_actions::sense::is_fast(id, args)) =>
             {
                 Some(FastClaim { id: id.to_string(), target: args.to_string().to_lowercase() })
             }

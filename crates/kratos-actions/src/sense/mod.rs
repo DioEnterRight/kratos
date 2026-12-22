@@ -23,8 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
-/// The fast path for the sense features' phrases.
 pub(crate) use phrases::intent as phrase;
+/// The fast path for the sense features' phrases.
+pub use phrases::is_fast;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -148,8 +149,7 @@ impl Sense {
             return;
         }
         match idle.filter(|_| self.config().natural_pause) {
-            // Already at a break, with nothing else in the queue: no reason to hold.
-            Some(idle) if idle >= PAUSE_MS && !Self::screen_busy(e) && self.waiting() == 0 => self.deliver(e, &notice),
+            // the next tick decides: it also knows whether a voice exchange is on
             Some(_) => lock(&self.gate).push(notice, self.now_ms(), self.focus_seq.load(Ordering::Relaxed)),
             None => self.deliver(e, &notice),
         }
