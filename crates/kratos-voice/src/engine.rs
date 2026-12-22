@@ -78,6 +78,9 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the engine waits for a reply after the microphone closed.
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 /// Microphone audio buffered while a Live session is still being set up.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(15);
+/// A close this soon after setup counts against the model, twice and it goes last.
+const MODEL_STRIKE_WINDOW: Duration = Duration::from_secs(120);
 const PREBUFFER_BYTES: usize = STREAM_RATE as usize * 2 * 4;
 const TTS_COOLDOWN: Duration = Duration::from_secs(90);
 const TTS_STUCK: Duration = Duration::from_secs(120);
@@ -211,6 +214,11 @@ pub fn claim_covers(claim: &FastClaim, name: &str, args: &Value) -> bool {
 /// Reply to a Live function call the user cancelled.
 fn cancelled_payload() -> Value {
     json!({ "ok": false, "cancelled": true, "summary": "The user said stop. Nothing was run. Do not retry; wait for a new request." })
+}
+
+/// Reply to a call an earlier session received but never got an answer for.
+fn interrupted_payload() -> Value {
+    json!({ "ok": false, "summary": "The voice link dropped while this step ran. Check whether it happened before doing it again." })
 }
 
 /// State the voice thread shares with its Live sessions.
@@ -1337,6 +1345,10 @@ enum LinkIn {
     Audio(Vec<u8>),
     /// A typed client turn (`clientContent` with `turnComplete`).
     Text(String),
+    /// A turn KRATOS itself writes (a nudge, a recap). Held back while a tool
+    /// call is pending: any text sent then cancels the call, and the model
+    /// asks for it again.
+    Note(String),
     StreamEnd,
     /// Answer every running function call as cancelled (the user said stop).
     CancelTools,
@@ -1362,6 +1374,8 @@ struct LinkPlan {
     key: String,
     configured_model: String,
     preferred_model: Option<String>,
+    /// Models the server kept closing mid-task: tried last.
+    demoted: Vec<String>,
     voice: String,
     language: String,
     endpoint: String,
@@ -1427,7 +1441,7 @@ fn buffer_input(pending: &mut VecDeque<LinkIn>, bytes: &mut usize, msg: LinkIn) 
 async fn forward(sink: &mut LiveSink, msg: LinkIn) -> Result<(), String> {
     match msg {
         LinkIn::Audio(pcm) => sink.send_audio(&pcm, STREAM_RATE).await,
-        LinkIn::Text(text) => sink.send_text(&text).await,
+        LinkIn::Text(text) | LinkIn::Note(text) => sink.send_text(&text).await,
         LinkIn::StreamEnd => sink.end_audio_stream().await,
         LinkIn::CancelTools | LinkIn::Close => Ok(()),
     }
@@ -1492,7 +1506,9 @@ async fn live_link_main(
     let mut pending_bytes = 0usize;
     let mut last_error = String::from("no live model answered");
     let mut session = None;
-    for model in realtime::live_model_candidates(plan.preferred_model.as_deref(), &plan.configured_model) {
+    let mut candidates = realtime::live_model_candidates(plan.preferred_model.as_deref(), &plan.configured_model);
+    candidates.sort_by_key(|m| plan.demoted.contains(m));
+    for model in candidates {
         let mut cfg = LiveConfig::new(plan.key.clone(), model.clone(), plan.voice.clone());
         cfg.system_prompt = system_prompt.clone();
         cfg.tools = tools.clone();
@@ -1572,14 +1588,20 @@ async fn live_link_main(
         forward(&mut sink, msg).await?;
     }
 
-    let (tool_tx, mut tool_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, Value)>();
+    let (tool_tx, mut tool_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
     // Reads overlap, side effects run one by one in arrival order.
     let lanes = Arc::new(crate::lanes::ToolLanes::new());
-    let mut running: HashMap<String, String> = HashMap::new();
+    let mut calls = SessionCalls::default();
+    // Notes waiting for the pending calls to be answered.
+    let mut held: VecDeque<String> = VecDeque::new();
     // The user's words in the current turn (input transcription).
     let mut turn_user = String::new();
+    let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
     loop {
         tokio::select! {
+            _ = keepalive.tick() => sink.ping().await?,
             msg = rx.recv() => match msg {
                 None | Some(LinkIn::Close) => {
                     sink.close().await;
@@ -1587,26 +1609,40 @@ async fn live_link_main(
                 }
                 Some(LinkIn::CancelTools) => {
                     cancelled.store(true, Ordering::SeqCst);
-                    let ids: Vec<(String, String)> = running.drain().collect();
-                    for (call_id, name) in ids {
+                    held.clear();
+                    calls.finished.clear();
+                    for (_, call) in calls.running.drain() {
+                        let Some(call_id) = call.reply_to else { continue };
                         let response = cancelled_payload();
                         if let Ok(mut s) = shared.lock() {
                             s.answered(&call_id, &response);
                         }
-                        sink.send_tool_responses(&[(call_id, name.clone(), response)]).await?;
-                        send(LiveOut::ToolFinished { name, ok: false });
+                        sink.send_tool_responses(&[(call_id, call.name.clone(), response)]).await?;
+                        send(LiveOut::ToolFinished { name: call.name, ok: false });
                     }
                 }
+                Some(LinkIn::Note(text)) if calls.pending() => held.push_back(text),
                 Some(m) => forward(&mut sink, m).await?,
             },
-            Some((call_id, name, response)) = tool_rx.recv() => {
-                if running.remove(&call_id).is_some() {
+            Some((started_as, response)) = tool_rx.recv() => {
+                if let Some(call) = calls.running.remove(&started_as) {
                     let ok = response.get("error").is_none_or(Value::is_null) && response.get("ok").and_then(Value::as_bool) != Some(false);
-                    if let Ok(mut s) = shared.lock() {
-                        s.answered(&call_id, &response);
+                    match call.reply_to {
+                        Some(call_id) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.answered(&call_id, &response);
+                            }
+                            sink.send_tool_responses(&[(call_id, call.name.clone(), response)]).await?;
+                            send(LiveOut::ToolFinished { name: call.name, ok });
+                            if !calls.pending() {
+                                while let Some(text) = held.pop_front() {
+                                    sink.send_text(&text).await?;
+                                }
+                            }
+                        }
+                        // the server cancelled it, but it ran: keep the answer for when it asks again
+                        None => calls.finished.push((call.key, response, Instant::now())),
                     }
-                    sink.send_tool_responses(&[(call_id, name.clone(), response)]).await?;
-                    send(LiveOut::ToolFinished { name, ok });
                 }
             },
             events = stream.next_events() => {
@@ -1617,8 +1653,14 @@ async fn live_link_main(
                             // Idempotency: a call id runs at most once; a repeat gets the same answer.
                             let fresh = shared.lock().map(|mut s| s.admit(&call_id)).unwrap_or(true);
                             if !fresh {
-                                if let Some(Some(cached)) = shared.lock().ok().and_then(|s| s.cached(&call_id)) {
-                                    sink.send_tool_responses(&[(call_id, name, cached)]).await?;
+                                match shared.lock().ok().and_then(|s| s.cached(&call_id)) {
+                                    Some(Some(cached)) => sink.send_tool_responses(&[(call_id, name, cached)]).await?,
+                                    // seen by an earlier session and never answered: the model
+                                    // would wait for this one forever
+                                    _ if !calls.expects(&call_id) => {
+                                        sink.send_tool_responses(&[(call_id, name, interrupted_payload())]).await?;
+                                    }
+                                    _ => {}
                                 }
                                 continue;
                             }
@@ -1632,15 +1674,20 @@ async fn live_link_main(
                                     .and_then(|s| s.fast_answer(&name, &args, Instant::now()))
                                     .or_else(|| host.tool_policy(&turn_user, &name, &args))
                             };
-                            if let Some(response) = answer {
+                            let key = format!("{name} {args}");
+                            if let Some(response) = answer.or_else(|| calls.take_finished(&key)) {
                                 if let Ok(mut s) = shared.lock() {
                                     s.answered(&call_id, &response);
                                 }
                                 sink.send_tool_responses(&[(call_id, name, response)]).await?;
                                 continue;
                             }
-                            running.insert(call_id.clone(), name.clone());
                             send(LiveOut::ToolStarted { name: name.clone() });
+                            // asked again after the server cancelled it: the run in progress answers it
+                            if calls.adopt(&key, &call_id) {
+                                continue;
+                            }
+                            calls.running.insert(call_id.clone(), PendingCall { name: name.clone(), key, reply_to: Some(call_id.clone()) });
                             let host = host.clone();
                             let tx = tool_tx.clone();
                             let gone = cancelled.clone();
@@ -1650,13 +1697,14 @@ async fn live_link_main(
                                 let _turn = lanes.enter(slot, &|| gone.load(Ordering::SeqCst));
                                 // A session dropped before the call started never runs it.
                                 let result = if gone.load(Ordering::SeqCst) { cancelled_payload() } else { host.tool_call(&name, &args) };
-                                let _ = tx.send((call_id, name, tool_response_payload(result)));
+                                let _ = tx.send((call_id, tool_response_payload(result)));
                             });
                         }
                         LiveEvent::ToolCancel { ids } => {
-                            for call_id in ids {
-                                if let Some(name) = running.remove(&call_id) {
-                                    send(LiveOut::ToolFinished { name: format!("{name} (cancelled)"), ok: false });
+                            for call in calls.running.values_mut() {
+                                if call.reply_to.as_ref().is_some_and(|id| ids.contains(id)) {
+                                    call.reply_to = None;
+                                    send(LiveOut::ToolFinished { name: format!("{} (cancelled)", call.name), ok: false });
                                 }
                             }
                         }
@@ -1683,6 +1731,56 @@ async fn live_link_main(
                 }
             },
         }
+    }
+}
+
+/// How long the result of a cancelled call still answers the same request.
+const REISSUE_WINDOW: Duration = Duration::from_secs(60);
+
+/// A tool call running for one session.
+struct PendingCall {
+    name: String,
+    /// The call itself (name and arguments), to recognise it when asked again.
+    key: String,
+    /// The id the answer goes to; `None` once the server cancelled it.
+    reply_to: Option<String>,
+}
+
+/// The tool calls one session issued. A reply only ever goes back to the
+/// session that asked (each session has its own channel).
+#[derive(Default)]
+struct SessionCalls {
+    /// Running, by the id each was started under.
+    running: HashMap<String, PendingCall>,
+    /// Finished after being cancelled: key, answer, when.
+    finished: Vec<(String, Value, Instant)>,
+}
+
+impl SessionCalls {
+    /// Whether the model is waiting for an answer.
+    fn pending(&self) -> bool {
+        self.running.values().any(|c| c.reply_to.is_some())
+    }
+
+    fn expects(&self, id: &str) -> bool {
+        self.running.values().any(|c| c.reply_to.as_deref() == Some(id))
+    }
+
+    /// Give a cancelled call that is still running its new id.
+    fn adopt(&mut self, key: &str, id: &str) -> bool {
+        match self.running.values_mut().find(|c| c.reply_to.is_none() && c.key == key) {
+            Some(call) => {
+                call.reply_to = Some(id.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn take_finished(&mut self, key: &str) -> Option<Value> {
+        self.finished.retain(|(_, _, at)| at.elapsed() < REISSUE_WINDOW);
+        let at = self.finished.iter().position(|(k, _, _)| k == key)?;
+        Some(self.finished.remove(at).1)
     }
 }
 
@@ -1859,6 +1957,10 @@ struct Worker {
     live: Option<LiveLink>,
     next_session: u64,
     preferred_model: Option<String>,
+    /// The model of the open session and when it became ready.
+    ready_model: Option<(String, Instant)>,
+    /// Server closes per model that struck during tool work.
+    strikes: HashMap<String, u8>,
     turn: LiveTurn,
     warm_until: Option<Instant>,
     /// When the current Live session opened (recycled before the server's
@@ -1942,6 +2044,8 @@ impl Worker {
             live: None,
             next_session: 0,
             preferred_model: None,
+            ready_model: None,
+            strikes: HashMap::new(),
             turn: LiveTurn::default(),
             warm_until: None,
             live_opened: None,
@@ -3124,6 +3228,7 @@ impl Worker {
             key,
             configured_model: model,
             preferred_model: self.preferred_model.clone(),
+            demoted: self.strikes.iter().filter(|(_, n)| **n >= 2).map(|(m, _)| m.clone()).collect(),
             voice,
             language: self.s.language.clone(),
             endpoint: self.s.live_endpoint.clone(),
@@ -3168,7 +3273,7 @@ impl Worker {
                     if at.elapsed() < Duration::from_secs(120) && self.live_resumes < 2 {
                         self.live_resumes += 1;
                         tracing::info!("voice link back: resuming the interrupted request");
-                        self.live_send(LinkIn::Text(format!(
+                        self.live_send(LinkIn::Note(format!(
                             "The voice link dropped while you were doing this request. Carry on from where you were and finish it now, without asking again: {asked}"
                         )));
                         self.turn.awaiting_reply = true;
@@ -3176,6 +3281,8 @@ impl Worker {
                     }
                 }
                 self.voice_event(format!("live · {}", short_model(&model)));
+                tracing::info!("voice link ready on {model}");
+                self.ready_model = Some((model.clone(), Instant::now()));
                 self.preferred_model = Some(model);
             }
             LiveOut::Fallback { model, error } => {
@@ -3322,10 +3429,17 @@ impl Worker {
         self.live_nudges = if nudge { self.live_nudges + 1 } else { 0 };
         if !cut {
             self.live_resumes = 0;
+            if self.turn.tool_used {
+                if let Some((model, _)) = &self.ready_model {
+                    self.strikes.remove(model);
+                }
+            }
         }
-        self.turn = LiveTurn::default();
+        // a turn can end while calls still run (cancelled and re-asked, or a model that does not wait)
+        let running = self.turn.tools_running;
+        self.turn = LiveTurn { tools_running: running, ..LiveTurn::default() };
         if nudge {
-            self.live_send(LinkIn::Text(kratos_core::announce::NUDGE.into()));
+            self.live_send(LinkIn::Note(kratos_core::announce::NUDGE.into()));
             self.turn.awaiting_reply = true;
             self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
             return;
@@ -3346,9 +3460,25 @@ impl Worker {
         }
     }
 
+    /// A protocol close (1008/1007) right after setup, twice, means this model
+    /// cannot carry the task: stop preferring it.
+    fn strike_model(&mut self, error: Option<&str>) {
+        let Some((model, ready)) = self.ready_model.take() else { return };
+        if !error.is_some_and(|e| e.contains("(1008)") || e.contains("(1007)")) || ready.elapsed() > MODEL_STRIKE_WINDOW {
+            return;
+        }
+        let strikes = self.strikes.entry(model.clone()).or_insert(0);
+        *strikes = strikes.saturating_add(1);
+        if *strikes >= 2 && self.preferred_model.as_deref() == Some(model.as_str()) {
+            tracing::warn!("voice link: {model} keeps closing the session; trying another model");
+            self.preferred_model = None;
+        }
+    }
+
     fn on_live_closed(&mut self, error: Option<String>) {
         let was_ready = self.live.as_ref().is_some_and(|l| l.ready);
         self.live = None;
+        self.strike_model(error.as_deref());
         // Typed directives the link never got to answer go to the host.
         let mut unanswered = Vec::new();
         if !self.turn.responding {
@@ -3451,6 +3581,8 @@ mod tests {
         utterances: Mutex<Vec<String>>,
         tools: Mutex<Vec<(String, Value)>>,
         live_turns: Mutex<Vec<(String, String)>>,
+        /// How long a tool call takes.
+        tool_delay_ms: u64,
         /// Scripted platform recognizer: `None` = the platform has none.
         system_script: Option<Vec<SystemSttEvent>>,
         system_starts: AtomicUsize,
@@ -3464,6 +3596,7 @@ mod tests {
         }
         fn tool_call(&self, name: &str, args: &Value) -> Value {
             self.tools.lock().unwrap().push((name.to_string(), args.clone()));
+            std::thread::sleep(Duration::from_millis(self.tool_delay_ms));
             json!({ "ok": true, "summary": "CPU 12%, memory 41%" })
         }
         fn tool_declarations(&self) -> Vec<Value> {
@@ -4103,6 +4236,7 @@ mod tests {
             key: "test-key".into(),
             configured_model: "bad-model".into(),
             preferred_model: None,
+            demoted: Vec::new(),
             voice: "Charon".into(),
             language: "auto".into(),
             endpoint,
@@ -4750,5 +4884,162 @@ mod tests {
             events.iter().any(|e| matches!(e, KratosEvent::Toast { text, .. } if text.contains("Privacy & security › Speech"))),
             "{events:?}"
         );
+    }
+
+    /// A Live server driven by `script(connection, message)`; returns everything
+    /// it was sent once `connections` sessions ended.
+    fn scripted_server(
+        connections: usize,
+        script: impl Fn(usize, &Value) -> Vec<Value> + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<(usize, Value)>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut seen = Vec::new();
+                for connection in 0..connections {
+                    let accepted = tokio::time::timeout(Duration::from_secs(15), listener.accept()).await;
+                    let Ok(Ok((tcp, _))) = accepted else { break };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { continue };
+                    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+                        if msg.is_close() {
+                            break;
+                        }
+                        let Ok(text) = msg.to_text() else { continue };
+                        let Ok(value) = serde_json::from_str::<Value>(text) else { continue };
+                        seen.push((connection, value.clone()));
+                        for reply in script(connection, &value) {
+                            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                }
+                seen
+            })
+        });
+        (format!("ws://{addr}/ws"), handle)
+    }
+
+    fn call_frame(id: &str) -> Value {
+        json!({ "toolCall": { "functionCalls": [{ "id": id, "name": "capability", "args": { "id": "system_monitor" } }] } })
+    }
+
+    fn live_plan(endpoint: String) -> LinkPlan {
+        LinkPlan {
+            key: "test-key".into(),
+            configured_model: "test-live-model".into(),
+            preferred_model: None,
+            demoted: Vec::new(),
+            voice: "Charon".into(),
+            language: "auto".into(),
+            endpoint,
+            silence_ms: 1_000,
+        }
+    }
+
+    /// Read the link thread's events until `done` says so.
+    fn events_until(rx: &Receiver<Msg>, done: impl Fn(&LiveOut) -> bool) -> Vec<LiveOut> {
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Msg::Live { event, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                let stop = done(&event);
+                events.push(event);
+                if stop {
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn a_note_waits_for_the_pending_call_to_be_answered() {
+        let (endpoint, server) = scripted_server(1, |_, msg| {
+            if msg.get("setup").is_some() {
+                vec![json!({ "setupComplete": {} }), call_frame("call-1")]
+            } else if msg.get("clientContent").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost { tool_delay_ms: 300, ..MockHost::default() });
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host, tx, Arc::default()).expect("link thread");
+        events_until(&rx, |e| matches!(e, LiveOut::ToolStarted { .. }));
+        link.tx.send(LinkIn::Note("carry on".into())).unwrap();
+        events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        let order: Vec<&str> =
+            seen.iter().filter_map(|(_, v)| ["toolResponse", "clientContent"].into_iter().find(|k| v.get(*k).is_some())).collect();
+        assert_eq!(order, ["toolResponse", "clientContent"], "text during a call cancels it: {seen:?}");
+    }
+
+    #[test]
+    fn a_cancelled_call_the_model_asks_for_again_runs_once() {
+        let (endpoint, server) = scripted_server(1, |_, msg| {
+            if msg.get("setup").is_some() {
+                // what the service does when text arrives during a call
+                vec![
+                    json!({ "setupComplete": {} }),
+                    call_frame("call-1"),
+                    json!({ "toolCallCancellation": { "ids": ["call-1"] } }),
+                    call_frame("call-2"),
+                ]
+            } else if msg.get("toolResponse").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost { tool_delay_ms: 300, ..MockHost::default() });
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host.clone(), tx, Arc::default()).expect("link thread");
+        events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(host.tools.lock().unwrap().len(), 1, "the action is not repeated");
+        let ids: Vec<&str> = seen.iter().filter_map(|(_, v)| v.pointer("/toolResponse/functionResponses/0/id")?.as_str()).collect();
+        assert_eq!(ids, ["call-2"], "only the live id is answered");
+    }
+
+    #[test]
+    fn an_id_from_an_earlier_session_is_never_left_unanswered() {
+        let shared = Arc::new(Mutex::new(LinkShared::default()));
+        shared.lock().unwrap().admit("call-1"); // an earlier session took it and dropped
+        let (endpoint, server) = scripted_server(1, |_, msg| {
+            if msg.get("setup").is_some() {
+                vec![json!({ "setupComplete": {} }), call_frame("call-1")]
+            } else if msg.get("toolResponse").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost::default());
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host.clone(), tx, shared).expect("link thread");
+        events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        assert!(host.tools.lock().unwrap().is_empty(), "not run a second time");
+        assert_eq!(seen[1].1.pointer("/toolResponse/functionResponses/0/response/ok"), Some(&json!(false)), "{seen:?}");
+    }
+
+    #[test]
+    fn a_model_the_server_keeps_closing_is_tried_last() {
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, _link, _events) = worker_with_link(host);
+        let closed = || Some("live session closed by server: Requested entity was not found. (1008)".to_string());
+        for _ in 0..2 {
+            w.on_live(LiveOut::Ready { model: "models/shaky".into() });
+            w.on_live_closed(closed());
+        }
+        assert_eq!(w.preferred_model, None);
+        assert_eq!(w.strikes.get("models/shaky"), Some(&2));
     }
 }

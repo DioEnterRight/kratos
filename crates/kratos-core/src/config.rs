@@ -225,7 +225,7 @@ impl Default for VoiceConfig {
             input_sample_rate: 16_000,
             output_sample_rate: 24_000,
             barge_in: true,
-            gemini_model: "models/gemini-2.5-flash-native-audio-preview-12-2025".into(),
+            gemini_model: "models/gemini-3.1-flash-live-preview".into(),
             gemini_endpoint:
                 "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
                     .into(),

@@ -20,12 +20,19 @@ const LIVE_ENDPOINT: &str =
 /// Live models tried in order after the configured one when session setup
 /// fails because a preview model was renamed, retired or is not enabled for
 /// the key's project.
-pub const FALLBACK_LIVE_MODELS: [&str; 4] = [
-    "models/gemini-2.5-flash-native-audio-preview-12-2025",
-    "models/gemini-2.5-flash-native-audio-preview-09-2025",
-    "models/gemini-live-2.5-flash-preview",
-    "models/gemini-2.0-flash-live-001",
-];
+pub const FALLBACK_LIVE_MODELS: [&str; 3] =
+    ["models/gemini-3.1-flash-live-preview", "models/gemini-3.8-live", "models/gemini-2.5-flash-native-audio-latest"];
+
+/// The default of releases up to 0.2.5. The service closes it (`1008 Requested
+/// entity was not found`) as soon as it calls one of KRATOS's tools, so a
+/// config that still names it gets the current default instead.
+const RETIRED_DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+
+/// Models that keep talking while a tool call runs unless told to wait. The
+/// engine answers calls in order, so these are told to block.
+fn async_tools_by_default(model: &str) -> bool {
+    ["3.8-live", "4-live", "live-1", "duplex"].iter().any(|family| model.contains(family))
+}
 
 /// `gemini-2.5-flash` → `models/gemini-2.5-flash`; already-prefixed names and
 /// surrounding whitespace are normalised.
@@ -45,7 +52,10 @@ pub fn live_model_candidates(preferred: Option<&str>, configured: &str) -> Vec<S
     let mut out: Vec<String> = Vec::new();
     let all = preferred.into_iter().chain(std::iter::once(configured)).chain(FALLBACK_LIVE_MODELS.iter().copied());
     for model in all {
-        let m = normalize_model_name(model);
+        let mut m = normalize_model_name(model);
+        if m == RETIRED_DEFAULT_MODEL {
+            m = FALLBACK_LIVE_MODELS[0].to_string();
+        }
         if !m.is_empty() && !out.contains(&m) {
             out.push(m);
         }
@@ -156,7 +166,13 @@ pub fn setup_message(cfg: &LiveConfig) -> Value {
         setup["systemInstruction"] = json!({ "parts": [{ "text": cfg.system_prompt }] });
     }
     if !cfg.tools.is_empty() {
-        setup["tools"] = json!([{ "functionDeclarations": cfg.tools }]);
+        let mut tools = cfg.tools.clone();
+        if async_tools_by_default(&cfg.model) {
+            for tool in &mut tools {
+                tool["behavior"] = json!("BLOCKING");
+            }
+        }
+        setup["tools"] = json!([{ "functionDeclarations": tools }]);
     }
     json!({ "setup": setup })
 }
@@ -450,6 +466,18 @@ impl LiveSink {
 
     pub async fn send_audio(&mut self, pcm16le: &[u8], rate: u32) -> Result<(), String> {
         self.send_json(audio_chunk_message(pcm16le, rate)).await
+    }
+
+    /// A WebSocket ping: keeps an idle session (and the NAT on the way) open.
+    pub async fn ping(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("live voice session is closed".into());
+        }
+        let result = self.sink.send(Message::Ping(Vec::new().into())).await;
+        if result.is_err() {
+            self.closed = true;
+        }
+        result.map_err(|e| format!("live voice ping failed: {e}"))
     }
 
     /// Tell the server's activity detector the microphone closed so it
@@ -839,13 +867,14 @@ mod tests {
     #[test]
     fn model_candidates_dedupe_and_prefer_last_good() {
         let c = live_model_candidates(None, "gemini-2.5-flash-native-audio-preview-12-2025");
-        assert_eq!(c[0], "models/gemini-2.5-flash-native-audio-preview-12-2025");
+        assert_eq!(c[0], FALLBACK_LIVE_MODELS[0], "the retired default is replaced: it breaks on tool calls");
+        assert!(c.iter().all(|m| !m.ends_with("native-audio-preview-12-2025")), "{c:?}");
         assert_eq!(c.len(), FALLBACK_LIVE_MODELS.len(), "configured model already in the list must not repeat: {c:?}");
         let c = live_model_candidates(Some("models/gemini-live-2.5-flash-preview"), "my-custom-live");
         assert_eq!(c[0], "models/gemini-live-2.5-flash-preview");
         assert_eq!(c[1], "models/my-custom-live");
-        assert_eq!(c.len(), FALLBACK_LIVE_MODELS.len() + 1);
-        assert_eq!(c.last().map(String::as_str), Some("models/gemini-2.0-flash-live-001"));
+        assert_eq!(c.len(), FALLBACK_LIVE_MODELS.len() + 2);
+        assert_eq!(c.last().map(String::as_str), FALLBACK_LIVE_MODELS.last().copied());
         assert_eq!(normalize_model_name("  tunedModels/x "), "tunedModels/x");
         assert!(live_model_candidates(Some(""), "").iter().all(|m| !m.is_empty()));
     }
