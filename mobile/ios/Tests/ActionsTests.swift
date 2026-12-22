@@ -15,6 +15,8 @@ final class ActionsTests: XCTestCase {
         XCTAssertNil(DeviceActions.validated("https://"))
         XCTAssertEqual(DeviceActions.validated("geo:12.5,77.1")?.absoluteString, "https://maps.apple.com/?ll=12.5,77.1")
         XCTAssertNil(DeviceActions.validated("geo:somewhere"))
+        XCTAssertNil(DeviceActions.validated("geo:1,2abc"))
+        XCTAssertEqual(DeviceActions.validated("geo:-1,2;u=35")?.absoluteString, "https://maps.apple.com/?ll=-1,2")
     }
 
     func testDoGating() async {

@@ -7,25 +7,30 @@ enum LinkError: Error, Equatable, LocalizedError {
     case timeout
     case closed
     case frame
+    case tooLarge
+    case refused(String)
     case proto(String)
     case unpaired
 
+    /// Plain words for people; codes and protocol detail stay out of the UI.
     var errorDescription: String? {
         switch self {
         case .server(let c):
             switch c {
             case "unknown": return "The PC does not know this phone. Pair again."
-            case "expired": return "The pairing code expired. Make a new one on the PC."
-            case "auth": return "The PC refused the key."
-            case "version": return "The PC speaks another protocol version."
-            case "busy": return "The PC is busy. Try again."
-            default: return "PC error: \(c)"
+            case "expired": return "That pairing code expired. Show a new one on the PC."
+            case "auth": return "The PC did not accept this phone. Pair again."
+            case "version": return "The PC and phone apps are different versions. Update both."
+            case "busy": return "The PC is busy. Try again in a moment."
+            case "screen_off": return "The PC screen is off or locked."
+            default: return "The PC could not do that."
             }
-        case .badMac: return "The PC could not prove its identity."
-        case .timeout: return "No answer in time."
-        case .closed: return "Link closed."
-        case .frame: return "A corrupt frame was rejected."
-        case .proto(let s): return "Protocol error: \(s)"
+        case .badMac: return "That PC could not prove who it is. Pair again."
+        case .timeout: return "The PC did not answer in time."
+        case .closed: return "The link to the PC dropped."
+        case .frame, .proto: return "The PC sent something this phone could not read. Update KRATOS on both."
+        case .tooLarge: return "That is too large to send."
+        case .refused(let why): return why
         case .unpaired: return "The PC removed this phone."
         }
     }

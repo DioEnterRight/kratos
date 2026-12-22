@@ -28,6 +28,21 @@ enum IntentParser {
         "aath": "8", "nau": "9", "das": "10", "pandrah": "15", "bees": "20", "tees": "30",
     ]
 
+    /// Hindi speech recognition writes Devanagari; map the command words onto the Hinglish ones.
+    static let devanagari: [String: String] = [
+        "टॉर्च": "torch", "फ्लैशलाइट": "flashlight", "बैटरी": "battery", "टाइमर": "timer", "अलार्म": "alarm",
+        "मिनट": "minute", "घंटा": "ghanta", "घंटे": "ghante", "सेकंड": "second", "सेकेंड": "second",
+        "बंद": "band", "चालू": "chalu", "जलाओ": "jalao", "बुझाओ": "bujhao", "करो": "karo", "खोलो": "kholo", "लगाओ": "lagao",
+        "कितने": "kitne", "कितनी": "kitni", "कितना": "kitna", "बजे": "baje", "सुबह": "subah", "शाम": "shaam", "रात": "raat",
+        "दोपहर": "dopahar", "समय": "samay", "टाइम": "time", "क्या": "kya", "तारीख": "tarikh", "आज": "aaj", "कॉल": "call",
+        "यूट्यूब": "youtube", "व्हाट्सएप": "whatsapp", "व्हाट्सऐप": "whatsapp", "मैप्स": "maps", "सर्च": "search",
+        "है": "hai", "हैं": "hain", "की": "ki", "का": "ka", "के": "ke",
+        "एक": "1", "तीन": "3", "चार": "4", "पांच": "5", "पाँच": "5", "छह": "6", "सात": "7", "आठ": "8", "नौ": "9",
+        "दस": "10", "पंद्रह": "15", "बीस": "20", "तीस": "30", "दो": "do",
+    ]
+
+    private static let units: Set<String> = ["minute", "minutes", "min", "ghanta", "ghante", "hour", "hours", "second", "seconds", "baje"]
+
     static let apps: [String: String] = [
         "youtube": "youtube://", "whatsapp": "whatsapp://", "instagram": "instagram://", "maps": "maps://",
         "apple maps": "maps://", "google maps": "comgooglemaps://", "spotify": "spotify://", "telegram": "tg://",
@@ -37,14 +52,30 @@ enum IntentParser {
         "photos": "photos-redirect://",
     ]
 
-    static func normalize(_ raw: String) -> String {
-        var s = raw.lowercased()
-            .replacingOccurrences(of: "[?!,;]", with: " ", options: .regularExpression)
+    /// Lowercase, no sentence punctuation, one word per element. Used as said for search queries.
+    private static func words(_ raw: String) -> [String] {
+        raw.lowercased()
+            .replacingOccurrences(of: "[?!,;।]", with: " ", options: .regularExpression)
             .replacingOccurrences(of: "’", with: "'")
-        s = s.split(whereSeparator: { $0 == " " || $0 == "\n" }).map { w -> String in
-            numberWords[String(w)] ?? String(w)
-        }.joined(separator: " ")
-        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+    }
+
+    private static func asciiDigits(_ word: String) -> String {
+        String(String.UnicodeScalarView(word.unicodeScalars.map { s in
+            (0x0966...0x096F).contains(s.value) ? Unicode.Scalar(UInt8(s.value - 0x0966 + 48)) : s
+        }))
+    }
+
+    /// `words` with Hindi mapped to Hinglish and number words turned into digits.
+    static func normalize(_ raw: String) -> String {
+        var w = words(raw).map { word -> String in
+            let latin = devanagari[word] ?? asciiDigits(word)
+            return numberWords[latin] ?? latin
+        }
+        // "do" is "two" only in front of a unit ("do minute"), otherwise it is "give" or "do".
+        for i in w.indices.dropLast() where w[i] == "do" && units.contains(w[i + 1]) { w[i] = "2" }
+        return w.joined(separator: " ")
     }
 
     private static func has(_ s: String, _ words: [String]) -> Bool { words.contains { s.contains($0) } }
@@ -74,12 +105,17 @@ enum IntentParser {
         let s = normalize(raw)
         guard !s.isEmpty else { return nil }
 
+        // An explicit search wins over any keyword inside the query.
+        if let m = match(words(raw).joined(separator: " "), "^(?:search for|search|look up)\\s+(.+)$") {
+            return .search(m[1])
+        }
         if has(s, ["torch", "flashlight", "flash light"]) {
-            let off = has(s, [" off", "band", "bandh", "bujha", "stop", "disable"]) || s.hasSuffix("off")
+            let off = has(s, [" off", "band", "bandh", "bujh", "stop", "disable"]) || s.hasSuffix("off")
             return .torch(!off)
         }
-        if has(s, ["timer", "countdown", "remind me in", "yaad dila"]), let secs = durationSeconds(s) {
-            return .timer(seconds: secs, label: "")
+        if has(s, ["timer", "countdown", "remind me", "yaad dila"]), let secs = durationSeconds(s) {
+            let label = s.contains("remind me") ? match(s, "\\bto (.+?)(?: in \\d.*)?$")?[1] ?? "" : ""
+            return .timer(seconds: secs, label: label)
         }
         if has(s, ["alarm", "wake me", "jaga"]) {
             if let h = parseClock(s) { return .alarm(hour: h.0, minute: h.1, label: "") }
@@ -98,12 +134,13 @@ enum IntentParser {
         if match(s, "\\b(today'?s date|what('s| is)? the date|what day|which day|aaj (ki )?(kya )?(date|tarikh)|tarikh|kaun sa din|date (kya|batao))\\b") != nil {
             return .date
         }
-        if let m = match(s, "(?:call|dial|phone laga|ring)\\s+(\\+?[\\d][\\d\\s\\-]{4,})") ?? match(s, "(\\+?[\\d][\\d\\s\\-]{4,})\\s+(?:ko\\s+)?(?:call|dial)") {
+        if let m = match(s, "\\b(?:call|dial|phone laga|ring)\\s+(\\+?[\\d][\\d\\s\\-]{4,})") ?? match(s, "(\\+?[\\d][\\d\\s\\-]{4,})\\s+(?:ko\\s+)?(?:call|dial)") {
             return .dial(clean(m[1]))
         }
         if let m = match(s, "^(?:open|launch|start|kholo|khol)\\s+(.+)$") ?? match(s, "^(.+?)\\s+(?:kholo|khol do|khol|open karo|chalu karo|chalao|open kar)$") {
             return openTarget(m[1].trimmingCharacters(in: .whitespaces))
         }
+        if s == "google maps" { return .openApp(s) }
         if let m = match(s, "^(?:search for|search|google|look up|dhundo|dhoondo)\\s+(.+)$") ?? match(s, "^(.+?)\\s+(?:search karo|google karo|dhundo|search kar)$") {
             let q = m[1].trimmingCharacters(in: .whitespaces)
             return q.isEmpty ? nil : .search(q)

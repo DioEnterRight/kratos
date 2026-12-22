@@ -41,18 +41,24 @@ func randomBytes(_ n: Int) -> Data {
 
 struct Box<T>: @unchecked Sendable { let v: T }
 
-/// Runs `op` and fails with `.timeout` after `seconds`; `onTimeout` should unblock `op` (close the socket).
+/// Runs `op` and fails with `.timeout` after `seconds`. `onTimeout` must unblock `op` (close the socket);
+/// it also runs when the calling task is cancelled, because a socket read ignores cancellation.
 func withTimeout<T>(_ seconds: Double, onTimeout: @escaping () -> Void = {}, _ op: @escaping () async throws -> T) async throws -> T {
-    let r: Box<T> = try await withThrowingTaskGroup(of: Box<T>.self) { group in
-        group.addTask { Box(v: try await op()) }
-        group.addTask {
-            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            onTimeout()
-            throw LinkError.timeout
+    let unblock = Box(v: onTimeout)
+    let r: Box<T> = try await withTaskCancellationHandler {
+        try await withThrowingTaskGroup(of: Box<T>.self) { group in
+            group.addTask { Box(v: try await op()) }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                unblock.v()
+                throw LinkError.timeout
+            }
+            guard let first = try await group.next() else { throw LinkError.closed }
+            group.cancelAll()
+            return first
         }
-        guard let first = try await group.next() else { throw LinkError.closed }
-        group.cancelAll()
-        return first
+    } onCancel: {
+        unblock.v()
     }
     return r.v
 }

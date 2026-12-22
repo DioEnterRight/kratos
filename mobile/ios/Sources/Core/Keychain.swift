@@ -3,14 +3,17 @@ import Security
 
 protocol SecretStore: AnyObject {
     func get(_ account: String) -> Data?
-    func set(_ data: Data, for account: String)
+    @discardableResult func set(_ data: Data, for account: String) -> Bool
     func delete(_ account: String)
 }
 
 final class MemoryStore: SecretStore {
     private var items: [String: Data] = [:]
     func get(_ account: String) -> Data? { items[account] }
-    func set(_ data: Data, for account: String) { items[account] = data }
+    @discardableResult func set(_ data: Data, for account: String) -> Bool {
+        items[account] = data
+        return true
+    }
     func delete(_ account: String) { items[account] = nil }
 }
 
@@ -30,12 +33,12 @@ final class KeychainStore: SecretStore {
         return SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess ? out as? Data : nil
     }
 
-    func set(_ data: Data, for account: String) {
+    @discardableResult func set(_ data: Data, for account: String) -> Bool {
         delete(account)
         var q = query(account)
         q[kSecValueData as String] = data
         q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        SecItemAdd(q as CFDictionary, nil)
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 
     func delete(_ account: String) { SecItemDelete(query(account) as CFDictionary) }

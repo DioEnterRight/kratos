@@ -30,6 +30,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen: {}
+        UIUserInterfaceStyle: Dark
         UIRequiresFullScreen: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIApplicationSceneManifest:
@@ -53,6 +54,9 @@ targets:
           - music
           - sms
           - facetime
+          - maps
+          - mailto
+          - photos-redirect
         NSLocalNetworkUsageDescription: KRATOS connects to your PC on the local network to link with it.
         NSCameraUsageDescription: The camera scans the pairing QR code shown on your PC and powers the torch.
         NSMicrophoneUsageDescription: The microphone lets you talk to KRATOS.

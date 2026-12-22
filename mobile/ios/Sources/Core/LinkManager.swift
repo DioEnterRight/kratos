@@ -74,13 +74,15 @@ final class LinkManager {
         if pc != nil { status = .offline("Paused") }
     }
 
-    /// Foreground or network change: reconnect now unless already connected.
-    func nudge() {
+    /// Foreground or network change: reconnect now. `force` also replaces a link that looks connected
+    /// (the network changed under it, so the socket is probably dead).
+    func nudge(force: Bool = false) {
         guard !demo, pc != nil else { return }
-        if status == .connected { return }
+        if !force, status == .connected { return }
         runTask?.cancel()
         runTask = nil
         teardown()
+        status = .connecting
         start()
     }
 
@@ -111,6 +113,8 @@ final class LinkManager {
 
     func pair(_ l: PairingLink) async throws {
         var last: Error = LinkError.timeout
+        /// An answer from a KRATOS PC ("expired", bad key) says more than a later unreachable host.
+        var refusal: LinkError?
         for host in l.hosts {
             guard let url = linkURL(host: host, port: l.port) else { continue }
             let t = factory(url)
@@ -122,6 +126,7 @@ final class LinkManager {
                 defer { c.close() }
                 try c.send(["t": "pair", "name": deviceName, "platform": "ios", "app": appVersion])
                 let m = try await withTimeout(10, onTimeout: { c.close() }) { try await c.receive() }
+                if m["t"] as? String == "error" { throw LinkError.server(m["code"] as? String ?? "error") }
                 guard m["t"] as? String == "paired", let id = m["id"] as? String, let key = m["key"] as? String,
                       B64.fromURL(key)?.count == 32 else { throw LinkError.proto("paired") }
                 let p = PairedPC(deviceId: id, key: key, hosts: l.hosts, port: l.port,
@@ -139,8 +144,15 @@ final class LinkManager {
             } catch {
                 t.close()
                 last = error
+                if let e = error as? LinkError {
+                    switch e {
+                    case .server, .badMac: refusal = refusal ?? e
+                    default: break
+                    }
+                }
             }
         }
+        if let refusal { throw refusal }
         throw last
     }
 
@@ -150,7 +162,7 @@ final class LinkManager {
         var backoff = 1.0
         while !Task.isCancelled, let p = pc {
             status = .connecting
-            var why = "PC not reachable"
+            var why = "Can't reach the PC. Check it is on and on the same Wi-Fi."
             var connectedOnce = false
             for host in p.hosts {
                 if Task.isCancelled { return }
@@ -166,7 +178,7 @@ final class LinkManager {
                     lastError = LinkError.unpaired.errorDescription
                     return
                 } catch {
-                    why = (error as? LocalizedError)?.errorDescription ?? "Link lost"
+                    why = (error as? LinkError)?.errorDescription ?? "Can't reach the PC. Check it is on and on the same Wi-Fi."
                 }
                 if connectedOnce { break }
             }
@@ -191,13 +203,20 @@ final class LinkManager {
             t.close()
             throw error
         }
+        if Task.isCancelled {
+            t.close()
+            throw CancellationError()
+        }
         let c = SealedConnection(t, channel: ch)
         conn = c
         lastRx = Date()
         defer {
             c.close()
-            if conn === c { conn = nil }
-            failPending(LinkError.closed)
+            // A replaced session must not fail the requests of the one that replaced it.
+            if conn === c {
+                conn = nil
+                failPending(LinkError.closed)
+            }
         }
         try c.send(["t": "hi", "name": deviceName, "platform": "ios", "app": appVersion, "can": capabilities()])
         let pinger = Task { [weak self] in
@@ -212,6 +231,7 @@ final class LinkManager {
         var first = true
         while true {
             let m = try await withTimeout(first ? 10 : 90, onTimeout: { c.close() }) { try await c.receive() }
+            try Task.checkCancellation()
             lastRx = Date()
             if first {
                 first = false
@@ -248,7 +268,12 @@ final class LinkManager {
         case "reply", "screen", "clip", "ok", "error":
             if let id = (m["id"] as? NSNumber)?.intValue, let k = pending.removeValue(forKey: id) {
                 if t == "error" {
-                    k.resume(throwing: LinkError.server(m["code"] as? String ?? "error"))
+                    let code = m["code"] as? String ?? "error"
+                    if code != "screen_off", let why = m["text"] as? String, !why.isEmpty {
+                        k.resume(throwing: LinkError.refused(why))
+                    } else {
+                        k.resume(throwing: LinkError.server(code))
+                    }
                 } else {
                     k.resume(returning: m)
                 }
@@ -283,13 +308,20 @@ final class LinkManager {
         }
     }
 
-    func ask(_ text: String) async throws -> String {
+    /// `ok` is false when the PC refused or needs approval at the PC.
+    func ask(_ text: String) async throws -> (text: String, ok: Bool) {
         let m = try await request("ask", ["text": text], timeout: 120)
-        return m["text"] as? String ?? ""
+        return (m["text"] as? String ?? "", m["ok"] as? Bool ?? true)
     }
 
-    func cancel() { try? conn?.send(["t": "cancel"]) }
-    func hardStop() { try? conn?.send(["t": "hard_stop"]) }
+    @discardableResult func cancel() -> Bool { fire("cancel") }
+    @discardableResult func hardStop() -> Bool { fire("hard_stop") }
+
+    private func fire(_ t: String) -> Bool {
+        guard status == .connected, let c = conn else { return false }
+        do { try c.send(["t": t]) } catch { return false }
+        return true
+    }
 
     func screen() async throws -> UIImage {
         let m = try await request("screen")

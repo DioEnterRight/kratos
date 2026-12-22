@@ -20,12 +20,19 @@ final class EndToEndTests: XCTestCase {
         XCTAssertNotNil(mgr.pc)
         try await waitFor(15, "device connection") { mgr.status == .connected }
         let reply = try await mgr.ask("hi")
-        XCTAssertFalse(reply.isEmpty)
+        XCTAssertFalse(reply.text.isEmpty)
         if ProcessInfo.processInfo.environment["KRATOS_LINK_EXPECT_DO"] == "1" {
             try await waitFor(10, "a do from the PC") { !ops.isEmpty }
         } else {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
+        try await mgr.clipSet("from the phone ✓")
+        let clip = try await mgr.clipGet()
+        XCTAssertEqual(clip, "from the phone ✓")
+        let shot = try await mgr.screen()
+        XCTAssertGreaterThan(shot.size.width, 0)
+        XCTAssertTrue(mgr.hardStop())
+        try await waitFor(10, "the halted state") { mgr.state?.halted == true }
         mgr.stop()
     }
 }

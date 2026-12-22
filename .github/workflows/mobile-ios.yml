@@ -64,36 +64,53 @@ jobs:
           grep -E "Executed [0-9]+ tests" build/unit.log | tail -1
 
       - name: Link server e2e (only when the PC side ships link_server)
-        id: e2e
-        continue-on-error: true
         run: |
-          if [ ! -f ../../crates/kratos-phone/examples/link_server.rs ]; then echo "link_server.rs not present: e2e skipped"; exit 0; fi
+          if [ ! -f ../../crates/kratos-phone/examples/link_server.rs ]; then
+            echo "::notice::crates/kratos-phone/examples/link_server.rs is not in this checkout: e2e not run"
+            exit 0
+          fi
           (cd ../.. && cargo build --release -p kratos-phone --example link_server)
-          ../../target/release/examples/link_server > build/server.log 2>&1 &
-          echo $! > build/server.pid
+          ../../target/release/examples/link_server --port 47815 --seconds 900 > build/server.log 2>&1 &
+          SERVER=$!
+          trap 'kill $SERVER 2>/dev/null || true; echo "--- link_server"; cat build/server.log' EXIT
+          LINK=""
           for i in $(seq 1 60); do
             LINK=$(grep -m1 -o 'kratos://pair?[^ ]*' build/server.log || true)
             [ -n "$LINK" ] && break
             sleep 1
           done
-          if [ -z "$LINK" ]; then cat build/server.log; echo "::warning::link_server printed no kratos://pair link"; exit 1; fi
+          if [ -z "$LINK" ]; then echo "::error::link_server printed no kratos://pair link"; exit 1; fi
           export TEST_RUNNER_KRATOS_LINK_URL="$LINK"
+          export TEST_RUNNER_KRATOS_LINK_EXPECT_DO=1
           set -o pipefail
           xcodebuild test -project Kratos.xcodeproj -scheme Kratos \
             -destination "platform=iOS Simulator,id=$UDID" -only-testing:KratosTests/EndToEndTests \
             -resultBundlePath build/e2e.xcresult CODE_SIGNING_ALLOWED=NO > build/e2e.log 2>&1 \
-            || { grep -E "error:|failed" build/e2e.log | head -40; kill "$(cat build/server.pid)" || true; exit 1; }
-          kill "$(cat build/server.pid)" || true
+            || { grep -E "error:|failed" build/e2e.log | head -40; exit 1; }
+          if grep -q "testRealPC.*skipped" build/e2e.log; then echo "::error::e2e was skipped"; exit 1; fi
+          grep -q "did ok=true" build/server.log || { echo "::error::the PC never got an answer to its do"; exit 1; }
 
       - name: UI test and screenshots
         run: |
           set -o pipefail
-          export TEST_RUNNER_SHOT_DIR="$PWD/build/shots"
-          xcodebuild test -project Kratos.xcodeproj -scheme Kratos \
-            -destination "platform=iOS Simulator,id=$UDID" -only-testing:KratosUITests \
-            -resultBundlePath build/ui.xcresult CODE_SIGNING_ALLOWED=NO > build/ui.log 2>&1 \
-            || { grep -E "error:|failed" build/ui.log | head -40; tail -40 build/ui.log; exit 1; }
-          ls -la build/shots
+          shoot() {
+            xcrun simctl status_bar "$1" override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3 || true
+            TEST_RUNNER_SHOT_DIR="$PWD/build/shots/$2" xcodebuild test -project Kratos.xcodeproj -scheme Kratos \
+              -destination "platform=iOS Simulator,id=$1" -only-testing:KratosUITests \
+              -resultBundlePath "build/ui-$2.xcresult" CODE_SIGNING_ALLOWED=NO > "build/ui-$2.log" 2>&1 \
+              || { grep -E "error:|failed" "build/ui-$2.log" | head -40; tail -40 "build/ui-$2.log"; return 1; }
+          }
+          shoot "$UDID" large-phone
+          # The smallest screen iOS 17+ runs on.
+          RUNTIME=$(xcrun simctl list runtimes -j | python3 -c "import json,sys; r=[x for x in json.load(sys.stdin)['runtimes'] if '.iOS-' in x['identifier'] and x.get('isAvailable')]; print(r[-1]['identifier'])")
+          if SE=$(xcrun simctl create kratos-se com.apple.CoreSimulator.SimDeviceType.iPhone-SE-3rd-generation "$RUNTIME"); then
+            xcrun simctl boot "$SE"
+            xcrun simctl bootstatus "$SE" -b
+            shoot "$SE" small-phone
+          else
+            echo "::warning::no iPhone SE simulator: small-screen shots not taken"
+          fi
+          ls -laR build/shots
 
       - name: Upload screenshots
         if: always()

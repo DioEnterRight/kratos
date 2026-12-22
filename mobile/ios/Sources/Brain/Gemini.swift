@@ -3,6 +3,8 @@ import Foundation
 struct GeminiCall {
     var name: String
     var args: [String: Any]
+    /// Echoed back in the function response when the model sends one.
+    var id: String? = nil
 }
 
 struct GeminiReply {
@@ -19,10 +21,16 @@ enum GeminiError: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .api(let c, let m): return "Gemini error \(c): \(m)"
-        case .blocked(let r): return "Gemini blocked that (\(r))."
-        case .empty: return "Gemini returned nothing."
-        case .badResponse: return "Gemini sent something unreadable."
+        case .api(let code, let message):
+            if code == 401 || code == 403 || message.localizedCaseInsensitiveContains("API key") {
+                return "Gemini did not accept your key. Check it in Settings."
+            }
+            if code == 429 { return "Gemini is over its limit for now. Try again in a minute." }
+            if code >= 500 { return "Gemini is having trouble. Try again shortly." }
+            return "Gemini could not answer that."
+        case .blocked: return "Gemini would not answer that."
+        case .empty: return "Gemini sent no answer. Try asking another way."
+        case .badResponse: return "Gemini sent an answer I could not read. Try again."
         }
     }
 }
@@ -63,11 +71,14 @@ struct GeminiClient {
         return [["functionDeclarations": f]]
     }
 
-    static func body(turns: [[String: Any]], canAskPC: Bool) -> [String: Any] {
-        ["systemInstruction": ["parts": [["text": system]]],
-         "contents": turns,
-         "tools": tools(canAskPC: canAskPC),
-         "generationConfig": ["temperature": 0.4, "maxOutputTokens": 400]]
+    static func body(turns: [[String: Any]], canAskPC: Bool, now: Date = Date()) -> [String: Any] {
+        let f = ISO8601DateFormatter()
+        f.timeZone = .current
+        // Thinking tokens count against maxOutputTokens, so the cap leaves room beyond the short answer.
+        return ["systemInstruction": ["parts": [["text": system + "\nLocal date and time: \(f.string(from: now))."]]],
+                "contents": turns,
+                "tools": tools(canAskPC: canAskPC),
+                "generationConfig": ["maxOutputTokens": 2048]]
     }
 
     static func parse(_ data: Data) throws -> GeminiReply {
@@ -82,7 +93,7 @@ struct GeminiClient {
             for p in parts {
                 if let t = p["text"] as? String, p["thought"] as? Bool != true { text += t }
                 if let fc = p["functionCall"] as? [String: Any], let name = fc["name"] as? String {
-                    calls.append(GeminiCall(name: name, args: fc["args"] as? [String: Any] ?? [:]))
+                    calls.append(GeminiCall(name: name, args: fc["args"] as? [String: Any] ?? [:], id: fc["id"] as? String))
                 }
             }
             if text.isEmpty && calls.isEmpty { throw GeminiError.empty }
@@ -99,7 +110,9 @@ struct GeminiClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         req.httpBody = try JSONSerialization.data(withJSONObject: Self.body(turns: turns, canAskPC: canAskPC))
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+        if status >= 400, JSON.parse(data)?["error"] == nil { throw GeminiError.api(status, "request failed") }
         return try Self.parse(data)
     }
 

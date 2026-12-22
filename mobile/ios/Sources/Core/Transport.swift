@@ -22,7 +22,8 @@ final class WebSocketTransport: NSObject, LinkTransport {
     init(url: URL) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.waitsForConnectivity = false
-        cfg.timeoutIntervalForRequest = 10
+        // Must exceed the protocol's 60 s of silence; connect and handshake have their own deadline.
+        cfg.timeoutIntervalForRequest = 100
         session = URLSession(configuration: cfg)
         task = session.webSocketTask(with: url)
         task.maximumMessageSize = Self.maxFrame
@@ -59,7 +60,7 @@ enum Handshake {
         if o["t"] as? String == "error" { throw LinkError.server(o["code"] as? String ?? "error") }
         guard o["t"] as? String == "hello",
               let pcEpk = (o["epk"] as? String).flatMap(B64.fromURL), pcEpk.count == 65,
-              let pcN = (o["n"] as? String).flatMap(B64.fromURL),
+              let pcN = (o["n"] as? String).flatMap(B64.fromURL), pcN.count == 16,
               let pcMac = (o["mac"] as? String).flatMap(B64.fromURL)
         else { throw LinkError.proto("hello") }
         let ss = try LinkCrypto.sharedSecret(ephemeral, peerX963: pcEpk)
@@ -75,6 +76,8 @@ enum Handshake {
 final class SealedConnection {
     private let transport: LinkTransport
     private var channel: SealedChannel
+    /// Guards `channel`: sends come from the main actor, receives from a child task.
+    private let lock = NSLock()
     private var out: AsyncStream<Data>.Continuation?
     private var writer: Task<Void, Never>?
 
@@ -92,16 +95,25 @@ final class SealedConnection {
     }
 
     func send(_ obj: [String: Any]) throws {
-        let frame = try channel.seal(Data(JSON.encode(obj).utf8))
-        guard frame.count <= WebSocketTransport.maxFrame else { throw LinkError.frame }
-        out?.yield(frame)
+        let plain = Data(JSON.encode(obj).utf8)
+        // Checked before sealing: a sealed but unsent frame would desync the counter.
+        guard plain.count + 16 <= WebSocketTransport.maxFrame else { throw LinkError.tooLarge }
+        lock.lock()
+        defer { lock.unlock() }
+        out?.yield(try channel.seal(plain))
+    }
+
+    private func open(_ frame: Data) throws -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return try channel.open(frame)
     }
 
     func receive() async throws -> [String: Any] {
         while true {
             switch try await transport.receive() {
             case .data(let d):
-                let plain = try channel.open(d)
+                let plain = try open(d)
                 if let o = JSON.parse(plain) { return o }
             case .text:
                 throw LinkError.proto("text after handshake")

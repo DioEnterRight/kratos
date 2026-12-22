@@ -20,6 +20,26 @@ final class GeminiTests: XCTestCase {
         XCTAssertTrue(GeminiClient.endpoint.hasSuffix(":generateContent"))
     }
 
+    func testHistoryStartsWithTheUserAndSkipsErrors() async {
+        await MainActor.run {
+            let history = [
+                ChatMessage(role: .assistant, text: "old answer"),
+                ChatMessage(role: .user, text: "question"),
+                ChatMessage(role: .assistant, text: "offline", isError: true),
+                ChatMessage(role: .assistant, text: "for the PC", target: .pc),
+                ChatMessage(role: .assistant, text: "answer"),
+            ]
+            let turns = Assistant.turns(history: history, text: "next")
+            XCTAssertEqual(turns.compactMap { $0["role"] as? String }, ["user", "model", "user"])
+        }
+    }
+
+    func testErrorsAreInPlainWords() {
+        XCTAssertEqual(GeminiError.api(400, "API key not valid").errorDescription, "Gemini did not accept your key. Check it in Settings.")
+        XCTAssertFalse(GeminiError.api(500, "boom").errorDescription?.contains("500") ?? true)
+        XCTAssertFalse(LinkError.proto("hello").errorDescription?.contains("hello") ?? true)
+    }
+
     func testParseText() throws {
         let json = #"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello there."}]}}]}"#
         let r = try GeminiClient.parse(Data(json.utf8))

@@ -91,7 +91,8 @@ final class FakePC: @unchecked Sendable {
                             "battery": NSNull(), "halted": false, "pending": NSNull(), "screen": true])
                 try c.send(["t": "do", "id": 7, "op": "battery", "args": [String: Any]()])
             case "ask":
-                try c.send(["t": "reply", "id": m["id"] ?? 0, "text": "echo: \(m["text"] as? String ?? "")", "ok": true])
+                let text = m["text"] as? String ?? ""
+                try c.send(["t": "reply", "id": m["id"] ?? 0, "text": "echo: \(text)", "ok": text != "fail"])
             case "did": didReceived.append(m)
             case "ping": try c.send(["t": "pong"])
             default: break

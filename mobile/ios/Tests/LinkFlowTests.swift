@@ -10,7 +10,8 @@ final class LinkFlowTests: XCTestCase {
         let (a, b) = MemoryTransport.pair()
         async let server: (SealedConnection, String)? = pc.handshake(b)
         let ch = try await Handshake.client(a, mode: "device", id: "d-1", psk: pc.devices["d-1"]!)
-        let (srv, mode) = try XCTUnwrap(try await server)
+        let accepted = try await server
+        let (srv, mode) = try XCTUnwrap(accepted)
         XCTAssertEqual(mode, "device")
         let phone = SealedConnection(a, channel: ch)
         try phone.send(["t": "ping"])
@@ -81,14 +82,38 @@ final class LinkFlowTests: XCTestCase {
         XCTAssertEqual(mgr.state?.cpu, 3)
         XCTAssertNil(mgr.state?.pending)
         let r = try await mgr.ask("hello ✓")
-        XCTAssertEqual(r, "echo: hello ✓")
+        XCTAssertEqual(r.text, "echo: hello ✓")
+        XCTAssertTrue(r.ok)
+        let refused = try await mgr.ask("fail")
+        XCTAssertFalse(refused.ok)
         try await waitFor(5, "did") { pc.didReceived.count == 1 }
         XCTAssertEqual(pc.didReceived[0]["id"] as? Int, 7)
         XCTAssertEqual(pc.didReceived[0]["ok"] as? Bool, true)
+        // Background then foreground: the link closes and comes back.
+        mgr.stop()
+        XCTAssertEqual(mgr.status, .offline("Paused"))
+        XCTAssertFalse(mgr.cancel())
+        mgr.nudge()
+        try await waitFor(5, "reconnected") { mgr.status == .connected }
+        let again = try await mgr.ask("again")
+        XCTAssertEqual(again.text, "echo: again")
+        // A forced nudge replaces a live link without failing later requests.
+        mgr.nudge(force: true)
+        try await waitFor(5, "replaced") { mgr.status == .connected }
+        let replaced = try await mgr.ask("replaced")
+        XCTAssertEqual(replaced.text, "echo: replaced")
         mgr.stop()
         mgr.unpair()
         XCTAssertNil(mgr.pc)
         XCTAssertEqual(mgr.status, .unpaired)
+    }
+
+    func testTimeoutUnblocksASilentPeer() async throws {
+        let (a, _) = MemoryTransport.pair()
+        do {
+            _ = try await withTimeout(0.2, onTimeout: { a.close() }) { try await a.receive() }
+            XCTFail("nothing was sent")
+        } catch {}
     }
 
     func testPairFailsWithWrongSecret() async throws {

@@ -1,6 +1,7 @@
 import AVFoundation
 import AudioToolbox
 import Foundation
+import Observation
 import UIKit
 import UserNotifications
 
@@ -11,14 +12,17 @@ struct ActionResult {
 }
 
 /// Everything the phone can do on its own. Used by local intents, Gemini tools and PC `do` ops.
-@MainActor
+@MainActor @Observable
 final class DeviceActions {
     nonisolated static let allowedURLSchemes: Set<String> = ["http", "https", "tel", "mailto", "geo"]
     /// `do` ops this build can run; the user can switch each one off.
     nonisolated static let supportedOps = ["notify", "say", "ring", "open_url", "torch", "clip_set", "clip_get", "battery", "timer", "alarm", "dial"]
 
-    var speak: (String) -> Void = { _ in }
-    private var ringTimer: Timer?
+    /// True while a PC-requested ring is sounding; the UI offers a stop button.
+    private(set) var ringing = false
+    @ObservationIgnored var speak: (String) -> Void = { _ in }
+    @ObservationIgnored private var ringTimer: Timer?
+    @ObservationIgnored private var ringsLeft = 0
 
     var isActive: Bool { UIApplication.shared.applicationState == .active }
 
@@ -39,7 +43,10 @@ final class DeviceActions {
             f.dateStyle = .full
             f.timeStyle = .none
             return ActionResult(ok: true, text: f.string(from: Date()))
-        case .openURL(let u): return await open(u)
+        case .openURL(let u):
+            let r = await open(u)
+            guard r.ok, let host = u.host else { return r }
+            return ActionResult(ok: true, text: "Opening \(host).")
         case .search(let q):
             var c = URLComponents(string: "https://www.google.com/search")!
             c.queryItems = [URLQueryItem(name: "q", value: q)]
@@ -105,11 +112,13 @@ final class DeviceActions {
         guard s.count <= 2000, let u = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = u.scheme?.lowercased(), allowedURLSchemes.contains(scheme) else { return nil }
         if scheme == "geo" {
-            let body = u.absoluteString.dropFirst(4).split(separator: "?").first.map(String.init) ?? ""
-            guard body.range(of: "^-?\\d+(\\.\\d+)?,-?\\d+(\\.\\d+)?", options: .regularExpression) != nil else { return nil }
-            return URL(string: "https://maps.apple.com/?ll=\(body)")
+            let body = String(u.absoluteString.dropFirst(4))
+            guard let r = body.range(of: "^-?\\d+(\\.\\d+)?,-?\\d+(\\.\\d+)?", options: .regularExpression) else { return nil }
+            // Only an altitude or parameters may follow the two coordinates.
+            guard r.upperBound == body.endIndex || ",;?".contains(body[r.upperBound]) else { return nil }
+            return URL(string: "https://maps.apple.com/?ll=\(body[r])")
         }
-        if (scheme == "http" || scheme == "https") && u.host == nil { return nil }
+        if (scheme == "http" || scheme == "https") && (u.host ?? "").isEmpty { return nil }
         return u
     }
 
@@ -154,7 +163,7 @@ final class DeviceActions {
         let what = label.isEmpty ? "Timer" : label
         let ok = await add(title: what, body: "Time is up.", trigger: UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(max(1, seconds)), repeats: false))
         guard ok else { return ActionResult(ok: false, text: "Allow notifications for KRATOS to set timers.") }
-        return ActionResult(ok: true, text: "Timer set for \(Self.pretty(seconds)). You will get a notification (not a Clock timer).")
+        return ActionResult(ok: true, text: "Timer set for \(Self.pretty(seconds)). You will get a notification, not a Clock timer.")
     }
 
     private func alarm(hour: Int, minute: Int, label: String) async -> ActionResult {
@@ -195,6 +204,7 @@ final class DeviceActions {
     }
 
     private func brightness(_ pct: Int) -> ActionResult {
+        guard isActive else { return ActionResult(ok: false, text: "KRATOS must be in front to change brightness.") }
         guard let s = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen else {
             return ActionResult(ok: false, text: "No screen.")
         }
@@ -203,14 +213,29 @@ final class DeviceActions {
     }
 
     private func ring(_ on: Bool) -> ActionResult {
-        ringTimer?.invalidate()
-        ringTimer = nil
+        stopRinging()
         guard on else { return ActionResult(ok: true, text: "Ringing stopped.") }
         guard isActive else { return ActionResult(ok: false, text: "The phone can only ring while KRATOS is open.") }
-        AudioServicesPlayAlertSound(SystemSoundID(1005))
-        ringTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-            AudioServicesPlayAlertSound(SystemSoundID(1005))
+        ringing = true
+        ringsLeft = 30
+        ringOnce()
+        ringTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.ringOnce() }
         }
         return ActionResult(ok: true, text: "Ringing while the app is open.")
+    }
+
+    /// Gives up after a minute so a lost PC cannot leave the phone ringing.
+    private func ringOnce() {
+        guard ringsLeft > 0 else { return stopRinging() }
+        ringsLeft -= 1
+        AudioServicesPlayAlertSound(SystemSoundID(1005))
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+    }
+
+    func stopRinging() {
+        ringTimer?.invalidate()
+        ringTimer = nil
+        ringing = false
     }
 }

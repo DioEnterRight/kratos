@@ -19,20 +19,22 @@ struct RootView: View {
         }
         .tint(model.settings.accent.color)
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $m.showPair) { PairSheet() }
+        .overlay(alignment: .top) {
+            if model.actions.ringing {
+                Button {
+                    model.actions.stopRinging()
+                } label: {
+                    Label("Stop ringing", systemImage: "bell.slash.fill")
+                }
+                .buttonStyle(PrimaryButtonStyle(accent: model.settings.accent.color))
+                .padding(.top, 8)
+            }
+        }
+        .sheet(isPresented: $m.showPair, onDismiss: { model.link.pendingPairing = nil }) {
+            PairSheet().tint(model.settings.accent.color)
+        }
         .onOpenURL { model.handle(url: $0) }
-        .onChange(of: scenePhase) { _, p in if p == .active { model.sceneBecameActive() } }
+        .onChange(of: scenePhase) { _, p in model.sceneChanged(p) }
         .task { model.start() }
-    }
-}
-
-/// Small shared pieces.
-struct Card<Content: View>: View {
-    @ViewBuilder var content: Content
-    var body: some View {
-        content
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 }

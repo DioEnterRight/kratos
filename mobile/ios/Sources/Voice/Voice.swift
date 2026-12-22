@@ -6,31 +6,38 @@ import Speech
 /// Audio/recognition plumbing kept off the main actor (tap and result callbacks run on other threads).
 final class SpeechCore: @unchecked Sendable {
     private let engine = AVAudioEngine()
+    private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
 
     func start(locale: Locale, onText: @escaping @Sendable (String, Bool) -> Void, onFail: @escaping @Sendable () -> Void) throws {
         guard let rec = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(), rec.isAvailable else { throw LinkError.closed }
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker])
+        try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
         try session.setActive(true, options: .notifyOthersOnDeactivation)
+        let node = engine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        // Without a usable input, installTap raises an Objective-C exception that Swift cannot catch.
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw LinkError.closed }
         let req = SFSpeechAudioBufferRecognitionRequest()
         req.shouldReportPartialResults = true
         request = req
+        recognizer = rec
         task = rec.recognitionTask(with: req) { result, error in
             if let r = result { onText(r.bestTranscription.formattedString, r.isFinal) }
             if error != nil { onFail() }
         }
-        let node = engine.inputNode
-        let fmt = node.outputFormat(forBus: 0)
-        node.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak req] buf, _ in req?.append(buf) }
+        node.removeTap(onBus: 0)
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak req] buffer, _ in req?.append(buffer) }
         engine.prepare()
         try engine.start()
     }
 
     func stop() {
-        if engine.isRunning { engine.stop() }
-        engine.inputNode.removeTap(onBus: 0)
+        if engine.isRunning {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+        }
         request?.endAudio()
         request = nil
     }
@@ -39,6 +46,7 @@ final class SpeechCore: @unchecked Sendable {
         stop()
         task?.cancel()
         task = nil
+        recognizer = nil
     }
 }
 
@@ -55,7 +63,11 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
     @ObservationIgnored private let core = SpeechCore()
     @ObservationIgnored private let synth = AVSpeechSynthesizer()
     @ObservationIgnored private var onFinalText: ((String) -> Void)?
-    @ObservationIgnored private var delivered = false
+    @ObservationIgnored private var delivered = true
+    @ObservationIgnored private var starting = false
+    /// Callbacks of an older recognition session must not end the current one.
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var silence: Task<Void, Never>?
 
     override init() {
         super.init()
@@ -64,7 +76,7 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
 
     func requestPermissions() async -> Bool {
         let speech: Bool = await withCheckedContinuation { k in
-            SFSpeechRecognizer.requestAuthorization { k.resume(returning: $0 == .authorized) }
+            SFSpeechRecognizer.requestAuthorization { @Sendable status in k.resume(returning: status == .authorized) }
         }
         let mic = await AVAudioApplication.requestRecordPermission()
         permission = (speech && mic) ? .granted : .denied
@@ -72,72 +84,139 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     func start(localeID: String, onFinal: @escaping (String) -> Void) async {
-        guard !listening else { return }
+        guard !listening, !starting else { return }
+        starting = true
+        defer { starting = false }
         failure = nil
         if permission != .granted, !(await requestPermissions()) { return }
         synth.stopSpeaking(at: .immediate)
         partial = ""
         delivered = false
         onFinalText = onFinal
+        generation += 1
+        let mine = generation
         do {
             try core.start(locale: Locale(identifier: localeID), onText: { [weak self] text, isFinal in
-                Task { @MainActor in self?.heard(text, isFinal: isFinal) }
+                Task { @MainActor in
+                    guard let self, self.generation == mine else { return }
+                    self.heard(text, isFinal: isFinal)
+                }
             }, onFail: { [weak self] in
-                Task { @MainActor in self?.finish() }
+                Task { @MainActor in
+                    guard let self, self.generation == mine else { return }
+                    self.finish()
+                }
             })
             listening = true
+            // Nothing said at all: give up after a while.
+            armSilence(seconds: 6)
         } catch {
-            failure = "Speech recognition is not available right now."
+            failure = "Speech is not available right now. Type instead."
+            delivered = true
             core.cancel()
+            release()
         }
     }
 
+    /// Stops the microphone and waits briefly for the final transcript.
     func stop() {
         guard listening else { return }
+        silence?.cancel()
         listening = false
         core.stop()
-        Task { @MainActor [weak self] in
+        let mine = generation
+        Task { [weak self] in
             try? await Task.sleep(nanoseconds: 900_000_000)
-            if let me = self, !me.listening { me.finish() }
+            guard let self, self.generation == mine, !self.listening else { return }
+            self.finish()
         }
     }
 
-    private func heard(_ t: String, isFinal: Bool) {
-        partial = t
-        if isFinal { finish() }
+    /// Drops whatever was heard (the app left the screen).
+    func abort() {
+        generation += 1
+        silence?.cancel()
+        listening = false
+        partial = ""
+        delivered = true
+        core.cancel()
+        synth.stopSpeaking(at: .immediate)
+        release()
+    }
+
+    private func armSilence(seconds: Double) {
+        silence?.cancel()
+        silence = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.stop()
+        }
+    }
+
+    private func heard(_ text: String, isFinal: Bool) {
+        partial = text
+        if isFinal {
+            finish()
+        } else if listening {
+            armSilence(seconds: 1.6)
+        }
     }
 
     private func finish() {
+        silence?.cancel()
         listening = false
         core.cancel()
+        release()
         guard !delivered else { return }
         delivered = true
-        let t = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         partial = ""
-        if !t.isEmpty { onFinalText?(t) }
+        if text.isEmpty { failure = "I didn't catch that." } else { onFinalText?(text) }
+    }
+
+    /// Hands audio back to other apps once neither listening nor speaking.
+    private func release() {
+        guard !listening, !synth.isSpeaking else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     // MARK: speaking
 
     func speak(_ text: String, language: AppLanguage) {
+        // Changing the audio category under a live microphone would break the recognition.
+        guard !listening, !text.isEmpty else { return }
+        synth.stopSpeaking(at: .immediate)
         let devanagari = text.unicodeScalars.contains { (0x0900...0x097F).contains($0.value) }
-        let id = devanagari ? "hi-IN" : (language == .hindi ? "en-IN" : (language == .english ? "en-US" : Locale.current.identifier))
-        let u = AVSpeechUtterance(string: text)
-        u.voice = AVSpeechSynthesisVoice(language: id) ?? AVSpeechSynthesisVoice(language: Locale.current.identifier)
-        u.rate = AVSpeechUtteranceDefaultSpeechRate
+        let id: String
+        if devanagari {
+            id = "hi-IN"
+        } else {
+            switch language {
+            case .hindi: id = "en-IN"
+            case .english: id = "en-US"
+            case .system: id = AVSpeechSynthesisVoice.currentLanguageCode()
+            }
+        }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: id)
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try? AVAudioSession.sharedInstance().setActive(true)
         speaking = true
-        synth.speak(u)
+        synth.speak(utterance)
     }
 
     func stopSpeaking() { synth.stopSpeaking(at: .immediate) }
 
+    private func settle() {
+        speaking = synth.isSpeaking
+        release()
+    }
+
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
-        Task { @MainActor [weak self] in self?.speaking = false }
+        Task { @MainActor [weak self] in self?.settle() }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) {
-        Task { @MainActor [weak self] in self?.speaking = false }
+        Task { @MainActor [weak self] in self?.settle() }
     }
 }

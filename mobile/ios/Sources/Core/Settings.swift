@@ -69,8 +69,7 @@ final class Settings {
             store.delete(Self.keyAccount)
             hasGeminiKey = false
         } else {
-            store.set(Data(t.utf8), for: Self.keyAccount)
-            hasGeminiKey = true
+            hasGeminiKey = store.set(Data(t.utf8), for: Self.keyAccount)
         }
     }
 
