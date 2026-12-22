@@ -13,6 +13,11 @@ reproduce in its unit tests (regenerate with `node make-vectors.mjs`).
 
 ## Pairing code (QR or copied link)
 `kratos://pair?v=1&i=<pairing id>&k=<b64 32-byte secret>&p=<port>&h=<host>,<host>,...&n=<url-encoded PC name>`
+
+Limits, equal on all sides: at most 8 hosts, best route first; every host is a private, link-local, 100.64.0.0/10 or fc00::/7
+address or a `*.local` name (loopback in tests only), anything else is refused; device and pairing ids at most 64 characters;
+an `ask` at most 4000 characters; nonces exactly 16 bytes. Before authentication a frame is at most 2048 bytes and the
+`text` of an `error` is never shown to a person. A request that carries an `Origin` header is refused.
 - Hosts are tried in order: the PC's private IPv4 addresses, then `<computername>.local`.
 - The secret is single use and dies after 5 minutes, or when the pairing sheet closes.
 
