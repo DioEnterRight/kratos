@@ -138,7 +138,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "kratos capabilities --json failed (exit $LASTEXITCODE)" }
           $caps = ($capsRaw -join "`n") | ConvertFrom-Json
           $count = @($caps).Count
-          if ($count -lt 52) { throw "expected at least 52 capabilities, got $count" }
+          if ($count -ne 52) { throw "expected 52 capabilities, got $count" }
           Write-Host "capabilities: $count"
 
           & $com cursor restore
@@ -413,7 +413,7 @@ jobs:
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { throw "Inno Setup 6 is not on this runner image: $iscc" }
-          Write-Host "Inno Setup $((Get-Item $iscc).VersionInfo.ProductVersion)"
+          Write-Host "Inno Setup $((Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1' -ErrorAction SilentlyContinue).DisplayVersion)"
 
           # Wizard artwork: the 256 px PNG frame of the app icon.
           $ico = [System.IO.File]::ReadAllBytes("$PWD\crates\kratos-app\assets\kratos.ico")
