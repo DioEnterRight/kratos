@@ -27,6 +27,7 @@ pub mod selfknow;
 pub mod selflearn;
 pub mod sentinel;
 pub mod sysctl;
+pub mod taskstore;
 pub mod telemetry;
 pub mod timeparse;
 pub mod uia;

@@ -820,6 +820,15 @@ impl KratosRuntime {
             }
             _ => {}
         }
+        // an unfinished task is announced, never run on its own
+        if let Some(task) = kratos_actions::taskstore::load(&self.engine) {
+            let line = kratos_actions::taskstore::announcement(&task);
+            self.bus.feed(FeedKind::Proactive, "Unfinished task", line.clone(), None, None);
+            self.bus.toast(ToastLevel::Info, line.clone());
+            if self.config.general.speak_on_start && !opts.minimized {
+                self.speak(&line);
+            }
+        }
         if opts.greet {
             let speak = self.config.general.speak_on_start && !opts.minimized && self.voice().is_some();
             self.spawn("briefing", move |rt| {
@@ -1693,6 +1702,18 @@ impl VoiceHost for AppVoiceHost {
     /// Live answers never pass through the agent: log them so Cerebro's turn
     /// log (and the HUD's turn counter) include voice exchanges. Credentials
     /// spoken aloud never reach the log.
+    fn task_changed(&self, task: Option<&kratos_core::task::ActiveTask>) {
+        kratos_actions::taskstore::save(&self.agent.engine, task);
+    }
+
+    fn stored_task(&self) -> Option<kratos_core::task::ActiveTask> {
+        kratos_actions::taskstore::load(&self.agent.engine)
+    }
+
+    fn drop_task(&self) {
+        kratos_actions::taskstore::save(&self.agent.engine, None);
+    }
+
     fn on_live_turn(&self, user: &str, reply: &str) {
         // logged by memory mode, then the memory pipeline learns from it
         crate::memory::on_live_turn(&self.agent, user, reply);

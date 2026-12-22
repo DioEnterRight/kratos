@@ -21,6 +21,7 @@ use crate::brain::{synthetic_call_id, Brain, ChatMessage, FallbackBrain, Role, T
 use crate::engine::CapabilityEngine;
 use crate::host::truncate;
 use crate::intent::{self, Intent, IntentContext};
+use kratos_core::task::{ActiveTask, TaskStatus};
 use kratos_core::{AssistantMode, CapabilityOutcome, ConfirmView, FeedKind, KratosEvent, SafetyMode, Speaker, ToastLevel};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -79,6 +80,19 @@ const STALL_ROUNDS: u32 = 2;
 const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing. Do not repeat them. Try a different route: \
 another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
 other route, say plainly what is blocking you.)";
+
+/// The task a directive is working on, and whether it reached the store.
+struct Job {
+    task: ActiveTask,
+    stored: bool,
+}
+
+impl Job {
+    fn store(&mut self, engine: &CapabilityEngine) {
+        self.stored = true;
+        crate::taskstore::save(engine, Some(&self.task));
+    }
+}
 
 /// Byte budget for one tool result's `data` sent back to the model.
 const TOOL_DATA_BUDGET: usize = 3000;
@@ -1109,6 +1123,22 @@ How you work:\n\
         bus.caption(Speaker::User, text, false);
         bus.feed(FeedKind::Command, format!("{source:?}").to_uppercase(), truncate(text, 200), None, None);
 
+        // the unfinished task: "carry on" picks it up, "forget the task" drops it
+        let mut job = Job { task: ActiveTask::new(text), stored: false };
+        let mut carry_on = None;
+        if kratos_core::task::is_drop_request(text) && crate::taskstore::load(&self.engine).is_some() {
+            crate::taskstore::save(&self.engine, None);
+            return self.finish("Dropped it.".into(), "local".into(), Vec::new(), None, false, started);
+        }
+        if kratos_core::task::is_resume_request(text) {
+            if let Some(mut task) = crate::taskstore::load(&self.engine) {
+                carry_on =
+                    Some(format!("Carry on this unfinished task. Do what is left; do not repeat what is already done.\n{}", task.recap()));
+                task.status = TaskStatus::Running;
+                job = Job { task, stored: true };
+            }
+        }
+
         match &intent {
             Intent::Halt => {
                 gate.hard_stop();
@@ -1160,7 +1190,10 @@ How you work:\n\
             intent
         };
         // Reflex: unambiguous direct commands run without a model round-trip.
-        let reply = if intent::is_reflex(&intent) {
+        let reply = if carry_on.is_some() {
+            // the two words say nothing: the model gets the whole task
+            self.reason(carry_on.as_deref().unwrap_or(text), &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
+        } else if intent::is_reflex(&intent) {
             match intent {
                 Intent::Reply(t) => t,
                 Intent::Feedback => self.take_feedback(text),
@@ -1177,7 +1210,7 @@ How you work:\n\
                         // The direct attempt failed: let the model take over
                         // with the failure in context (it will not repeat it).
                         bus.mode(AssistantMode::Thinking);
-                        self.reason(text, epoch, &mut actions, &mut pending, &mut provider, Some((call, result)))
+                        self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, Some((call, result)))
                     } else {
                         self.phrase(&out)
                     }
@@ -1185,7 +1218,7 @@ How you work:\n\
                 _ => String::new(),
             }
         } else {
-            self.reason(text, epoch, &mut actions, &mut pending, &mut provider, None)
+            self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
         };
 
         let halted = gate.mode() == SafetyMode::Stopped;
@@ -1196,7 +1229,19 @@ How you work:\n\
             reply
         };
         gate.end_run();
-        let reply = speakable(&reply);
+        if job.stored {
+            if halted || self.soft_stopped() {
+                crate::taskstore::save(&self.engine, None);
+            } else {
+                if job.task.status == TaskStatus::Running && reply.starts_with("Paused") {
+                    job.task.status = TaskStatus::Stuck;
+                }
+                let unfinished = job.task.status != TaskStatus::Running;
+                crate::taskstore::save(&self.engine, unfinished.then_some(&job.task));
+            }
+        }
+        // before `speakable`: it strips the markdown the heading is recognised by
+        let reply = speakable(&kratos_core::reasoning::clean(&reply));
         let reply = if reply.is_empty() { Self::fallback_summary(&actions, &address) } else { reply };
         self.remember_turn(text, &reply);
         self.finish(reply, provider, actions, pending, halted, started)
@@ -1223,6 +1268,7 @@ How you work:\n\
     fn reason(
         &self,
         text: &str,
+        job: &mut Job,
         epoch: u64,
         actions: &mut Vec<Value>,
         pending: &mut Option<ConfirmView>,
@@ -1271,10 +1317,11 @@ How you work:\n\
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
-            let reply = match self.brain.chat(&messages, &tools) {
+            let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
                 Err(err) => {
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
+                    job.task.status = TaskStatus::Stuck;
                     if !actions.is_empty() {
                         return format!(
                             "{} My reasoning core dropped out before I could finish, {address}.",
@@ -1286,6 +1333,10 @@ How you work:\n\
             };
             *provider = reply.provider.clone();
             bus.emit(KratosEvent::Brain { label: reply.provider.clone() });
+            // reasoning is cut before anything else sees the text (the raw parts keep their signatures)
+            let had_text = !reply.text.trim().is_empty();
+            reply.text = kratos_core::reasoning::clean(&reply.text);
+            let only_thought = had_text && reply.text.is_empty();
             if !reply.text.is_empty() {
                 last_text = reply.text.clone();
             }
@@ -1303,7 +1354,8 @@ How you work:\n\
                     continue;
                 }
                 // never "done" when nothing ran and the model only announces or says nothing
-                let empty_handed = actions.is_empty() && nudges >= 2 && kratos_core::announce::promises_action(&reply.text);
+                let empty_handed =
+                    actions.is_empty() && (only_thought || nudges >= 2 && kratos_core::announce::promises_action(&reply.text));
                 if empty_handed {
                     return format!("I could not get that done, {address}: nothing ran.");
                 }
@@ -1320,9 +1372,20 @@ How you work:\n\
                 ..Default::default()
             });
             bus.mode(AssistantMode::Executing);
+            // on disk before anything runs: a crash mid-step is still known about
+            job.store(&self.engine);
             let mark = messages.len();
+            let done = actions.len();
             let needs_confirmation = self.run_round(&reply.tool_calls, epoch, &mut executed, &mut messages, actions);
+            for action in &actions[done..] {
+                // the capability says more than the word "capability"
+                let did = action["arguments"]["id"].as_str().or_else(|| action["tool"].as_str()).unwrap_or("");
+                let what = format!("{did}: {}", action["summary"].as_str().unwrap_or(""));
+                job.task.record(&what, action["ok"] == true);
+            }
+            job.store(&self.engine);
             if let Some(out) = needs_confirmation {
+                job.task.status = TaskStatus::Waiting;
                 *pending = serde_json::from_value(out.data.clone()).ok();
                 return self.phrase(&out);
             }
@@ -1332,6 +1395,7 @@ How you work:\n\
             {
                 let question = truncate(question.trim(), 160);
                 if !question.is_empty() {
+                    job.task.status = TaskStatus::Waiting;
                     return question;
                 }
             }
@@ -1361,6 +1425,7 @@ How you work:\n\
             }
             bus.mode(AssistantMode::Thinking);
         }
+        job.task.status = TaskStatus::Stuck;
         self.wrap_up(&mut messages, &tools, epoch, actions, provider, last_text, stuck)
     }
 
@@ -1457,9 +1522,10 @@ How you work:\n\
                 "(KRATOS system note: {why}. Do not call any more tools. In one or two spoken sentences, tell {address} plainly what was done and what is left.)"
             )));
             if let Ok(reply) = self.brain.chat(messages, tools) {
-                if !reply.text.trim().is_empty() {
+                let said = kratos_core::reasoning::clean(&reply.text);
+                if !said.is_empty() {
                     *provider = reply.provider;
-                    return reply.text;
+                    return said;
                 }
             }
         }
