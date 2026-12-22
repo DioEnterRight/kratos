@@ -13,9 +13,7 @@ use kratos_core::config::PhoneConfig;
 use kratos_core::phone::{PairingCode, PhoneCommand, PhoneRow, PhoneView};
 use kratos_core::settings::{set_phone_in_toml, SecretValue};
 use kratos_core::{AssistantMode, FeedKind, KratosError, KratosEvent, SafetyMode, ToastLevel};
-use kratos_phone::{
-    AskReply, Device, DeviceBook, DeviceStore, EventKind, LinkHost, LinkServer, Limits, Shot, State, PAIRING_TTL,
-};
+use kratos_phone::{AskReply, Device, DeviceBook, DeviceStore, EventKind, Limits, LinkHost, LinkServer, Shot, State, PAIRING_TTL};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs as _, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -224,6 +222,7 @@ impl PhoneLink {
     }
 
     /// The port of the running server.
+    #[cfg(test)]
     pub fn port(&self) -> Option<u16> {
         self.server().map(|s| s.addr().port())
     }
@@ -259,6 +258,7 @@ impl PhoneLink {
             listening: server.is_some(),
             port: cfg.port,
             allow_screen: cfg.allow_screen,
+            allow_clipboard: cfg.allow_clipboard,
             phones,
             pairing: pairing.clone(),
             error,
@@ -310,8 +310,9 @@ impl PhoneLink {
                 self.publish(true);
                 return;
             }
-            PhoneCommand::Enable(on) => rt.save_config_with(|t| set_phone_in_toml(t, Some(on), None)),
-            PhoneCommand::AllowScreen(on) => rt.save_config_with(|t| set_phone_in_toml(t, None, Some(on))),
+            PhoneCommand::Enable(on) => rt.save_config_with(|t| set_phone_in_toml(t, Some(on), None, None)),
+            PhoneCommand::AllowScreen(on) => rt.save_config_with(|t| set_phone_in_toml(t, None, Some(on), None)),
+            PhoneCommand::AllowClipboard(on) => rt.save_config_with(|t| set_phone_in_toml(t, None, None, Some(on))),
             PhoneCommand::Pair => self.begin_pairing(),
             PhoneCommand::EndPairing => {
                 self.end_pairing();
@@ -395,11 +396,7 @@ impl PhoneLink {
 fn state_of(rt: &KratosRuntime, link: &PhoneLink) -> State {
     let snap = rt.engine.snapshot();
     let halted = rt.gate.mode() == SafetyMode::Stopped;
-    let mode = if halted {
-        AssistantMode::Halted
-    } else {
-        *lock(&link.mode)
-    };
+    let mode = if halted { AssistantMode::Halted } else { *lock(&link.mode) };
     State {
         name: pc_name(),
         mode: serde_json::to_value(mode).ok().and_then(|v| v.as_str().map(str::to_lowercase)).unwrap_or_else(|| "idle".into()),
@@ -436,7 +433,8 @@ fn pc_name() -> String {
 /// Where a phone may find this PC: its private IPv4 addresses, the one of the
 /// default route first, then `<name>.local`.
 fn hosts() -> Vec<String> {
-    let private = |ip: &Ipv4Addr| ip.is_private();
+    // 100.64.0.0/10 is what a private VPN (Tailscale) hands out
+    let private = |ip: &Ipv4Addr| ip.is_private() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]));
     let mut found: Vec<Ipv4Addr> = Vec::new();
     // connecting a UDP socket only picks a route; nothing is sent
     let routed = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
@@ -454,7 +452,8 @@ fn hosts() -> Vec<String> {
             }
         }
     }
-    found.truncate(4);
+    // the link keeps at most 8, and only addresses of this network
+    found.truncate(7);
     let mut hosts: Vec<String> = found.iter().map(Ipv4Addr::to_string).collect();
     if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         hosts.push(format!("{}.local", name.to_ascii_lowercase()));
@@ -469,6 +468,11 @@ struct Host {
 }
 
 impl Host {
+    /// The runtime, when phones may use the clipboard.
+    fn open_clipboard(&self) -> Option<Arc<KratosRuntime>> {
+        self.rt.upgrade().filter(|rt| rt.live_config().phone.allow_clipboard)
+    }
+
     fn stop_task(rt: &KratosRuntime) {
         rt.agent.stop("stop", Source::Phone);
         rt.stop_speaking();
@@ -533,18 +537,22 @@ impl LinkHost for Host {
         Some(shot(&rt))
     }
 
-    fn clip_get(&self) -> Result<String, String> {
-        let rt = self.rt.upgrade().ok_or("KRATOS is closing")?;
-        let v = rt.engine.ctx.hooks.system_control("clipboard", &json!({ "op": "get" })).map_err(|e| e.to_string())?;
-        rt.bus.feed(FeedKind::Info, "Phone", "Your PC clipboard was read by a paired phone.", Some(true), None);
-        Ok(v.get("text").and_then(Value::as_str).unwrap_or_default().to_string())
+    fn clip_get(&self, phone: &Device) -> Option<Result<String, String>> {
+        let rt = self.open_clipboard()?;
+        let read = rt.engine.ctx.hooks.system_control("clipboard", &json!({ "op": "get" })).map_err(|e| e.to_string());
+        rt.bus.feed(FeedKind::Safety, "Clipboard shared", format!("{} read your clipboard.", phone.name), Some(true), None);
+        Some(read.map(|v| v.get("text").and_then(Value::as_str).unwrap_or_default().to_string()))
     }
 
-    fn clip_set(&self, text: &str) -> Result<(), String> {
-        let rt = self.rt.upgrade().ok_or("KRATOS is closing")?;
-        rt.engine.ctx.hooks.system_control("clipboard", &json!({ "op": "set", "text": text })).map_err(|e| e.to_string())?;
-        rt.bus.feed(FeedKind::Info, "Phone", "A paired phone put text on your clipboard.", Some(true), None);
-        Ok(())
+    fn clip_set(&self, phone: &Device, text: &str) -> Option<Result<(), String>> {
+        let rt = self.open_clipboard()?;
+        let written = rt.engine.ctx.hooks.system_control("clipboard", &json!({ "op": "set", "text": text }));
+        rt.bus.feed(FeedKind::Safety, "Clipboard shared", format!("{} put text on your clipboard.", phone.name), Some(true), None);
+        Some(written.map(drop).map_err(|e| e.to_string()))
+    }
+
+    fn urgent(&self, text: &str) -> bool {
+        self.rt.upgrade().is_some_and(|rt| rt.safety_word(text).is_some())
     }
 
     fn phones_changed(&self) {
@@ -563,11 +571,8 @@ fn shot(rt: &KratosRuntime) -> Result<Shot, String> {
         taken.png
     };
     let picture = image::load_from_memory(&bytes).map_err(|_| "the screen picture could not be read".to_string())?;
-    let picture = if picture.width() > SHOT_WIDTH {
-        picture.resize(SHOT_WIDTH, u32::MAX, image::imageops::FilterType::Triangle)
-    } else {
-        picture
-    };
+    let picture =
+        if picture.width() > SHOT_WIDTH { picture.resize(SHOT_WIDTH, u32::MAX, image::imageops::FilterType::Triangle) } else { picture };
     let picture = picture.to_rgb8();
     let (width, height) = picture.dimensions();
     let mut jpeg = Vec::new();

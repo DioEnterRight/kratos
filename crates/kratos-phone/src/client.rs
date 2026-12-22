@@ -34,21 +34,25 @@ impl Client {
         let mut c = Self::connect(addr, "pair", &field("i"), &Secret(unb64(&field("k")).map_err(bad)?))?;
         c.send(&PhoneMessage::Pair { name: name.into(), platform: "android".into(), app: "test".into() })?;
         match c.recv()? {
-            PcMessage::Paired { id, key, .. } => Ok((id, Secret(unb64(&key).map_err(bad)?))),
+            PcMessage::Paired { id, key, .. } => Ok((id, Secret(unb64(&key.0).map_err(bad)?))),
             PcMessage::Error { code, .. } => Err(code),
             other => Err(format!("{other:?}")),
         }
     }
 
-    /// Connect in mode `device` and say hi.
+    /// Connect in mode `device` and say hi, both in one packet as a real
+    /// phone may.
     pub fn hello(addr: SocketAddr, id: &str, key: &Secret, can: &[&str]) -> Outcome<Self> {
-        let mut c = Self::connect(addr, "device", id, key)?;
         let can = can.iter().map(|s| s.to_string()).collect();
-        c.send(&PhoneMessage::Hi { name: "Pixel 9".into(), platform: "android".into(), app: "test".into(), can })?;
-        Ok(c)
+        let hi = PhoneMessage::Hi { name: "Pixel 9".into(), platform: "android".into(), app: "test".into(), can };
+        Self::connect_saying(addr, "device", id, key, Some(&hi))
     }
 
     pub fn connect(addr: SocketAddr, mode: &str, id: &str, psk: &Secret) -> Outcome<Self> {
+        Self::connect_saying(addr, mode, id, psk, None)
+    }
+
+    fn connect_saying(addr: SocketAddr, mode: &str, id: &str, psk: &Secret, first: Option<&PhoneMessage>) -> Outcome<Self> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         let (ws, seal, open) = rt.block_on(async {
             let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
@@ -66,14 +70,21 @@ impl Client {
             let keys = own.agree(&pc_key, psk, &hellos.transcript()).map_err(bad)?;
             // a real phone stops here on a bad proof; going on shows how the PC treats a wrong key
             let trusted = keys.verify_pc(&mac);
-            send_text(&mut ws, &PhoneHandshake::Auth { mac: keys.phone_mac() }).await?;
+            let mut seal = FrameKey::new(&keys.phone_to_pc).map_err(bad)?;
+            let auth = serde_json::to_string(&PhoneHandshake::Auth { mac: keys.phone_mac() }).map_err(|e| e.to_string())?;
+            ws.feed(Message::Text(auth.into())).await.map_err(|_| "closed")?;
+            if let Some(first) = first {
+                let plain = serde_json::to_vec(first).map_err(|e| e.to_string())?;
+                ws.feed(Message::Binary(seal.seal(&plain).map_err(bad)?.into())).await.map_err(|_| "closed")?;
+            }
+            ws.flush().await.map_err(|_| "closed")?;
             if trusted.is_err() {
                 return match next_text(&mut ws).await? {
                     PcHandshake::Error { code } => Err(code),
                     PcHandshake::Hello { .. } => Err("a second hello".into()),
                 };
             }
-            Ok::<_, String>((ws, FrameKey::new(&keys.phone_to_pc).map_err(bad)?, FrameKey::new(&keys.pc_to_phone).map_err(bad)?))
+            Ok::<_, String>((ws, seal, FrameKey::new(&keys.pc_to_phone).map_err(bad)?))
         })?;
         Ok(Self { rt, ws, seal, open })
     }

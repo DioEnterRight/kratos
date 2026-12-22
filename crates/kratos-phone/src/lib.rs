@@ -10,13 +10,14 @@
 #[cfg(feature = "client")]
 pub mod client;
 pub mod crypto;
+mod gate;
 pub mod message;
 mod pairing;
 mod server;
 mod store;
 
 pub use message::{EventKind, PcMessage, PhoneMessage, State};
-pub use pairing::{pairing_link, Pairing, PAIRING_TTL};
+pub use pairing::{allowed_host, pairing_link, Pairing, PAIRING_TTL};
 pub use server::{AskReply, CallError, Did, Limits, LinkHost, LinkServer, PhoneInfo, Shot};
 pub use store::{clean_name, Device, DeviceBook, DeviceStore, MemoryStore, MAX_DEVICES};
 

@@ -62,6 +62,8 @@ pub struct PhoneView {
     pub port: u16,
     /// `[phone] allow_screen`.
     pub allow_screen: bool,
+    /// `[phone] allow_clipboard`.
+    pub allow_clipboard: bool,
     pub phones: Vec<PhoneRow>,
     #[serde(skip)]
     pub pairing: Option<PairingCode>,
@@ -120,6 +122,7 @@ pub enum PhoneCommand {
     Open,
     Enable(bool),
     AllowScreen(bool),
+    AllowClipboard(bool),
     /// Make a new pairing code.
     Pair,
     /// The sheet closed: the code dies.

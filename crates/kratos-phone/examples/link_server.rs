@@ -46,12 +46,12 @@ impl LinkHost for FakePc {
         let written = picture.write_to(&mut jpeg, image::ImageFormat::Jpeg).map_err(|e| e.to_string());
         Some(written.map(|()| Shot { width: 320, height: 180, jpeg: jpeg.into_inner() }))
     }
-    fn clip_get(&self) -> Result<String, String> {
-        Ok(self.clip.lock().unwrap().clone())
+    fn clip_get(&self, _: &Device) -> Option<Result<String, String>> {
+        Some(Ok(self.clip.lock().unwrap().clone()))
     }
-    fn clip_set(&self, text: &str) -> Result<(), String> {
+    fn clip_set(&self, _: &Device, text: &str) -> Option<Result<(), String>> {
         *self.clip.lock().unwrap() = text.into();
-        Ok(())
+        Some(Ok(()))
     }
     fn phones_changed(&self) {
         let _ = self.changed.lock().unwrap().send(());
@@ -70,7 +70,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (changed, changes) = channel();
     let pc = Arc::new(FakePc { clip: Mutex::default(), halted: Mutex::default(), changed: Mutex::new(changed) });
     let book = Arc::new(DeviceBook::new(Arc::new(MemoryStore::default())));
-    let server = LinkServer::start(([127, 0, 0, 1], port).into(), "KRATOS test PC", pc, book, Limits::default())?;
+    let server = LinkServer::start(
+        ([127, 0, 0, 1], port).into(),
+        "KRATOS test PC",
+        pc,
+        book,
+        Limits { pairing_ttl: seconds, loopback_hosts: true, ..Limits::default() },
+    )?;
     // the code lives as long as the example: a CI emulator may take minutes to start
     println!("{}", server.begin_pairing(&[host], seconds)?.link);
     let mut asked = Vec::new();

@@ -45,11 +45,13 @@ pub struct PhoneConfig {
     pub port: u16,
     /// Paired phones may ask for a picture of the screen.
     pub allow_screen: bool,
+    /// Paired phones may read and write this PC's clipboard.
+    pub allow_clipboard: bool,
 }
 
 impl Default for PhoneConfig {
     fn default() -> Self {
-        Self { enabled: false, port: 47815, allow_screen: false }
+        Self { enabled: false, port: 47815, allow_screen: false, allow_clipboard: false }
     }
 }
 

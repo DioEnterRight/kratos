@@ -573,7 +573,12 @@ pub fn set_confirm_destructive_in_toml(existing: Option<&str>, on: bool) -> Resu
 }
 
 /// Change the `[phone]` switches in a kratos.toml document, keeping everything else.
-pub fn set_phone_in_toml(existing: Option<&str>, enabled: Option<bool>, allow_screen: Option<bool>) -> Result<String, String> {
+pub fn set_phone_in_toml(
+    existing: Option<&str>,
+    enabled: Option<bool>,
+    allow_screen: Option<bool>,
+    allow_clipboard: Option<bool>,
+) -> Result<String, String> {
     use toml_edit::{value, DocumentMut};
     let mut doc: DocumentMut = match existing {
         Some(text) => text.parse().map_err(|e| format!("kratos.toml does not parse: {e}"))?,
@@ -581,7 +586,7 @@ pub fn set_phone_in_toml(existing: Option<&str>, enabled: Option<bool>, allow_sc
     };
     let table = doc.entry("phone").or_insert(toml_edit::table());
     let table = table.as_table_like_mut().ok_or_else(|| "[phone] in kratos.toml is not a table".to_string())?;
-    for (key, on) in [("enabled", enabled), ("allow_screen", allow_screen)] {
+    for (key, on) in [("enabled", enabled), ("allow_screen", allow_screen), ("allow_clipboard", allow_clipboard)] {
         if let Some(on) = on {
             table.insert(key, value(on));
         }
@@ -797,14 +802,15 @@ mod tests {
     #[test]
     fn the_phone_link_is_off_by_default_and_toggles_in_place() {
         let fresh = KratosConfig::default().phone;
-        assert!(!fresh.enabled && !fresh.allow_screen);
+        assert!(!fresh.enabled && !fresh.allow_screen && !fresh.allow_clipboard);
         assert_eq!(fresh.port, 47815);
-        let text = set_phone_in_toml(Some("# mine\n[phone]\nport = 9000\n"), Some(true), None).unwrap();
+        let text = set_phone_in_toml(Some("# mine\n[phone]\nport = 9000\n"), Some(true), None, None).unwrap();
         let phone = KratosConfig::from_toml(&text).unwrap().phone;
         assert!(text.contains("# mine") && phone.enabled && !phone.allow_screen && phone.port == 9000, "{text}");
-        let text = set_phone_in_toml(Some(&text), None, Some(true)).unwrap();
-        assert!(KratosConfig::from_toml(&text).unwrap().phone.allow_screen);
-        assert!(set_phone_in_toml(Some("phone = 3"), Some(true), None).is_err());
+        let text = set_phone_in_toml(Some(&text), None, Some(true), Some(true)).unwrap();
+        let phone = KratosConfig::from_toml(&text).unwrap().phone;
+        assert!(phone.allow_screen && phone.allow_clipboard);
+        assert!(set_phone_in_toml(Some("phone = 3"), Some(true), None, None).is_err());
         assert!(KratosConfig::from_toml("[phone]\nport = 0").is_err());
     }
 
