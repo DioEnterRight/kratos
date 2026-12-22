@@ -21,6 +21,8 @@ use super::orb::{OrbExtras, OrbInput, OrbRenderer};
 use super::text::TextRenderer;
 use anyhow::{anyhow, Context};
 use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub const UI_WGSL: &str = include_str!("shaders/ui.wgsl");
 
@@ -107,6 +109,116 @@ pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
 }
 
+/// Devices lost since the process started (driver reset, TDR, adapter
+/// removal). Renderers built before the latest loss cannot draw again.
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+pub fn lost_devices() -> u64 {
+    LOST.load(Ordering::Relaxed)
+}
+
+/// Counts a loss of `device`, and logs its errors instead of letting the
+/// default handler panic: calls on a lost device report errors every frame.
+fn watch(device: &wgpu::Device) {
+    device.set_device_lost_callback(|reason, message| {
+        // `Destroyed` is our own shutdown
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            tracing::warn!(?reason, "GPU device lost: {message}");
+            LOST.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let reported = AtomicBool::new(false);
+    device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+        // tests keep failing loudly on a validation error
+        assert!(!cfg!(test), "GPU error: {error}");
+        if !reported.swap(true, Ordering::Relaxed) {
+            tracing::error!("GPU error: {error}");
+        }
+    }));
+}
+
+/// Where the HUD window was before a lost device closed it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Placement {
+    /// False while it is closed to the orb or tray.
+    pub visible: bool,
+    pub minimized: bool,
+    /// Restored `[x, y, width, height]`, physical px.
+    pub rect: Option<[i32; 4]>,
+}
+
+/// How a newly built HUD window comes up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Show {
+    pub show: bool,
+    pub minimize: bool,
+    pub focus: bool,
+}
+
+/// The first window shows and takes focus (unless it starts minimized). A
+/// rebuilt one (`reopen`) stays as hidden or minimized as it was and never
+/// takes focus.
+pub fn show_plan(start_minimized: bool, reopen: Option<Placement>) -> Show {
+    match reopen {
+        None => Show { show: true, minimize: start_minimized, focus: !start_minimized },
+        Some(p) => Show { show: p.visible, minimize: p.visible && p.minimized, focus: false },
+    }
+}
+
+/// The window's `[x, y, width, height]` when not minimized.
+pub fn restored_rect(window: &winit::window::Window) -> Option<[i32; 4]> {
+    #[cfg(target_os = "windows")]
+    if window.is_minimized() == Some(true) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else { return None };
+        // SAFETY: a plain C struct the call fills; `length` is set as required.
+        let mut at: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+        at.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        // SAFETY: the handle belongs to the live window borrowed above.
+        if unsafe { GetWindowPlacement(handle.hwnd.get() as _, &mut at) } == 0 {
+            return None;
+        }
+        let r = at.rcNormalPosition;
+        return Some([r.left, r.top, r.right - r.left, r.bottom - r.top]).filter(|v| v[2] > 0 && v[3] > 0);
+    }
+    let at = window.outer_position().ok()?;
+    let size = window.inner_size();
+    (size.width > 0 && size.height > 0).then_some([at.x, at.y, size.width as i32, size.height as i32])
+}
+
+/// Decides when to rebuild the renderers after a lost device: at once, then
+/// backing off while rebuilding fails (the driver may still be restarting).
+#[derive(Debug, Default)]
+pub struct Recovery {
+    /// Kept across failed attempts, when the old window is already gone.
+    pub placement: Option<Placement>,
+    seen: u64,
+    pending: bool,
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl Recovery {
+    /// Call every tick with [`lost_devices`]; `true` means rebuild now, then
+    /// report with [`Recovery::done`].
+    pub fn due(&mut self, lost: u64, now: Instant) -> bool {
+        if lost != self.seen {
+            self.seen = lost;
+            self.pending = true;
+        }
+        self.pending && self.not_before.is_none_or(|at| now >= at)
+    }
+
+    pub fn done(&mut self, rebuilt: bool, now: Instant) {
+        self.pending = !rebuilt;
+        self.failures = if rebuilt { 0 } else { self.failures.saturating_add(1) };
+        // at least a second apart, so a device that dies at once cannot spin
+        let wait = Duration::from_millis(1000u64 << self.failures.min(5)).min(Duration::from_secs(30));
+        self.not_before = Some(now + wait);
+    }
+}
+
 pub fn request_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("kratos-hud"),
@@ -114,7 +226,9 @@ pub fn request_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, 
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&descriptor)).context("cannot open the GPU device")
+    let opened = pollster::block_on(adapter.request_device(&descriptor)).context("cannot open the GPU device")?;
+    watch(&opened.0);
+    Ok(opened)
 }
 
 /// "NVIDIA GeForce RTX 4070 · Dx12"
@@ -448,6 +562,50 @@ fn begin<'e>(encoder: &'e mut wgpu::CommandEncoder, label: &str, view: &wgpu::Te
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rebuilt_window_stays_as_it_was_and_never_takes_focus() {
+        use super::{show_plan, Placement, Show};
+        let plan = |show, minimize, focus| Show { show, minimize, focus };
+        assert_eq!(show_plan(false, None), plan(true, false, true));
+        assert_eq!(show_plan(true, None), plan(true, true, false));
+        let was = |visible, minimized| Some(Placement { visible, minimized, rect: None });
+        assert_eq!(show_plan(false, was(true, false)), plan(true, false, false));
+        assert_eq!(show_plan(false, was(true, true)), plan(true, true, false));
+        assert_eq!(show_plan(false, was(false, false)), plan(false, false, false));
+        assert_eq!(show_plan(true, was(false, true)), plan(false, false, false));
+    }
+
+    #[test]
+    fn closing_our_own_device_is_not_a_loss() {
+        let before = super::lost_devices();
+        for destroy in [false, true] {
+            let (device, queue, _) = super::headless_device().expect("adapter");
+            if destroy {
+                device.destroy();
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            drop((device, queue));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(super::lost_devices(), before);
+    }
+
+    #[test]
+    fn a_lost_device_rebuilds_at_once_and_backs_off_while_that_fails() {
+        let mut r = super::Recovery::default();
+        let t0 = std::time::Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert!(!r.due(0, t0), "nothing lost");
+        assert!(r.due(1, t0), "rebuild at once");
+        r.done(false, t0);
+        assert!(!r.due(1, at(500)) && r.due(1, at(2100)), "waits, then retries");
+        r.done(false, at(2100));
+        assert!(!r.due(1, at(4000)) && r.due(1, at(6200)), "waits longer");
+        r.done(true, at(6200));
+        assert!(!r.due(1, at(60_000)), "rebuilt: nothing more to do");
+        assert!(!r.due(2, at(6300)) && r.due(2, at(7300)), "a new loss right away waits a second");
+    }
+
     use super::*;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 

@@ -252,6 +252,8 @@ struct App {
     state: HudState,
     gfx: Option<Gfx>,
     orb: Option<OrbOverlay>,
+    /// Rebuilds the renderers after a lost GPU device.
+    recovery: gpu::Recovery,
     /// The ghost cursor that leads KRATOS's injected input (`[hud] agent_cursor`).
     ghost: Option<ghost::GhostOverlay>,
     /// The ghost cursor window could not be created here (never retried).
@@ -316,6 +318,7 @@ impl App {
             start_minimized: minimized,
             state,
             gfx: None,
+            recovery: gpu::Recovery::default(),
             orb: None,
             ghost: None,
             ghost_refused: false,
@@ -394,12 +397,40 @@ impl App {
         attrs
     }
 
-    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+    /// Drops everything built on a lost GPU device and opens it again.
+    fn recover_gpu(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.recovery.due(gpu::lost_devices(), Instant::now()) {
+            return;
+        }
+        if let Some(gfx) = &self.gfx {
+            self.recovery.placement = Some(gpu::Placement {
+                visible: self.hud_visible,
+                minimized: self.minimized || gfx.window.is_minimized() == Some(true),
+                rect: gpu::restored_rect(&gfx.window),
+            });
+        }
+        (self.orb, self.gfx) = (None, None);
+        let opened = self.open_window(event_loop, self.recovery.placement);
+        if let Err(err) = &opened {
+            tracing::warn!("the GPU is not back yet: {err:#}");
+        }
+        self.recovery.done(opened.is_ok(), Instant::now());
+    }
+
+    /// `reopen`: rebuilding after a lost device, where the window was.
+    fn open_window(&mut self, event_loop: &ActiveEventLoop, reopen: Option<gpu::Placement>) -> anyhow::Result<()> {
         let particles = self.config.orb.particles;
         let want = self.config.hud.transparent;
         let create = |app: &App, transparent: bool| -> anyhow::Result<Gfx> {
-            let window =
-                Arc::new(event_loop.create_window(app.window_attributes(event_loop, transparent)).context("cannot open the HUD window")?);
+            let mut attrs = app.window_attributes(event_loop, transparent);
+            if let Some(p) = reopen {
+                attrs = attrs.with_active(false);
+                if let Some([x, y, w, h]) = p.rect {
+                    let size = winit::dpi::PhysicalSize::new(w.unsigned_abs(), h.unsigned_abs());
+                    attrs = attrs.with_position(PhysicalPosition::new(x, y)).with_inner_size(size);
+                }
+            }
+            let window = Arc::new(event_loop.create_window(attrs).context("cannot open the HUD window")?);
             Gfx::new(window, transparent, particles)
         };
         let gfx = if want {
@@ -426,11 +457,14 @@ impl App {
         window.set_ime_allowed(true);
         let size = window.inner_size();
         self.layout = Layout::compute(size.width.max(1) as f32, size.height.max(1) as f32, window.scale_factor() as f32);
-        window.set_visible(true);
-        if self.start_minimized {
-            window.set_minimized(true);
-        } else {
-            window.focus_window();
+        let show = gpu::show_plan(self.start_minimized, reopen);
+        if show.show {
+            window.set_visible(true);
+            if show.minimize {
+                window.set_minimized(true);
+            } else if show.focus {
+                window.focus_window();
+            }
         }
         // the particle orb overlay shares the HUD's GPU device
         if self.config.orb.enabled && self.config.orb.show != "never" {
@@ -1205,7 +1239,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.gfx.is_some() {
             return;
         }
-        if let Err(err) = self.open_window(event_loop) {
+        if let Err(err) = self.open_window(event_loop, None) {
             self.failure = Some(err);
             event_loop.exit();
         }
@@ -1243,6 +1277,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let received = self.drain_events();
+        self.recover_gpu(event_loop);
         self.state.sync_gate(self.gate.mode());
         self.state.autopilot = self.gate.autopilot();
         self.apply_effects(event_loop);
