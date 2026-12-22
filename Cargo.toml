@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kratos-core",
+    "crates/kratos-eyes",
     "crates/kratos-memory",
     "crates/kratos-voice",
     "crates/kratos-actions",
@@ -64,3 +65,7 @@ incremental = false
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# the screen-vision pixel work runs once a second: keep it fast in dev builds too
+[profile.dev.package.kratos-eyes]
+opt-level = 3

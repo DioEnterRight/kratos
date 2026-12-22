@@ -1494,6 +1494,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kratos-eyes"
+version = "0.2.5"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "kratos-mcp"
 version = "0.2.5"
 dependencies = [
