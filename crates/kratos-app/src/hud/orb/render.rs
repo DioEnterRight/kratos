@@ -472,7 +472,7 @@ impl OrbRenderer {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, particles: u32) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kratos-orb"),
-            source: wgpu::ShaderSource::Wgsl(ORB_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::hud::frame::wgsl(&["orb.wgsl"], ORB_WGSL)),
         });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kratos-orb"),
