@@ -858,6 +858,7 @@ impl KratosRuntime {
                     if self.signal.is_set() {
                         break;
                     }
+                    kratos_actions::selflearn::playbooks::flush_quiet(&self.agent.engine);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.shutdown();
@@ -1282,6 +1283,10 @@ impl KratosRuntime {
             return;
         }
         self.signal.trigger();
+        // a request cut off by quitting was never finished, so it is not kept
+        if !self.busy.load(Ordering::SeqCst) {
+            kratos_actions::selflearn::playbooks::flush(&self.agent.engine);
+        }
         if let Some(voice) = self.voice() {
             voice.send(VoiceCommand::Shutdown);
         }

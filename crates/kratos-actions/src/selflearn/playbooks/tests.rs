@@ -126,3 +126,26 @@ fn a_replayed_step_still_asks_before_it_destroys() {
     next(&e, "z");
     assert_eq!(books(&e)[0].steps.len(), 2, "half a run never replaces it");
 }
+
+#[test]
+fn a_quiet_or_quitting_run_is_saved_and_can_still_be_rejected() {
+    let (_d, e) = engine();
+    ask(&e, "quiet mode and copy standup", 20);
+    flush_quiet(&e);
+    assert!(books(&e).is_empty(), "not quiet yet");
+    flush_after(&e, Duration::ZERO);
+    assert_eq!(books(&e).len(), 1);
+    // a later step of the same request replaces it
+    assert!(e.invoke("audio_matrix", &json!({ "op": "set", "percent": 30 })).ok);
+    flush(&e);
+    assert_eq!((books(&e).len(), books(&e)[0].steps.len()), (1, 3));
+    // taken back before anything else was asked: gone, not merely marked
+    assert_eq!(reject(&e), Some(false));
+    assert!(books(&e).is_empty());
+
+    ask(&e, "quiet mode and copy standup", 20);
+    flush(&e);
+    assert!(!e.invoke("audio_matrix", &json!({ "op": "preset", "name": "gone" })).ok);
+    flush(&e);
+    assert!(books(&e).is_empty(), "a later failure spoils it");
+}

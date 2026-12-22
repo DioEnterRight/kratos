@@ -17,11 +17,14 @@ use kratos_core::{CapabilityOutcome, KratosError, Result};
 use kratos_memory::MemoryRouter;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 const KEY: &str = "playbooks";
 const MAX: usize = 40;
 const MAX_STEPS: usize = 12;
 const STRIKES: u8 = 2;
+/// A run with no new step for this long is finished.
+const QUIET: Duration = Duration::from_secs(45);
 
 /// Arguments whose text is the user's own, not the shape of the app.
 const PRIVATE: &[&str] = &[
@@ -87,6 +90,11 @@ pub struct Pending {
     ran: Vec<Ran>,
     /// The playbook this run replayed, or the one last saved.
     last: Option<u64>,
+    /// Saved from this run before another request accepted it: a rejection
+    /// removes it outright.
+    unproven: Option<u64>,
+    /// When the last step ran, until the run has been saved.
+    unsaved_since: Option<Instant>,
 }
 
 fn pending(e: &CapabilityEngine) -> std::sync::MutexGuard<'_, Pending> {
@@ -137,7 +145,9 @@ pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &Capabili
         run.ran.clear();
         // a rejection must not land on the playbook of an earlier request
         run.last = None;
+        run.unproven = None;
     }
+    run.unsaved_since = Some(Instant::now());
     if run.ran.len() <= MAX_STEPS {
         run.ran.push(Ran {
             id: cap.to_string(),
@@ -217,45 +227,97 @@ fn build(run: &Pending) -> Option<Playbook> {
     Some(Playbook { id: 0, goal, app: sanitize(&app, 40), steps, scars, strikes: 0 })
 }
 
-/// Save the finished run, if it deserves it.
-fn promote(e: &CapabilityEngine) {
-    let (book, replayed) = {
+/// Save the run as it stands, if it deserves it. The steps stay, so a later
+/// step of the same request replaces what was saved.
+fn save_run(e: &CapabilityEngine) {
+    let (book, replayed, unproven) = {
         let mut run = pending(e);
-        let book = build(&run);
-        run.ran.clear();
-        (book, run.last)
+        run.unsaved_since = None;
+        if run.ran.is_empty() {
+            return;
+        }
+        (build(&run), run.last, run.unproven)
     };
-    let Some(mut book) = book else { return };
     if !e.mind.mode().stores() {
         return;
     }
     let mut books = load(&e.mind);
-    let old = books.iter().position(|b| b.goal == book.goal || (Some(b.id) == replayed && b.steps == book.steps));
-    match old {
+    let Some(mut book) = book else {
+        // a later step spoiled a run that was already saved
+        if let Some(id) = unproven {
+            books.retain(|b| b.id != id);
+            store(&e.mind, &books);
+            pending(e).unproven = None;
+        }
+        return;
+    };
+    let old = books.iter().position(|b| Some(b.id) == unproven || b.goal == book.goal || (Some(b.id) == replayed && b.steps == book.steps));
+    let new = match old {
         Some(at) => {
             book.id = books[at].id;
             if book.scars.is_empty() {
                 book.scars = books[at].scars.clone();
             }
             books.remove(at);
+            unproven == Some(book.id)
         }
-        None => book.id = books.iter().map(|b| b.id).max().unwrap_or(0) + 1,
+        None => {
+            book.id = books.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+            true
+        }
+    };
+    {
+        let mut run = pending(e);
+        run.last = Some(book.id);
+        run.unproven = new.then_some(book.id);
     }
-    pending(e).last = Some(book.id);
     books.push(book);
     let extra = books.len().saturating_sub(MAX);
     books.drain(..extra);
     store(&e.mind, &books);
 }
 
+/// Another request arrived: the run before it is finished and accepted.
+fn promote(e: &CapabilityEngine) {
+    save_run(e);
+    let mut run = pending(e);
+    run.ran.clear();
+    run.unproven = None;
+}
+
+/// KRATOS is quitting: keep the run that no other request followed.
+pub fn flush(e: &CapabilityEngine) {
+    if pending(e).unsaved_since.is_some() {
+        save_run(e);
+    }
+}
+
+/// From the runtime's existing idle tick: save a run that has gone quiet.
+pub fn flush_quiet(e: &CapabilityEngine) {
+    flush_after(e, QUIET);
+}
+
+fn flush_after(e: &CapabilityEngine, quiet: Duration) {
+    if pending(e).unsaved_since.is_some_and(|at| at.elapsed() >= quiet) {
+        save_run(e);
+    }
+}
+
 /// The user took the run back or said "no, not that".
 pub(crate) fn reject(e: &CapabilityEngine) -> Option<bool> {
-    let (unsaved, last) = {
+    let (unsaved, last, unproven) = {
         let mut run = pending(e);
         let unsaved = !run.ran.is_empty();
         run.ran.clear();
-        (unsaved, run.last)
+        run.unsaved_since = None;
+        (unsaved, run.last, run.unproven.take())
     };
+    if let Some(id) = unproven {
+        let mut books = load(&e.mind);
+        books.retain(|b| b.id != id);
+        store(&e.mind, &books);
+        return Some(false);
+    }
     last.and_then(|id| strike(&e.mind, id)).or(unsaved.then_some(false))
 }
 
