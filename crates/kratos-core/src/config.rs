@@ -117,6 +117,9 @@ pub struct BrainConfig {
     /// The Ollama model used when `local_model` is on and `model` is left at its
     /// default. KRATOS never downloads it.
     pub local_model_name: String,
+    /// A strong model for hard turns, "provider:model" or a model of
+    /// `provider`. Empty = none; used only when the owner sets it.
+    pub expert_model: String,
     pub api_key_env: String,
     pub api_key_credential: String,
     /// Optional fallback endpoint — e.g. local Ollama while Gemini is offline.
@@ -144,6 +147,7 @@ impl Default for BrainConfig {
             base_url: "http://127.0.0.1:11434/v1".into(),
             local_model: false,
             local_model_name: "qwen3.5:4b-q4_K_M".into(),
+            expert_model: String::new(),
             api_key_env: "KRATOS_API_KEY".into(),
             api_key_credential: "Kratos:api-key".into(),
             fallback_provider: "ollama".into(),

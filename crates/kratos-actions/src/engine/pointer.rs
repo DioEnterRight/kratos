@@ -253,6 +253,23 @@ mod tests {
     }
 
     #[test]
+    fn show_me_blocks_input_until_the_owner_says_do_it() {
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, e) = engine_with(hooks.clone());
+        let click = json!({"op": "click", "x": 3, "y": 4});
+        e.guard.owner_said("show me how to save this");
+        let out = e.invoke("desktop_control", &click);
+        assert!(!out.ok && out.summary.contains("asked to be shown"), "{}", out.summary);
+        assert!(!e.invoke("desktop_control", &json!({"op": "type", "text": "hi"})).ok);
+        e.guard.owner_said("what is the next step");
+        assert!(!e.invoke("desktop_control", &click).ok, "a follow-up question does not hand it back");
+        assert_eq!(hooks.calls_of("act").len(), 0);
+        e.guard.owner_said("okay do it");
+        assert!(e.invoke("desktop_control", &click).ok);
+        assert_eq!(hooks.calls_of("act").len(), 1);
+    }
+
+    #[test]
     fn a_soft_stop_asks_the_platform_to_release_what_it_holds() {
         let hooks = Arc::new(MockHooks::default());
         let (_d, e) = engine_with(hooks.clone());
