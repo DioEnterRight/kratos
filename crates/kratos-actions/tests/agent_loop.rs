@@ -297,3 +297,71 @@ fn a_correction_ends_the_running_turn_and_keeps_what_was_done() {
     let seen = brain.seen.lock().unwrap();
     assert!(seen.iter().any(|m| m.starts_with("Changing course.")), "the next turn knows what happened: {seen:?}");
 }
+
+/// Starts a new timer each round until `stop_after`, then says it is done.
+struct Worker {
+    rounds: Mutex<u32>,
+    stop_after: u32,
+}
+
+impl Brain for Worker {
+    fn label(&self) -> String {
+        "worker".into()
+    }
+    fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        if messages.last().is_some_and(|m| m.role == Role::User && m.content.starts_with("(KRATOS system note: the step budget")) {
+            return text("That is as far as I go in one request, sir.");
+        }
+        let mut n = self.rounds.lock().unwrap();
+        if *n >= self.stop_after {
+            return text("All timers are set, sir.");
+        }
+        *n += 1;
+        calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600 + *n, "label": format!("t{n}")}))])
+    }
+}
+
+#[test]
+fn a_task_that_keeps_moving_runs_past_the_default_budget() {
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: 45 });
+    let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("start as many timers as you like", Source::Hud);
+    assert!(BrainConfig::default().max_tool_rounds < 45);
+    assert_eq!(agent.engine.timers().len(), 45);
+    assert_eq!(reply.text, "All timers are set, sir.");
+}
+
+#[test]
+fn even_a_moving_task_stops_at_the_hard_ceiling_with_a_sentence() {
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX });
+    let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("start as many timers as you like", Source::Hud);
+    assert_eq!(agent.engine.timers().len(), 96);
+    assert_eq!(reply.text, "That is as far as I go in one request, sir.");
+}
+
+/// Makes the same call over and over and never says anything useful.
+struct Stuck(Mutex<Vec<String>>);
+
+impl Brain for Stuck {
+    fn label(&self) -> String {
+        "stuck".into()
+    }
+    fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        let last = messages.last().map(|m| m.content.clone()).unwrap_or_default();
+        self.0.lock().unwrap().push(last);
+        calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600, "label": "tea"}))])
+    }
+}
+
+#[test]
+fn a_stuck_run_is_told_to_reroute_and_then_ends_with_an_honest_sentence() {
+    let brain = Arc::new(Stuck(Mutex::new(Vec::new())));
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("brew a tea timer and keep at it", Source::Hud);
+    let seen = brain.0.lock().unwrap();
+    assert!(seen.iter().any(|m| m.contains("Try a different route")), "{seen:?}");
+    assert!(seen.len() < 10, "a repeating model is cut off early: {}", seen.len());
+    assert_eq!(agent.engine.timers().len(), 1);
+    assert!(reply.text.starts_with("I could not finish that"), "{}", reply.text);
+}
