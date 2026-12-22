@@ -3,6 +3,7 @@
 //! One hook pair in the engine ([`before`] / [`after`]) sees every capability
 //! call, whatever route it came by (typed, spoken, live voice, routine, MCP).
 
+pub mod cloak;
 pub mod desks;
 pub mod nl;
 pub mod pointing;
@@ -220,7 +221,9 @@ pub(crate) fn is_op(cap: &str, a: &Args) -> bool {
     let op = a.op("");
     match cap {
         "macro_protocol" => matches!(op.as_str(), "rewind" | "changes" | "history_clear"),
-        "workspace_matrix" => matches!(op.as_str(), "desk_save" | "desk_open" | "desks" | "desk_delete" | "desk_back"),
+        "workspace_matrix" => {
+            matches!(op.as_str(), "desk_save" | "desk_open" | "desks" | "desk_delete" | "desk_back" | "cloak" | "uncloak")
+        }
         "desktop_control" => {
             op == "this"
                 || (matches!(op.as_str(), "focus" | "minimize" | "maximize" | "restore" | "close")
@@ -235,7 +238,11 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
         return pointing::run(e, a, confirmed);
     }
     if cap == "workspace_matrix" {
-        return desks::run(e, a);
+        return match a.op("").as_str() {
+            "cloak" => cloak::cloak(e),
+            "uncloak" => cloak::uncloak(e),
+            _ => desks::run(e, a),
+        };
     }
     match a.op("").as_str() {
         "rewind" => {

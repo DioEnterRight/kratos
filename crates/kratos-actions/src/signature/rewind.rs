@@ -104,6 +104,7 @@ pub enum Change {
     Dnd { before: bool, after: bool },
     Clipboard { after: u64 },
     Setting { key: String, before: Value, after: Value },
+    Cloak,
     Kept { why: String },
 }
 
@@ -201,6 +202,7 @@ pub(crate) enum Pre {
     Dnd(bool),
     Clipboard(String),
     Settings(Value),
+    Cloak,
     Kept(&'static str),
 }
 
@@ -291,6 +293,7 @@ pub(crate) fn capture(e: &CapabilityEngine, cap: &str, args: &Value) -> Option<P
         },
         "war_room" if matches!(a.op("engage").as_str(), "engage" | "tile") => windows(),
         "workspace_matrix" if matches!(a.op("list").as_str(), "desk_open" | "desk_back") => windows(),
+        "workspace_matrix" if a.op("list") == "cloak" => Some(Pre::Cloak),
         "open_app" => match a.op("open").as_str() {
             "open" | "launch" | "start" | "run" => windows(),
             "close" => Some(Pre::Kept("a closed app can't be brought back as it was; open it again")),
@@ -525,6 +528,10 @@ pub(crate) fn commit(e: &CapabilityEngine, pre: Pre, args: &Value, out: &Capabil
                 })
                 .collect()
         }
+        Pre::Cloak => match data.get("cloaked").and_then(Value::as_bool) {
+            Some(true) => one("cloaked the desktop".into(), Change::Cloak),
+            _ => Vec::new(),
+        },
         Pre::Kept(why) => kept(why),
     }
 }
@@ -840,6 +847,18 @@ fn undo_one(e: &CapabilityEngine, entry: &Entry) -> Undone {
                 Undone::Done(format!("{what} needs your hold on screen to go back"))
             } else {
                 Undone::Failed(out.summary)
+            }
+        }
+        Change::Cloak => {
+            if !super::cloak::is_cloaked(e) {
+                return Undone::Left("it was already uncloaked".into());
+            }
+            match super::cloak::uncloak(e) {
+                Ok(out) => {
+                    let back = out.data.get("restored").and_then(Value::as_u64).unwrap_or(0);
+                    Undone::Done(format!("uncloaked, {back} windows back"))
+                }
+                Err(err) => Undone::Failed(err.to_string()),
             }
         }
         Change::Kept { why } => Undone::Cannot(why.clone()),

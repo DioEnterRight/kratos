@@ -205,7 +205,12 @@ pub fn intent_for(t: &str) -> Option<Intent> {
         return Some(intent);
     }
     let op = |op: &str| Some(cap("macro_protocol", json!({ "op": op })));
+    let desktop = |op: &str| Some(cap("workspace_matrix", json!({ "op": op })));
     match t {
+        "cloak" | "cloak it" | "cloak now" | "cloak the screen" | "cloak mode" | "cloak mode on" | "activate cloak" | "cloak karo"
+        | "sab chupa do" | "sab chhupa do" | "screen chupao" => desktop("cloak"),
+        "uncloak" | "decloak" | "uncloak it" | "uncloak now" | "cloak off" | "cloak mode off" | "deactivate cloak" | "uncloak karo"
+        | "sab wapas dikhao" => desktop("uncloak"),
         "what did you change"
         | "what have you changed"
         | "what all did you change"
@@ -272,6 +277,14 @@ mod tests {
         assert_eq!(route("take me back").1["op"], "desk_back");
         assert_eq!(route("open physics desk and minimize the rest").1["minimize_others"], true);
         assert!(intent_for("open anydesk").is_none() && intent_for("delete this file").is_none());
+    }
+
+    #[test]
+    fn cloak_phrases() {
+        for (t, op) in [("cloak", "cloak"), ("sab chupa do", "cloak"), ("uncloak", "uncloak"), ("Kratos, decloak", "uncloak")] {
+            let (id, args) = route(t);
+            assert_eq!((id, args["op"].as_str()), ("workspace_matrix", Some(op)), "{t}");
+        }
     }
 
     #[test]
