@@ -44,7 +44,7 @@ impl DesktopBridge for Mock {
             mode: SafetyMode::Running,
             revision: 7,
             pending_confirmation: self.pending.lock().unwrap().clone(),
-            capabilities: 52,
+            capabilities: 53,
             engine: "local".into(),
             model: "kratos-core".into(),
             memory_entries: 3,
@@ -377,7 +377,7 @@ fn tools_list_carries_titles_schemas_and_annotations() {
     assert_eq!(by_name("desktop_observe")["annotations"]["readOnlyHint"], true);
     assert_eq!(by_name("desktop_act")["annotations"]["destructiveHint"], true);
     assert_eq!(by_name("session_stop")["annotations"]["destructiveHint"], false);
-    assert_eq!(by_name("capability_invoke")["inputSchema"]["properties"]["id"]["enum"].as_array().unwrap().len(), 52);
+    assert_eq!(by_name("capability_invoke")["inputSchema"]["properties"]["id"]["enum"].as_array().unwrap().len(), 53);
 }
 
 #[test]
@@ -613,8 +613,8 @@ fn capability_invoke_reports_pending_ok_and_failed_outcomes() {
 fn capabilities_list_reports_51_and_filters() {
     let mut server = latest();
     let all = call(&mut server, "capabilities_list", json!({}));
-    assert_eq!(all["structuredContent"]["count"], 52);
-    assert_eq!(all["structuredContent"]["capabilities"].as_array().unwrap().len(), 52);
+    assert_eq!(all["structuredContent"]["count"], 53);
+    assert_eq!(all["structuredContent"]["capabilities"].as_array().unwrap().len(), 53);
     let desktop = call(&mut server, "capabilities_list", json!({ "group": "desktop" }));
     assert!(desktop["structuredContent"]["capabilities"].as_array().unwrap().iter().all(|c| c["group"] == "desktop"));
     let clip = call(&mut server, "capabilities_list", json!({ "query": "clipboard" }));
@@ -673,7 +673,7 @@ fn resources_read_serves_live_state() {
     assert_eq!(body["uri"], "kratos://capabilities");
     assert_eq!(body["mimeType"], "application/json");
     let parsed: Value = serde_json::from_str(body["text"].as_str().unwrap()).unwrap();
-    assert_eq!(parsed["count"], 52);
+    assert_eq!(parsed["count"], 53);
 
     let manual = read(&mut server, "kratos://manual");
     assert_eq!(manual["result"]["contents"][0]["mimeType"], "text/markdown");
@@ -796,7 +796,7 @@ fn completion_suggests_prompt_arguments_and_capability_ids() {
     let ids = complete(&mut server, json!({ "type": "ref/resource", "uri": "kratos://capability/{id}" }), "id", "op");
     assert_eq!(ids["result"]["completion"]["values"][0], "open_app");
     let everything = complete(&mut server, json!({ "type": "ref/resource", "uri": "kratos://capability/{id}" }), "id", "");
-    assert_eq!(everything["result"]["completion"]["total"], 52);
+    assert_eq!(everything["result"]["completion"]["total"], 53);
     let bad = complete(&mut server, json!({ "type": "ref/prompt", "name": "nope" }), "x", "");
     assert_eq!(error_code(&bad), -32602);
 }
