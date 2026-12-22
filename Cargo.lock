@@ -1429,6 +1429,7 @@ dependencies = [
  "kratos-actions",
  "kratos-connectors",
  "kratos-core",
+ "kratos-eyes",
  "kratos-mcp",
  "kratos-memory",
  "kratos-voice",

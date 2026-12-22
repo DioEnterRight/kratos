@@ -28,6 +28,7 @@ mod commands;
 mod connectors_ui;
 mod crash;
 mod doctor;
+mod eyes;
 mod fullaccess;
 mod hud;
 mod link;

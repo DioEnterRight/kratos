@@ -705,6 +705,19 @@ pub fn activate_existing_hud() -> bool {
     }
 }
 
+/// The live desktop picture for [`crate::eyes`]. Created on the thread that
+/// uses it: the Windows one holds COM objects.
+pub fn screen_source() -> Box<dyn crate::eyes::ScreenSource> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::eyes::DesktopSource::default())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Box::new(crate::eyes::NoScreen)
+    }
+}
+
 /// Keep a window out of screenshots and screen recordings.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn exclude_window_from_capture(hwnd: isize) -> bool {

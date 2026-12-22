@@ -22,6 +22,7 @@ mod camera;
 mod capture;
 mod clipboard;
 pub mod console;
+pub mod eyes;
 pub mod hotkeys;
 mod input;
 mod media;
