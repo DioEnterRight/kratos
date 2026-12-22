@@ -223,8 +223,8 @@ fn desktop(painter: &Painter, kind: &str, w: u32, h: u32, s: f32) -> Img {
                 let (u, v) = (x as f32 / (90.0 * s), y as f32 / (70.0 * s));
                 let c = [(u * 1.3 + v).sin(), (u * 0.7 - v * 1.9 + 2.0).sin(), (u * 2.1 + v * 0.4 + 4.0).sin()];
                 let i = ((y * pw + x) * 3) as usize;
-                for k in 0..3 {
-                    img.px[i + k] = (128.0 + 105.0 * c[k]) as u8;
+                for (px, wave) in img.px[i..i + 3].iter_mut().zip(c) {
+                    *px = (128.0 + 105.0 * wave) as u8;
                 }
             }
         }

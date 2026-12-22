@@ -320,94 +320,8 @@ impl History {
     }
 }
 
-/// Words kept by a margin data column.
-pub const DATA_COL_LEN: usize = 48;
 /// Audio level samples per second kept for the oscilloscope strip.
 pub const LEVEL_RATE: f64 = 30.0;
-
-/// A margin data column: 16-bit words derived from live values (telemetry counters,
-/// event sequence ids), newest last, with a scroll lag that eases each push into place.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DataColumn {
-    buf: [u16; DATA_COL_LEN],
-    len: usize,
-    head: usize,
-    /// Words pushed since the HUD started.
-    pub pushed: u64,
-    /// Rows not yet scrolled into place (eases to 0; 0 in reduced motion).
-    pub lag: f32,
-}
-
-impl Default for DataColumn {
-    fn default() -> Self {
-        Self { buf: [0; DATA_COL_LEN], len: 0, head: 0, pushed: 0, lag: 0.0 }
-    }
-}
-
-impl DataColumn {
-    pub fn push(&mut self, word: u16) {
-        self.buf[self.head] = word;
-        self.head = (self.head + 1) % DATA_COL_LEN;
-        self.len = (self.len + 1).min(DATA_COL_LEN);
-        self.pushed += 1;
-        self.lag = (self.lag + 1.0).min(8.0);
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Word `i` counted from the newest (0).
-    pub fn newest(&self, i: usize) -> Option<u16> {
-        (i < self.len).then(|| self.buf[(self.head + DATA_COL_LEN - 1 - i) % DATA_COL_LEN])
-    }
-
-    fn step(&mut self, dt: f32, motion: bool) {
-        self.lag = if motion { self.lag * (1.0 - approach(dt, 0.16)) } else { 0.0 };
-        if self.lag < 1e-3 {
-            self.lag = 0.0;
-        }
-    }
-}
-
-/// Sequence-id code of an event kind (low nibble of the event column words).
-pub fn event_code(event: &KratosEvent) -> u16 {
-    match event {
-        KratosEvent::Mode { .. } => 0x1,
-        KratosEvent::Caption { .. } => 0x2,
-        KratosEvent::Feed { .. } => 0x3,
-        KratosEvent::Confirm { .. } => 0x4,
-        KratosEvent::Telemetry { .. } => 0x5,
-        KratosEvent::Context { .. } => 0x6,
-        KratosEvent::Toast { .. } => 0x7,
-        KratosEvent::Voice { .. } => 0x8,
-        KratosEvent::Brain { .. } => 0x9,
-        KratosEvent::Stats { .. } => 0xA,
-        KratosEvent::Halted { .. } => 0xB,
-        KratosEvent::Resumed => 0xC,
-        KratosEvent::Summon => 0xD,
-        KratosEvent::Lock { .. } => 0xE,
-        KratosEvent::Settings { .. }
-        | KratosEvent::VoiceLock { .. }
-        | KratosEvent::VoiceLockDenied
-        | KratosEvent::Connectors { .. }
-        | KratosEvent::Memory { .. }
-        | KratosEvent::Routines { .. }
-        | KratosEvent::Wake { .. }
-        | KratosEvent::Task { .. }
-        | KratosEvent::Activity { .. }
-        | KratosEvent::UpNext { .. }
-        | KratosEvent::Health { .. }
-        | KratosEvent::Looking { .. }
-        | KratosEvent::Appearance { .. } => 0xF,
-        // the ghost cursor and marks overlays consume these before the HUD state does
-        KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } | KratosEvent::Draw { .. } => 0x0,
-    }
-}
 
 /// Live system telemetry with smoothed values and short histories.
 #[derive(Clone, Debug)]
@@ -818,10 +732,6 @@ pub struct HudState {
     pub drop_hover: bool,
     pub fullscreen: bool,
     pub focused: bool,
-    /// Margin data columns: 0 = telemetry counters, 1 = event sequence words.
-    pub data_cols: [DataColumn; 2],
-    /// Runtime events applied since the HUD started.
-    pub events_seen: u64,
     /// Process id of this session (sequence ids, barcode strips).
     pub session_id: u32,
     /// Pointer in window px (`None` outside the window).
@@ -918,8 +828,6 @@ impl HudState {
             drop_hover: false,
             fullscreen: false,
             focused: true,
-            data_cols: [DataColumn::default(), DataColumn::default()],
-            events_seen: 0,
             session_id: std::process::id(),
             pointer: None,
             pointer_trail: [Spring::omega(0.0, 11.0, 0.9); 2],
@@ -1122,9 +1030,6 @@ impl HudState {
     /// Apply one runtime event.
     pub fn apply(&mut self, event: KratosEvent) {
         let now = self.now;
-        self.events_seen += 1;
-        let seq = ((self.events_seen as u16) << 4) | event_code(&event);
-        self.data_cols[1].push(seq);
         match event {
             KratosEvent::Mode { mode } => {
                 if mode == AssistantMode::Halted && self.halted_reason.is_none() {
@@ -1168,9 +1073,6 @@ impl HudState {
                 }
                 let time_label = local_time_label(entry.at_unix_ms);
                 let elapsed_label = entry.elapsed_ms.filter(|ms| ms.is_finite() && *ms >= 0.0).map(elapsed_label);
-                if let Some(ms) = entry.elapsed_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
-                    self.data_cols[1].push(ms.min(65_535.0) as u16);
-                }
                 self.feed.push_front(FeedItem { entry, appear, born: now, time_label, elapsed_label });
                 self.feed.truncate(FEED_CAP);
                 self.event_pulse = 1.0;
@@ -1208,18 +1110,6 @@ impl HudState {
                 None => self.close_confirm(),
             },
             KratosEvent::Telemetry { snapshot } => {
-                // the counters this sample carries, as 16-bit words for the margin column
-                let words = [
-                    snapshot.uptime_secs as u16,
-                    (snapshot.cpu_percent.clamp(0.0, 100.0) * 100.0) as u16,
-                    snapshot.memory_used_mb as u16,
-                    snapshot.process_count as u16,
-                    (snapshot.download_kbps.max(0.0) * 10.0).min(65_535.0) as u16,
-                    (snapshot.upload_kbps.max(0.0) * 10.0).min(65_535.0) as u16,
-                ];
-                for word in words {
-                    self.data_cols[0].push(word);
-                }
                 self.telemetry.apply(snapshot);
                 self.telemetry_pulse = 1.0;
                 if self.reveal_at.is_none() {
@@ -1535,9 +1425,6 @@ impl HudState {
             spring.step(dt, motion);
         }
         self.telemetry.step(dt, motion);
-        for col in &mut self.data_cols {
-            col.step(dt, motion);
-        }
         for spring in &mut self.pointer_trail {
             spring.step(dt, motion);
         }
@@ -1682,7 +1569,6 @@ impl HudState {
             || self.confirm.as_ref().is_some_and(|c| c.holding() || c.hold > 0.0 || !c.appear.settled())
             || self.hover_springs.iter().any(|s| !s.settled())
             || !self.telemetry.settled()
-            || self.data_cols.iter().any(|c| c.lag > 0.0)
             || self.pointer_trail.iter().any(|s| !s.settled())
             || !self.pointer_vis.settled()
             || (self.motion && self.context_switched_at.is_some_and(|at| self.now - at < 0.8))
@@ -2251,34 +2137,6 @@ mod tests {
         s.apply(KratosEvent::Context { context: ActiveContext { app: "Code".into(), focus_secs: 100, ..Default::default() } });
         run(&mut s, 3.0);
         assert!(s.focus_secs() >= 102);
-    }
-
-    #[test]
-    fn data_columns_carry_live_counters_and_event_ids() {
-        let mut s = state();
-        assert!(s.data_cols[0].is_empty() && s.data_cols[1].is_empty());
-        let snap =
-            SystemSnapshot { cpu_percent: 12.5, uptime_secs: 0x1_2345, memory_used_mb: 4096, process_count: 210, ..Default::default() };
-        s.apply(KratosEvent::Telemetry { snapshot: snap });
-        assert_eq!(s.events_seen, 1);
-        assert_eq!(s.data_cols[0].len(), 6);
-        // oldest of the sample first: uptime (low 16 bits), then CPU ×100, memory, processes
-        assert_eq!(s.data_cols[0].newest(5), Some(0x2345));
-        assert_eq!(s.data_cols[0].newest(4), Some(1250));
-        assert_eq!(s.data_cols[0].newest(3), Some(4096));
-        assert_eq!(s.data_cols[0].newest(2), Some(210));
-        assert_eq!(s.data_cols[1].newest(0), Some((1 << 4) | 0x5));
-        s.apply(KratosEvent::Brain { label: "ollama".into() });
-        assert_eq!(s.data_cols[1].newest(0), Some((2 << 4) | 0x9));
-        assert!(s.data_cols[0].lag > 0.0 && s.animating());
-        run(&mut s, 2.0);
-        assert_eq!(s.data_cols[0].lag, 0.0);
-        for i in 0..100u16 {
-            s.data_cols[1].push(i);
-        }
-        assert_eq!(s.data_cols[1].len(), DATA_COL_LEN);
-        assert_eq!(s.data_cols[1].newest(0), Some(99));
-        assert_eq!(s.data_cols[1].newest(DATA_COL_LEN), None);
     }
 
     #[test]
