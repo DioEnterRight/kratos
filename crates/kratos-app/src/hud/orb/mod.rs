@@ -30,6 +30,7 @@ mod gesture;
 mod overlay;
 pub(crate) mod paint;
 mod panel;
+mod pill;
 pub(crate) mod render;
 mod stage;
 mod store;
@@ -45,6 +46,8 @@ pub use confirm::OrbPending;
 #[cfg(target_os = "windows")]
 pub use overlay::window_icons;
 pub use overlay::OrbOverlay;
+#[allow(unused_imports)] // contract: the wings layer fills these in
+pub use pill::{PillInfo, PillState};
 // the wake sequence (hud::wakefx) opens its windows the same way the orb does
 #[cfg(target_os = "windows")]
 pub(crate) use overlay::composition_device;

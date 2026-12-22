@@ -17,6 +17,8 @@
 
 mod ink;
 mod marks;
+#[cfg(test)]
+pub use marks::Marks;
 pub use marks::MarksOverlay;
 
 use super::orb::paint::{Canvas, Painter};
@@ -118,6 +120,28 @@ fn union(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
+/// What KRATOS knows about the control it is about to use.
+#[allow(dead_code)] // contract: the presence layer fills these in
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Aim {
+    /// The control's screen rectangle (physical px, `[left, top, right,
+    /// bottom]`) when known; it gets the ring.
+    pub rect: Option<[i32; 4]>,
+    /// `true`: found by name in the accessibility tree (solid ring).
+    /// `false`: a guess from pixels (dashed ring).
+    pub identified: bool,
+}
+
+/// One coming step of a flight plan, drawn as a faint numbered waypoint.
+#[allow(dead_code)] // contract: the presence layer fills these in
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanStep {
+    /// Screen point (physical px).
+    pub at: [i32; 2],
+    /// Short label ("Search"), may be empty.
+    pub label: String,
+}
+
 /// One step as the HUD received it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PointerEvent {
@@ -170,6 +194,11 @@ pub struct Ghost {
     trail_age: f32,
     /// Seconds since the ghost appeared (dots animation).
     clock: f32,
+    /// The current target's certainty and the steps still to come.
+    #[allow(dead_code)] // contract: read by the ring and plan passes
+    aim: Aim,
+    #[allow(dead_code)]
+    plan: Vec<PlanStep>,
 }
 
 impl Default for Ghost {
@@ -194,7 +223,21 @@ impl Ghost {
             dragging: false,
             trail_age: 0.0,
             clock: 0.0,
+            aim: Aim::default(),
+            plan: Vec::new(),
         }
+    }
+
+    /// What is known about the current target (after [`Ghost::push`]).
+    #[allow(dead_code)] // contract: called by the presence layer
+    pub fn set_aim(&mut self, aim: Aim) {
+        self.aim = aim;
+    }
+
+    /// The steps after the current one, in order; empty removes the plan.
+    #[allow(dead_code)] // contract: called by the presence layer
+    pub fn set_plan(&mut self, plan: Vec<PlanStep>) {
+        self.plan = plan;
     }
 
     /// On screen at all.
@@ -645,6 +688,18 @@ impl GhostOverlay {
         for seq in self.ghost.push(ev, pointer) {
             ArrivalBoard::global().mark_arrived(seq);
         }
+    }
+
+    /// See [`Ghost::set_aim`].
+    #[allow(dead_code)] // contract: called by the presence layer
+    pub fn set_aim(&mut self, aim: Aim) {
+        self.ghost.set_aim(aim);
+    }
+
+    /// See [`Ghost::set_plan`].
+    #[allow(dead_code)] // contract: called by the presence layer
+    pub fn set_plan(&mut self, plan: Vec<PlanStep>) {
+        self.ghost.set_plan(plan);
     }
 
     /// Animates and presents one frame; returns when the next frame is due
