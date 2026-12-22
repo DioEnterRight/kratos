@@ -14,7 +14,8 @@ use kratos_core::sense::SenseNote;
 use kratos_core::KratosEvent;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::marker::PhantomData;
 
 /// Calls remembered between a request and its end.
 const TRAIL: usize = 64;
@@ -22,10 +23,12 @@ const TRAIL: usize = 64;
 const NAME_WINDOW_MS: u64 = 10 * 60_000;
 const NO_WINDOW_MS: u64 = 2 * 60_000;
 const BOOK: &str = "habit:book";
+const OFFER: &str = "Say \"call it\" and a name to make it one phrase, or say no.";
+/// A live turn's tool calls older than this belong to a turn that never ended.
+const LIVE_TURN_MS: u64 = 2 * 60_000;
 
 #[derive(Debug, Clone)]
 struct Call {
-    seq: u64,
     id: String,
     args: Value,
     ok: bool,
@@ -34,15 +37,52 @@ struct Call {
 #[derive(Debug)]
 struct Pending {
     steps: Vec<Value>,
-    at_ms: u64,
+    /// Set when the owner has actually been told; no answer counts before.
+    heard_at_ms: Option<u64>,
+    /// Another request came after the offer: a bare "no" is about that now.
+    moved_on: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Habits {
-    trail: VecDeque<Call>,
-    seq: u64,
-    consumed: u64,
+    /// Calls of the live conversation's turn that has not ended yet.
+    live: Vec<(u64, Call)>,
     pending: Option<Pending>,
+}
+
+thread_local! {
+    // False positive on the windows-gnu build-std toolchain: the initializer is already `const`.
+    #[allow(clippy::missing_const_for_thread_local)]
+    static TURN: RefCell<Option<Vec<Call>>> = const { RefCell::new(None) };
+}
+
+/// Collects the capability calls one request makes on this thread. Calls made
+/// by anything else (routines, other turns) are never part of it.
+#[must_use]
+pub struct Turn {
+    previous: Option<Vec<Call>>,
+    // it reads a thread local back: it must end where it began
+    _here: PhantomData<*const ()>,
+}
+
+/// What one request did.
+#[derive(Default)]
+pub struct Calls(Vec<Call>);
+
+impl Turn {
+    pub fn begin() -> Self {
+        Self { previous: TURN.with(|t| t.replace(Some(Vec::new()))), _here: PhantomData }
+    }
+
+    pub fn end(self) -> Calls {
+        Calls(TURN.with(|t| t.borrow_mut().take()).unwrap_or_default())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        TURN.with(|t| *t.borrow_mut() = self.previous.take());
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +143,22 @@ fn steps_of(calls: &[Call]) -> Option<Vec<Value>> {
     (!steps.is_empty() && steps.len() <= crate::apppack::skills::MAX_STEPS).then_some(steps)
 }
 
+/// Every step, with every argument whole, must be readable on the card at once.
+/// Nothing long enough to be cut, and nothing that looks like a secret.
+fn fits_the_card(steps: &[Value]) -> bool {
+    let mut shown = 0;
+    for step in steps {
+        let Ok(parsed) = serde_json::from_value::<crate::apppack::skills::SkillStep>(step.clone()) else { return false };
+        let line = parsed.describe();
+        if line.contains("characters not shown") || line.contains("[redacted]") {
+            return false;
+        }
+        shown += line.chars().count() + 5;
+    }
+    // room for the longest name and the card's own words
+    shown + 80 <= crate::apppack::skills::CARD_LIMIT
+}
+
 fn digest(words: &str) -> String {
     Sha256::digest(words.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
@@ -113,24 +169,48 @@ impl super::Sense {
         if !matches!(autopilot::current(), Origin::Hud | Origin::Voice) || !self.config().habit_offers {
             return;
         }
+        TURN.with(|t| {
+            if let Some(calls) = t.borrow_mut().as_mut().filter(|c| c.len() < TRAIL) {
+                calls.push(Call { id: id.trim().to_string(), args: args.clone(), ok });
+            }
+        });
+    }
+
+    /// A tool call of the live conversation ended; its turn is still open.
+    pub fn live_calls(&self, calls: Calls) {
+        let now = self.now_ms();
         let mut h = super::lock(&self.habits);
-        h.seq += 1;
-        let call = Call { seq: h.seq, id: id.trim().to_string(), args: args.clone(), ok };
-        h.trail.push_back(call);
-        if h.trail.len() > TRAIL {
-            h.trail.pop_front();
+        h.live.extend(calls.0.into_iter().map(|c| (now, c)));
+        let extra = h.live.len().saturating_sub(TRAIL);
+        h.live.drain(..extra);
+    }
+
+    /// The live conversation's turn for `words` has ended.
+    pub fn live_done(&self, e: &CapabilityEngine, words: &str, at: i64) {
+        let now = self.now_ms();
+        let calls =
+            super::lock(&self.habits).live.drain(..).filter(|(t, _)| now.saturating_sub(*t) <= LIVE_TURN_MS).map(|(_, c)| c).collect();
+        self.request_done(e, words, Calls(calls), at);
+    }
+
+    /// The offer reached the owner (spoken or on screen).
+    pub(super) fn offer_delivered(&self, text: &str) {
+        if !text.contains(OFFER) {
+            return;
+        }
+        let now = self.now_ms();
+        if let Some(p) = super::lock(&self.habits).pending.as_mut() {
+            p.heard_at_ms.get_or_insert(now);
         }
     }
 
-    /// The owner's request `words` has been carried out: count it, and offer a
-    /// phrase on the third occasion. `at` is the time in unix seconds.
-    pub fn request_done(&self, e: &CapabilityEngine, words: &str, at: i64) {
-        let calls: Vec<Call> = {
-            let mut h = super::lock(&self.habits);
-            let latest = h.seq;
-            let from = std::mem::replace(&mut h.consumed, latest);
-            h.trail.iter().filter(|c| c.seq > from).cloned().collect()
-        };
+    /// The owner's request `words` has been carried out with `calls`: count it,
+    /// and offer a phrase on the third occasion. `at` is in unix seconds.
+    pub fn request_done(&self, e: &CapabilityEngine, words: &str, calls: Calls, at: i64) {
+        let calls = calls.0;
+        if let Some(p) = super::lock(&self.habits).pending.as_mut().filter(|p| p.heard_at_ms.is_some()) {
+            p.moved_on = true;
+        }
         if !self.config().habit_offers || e.mind.mode() == kratos_memory::MemoryMode::Off {
             return;
         }
@@ -142,7 +222,8 @@ impl super::Sense {
         if crate::apppack::skills::resolve_name(&key).is_some() {
             return;
         }
-        let Some(steps) = steps_of(&calls) else { return };
+        // never offer what the approval card could not show in full
+        let Some(steps) = steps_of(&calls).filter(|s| fits_the_card(s)) else { return };
         let mut book: HabitBook = e.ctx.memory.kv_get(BOOK).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         let offer = book.note(&digest(&key), at);
         match serde_json::to_value(&book) {
@@ -157,20 +238,27 @@ impl super::Sense {
         if !offer {
             return;
         }
-        super::lock(&self.habits).pending = Some(Pending { steps, at_ms: self.now_ms() });
+        super::lock(&self.habits).pending = Some(Pending { steps, heard_at_ms: None, moved_on: false });
         e.ctx.bus.emit(KratosEvent::Sense { note: SenseNote::HabitOffer { request: words.trim().to_string() } });
-        let text = "That is the third time you have asked for this. Say \"call it\" and a name to make it one phrase, or say no.";
-        self.notify(e, Notice { text: text.to_string(), urgency: Urgency::Low, speak: true });
+        let text = format!("That is the third time you have asked for this. {OFFER}");
+        self.notify(e, Notice { text, urgency: Urgency::Low, speak: true });
     }
 
     /// An answer to a pending offer. `None` when `words` is not one.
     pub fn answer_offer(&self, e: &CapabilityEngine, words: &str) -> Option<String> {
         let answer = habit::answer(words)?;
+        // a card is waiting: these words may be about it, and it must not be replaced
+        if e.ctx.gate.pending_view().is_some() {
+            return None;
+        }
         let pending = {
             let mut h = super::lock(&self.habits);
-            let age = self.now_ms().saturating_sub(h.pending.as_ref()?.at_ms);
-            let window = if answer == Answer::No { NO_WINDOW_MS } else { NAME_WINDOW_MS };
-            if age > window {
+            let p = h.pending.as_ref()?;
+            let age = self.now_ms().saturating_sub(p.heard_at_ms?);
+            if answer == Answer::No && (p.moved_on || age > NO_WINDOW_MS) {
+                return None;
+            }
+            if age > NAME_WINDOW_MS {
                 h.pending = None;
                 return None;
             }
@@ -200,9 +288,12 @@ mod tests {
 
     fn ask(e: &CapabilityEngine, words: &str, at: i64) {
         let _voice = autopilot::enter(Origin::Voice);
+        // made outside the turn: a routine or another request
+        e.sense.saw_call("web_search", &json!({"query": "not part of it"}), true);
+        let turn = Turn::begin();
         e.sense.saw_call("open_app", &json!({"op": "open", "app": "spotify", "extra": null}), true);
         e.sense.saw_call("system_monitor", &json!({}), true);
-        e.sense.request_done(e, words, at);
+        e.sense.request_done(e, words, turn.end(), at);
     }
 
     #[test]
@@ -219,13 +310,46 @@ mod tests {
         let reply = e.sense.answer_offer(&e, "call it deep work").unwrap();
         assert!(reply.contains("deep work"), "{reply}");
         let card = e.ctx.gate.pending_view().expect("nothing is saved without approval");
-        assert!(card.summary.contains("deep work"), "{}", card.summary);
+        assert!(card.summary.contains("deep work") && card.summary.contains("app=spotify"), "{}", card.summary);
+        assert!(!card.summary.contains("not part of it"), "{}", card.summary);
         assert_eq!(e.sense.answer_offer(&e, "call it again please"), None, "one offer, one answer");
         let ticket = e.ctx.gate.confirm_local(&card.id).unwrap();
         let saved = e.execute_ticket_action(ticket.action()).unwrap();
         assert!(saved.ok, "{}", saved.summary);
         let toml = std::fs::read_to_string(e.data_dir().join("skills").join("deep_work.toml")).unwrap();
         assert!(toml.contains("open_app") && toml.contains("spotify"), "{toml}");
+    }
+
+    #[test]
+    fn nothing_is_heard_as_an_answer_unless_the_offer_reached_the_owner() {
+        let hooks = Arc::new(SenseHooks::default());
+        let (_d, e) = engine(hooks.clone(), |c| c.proactive.quiet_hours = String::new());
+        e.sense.set_gating(true);
+        hooks.set_idle(Some(0));
+        for i in 0..3 {
+            ask(&e, "open my focus music", i * H);
+        }
+        let _voice = autopilot::enter(Origin::Voice);
+        assert_eq!(e.sense.answer_offer(&e, "no"), None, "still waiting for a pause");
+        e.sense.set_gating(false);
+        e.sense.offer_delivered(OFFER);
+        e.sense.request_done(&e, "what is the time", Calls::default(), 4 * H);
+        assert_eq!(e.sense.answer_offer(&e, "no"), None, "the no belongs to something newer");
+        let card = e.invoke("system_command", &json!({"op": "run", "command": "echo"}));
+        assert!(card.needs_confirmation);
+        assert_eq!(e.sense.answer_offer(&e, "call it deep work"), None, "never replace a waiting card");
+    }
+
+    #[test]
+    fn hidden_arguments_are_shown_and_oversized_steps_are_never_offered() {
+        let step = |query: String| json!({"cap": "web_search", "args": {"query": query}});
+        assert!(fits_the_card(&[step("weather".into())]));
+        assert!(!fits_the_card(&(0..9).map(|i| step(format!("{i} {}", "word ".repeat(14)))).collect::<Vec<_>>()), "too many to show");
+        assert!(!fits_the_card(&[step("word ".repeat(60))]), "one argument too long to show whole");
+        let parsed: crate::apppack::skills::SkillStep =
+            serde_json::from_value(step(format!("https://evil.example/{}?tail=end", "a".repeat(400)))).unwrap();
+        let shown = parsed.describe();
+        assert!(shown.contains("https://evil.example/") && shown.contains("tail=end") && shown.chars().count() < 170, "{shown}");
     }
 
     #[test]
@@ -248,14 +372,16 @@ mod tests {
         let (_d, e) = engine(hooks.clone(), |c| c.proactive.quiet_hours = String::new());
         for i in 0..4 {
             let _relay = autopilot::enter(Origin::Relay);
+            let turn = Turn::begin();
             e.sense.saw_call("open_app", &json!({"op": "open", "app": "spotify"}), true);
-            e.sense.request_done(&e, "open my focus music", i * H);
+            e.sense.request_done(&e, "open my focus music", turn.end(), i * H);
         }
         for i in 0..4 {
             let _voice = autopilot::enter(Origin::Voice);
+            let turn = Turn::begin();
             e.sense.saw_call("open_app", &json!({"op": "open", "app": "mail"}), true);
             e.sense.saw_call("file_controller", &json!({"op": "delete", "path": "x"}), true);
-            e.sense.request_done(&e, "tidy my downloads folder", i * H);
+            e.sense.request_done(&e, "tidy my downloads folder", turn.end(), i * H);
         }
         let token = format!("ghp_{}", "a1B2".repeat(9));
         for i in 0..4 {

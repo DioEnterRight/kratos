@@ -9,6 +9,7 @@ mod away;
 pub mod clip;
 mod eta;
 mod habit;
+pub use habit::{Calls, Turn};
 mod phrases;
 mod settings;
 mod throw;
@@ -17,7 +18,7 @@ use crate::engine::CapabilityEngine;
 use crate::routines::SystemEvent;
 use kratos_core::sense::pause::{merge, Notice, PauseGate, Signals, Urgency, PAUSE_MS};
 use kratos_core::sense::{SenseConfig, SenseNote};
-use kratos_core::{CapabilityOutcome, FeedKind, KratosEvent, ToastLevel};
+use kratos_core::{AssistantMode, CapabilityOutcome, FeedKind, KratosEvent, ToastLevel};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
@@ -36,6 +37,8 @@ pub struct Sense {
     /// Set while a worker is pumping; without one, notices go out at once.
     gating: AtomicBool,
     focus_seq: AtomicU64,
+    /// The voice engine is hearing the owner right now.
+    hearing: AtomicBool,
     gate: Mutex<PauseGate>,
     timings: Mutex<std::collections::HashMap<String, Vec<u64>>>,
     habits: Mutex<habit::Habits>,
@@ -50,6 +53,7 @@ impl Sense {
             config: RwLock::new(config),
             gating: AtomicBool::new(false),
             focus_seq: AtomicU64::new(0),
+            hearing: AtomicBool::new(false),
             gate: Mutex::new(PauseGate::default()),
             timings: Mutex::default(),
             habits: Mutex::default(),
@@ -76,6 +80,12 @@ impl Sense {
     /// A worker started (or stopped) pumping.
     pub fn set_gating(&self, on: bool) {
         self.gating.store(on, Ordering::SeqCst);
+    }
+
+    /// The assistant's mode changed. In a continuous conversation the
+    /// microphone is always open: only LISTENING means someone is speaking.
+    pub fn observe_mode(&self, mode: AssistantMode) {
+        self.hearing.store(mode == AssistantMode::Listening, Ordering::SeqCst);
     }
 
     /// Platform events the features listen to.
@@ -166,7 +176,7 @@ impl Sense {
                 idle_ms: Self::input_idle_ms(e).unwrap_or(PAUSE_MS),
                 focus_seq: self.focus_seq.load(Ordering::Relaxed),
                 screen_busy: Self::screen_busy(e),
-                voice_busy,
+                voice_busy: voice_busy || self.hearing.load(Ordering::SeqCst),
             };
             lock(&self.gate).poll(self.now_ms(), signals).map(|(n, _)| n)
         } else {
@@ -181,6 +191,7 @@ impl Sense {
     fn deliver(&self, e: &CapabilityEngine, notice: &Notice) {
         let level = if notice.urgency == Urgency::Critical { ToastLevel::Critical } else { ToastLevel::Warning };
         e.ctx.bus.toast(level, notice.text.clone());
+        self.offer_delivered(&notice.text);
         if notice.speak && e.proactive.may_speak(e) {
             if let Err(err) = e.say(&notice.text) {
                 tracing::debug!("notice speech failed: {err}");
@@ -223,6 +234,21 @@ mod tests {
         e.sense.pump(&e, false);
         assert_eq!(hooks.spoken(), vec!["Standup in 10 minutes. Also: Disk C: 6% free.".to_string()]);
         assert_eq!(e.sense.waiting(), 0);
+    }
+
+    #[test]
+    fn nothing_is_said_while_the_owner_is_speaking() {
+        let hooks = Arc::new(SenseHooks::default());
+        let (_d, e) = engine(hooks.clone(), day);
+        e.sense.set_gating(true);
+        hooks.set_idle(Some(PAUSE_MS + 1));
+        e.sense.observe_mode(AssistantMode::Listening);
+        alert(&e, AlertKind::Disk, "disk:C", "Disk C: 6% free.");
+        e.sense.pump(&e, false);
+        assert!(hooks.spoken().is_empty());
+        e.sense.observe_mode(AssistantMode::Idle);
+        e.sense.pump(&e, false);
+        assert_eq!(hooks.spoken().len(), 1);
     }
 
     #[test]

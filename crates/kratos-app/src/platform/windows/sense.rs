@@ -10,10 +10,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowPlacement, IsIconic, IsWindow, IsZoomed, RegisterClassW,
-    ShowWindowAsync, HWND_MESSAGE, MSG, SW_MAXIMIZE, WINDOWPLACEMENT, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowPlacement, IsIconic, IsWindow, IsZoomed,
+    PostThreadMessageW, RegisterClassW, ShowWindowAsync, HWND_MESSAGE, MSG, SW_MAXIMIZE, WINDOWPLACEMENT, WM_CLIPBOARDUPDATE, WM_QUIT,
+    WNDCLASSW,
 };
 
 /// Time since the last keyboard or pointer input (never what it was).
@@ -40,7 +42,7 @@ pub fn input_idle() -> Result<Value> {
 
 /// The front app window (never KRATOS's own), for "throw this".
 pub fn active_app_window() -> Result<Value> {
-    let hwnd = windows_mgmt::front_app_window().ok_or_else(|| KratosError::Denied("there is no app window to move".into()))?;
+    let hwnd = windows_mgmt::focused_app_window().ok_or_else(|| KratosError::Denied("there is no app window to move".into()))?;
     // SAFETY: plain queries on a window that was just enumerated.
     let (iconic, maximized) = unsafe { (IsIconic(hwnd) != 0, IsZoomed(hwnd) != 0) };
     if iconic {
@@ -151,11 +153,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// The clipboard thread; dropping it unregisters the listener and ends it.
+pub struct ClipboardWatch {
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ClipboardWatch {
+    fn drop(&mut self) {
+        // SAFETY: posts a message; a thread that has gone makes it a no-op.
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } != 0;
+        if let Some(thread) = self.thread.take().filter(|_| posted) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Report every clipboard change while `wanted` says so. Event driven: the
 /// thread sleeps in `GetMessageW` until Windows posts a change.
-pub fn watch_clipboard(wanted: impl Fn() -> bool + Send + 'static, on_copy: impl Fn(String, u64, bool) + Send + 'static) -> Result<()> {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<bool>();
-    std::thread::Builder::new()
+pub fn watch_clipboard(
+    wanted: impl Fn() -> bool + Send + 'static,
+    on_copy: impl Fn(String, u64, bool) + Send + 'static,
+) -> Result<ClipboardWatch> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<u32>>();
+    let thread = std::thread::Builder::new()
         .name("kratos-clipboard".into())
         .spawn(move || {
             ON_COPY.with(|s| *s.borrow_mut() = Some((Box::new(wanted), Box::new(on_copy))));
@@ -185,7 +206,8 @@ pub fn watch_clipboard(wanted: impl Fn() -> bool + Send + 'static, on_copy: impl
             };
             // SAFETY: `hwnd` is our window (checked for null first).
             let listening = !hwnd.is_null() && unsafe { AddClipboardFormatListener(hwnd) } != 0;
-            let _ = ready_tx.send(listening);
+            // SAFETY: no arguments.
+            let _ = ready_tx.send(listening.then(|| unsafe { GetCurrentThreadId() }));
             if !listening {
                 return;
             }
@@ -195,11 +217,13 @@ pub fn watch_clipboard(wanted: impl Fn() -> bool + Send + 'static, on_copy: impl
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     DispatchMessageW(&msg);
                 }
+                RemoveClipboardFormatListener(hwnd);
+                DestroyWindow(hwnd);
             }
         })
         .map_err(|e| KratosError::Backend(format!("could not start the clipboard thread: {e}")))?;
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(true) => Ok(()),
+        Ok(Some(thread_id)) => Ok(ClipboardWatch { thread_id, thread: Some(thread) }),
         _ => Err(KratosError::Backend("Windows did not register the clipboard listener".into())),
     }
 }

@@ -601,9 +601,18 @@ impl KratosRuntime {
         self.voice().is_some_and(|v| v.status().speaking.load(Ordering::SeqCst))
     }
 
-    /// KRATOS is in the middle of a spoken exchange.
+    /// The microphone is open (in continuous mode: all the time).
+    pub fn mic_open(&self) -> bool {
+        self.voice().is_some_and(|v| v.status().listening.load(Ordering::SeqCst))
+    }
+
+    /// A spoken answer is being worked out or played. An open microphone alone
+    /// does not count; the sense features hear speech through the mode.
     pub fn voice_busy(&self) -> bool {
-        self.voice().is_some_and(|v| v.status().is_busy())
+        self.voice().is_some_and(|v| {
+            let status = v.status();
+            status.speaking.load(Ordering::SeqCst) || status.thinking.load(Ordering::SeqCst)
+        })
     }
 
     /// Nothing is running, listening, speaking or awaiting a confirmation and
@@ -734,11 +743,13 @@ impl KratosRuntime {
                 elapsed_ms: 0.0,
             };
         }
+        let turn = kratos_actions::sense::Turn::begin();
         let reply = self.agent.handle(text, Source::Hud);
+        let calls = turn.end();
         if self.speak_replies() && !reply.text.trim().is_empty() {
             self.speak(&reply.text);
         }
-        crate::sense::done(&self.engine, text);
+        crate::sense::done(&self.engine, text, calls);
         reply
     }
 
@@ -763,7 +774,7 @@ impl KratosRuntime {
         self.spawn("relay", |rt| rt.relay_loop());
         self.spawn("proactive", crate::proactive::run);
         self.spawn("plans", crate::proactive::run_plans);
-        crate::sense::start(self);
+        self.spawn("sense", crate::sense::run);
         self.start_safety_listener(true);
         self.boot(opts);
     }
@@ -1589,9 +1600,10 @@ impl VoiceHost for AppVoiceHost {
         if let Some(line) = crate::sense::claim(&self.agent.engine, text, kratos_core::autopilot::Origin::Voice) {
             return line;
         }
+        let turn = kratos_actions::sense::Turn::begin();
         crate::speculate::commit_final(&self.agent, text);
         let line = self.agent.handle(text, Source::Voice).text;
-        crate::sense::done(&self.agent.engine, text);
+        crate::sense::done(&self.agent.engine, text, turn.end());
         line
     }
 
@@ -1614,7 +1626,10 @@ impl VoiceHost for AppVoiceHost {
         // the realtime voice model acts on what the user just said
         let (result, out) = {
             let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
-            self.agent.execute_tool(&call)
+            let turn = kratos_actions::sense::Turn::begin();
+            let done = self.agent.execute_tool(&call);
+            engine.sense.live_calls(turn.end());
+            done
         };
         if traced {
             kratos_core::latency::finish();
@@ -1731,7 +1746,7 @@ impl VoiceHost for AppVoiceHost {
         crate::memory::on_live_turn(&self.agent, user, reply);
         match crate::sense::claim(&self.agent.engine, user, kratos_core::autopilot::Origin::Voice) {
             Some(line) => self.agent.engine.ctx.bus.toast(kratos_core::ToastLevel::Info, line),
-            None => crate::sense::done(&self.agent.engine, user),
+            None => crate::sense::live_done(&self.agent.engine, user),
         }
         // A live exchange is user activity; a spoken lock phrase still seals
         // or unseals the HUD (the Live model answered it in its own words).

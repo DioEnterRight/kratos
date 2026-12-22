@@ -6,9 +6,10 @@
 
 use crate::runtime::KratosRuntime;
 use kratos_core::sense::cue::{render, Cue, CueMapper, Heard, SAMPLE_RATE};
+use kratos_core::KratosEvent;
 use kratos_voice::{start_streaming_player, StreamingPlayer};
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,24 +22,52 @@ fn min_gap(cue: Cue) -> Duration {
     Duration::from_millis(if cue == Cue::Listen { 5_000 } else { 700 })
 }
 
-pub fn start(rt: &Arc<KratosRuntime>) {
-    let (tx, rx) = channel::<Heard>();
-    let weak = Arc::downgrade(rt);
-    let spawned = std::thread::Builder::new().name("kratos-sounds".into()).spawn(move || run(&rx, &weak));
-    if let Err(e) = spawned {
-        tracing::warn!("sounds unavailable: {e}");
-        return;
-    }
-    let mapper = Mutex::new(CueMapper::default());
-    rt.bus.set_tap(Arc::new(move |event| {
-        let heard = mapper.lock().unwrap_or_else(|p| p.into_inner()).observe(event);
-        if let Some(heard) = heard {
-            let _ = tx.send(heard);
-        }
-    }));
+enum Msg {
+    Event(Heard),
+    Quit,
 }
 
-fn run(rx: &Receiver<Heard>, rt: &Weak<KratosRuntime>) {
+/// The sound thread; dropping it ends the thread and closes the output.
+pub struct Sounds {
+    tx: Sender<Msg>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Sounds {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Msg::Quit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub fn start(rt: &Arc<KratosRuntime>) -> Option<Sounds> {
+    let (tx, rx) = channel::<Msg>();
+    let weak = Arc::downgrade(rt);
+    let spawned = std::thread::Builder::new().name("kratos-sounds".into()).spawn(move || run(&rx, &weak));
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(e) => {
+            tracing::warn!("sounds unavailable: {e}");
+            return None;
+        }
+    };
+    let mapper = Mutex::new(CueMapper::default());
+    let (weak, events) = (Arc::downgrade(rt), tx.clone());
+    rt.bus.set_tap(Arc::new(move |event| {
+        if let (KratosEvent::Mode { mode }, Some(rt)) = (event, weak.upgrade()) {
+            rt.engine.sense.observe_mode(*mode);
+        }
+        let heard = mapper.lock().unwrap_or_else(|p| p.into_inner()).observe(event);
+        if let Some(heard) = heard {
+            let _ = events.send(Msg::Event(heard));
+        }
+    }));
+    Some(Sounds { tx, thread: Some(thread) })
+}
+
+fn run(rx: &Receiver<Msg>, rt: &Weak<KratosRuntime>) {
     let mut player: Option<StreamingPlayer> = None;
     let mut waiting: Option<(Cue, Instant)> = None;
     let mut last: HashMap<Cue, Instant> = HashMap::new();
@@ -47,6 +76,11 @@ fn run(rx: &Receiver<Heard>, rt: &Weak<KratosRuntime>) {
         let next = match timeout {
             Some(t) => rx.recv_timeout(t),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let next = match next {
+            Ok(Msg::Event(heard)) => Ok(heard),
+            Ok(Msg::Quit) => return,
+            Err(e) => Err(e),
         };
         let due = match next {
             Ok(Heard::Play { cue, after_ms: 0 }) => {
@@ -76,8 +110,10 @@ fn run(rx: &Receiver<Heard>, rt: &Weak<KratosRuntime>) {
             continue;
         }
         let cfg = rt.engine.sense.config();
-        // never over KRATOS's own voice, never where silence was asked for
-        if !cfg.sounds || rt.speaking() || !rt.engine.proactive.may_sound(&rt.engine) {
+        // Never over KRATOS's own voice, never where silence was asked for, and
+        // never into an open microphone: the voice engine cannot yet be told
+        // that a cue is its own sound and not speech.
+        if !cfg.sounds || rt.speaking() || rt.mic_open() || !rt.engine.proactive.may_sound(&rt.engine) {
             continue;
         }
         let samples = render(cue, cfg.sound_volume);

@@ -30,7 +30,7 @@ pub mod onecore_tts;
 mod power;
 pub(crate) mod secrets;
 mod sense;
-pub use sense::watch_clipboard;
+pub use sense::{watch_clipboard, ClipboardWatch};
 mod shell;
 pub mod speech_rec;
 mod sysctl;

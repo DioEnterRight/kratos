@@ -64,13 +64,17 @@ pub fn start_triggers(_tx: std::sync::mpsc::Sender<kratos_actions::routines::Sys
 /// Report every clipboard change while `wanted` says so: the text, the time
 /// since the last input, and whether KRATOS wrote it. Windows only.
 #[cfg(target_os = "windows")]
-pub fn watch_clipboard(wanted: impl Fn() -> bool + Send + 'static, on_copy: impl Fn(String, u64, bool) + Send + 'static) -> Result<()> {
-    windows::watch_clipboard(wanted, on_copy)
-}
+pub use windows::{watch_clipboard, ClipboardWatch};
 
 #[cfg(not(target_os = "windows"))]
-pub fn watch_clipboard(_wanted: impl Fn() -> bool + Send + 'static, _on_copy: impl Fn(String, u64, bool) + Send + 'static) -> Result<()> {
-    Ok(())
+pub struct ClipboardWatch;
+
+#[cfg(not(target_os = "windows"))]
+pub fn watch_clipboard(
+    _wanted: impl Fn() -> bool + Send + 'static,
+    _on_copy: impl Fn(String, u64, bool) + Send + 'static,
+) -> Result<ClipboardWatch> {
+    Ok(ClipboardWatch)
 }
 
 /// Watch exactly these folders for `file_changed` routines. Windows only.
