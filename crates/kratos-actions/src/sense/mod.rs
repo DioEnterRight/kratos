@@ -9,7 +9,9 @@ mod away;
 pub mod clip;
 mod eta;
 mod habit;
+mod phrases;
 mod settings;
+mod throw;
 
 use crate::engine::CapabilityEngine;
 use crate::routines::SystemEvent;
@@ -20,6 +22,9 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::Instant;
+
+/// The fast path for the sense features' phrases.
+pub(crate) use phrases::intent as phrase;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())

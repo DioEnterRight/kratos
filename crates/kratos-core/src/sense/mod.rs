@@ -9,6 +9,7 @@ pub mod cue;
 pub mod eta;
 pub mod habit;
 pub mod pause;
+pub mod screen;
 
 use serde::{Deserialize, Serialize};
 
