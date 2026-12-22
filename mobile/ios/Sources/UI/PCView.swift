@@ -258,7 +258,7 @@ struct PCView: View {
         .padding(.horizontal, Theme.margin)
         .padding(.top, 8)
         .padding(.bottom, 4)
-        .background(.bar)
+        .background(Theme.background)
         .sensoryFeedback(.warning, trigger: stops)
     }
 

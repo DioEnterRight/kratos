@@ -86,13 +86,17 @@ struct ConfirmPairView: View {
                     .font(.title2.weight(.semibold))
                     .multilineTextAlignment(.center)
                     .accessibilityAddTraits(.isHeader)
+                // Above the fold, also in large text.
+                if let old = model.link.pc {
+                    Text("This replaces the pairing with \(old.name).")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                }
                 VStack(alignment: .leading, spacing: 12) {
                     point("bubble.left.and.text.bubble.right", "This iPhone can ask the PC, see its screen and share the clipboard.")
                     point("iphone", "The PC can do a few safe things here, like a timer or the torch. You can switch each one off.")
                     point("lock", "Only continue if this is your own PC and you just asked for the code.")
-                }
-                if let old = model.link.pc {
-                    Text("This replaces the pairing with \(old.name).").font(.footnote).foregroundStyle(.orange)
                 }
                 Text((link.hosts.count == 1 ? "Address " : "Addresses ") + link.hosts.joined(separator: ", "))
                     .font(.footnote)

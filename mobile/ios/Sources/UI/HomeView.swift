@@ -198,7 +198,7 @@ struct HomeView: View {
         }
         .padding(.horizontal, Theme.margin)
         .padding(.vertical, 8)
-        .background(.bar)
+        .background(Theme.background)
     }
 
     /// Microphone, or send while there is text, or stop while listening.

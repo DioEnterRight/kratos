@@ -1,14 +1,19 @@
 # Install KRATOS on an iPhone
 
-The CI build is an **unsigned** `kratos-ios-unsigned.ipa`. iOS will not run it as is: sign it with your own Apple ID.
+iOS 17 or later. The CI build is an **unsigned** `kratos-ios-unsigned.ipa`, so iOS will not run it as downloaded. Sign it with your own Apple ID.
 
-1. Download `kratos-ios-unsigned.ipa` (and `.sha256`) from the latest release or the `kratos-ios` CI artifact. Check `shasum -a 256`.
-2. Sideload with one of:
-   - **Xcode** (Mac): Window > Devices and Simulators, add the iPhone, drag the ipa in after re-signing, or build `mobile/ios` yourself with your team.
-   - **AltStore** (Windows/Mac): install AltServer on the PC, then AltStore on the phone, then open the ipa in AltStore.
-   - **Sideloadly** (Windows/Mac): drag the ipa in, enter your Apple ID, press Start.
-3. On the phone: Settings > General > VPN & Device Management > trust your Apple ID. Enable Developer Mode if asked.
+1. Download `kratos-ios-unsigned.ipa` and its `.sha256` from the latest release or the `kratos-ios` CI artifact. Check it with `shasum -a 256 -c kratos-ios-unsigned.ipa.sha256` (Windows: `Get-FileHash`).
+2. Install it one of these ways:
+   - **AltStore** (Windows or Mac): install AltServer on the computer, AltStore on the phone, then open the ipa in AltStore.
+   - **Sideloadly** (Windows or Mac): drag the ipa in, enter your Apple ID, press Start.
+   - **Xcode** (Mac, builds from source instead of using the ipa): `brew install xcodegen`, then `cd mobile/ios && xcodegen`, open `Kratos.xcodeproj`, pick your team under Signing and press Run.
+3. On the phone, trust your Apple ID under Settings > General > VPN & Device Management, and turn on Developer Mode if asked.
 
-A free Apple ID signs apps for **7 days** (3 apps max). Re-sign before it expires. A paid developer account lasts a year.
+A free Apple ID signs apps for **7 days** (3 apps at most), so re-sign before then. A paid developer account lasts a year.
 
-Pairing: Settings > Pair a PC, scan the QR on the PC (same Wi-Fi). Allow Local Network when asked.
+## Pair with your PC
+
+Open the **PC** tab, press **Pair a PC** and scan the code your PC shows. Both must be on the same network. Allow Local Network when asked.
+
+- Timers, the torch and the other phone actions are on by default. The clipboard and opening links are off: turn them on under Settings > What the PC may do here.
+- iOS pauses the link while KRATOS is in the background. It reconnects when you come back.
