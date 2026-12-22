@@ -15,6 +15,7 @@
 use super::overlay::overlay_extras;
 use super::paint::{Painter, PanelContent};
 use super::panel::{self, CaptionGeom, MenuShape, PanelItem, PanelLayout};
+use super::pill_view;
 use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
 use super::store::{self, Corner};
 use super::OrbInput;
@@ -310,12 +311,12 @@ impl Scene {
                 };
                 (Some(view), None)
             }
-            Shot::Caption { geom, text } => {
+            Shot::Caption { geom, set } => {
                 let content = PanelContent {
                     mode: None,
                     clock: String::new(),
                     layout: None,
-                    caption: Some((text.to_string(), geom.pill)),
+                    caption: Some((set.clone(), geom.pill)),
                     scale: 1.0,
                     size,
                 };
@@ -325,6 +326,7 @@ impl Scene {
             }
         };
         let frame = StageFrame {
+            satellites: Default::default(),
             center,
             orb_radius: r,
             window_radius: SIDE as f32 * 0.5,
@@ -346,7 +348,7 @@ impl Scene {
 pub(super) enum Shot<'a> {
     Orb,
     Menu { layout: &'a PanelLayout, progress: f32, colour: f32, hover: Option<PanelItem> },
-    Caption { geom: CaptionGeom, text: &'a str },
+    Caption { geom: CaptionGeom, set: &'a pill_view::Set },
 }
 
 /// A laptop desktop with a taskbar strip.
@@ -564,10 +566,12 @@ fn render_orb_gallery() {
 
     // 2b. the caption under a speaking orb
     let text = panel::caveman_summary("Sure! I've opened Spotify and queued your focus playlist.");
-    let width = scene.painter.caption_width(&text, 1.0);
-    let geom = CaptionGeom::compute(WORK, origin, SIDE, 1.0, width);
+    let pill = super::pill::PillInfo { state: super::pill::PillState::Speaking, ..Default::default() };
+    let capsule = pill_view::Capsule::compose(&pill, Some(&text), false).expect("speaking shows a pill");
+    let set = pill_view::set(&scene.painter, &capsule, 1.0);
+    let geom = CaptionGeom::place(WORK, origin, SIDE, 1.0, set.size, None);
     let size = ((geom.window[2] - geom.window[0]) as u32, (geom.window[3] - geom.window[1]) as u32);
-    let tile = scene.render(&gpu, size, geom.orb, &states()[3].input, Shot::Caption { geom, text: &text });
+    let tile = scene.render(&gpu, size, geom.orb, &states()[3].input, Shot::Caption { geom, set: &set });
     let mut bg = desktop_bg(false);
     place(&mut bg, &tile, size, [geom.window[0], geom.window[1]]);
     let (img, w, h) = crop(&bg, corner_crop, 2);

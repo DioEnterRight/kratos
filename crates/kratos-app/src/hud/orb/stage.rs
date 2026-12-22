@@ -11,6 +11,7 @@ use super::paint::Canvas;
 use super::panel::{MenuShape, PanelItem, PanelLayout, MAX_SWATCHES, PETALS};
 use super::render::OrbRenderer;
 use super::OrbInput;
+use crate::hud::frame::{TaskPhase, MAX_TASKS};
 use bytemuck::{Pod, Zeroable};
 
 pub const BLOOM_WGSL: &str = include_str!("../shaders/orb_bloom.wgsl");
@@ -39,6 +40,10 @@ pub struct PresentUniforms {
     pub petals: [[f32; 4]; PETALS],
     pub dots: [[f32; 4]; MAX_SWATCHES],
     pub dot_colors: [[f32; 4]; MAX_SWATCHES],
+    /// Task satellites: centre x, y (px), visibility, depth (>0 in front).
+    pub sats: [[f32; 4]; MAX_TASKS],
+    /// Phase (0 running, 1 needs you, 2 done, 3 failed), progress (-1 unknown), radius (px).
+    pub sat_info: [[f32; 4]; MAX_TASKS],
 }
 
 /// Uniform block of `orb_bloom.wgsl`.
@@ -116,10 +121,44 @@ pub struct StageFrame<'a> {
     pub caption: Option<([f32; 4], f32)>,
     /// Press flash 0..1.
     pub press: f32,
+    /// Task satellites around the orb (see [`satellite_marks`]).
+    pub satellites: [[[f32; 4]; MAX_TASKS]; 2],
+}
+
+/// Orbit radius of a running task, in orb radii.
+const SAT_ORBIT: f32 = 1.42;
+
+/// Screen marks of the orbiting tasks around an orb of `orb_radius` px at
+/// `center`, kept inside `window_radius`: `[sats, sat_info]` as uniforms.
+pub fn satellite_marks(
+    orbit: &crate::hud::core::Orbit,
+    center: [f32; 2],
+    orb_radius: f32,
+    window_radius: f32,
+    scale: f32,
+) -> [[[f32; 4]; MAX_TASKS]; 2] {
+    let mut out = [[[0.0; 4]; MAX_TASKS]; 2];
+    for (i, sat) in orbit.visible().enumerate().take(MAX_TASKS) {
+        let attention = matches!(sat.phase(), TaskPhase::NeedsYou | TaskPhase::Failed);
+        let size = if attention { 4.2 } else { 3.2 } * scale.max(0.5);
+        let (at, depth) = crate::hud::core::orbit_point(sat.angle, sat.radius / crate::hud::core::ORBIT_R);
+        let reach = (orb_radius * SAT_ORBIT).min(window_radius - size - 4.0 * scale);
+        out[0][i] = [center[0] + at[0] * reach, center[1] + at[1] * reach, sat.alpha.clamp(0.0, 1.0), depth];
+        let phase = match sat.phase() {
+            TaskPhase::Running => 0.0,
+            TaskPhase::NeedsYou => 1.0,
+            TaskPhase::Done => 2.0,
+            TaskPhase::Failed => 3.0,
+        };
+        out[1][i] = [phase, sat.progress().map_or(-1.0, |p| p.clamp(0.0, 1.0)), size, scale.max(0.5)];
+    }
+    out
 }
 
 struct Targets {
     size: (u32, u32),
+    /// The blur passes' uniforms have been written.
+    written: bool,
     hdr: wgpu::TextureView,
     passes: Vec<BloomPass>,
 }
@@ -128,7 +167,8 @@ struct BloomPass {
     gauss: bool,
     dst: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
-    _uniforms: wgpu::Buffer,
+    buffer: wgpu::Buffer,
+    uniforms: BlurUniforms,
 }
 
 /// Size of each level of the bloom chain for a `w`×`h` output.
@@ -367,14 +407,13 @@ impl OrbStage {
         let (_, eighth_b) = sampled_texture(device, "kratos-orb-eighth-b", eighth, STAGE_FORMAT);
         let pass = |gauss: bool, src: &wgpu::TextureView, src_size: (u32, u32), dst: &wgpu::TextureView, dir: [f32; 2]| {
             let uniforms = BlurUniforms { texel: [1.0 / src_size.0 as f32, 1.0 / src_size.1 as f32], dir };
-            let buffer = wgpu::util::DeviceExt::create_buffer_init(
-                device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some("kratos-orb-bloom"),
-                    contents: bytemuck::bytes_of(&uniforms),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                },
-            );
+            // written at every render: mapping at creation panics on a lost device
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kratos-orb-bloom"),
+                size: std::mem::size_of::<BlurUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("kratos-orb-bloom"),
                 layout: bloom_bgl,
@@ -384,7 +423,7 @@ impl OrbStage {
                     wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
                 ],
             });
-            BloomPass { gauss, dst: dst.clone(), bind_group, _uniforms: buffer }
+            BloomPass { gauss, dst: dst.clone(), bind_group, buffer, uniforms }
         };
         let passes = vec![
             pass(false, &hdr, size, &half_t, [0.0, 0.0]),
@@ -395,7 +434,7 @@ impl OrbStage {
             pass(true, &eighth_t, eighth, &eighth_h, [1.6, 0.0]),
             pass(true, &eighth_h, eighth, &eighth_b, [0.0, 1.6]),
         ];
-        (Targets { size, hdr, passes }, [quarter_b, eighth_b])
+        (Targets { size, written: false, hdr, passes }, [quarter_b, eighth_b])
     }
 
     /// Rebuilds the size-dependent targets when the window size changes.
@@ -464,6 +503,12 @@ impl OrbStage {
         queue.write_buffer(&self.present_ubo, 0, bytemuck::bytes_of(&present));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kratos-orb-frame") });
         self.renderer.record(&mut encoder, &self.targets.hdr, true);
+        if !self.targets.written {
+            for pass in &self.targets.passes {
+                queue.write_buffer(&pass.buffer, 0, bytemuck::bytes_of(&pass.uniforms));
+            }
+            self.targets.written = true;
+        }
         for pass in &self.targets.passes {
             let mut rp = begin(&mut encoder, "kratos-orb-bloom", &pass.dst);
             rp.set_pipeline(if pass.gauss { &self.gauss } else { &self.down });
@@ -527,6 +572,8 @@ pub fn present_uniforms(size: (u32, u32), mode: OutputMode, format: wgpu::Textur
         ui: [-1.0, -1.0, -1.0, 0.0],
         ..PresentUniforms::default()
     };
+    u.sats = frame.satellites[0];
+    u.sat_info = frame.satellites[1];
     if let Some((pill, alpha)) = frame.caption {
         u.caption = pill;
         u.extra[3] = finite01(alpha);
@@ -604,7 +651,7 @@ mod tests {
         assert_eq!(global_size(&module("orb", ORB_WGSL), "u") as usize, std::mem::size_of::<OrbUniforms>());
         assert_eq!(global_size(&module("present", PRESENT_WGSL), "p") as usize, std::mem::size_of::<PresentUniforms>());
         assert_eq!(global_size(&module("bloom", BLOOM_WGSL), "b") as usize, std::mem::size_of::<BlurUniforms>());
-        assert_eq!(std::mem::size_of::<PresentUniforms>(), (11 + PETALS + 2 * MAX_SWATCHES) * 16);
+        assert_eq!(std::mem::size_of::<PresentUniforms>(), (11 + PETALS + 2 * MAX_SWATCHES + 2 * MAX_TASKS) * 16);
         let limits = wgpu::Limits::downlevel_defaults();
         for size in [std::mem::size_of::<OrbUniforms>(), std::mem::size_of::<PresentUniforms>()] {
             assert!(size as u64 <= limits.max_uniform_buffer_binding_size && size % 16 == 0);
@@ -642,6 +689,7 @@ mod tests {
     fn present_uniforms_carry_the_menu_caption_and_mode() {
         let input = OrbInput { event_pulse: 1.0, time: 75.0, ..OrbInput::default() };
         let collapsed = StageFrame {
+            satellites: Default::default(),
             center: [60.0, 60.0],
             orb_radius: 36.0,
             window_radius: 60.0,

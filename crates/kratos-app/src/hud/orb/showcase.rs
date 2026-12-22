@@ -16,11 +16,14 @@ use super::gallery::{composite, gpu, read_rgba, save_rgb, wallpaper, Gpu, Labels
 use super::overlay::overlay_extras;
 use super::paint::{Canvas, Painter, PanelContent};
 use super::panel::CaptionGeom;
+use super::pill::{PillInfo, PillState};
+use super::pill_view::{self, Capsule};
 use super::sim::{self, Sim, DT};
-use super::stage::{OrbStage, OutputMode, StageFrame, ORB_FRACTION};
+use super::stage::{satellite_marks, OrbStage, OutputMode, StageFrame, ORB_FRACTION};
 use super::store::{self, Corner};
 use super::OrbInput;
-use crate::hud::ghost::{Ghost, Marks, Monitor, PointerEvent};
+use crate::hud::frame::{OrbitTask, OrbitTasks, TaskPhase};
+use crate::hud::ghost::{Aim, Ghost, Marks, Monitor, PlanStep, PointerEvent};
 use crate::hud::gpu::Renderer;
 use crate::hud::text::TextRenderer;
 use kratos_core::agent_pointer::PointerKind;
@@ -223,8 +226,8 @@ fn desktop(painter: &Painter, kind: &str, w: u32, h: u32, s: f32) -> Img {
                 let (u, v) = (x as f32 / (90.0 * s), y as f32 / (70.0 * s));
                 let c = [(u * 1.3 + v).sin(), (u * 0.7 - v * 1.9 + 2.0).sin(), (u * 2.1 + v * 0.4 + 4.0).sin()];
                 let i = ((y * pw + x) * 3) as usize;
-                for k in 0..3 {
-                    img.px[i + k] = (128.0 + 105.0 * c[k]) as u8;
+                for (px, c) in img.px[i..i + 3].iter_mut().zip(c) {
+                    *px = (128.0 + 105.0 * c) as u8;
                 }
             }
         }
@@ -288,34 +291,74 @@ struct OverlayState {
     name: &'static str,
     mode: usize,
     level: f32,
-    text: &'static str,
+    pill: PillState,
+    step: &'static str,
+    caption: &'static str,
+    looking: bool,
     approval: bool,
+    tasks: &'static [(TaskPhase, Option<f32>)],
 }
 
-const fn state(name: &'static str, mode: usize, level: f32, text: &'static str, approval: bool) -> OverlayState {
-    OverlayState { name, mode, level, text, approval }
+impl OverlayState {
+    const fn new(name: &'static str, mode: usize, level: f32, pill: PillState) -> Self {
+        Self { name, mode, level, pill, step: "", caption: "", looking: false, approval: false, tasks: &[] }
+    }
+
+    const fn step(mut self, step: &'static str) -> Self {
+        self.step = step;
+        self
+    }
+
+    const fn caption(mut self, caption: &'static str) -> Self {
+        self.caption = caption;
+        self
+    }
+
+    const fn tasks(mut self, tasks: &'static [(TaskPhase, Option<f32>)]) -> Self {
+        self.tasks = tasks;
+        self
+    }
 }
 
-const OVERLAY_STATES: [OverlayState; 8] = [
-    state("ready", OrbInput::IDLE, 0.0, "Ready", false),
-    state("listening", OrbInput::LISTENING, 0.7, "Listening…", false),
-    state("thinking", OrbInput::THINKING, 0.0, "Reading your files", false),
-    state("acting", OrbInput::EXECUTING, 0.0, "Opening Chrome", false),
-    state("speaking", OrbInput::SPEAKING, 0.8, "Chrome is open.", false),
-    state("needs ok", OrbInput::IDLE, 0.0, "Hold: delete 3 files", true),
-    state("halted", OrbInput::HALTED, 0.0, "Stopped", false),
-    state("done", OrbInput::IDLE, 0.0, "Done", false),
+const OVERLAY_STATES: [OverlayState; 12] = [
+    OverlayState::new("ready, pointer on the orb", OrbInput::IDLE, 0.0, PillState::Idle),
+    OverlayState::new("listening", OrbInput::LISTENING, 0.7, PillState::Listening).caption("…open chrome and"),
+    OverlayState::new("thinking", OrbInput::THINKING, 0.0, PillState::Thinking),
+    OverlayState::new("working", OrbInput::EXECUTING, 0.0, PillState::Working)
+        .step("Opening Chrome")
+        .tasks(&[(TaskPhase::Running, Some(0.4))]),
+    OverlayState::new("speaking", OrbInput::SPEAKING, 0.8, PillState::Speaking).caption("Chrome is open."),
+    OverlayState {
+        approval: true,
+        ..OverlayState::new("needs ok", OrbInput::IDLE, 0.0, PillState::NeedsYou)
+            .step("Delete 3 files from your Downloads folder, including report-final.docx")
+            .tasks(&[(TaskPhase::NeedsYou, Some(0.5))])
+    },
+    OverlayState::new("paused", OrbInput::IDLE, 0.0, PillState::Paused).tasks(&[(TaskPhase::Running, Some(0.6))]),
+    OverlayState::new("stopped", OrbInput::HALTED, 0.0, PillState::Stopped),
+    OverlayState { looking: true, ..OverlayState::new("looking", OrbInput::IDLE, 0.0, PillState::Idle) },
+    OverlayState::new("offline", OrbInput::IDLE, 0.0, PillState::Offline),
+    OverlayState::new("done", OrbInput::IDLE, 0.0, PillState::Done).tasks(&[(TaskPhase::Running, None), (TaskPhase::Done, Some(1.0))]),
+    OverlayState::new("three tasks", OrbInput::EXECUTING, 0.0, PillState::Working).step("Moving photos, 2 of 4 steps").tasks(&[
+        (TaskPhase::Running, Some(0.5)),
+        (TaskPhase::Running, None),
+        (TaskPhase::Failed, Some(0.7)),
+    ]),
 ];
 
 /// Logical size of the desktop corner each overlay tile shows.
-const CORNER: (u32, u32) = (340, 220);
+const CORNER: (u32, u32) = (360, 230);
 const ORB_SIDE: f32 = 120.0;
 
 fn overlay_tile(gpu: &Gpu, stage: &mut OrbStage, painter: &Painter, st: &OverlayState, desk: &Img, s: f32) -> Img {
     let side = (ORB_SIDE * s).round() as u32;
     let work = [0, 0, desk.w as i32, desk.h as i32 - (40.0 * s) as i32];
     let origin = store::corner_position(work, (side, side), Corner::BottomRight, (store::CORNER_MARGIN as f32 * s) as i32);
-    let geom = CaptionGeom::compute(work, origin, side, s, painter.caption_width(st.text, s));
+    let pill = PillInfo { state: st.pill, step: (!st.step.is_empty()).then(|| st.step.to_string()), looking: st.looking, avoid: None };
+    let caption = (!st.caption.is_empty()).then_some(st.caption);
+    let capsule = Capsule::compose(&pill, caption, true).expect("a hovered orb always has a pill");
+    let set = pill_view::set(painter, &capsule, s);
+    let geom = CaptionGeom::place(work, origin, side, s, set.size, None);
     let size = ((geom.window[2] - geom.window[0]) as u32, (geom.window[3] - geom.window[1]) as u32);
     stage.resize(&gpu.device, size.0, size.1);
     let target = texture(gpu, size.0, size.1);
@@ -340,10 +383,18 @@ fn overlay_tile(gpu: &Gpu, stage: &mut OrbStage, painter: &Painter, st: &Overlay
         input.time += DT;
         stage.renderer.advance_only(&input);
     }
-    let content =
-        PanelContent { mode: None, clock: String::new(), layout: None, caption: Some((st.text.to_string(), geom.pill)), scale: s, size };
+    let content = PanelContent { mode: None, clock: String::new(), layout: None, caption: Some((set, geom.pill)), scale: s, size };
+    let mut orbit = crate::hud::core::Orbit::default();
+    let mut tasks = OrbitTasks::EMPTY;
+    for (i, &(phase, progress)) in st.tasks.iter().enumerate() {
+        tasks.push(OrbitTask { id: i as u64 + 1, progress, activity: 0.5, phase });
+    }
+    for _ in 0..150 {
+        orbit.step(&tasks, DT, false);
+    }
     stage.set_content(&gpu.device, &gpu.queue, &painter.paint(&content, RED));
     let frame = StageFrame {
+        satellites: satellite_marks(&orbit, geom.orb, r, side as f32 * 0.5, s),
         center: geom.orb,
         orb_radius: r,
         window_radius: side as f32 * 0.5,
@@ -390,7 +441,7 @@ fn overlay_shots(gpu: &Gpu, labels: &Labels, dir: &Path) {
 fn guide_shots(labels: &Labels, dir: &Path) {
     let painter = Painter::new();
     let mut tiles = Vec::new();
-    for s in [1.0f32, 1.5] {
+    for s in [1.0f32, 1.25, 1.5] {
         for kind in DESKTOPS {
             let mut img = desktop(&painter, kind, 560, 340, s);
             let monitors = [Monitor { rect: [0, 0, img.w as i32, img.h as i32], scale: s }];
@@ -425,10 +476,22 @@ fn guide_shots(labels: &Labels, dir: &Path) {
                 lay(&mut img, &canvas, origin);
             }
             let mut ghost = Ghost::new();
-            let ev = PointerEvent { seq: 1, at: at(300.0, 250.0), kind: PointerKind::Click, label: "Click Search".into() };
-            ghost.push(&ev, Some(at(120.0, 300.0)));
-            for _ in 0..16 {
+            let ev = PointerEvent { seq: 1, at: at(300.0, 250.0), kind: PointerKind::Click, label: "click Search".into() };
+            ghost.push(&ev, Some(at(100.0, 310.0)));
+            // found by name (solid ring) or guessed from pixels (dashed ring)
+            let [l, t] = at(258.0, 236.0);
+            let [r, b] = at(342.0, 264.0);
+            let aim = Aim { rect: Some([l, t, r, b]), identified: kind != DESKTOPS[2] };
+            ghost.set_plan(vec![
+                PlanStep { at: at(438.0, 208.0), label: "Open result".into() },
+                PlanStep { at: at(470.0, 300.0), label: "Copy link".into() },
+            ]);
+            for _ in 0..27 {
                 ghost.step(DT);
+            }
+            ghost.set_aim(aim);
+            if let Some((canvas, origin)) = ghost.paint_plan(&painter, RED, &monitors) {
+                lay(&mut img, &canvas, origin);
             }
             if let Some((canvas, origin)) = ghost.paint(&painter, RED, &monitors) {
                 lay(&mut img, &canvas, origin);
@@ -436,10 +499,29 @@ fn guide_shots(labels: &Labels, dir: &Path) {
             tiles.push((format!("{kind} · {}%", (s * 100.0) as u32), img));
         }
     }
-    let small: Vec<_> = tiles[..3].to_vec();
-    let large: Vec<_> = tiles[3..].to_vec();
-    sheet(labels, &small, 3).save(&dir.join("guide/scale-100.png"));
-    sheet(labels, &large, 3).save(&dir.join("guide/scale-150.png"));
+    for (row, percent) in tiles.chunks(3).zip([100, 125, 150]) {
+        sheet(labels, row, 3).save(&dir.join(format!("guide/scale-{percent}.png")));
+    }
+
+    // glide, press and fade, one frame per tile
+    let mut ghost = Ghost::new();
+    let monitors = [Monitor { rect: [0, 0, 420, 240], scale: 1.0 }];
+    let ev = PointerEvent { seq: 1, at: [300, 80], kind: PointerKind::Click, label: "click Search".into() };
+    ghost.push(&ev, Some([50, 190]));
+    let mut strip = Vec::new();
+    let mut frame = 0;
+    for stop in [1u32, 4, 7, 10, 22, 27, 140, 205] {
+        while frame < stop {
+            ghost.step(DT);
+            frame += 1;
+        }
+        let mut img = desktop(&painter, "dark", 420, 240, 1.0);
+        if let Some((canvas, origin)) = ghost.paint(&painter, RED, &monitors) {
+            lay(&mut img, &canvas, origin);
+        }
+        strip.push((format!("{} ms", (stop as f32 * DT * 1000.0).round()), img));
+    }
+    sheet(labels, &strip, 4).save(&dir.join("guide/glide.png"));
 }
 
 #[test]
