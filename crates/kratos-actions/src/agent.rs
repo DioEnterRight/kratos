@@ -1009,7 +1009,8 @@ How you work:\n\
             .into_iter()
             .filter_map(|t| match t.role.as_str() {
                 "user" => Some(ChatMessage::user(t.content)),
-                "assistant" => Some(ChatMessage::assistant(t.content)),
+                // turns stored by earlier releases can hold model reasoning: never replay it
+                "assistant" => Some(kratos_core::reasoning::clean(&t.content)).filter(|c| !c.is_empty()).map(ChatMessage::assistant),
                 _ => None,
             })
             .collect();
@@ -1024,6 +1025,7 @@ How you work:\n\
     }
 
     fn remember_turn(&self, user: &str, reply: &str) {
+        let reply = &kratos_core::reasoning::clean(reply);
         let cfg = self.engine.config();
         let max = (cfg.brain.history_turns.max(1) as usize) * 2;
         if let Ok(mut h) = self.history.lock() {
@@ -1065,7 +1067,7 @@ How you work:\n\
         started: Instant,
     ) -> AgentReply {
         let bus = &self.engine.ctx.bus;
-        let mut text = speakable(&text);
+        let mut text = speakable(&kratos_core::reasoning::clean(&text));
         if text.is_empty() {
             text = format!("Done, {}.", self.engine.address());
         }

@@ -16,6 +16,7 @@ pub mod memview;
 pub mod moments;
 pub mod persona;
 pub mod proactive;
+pub mod reasoning;
 pub mod safety;
 pub mod settings;
 pub mod tool_lane;

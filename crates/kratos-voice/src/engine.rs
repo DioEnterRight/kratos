@@ -1155,9 +1155,14 @@ impl CaptionAssembler {
             TranscriptSource::User => &mut self.user,
             TranscriptSource::Model => &mut self.model,
         };
-        let before = tidy_caption(buf);
+        // reasoning that slips into the transcript is held back as it streams
+        let shown = |raw: &str| match who {
+            TranscriptSource::User => tidy_caption(raw),
+            TranscriptSource::Model => tidy_caption(&kratos_core::reasoning::visible_partial(raw)),
+        };
+        let before = shown(buf);
         buf.push_str(fragment);
-        let after = tidy_caption(buf);
+        let after = shown(buf);
         (after != before && !after.is_empty()).then_some(after)
     }
 
@@ -1165,8 +1170,9 @@ impl CaptionAssembler {
         tidy_caption(&self.user)
     }
 
+    /// What KRATOS said (never its reasoning).
     pub fn model_text(&self) -> String {
-        tidy_caption(&self.model)
+        tidy_caption(&kratos_core::reasoning::clean(&self.model))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -5028,6 +5034,25 @@ mod tests {
         let seen = server.join().unwrap();
         assert!(host.tools.lock().unwrap().is_empty(), "not run a second time");
         assert_eq!(seen[1].1.pointer("/toolResponse/functionResponses/0/response/ok"), Some(&json!(false)), "{seen:?}");
+    }
+
+    #[test]
+    fn a_thought_summary_in_the_transcription_is_neither_captioned_nor_logged() {
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, _link, events) = worker_with_link(host.clone());
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::User, text: "open whatsapp".into() });
+        for text in
+            ["Opening WhatsApp. ", "**Verifying app launch status** \\n\\nSince my last attempt ", "yielded a null trace, I will check."]
+        {
+            w.on_live(LiveOut::Transcript { who: TranscriptSource::Model, text: text.into() });
+        }
+        w.on_live(LiveOut::TurnComplete);
+        assert_eq!(host.live_turns.lock().unwrap().as_slice(), [("open whatsapp".to_string(), "Opening WhatsApp.".to_string())]);
+        for event in events.try_iter() {
+            if let KratosEvent::Caption { text, .. } = event {
+                assert!(!text.contains("Verifying") && !text.contains("null trace"), "{text}");
+            }
+        }
     }
 
     #[test]

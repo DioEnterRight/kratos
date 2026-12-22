@@ -285,11 +285,9 @@ pub fn parse_server_message(value: &Value) -> Vec<LiveEvent> {
                         events.push(LiveEvent::Audio { pcm16le: bytes, mime });
                     }
                 }
-            } else if let Some(text) = part.get("text").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    events.push(LiveEvent::Transcript { who: TranscriptSource::Model, text: text.to_string() });
-                }
             }
+            // Text parts are never speech here (sessions are audio): they carry
+            // the model's reasoning. What was said is `outputTranscription`.
         }
     }
     if value.pointer("/serverContent/interrupted").and_then(Value::as_bool) == Some(true) {
@@ -892,6 +890,22 @@ mod tests {
         assert_eq!(c.last().map(String::as_str), FALLBACK_LIVE_MODELS.last().copied());
         assert_eq!(normalize_model_name("  tunedModels/x "), "tunedModels/x");
         assert!(live_model_candidates(Some(""), "").iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn model_reasoning_is_never_a_transcript() {
+        // the shape of a real leaked frame
+        let frame = json!({ "serverContent": {
+            "modelTurn": { "parts": [
+                { "text": "**Inspecting current screen state** \\n\\nI must avoid repeating the action.", "thought": true },
+                { "text": "Since my last attempt yielded a null trace, I will check." }
+            ] },
+            "outputTranscription": { "text": "Opening WhatsApp." }
+        } });
+        assert_eq!(
+            parse_server_message(&frame),
+            [LiveEvent::Transcript { who: TranscriptSource::Model, text: "Opening WhatsApp.".into() }]
+        );
     }
 
     #[test]
