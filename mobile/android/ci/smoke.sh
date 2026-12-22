@@ -9,6 +9,10 @@ fail=0
 adb install -r "$APK" || { echo "install failed"; exit 1; }
 adb shell pm grant $PKG android.permission.POST_NOTIFICATIONS || true
 adb shell pm grant $PKG android.permission.RECORD_AUDIO || true
+# The emulator's own launcher sometimes hangs, and its dialog would cover every screen. A crash or a
+# hang of this app is still caught below, from the log.
+adb shell settings put global hide_error_dialogs 1
+adb shell am force-stop com.google.android.apps.nexuslauncher
 adb logcat -c
 
 shot() { # name [seconds to settle]
@@ -98,6 +102,7 @@ fi
 
 adb logcat -d > "$OUT/logcat.txt"
 if grep -q "FATAL EXCEPTION" "$OUT/logcat.txt"; then echo "FATAL EXCEPTION in logcat"; grep -A20 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60; fail=1; fi
+if grep -q "ANR in $PKG" "$OUT/logcat.txt"; then echo "the app stopped responding"; grep -A20 "ANR in $PKG" "$OUT/logcat.txt" | head -40; fail=1; fi
 rm -f "$OUT/ui.xml"
 ls -l "$OUT"
 exit $fail
