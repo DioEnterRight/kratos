@@ -33,8 +33,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  # Size budget for kratos.exe: the measured release size plus 15 %.
-  KRATOS_EXE_MAX_MB: "22"
+  # Size budget for kratos.exe: the measured release size plus 15 % (14.28 MB at 0.2.5).
+  KRATOS_EXE_MAX_MB: "16.5"
 
 defaults:
   run:
