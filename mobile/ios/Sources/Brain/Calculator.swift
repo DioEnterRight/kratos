@@ -34,6 +34,10 @@ enum Calculator {
 
     /// Numbers joined by + - * /, with the usual precedence.
     private static func expression(_ s: String) -> String? {
+        // Dates and dashed numbers ("2026-12-22", "98765-43210") are not sums.
+        if s.range(of: "^\\d{1,4}([-/.])\\d{1,2}\\1\\d{1,4}$", options: .regularExpression) != nil { return nil }
+        if s.range(of: "[+*/]", options: .regularExpression) == nil,
+           s.range(of: "\\d-", options: .regularExpression) != nil { return nil }
         let whole = "^-?\\d+(?:\\.\\d+)?(?:\\s*[-+*/]\\s*\\d+(?:\\.\\d+)?)+$"
         guard s.count <= 120, s.range(of: whole, options: .regularExpression) != nil,
               let tokens = try? NSRegularExpression(pattern: "\\d+(?:\\.\\d+)?|[-+*/]") else { return nil }

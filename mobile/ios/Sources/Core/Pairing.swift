@@ -33,7 +33,10 @@ struct PairingLink: Equatable, Identifiable {
             return true
         }
         if host.range(of: "^\\d{1,3}(\\.\\d{1,3}){3}$", options: .regularExpression) != nil {
-            let parts = host.split(separator: ".").compactMap { UInt8($0) }
+            let octets = host.split(separator: ".")
+            // A leading zero means octal to the resolver: "010.0.0.1" is not in 10/8.
+            guard octets.allSatisfy({ $0 == "0" || !$0.hasPrefix("0") }) else { return false }
+            let parts = octets.compactMap { UInt8($0) }
             guard parts.count == 4 else { return false }
             let (a, b) = (parts[0], parts[1])
             if a == 127 { return allowLoopback }

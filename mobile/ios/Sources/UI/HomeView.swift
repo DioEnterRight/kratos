@@ -74,6 +74,8 @@ struct HomeView: View {
                 .frame(height: height)
                 .frame(maxWidth: .infinity)
                 .contentShape(Circle())
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Starts or stops listening")
                 .onTapGesture {
                     // The orb is the biggest button: it hushes, or listens like the microphone.
                     if model.voice.speaking { model.voice.stopSpeaking() } else { toggleListening() }

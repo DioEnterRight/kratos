@@ -69,6 +69,10 @@ final class ScreenshotTests: XCTestCase {
         let confirm = launch(["-unlinked", "-pairDemo"])
         XCTAssertTrue(confirm.buttons["confirmPair"].waitForExistence(timeout: 30))
         snap("pair-2-confirm")
+        confirm.terminate()
+        let replace = launch(["-pairDemo"])
+        XCTAssertTrue(replace.buttons["confirmPair"].waitForExistence(timeout: 30))
+        snap("pair-3-replace")
     }
 
     func testLargeText() {

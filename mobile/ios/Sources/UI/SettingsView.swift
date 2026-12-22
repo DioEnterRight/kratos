@@ -57,7 +57,14 @@ struct SettingsView: View {
 
                 Section {
                     if let pc = model.link.pc {
-                        LabeledContent("Paired with", value: pc.name)
+                        // Side by side while the name fits, stacked when it would break mid-word.
+                        ViewThatFits(in: .horizontal) {
+                            LabeledContent("Paired with") { Text(pc.name).lineLimit(1).fixedSize() }
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Paired with")
+                                Text(pc.name).foregroundStyle(.secondary)
+                            }
+                        }
                         Button("Pair another PC") { model.showPair = true }
                         Button("Unpair", role: .destructive) { confirmUnpair = true }
                             .confirmationDialog("Unpair \(pc.name)?", isPresented: $confirmUnpair, titleVisibility: .visible) {

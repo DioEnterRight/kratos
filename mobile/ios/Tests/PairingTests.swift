@@ -29,7 +29,8 @@ final class PairingTests: XCTestCase {
         XCTAssertNil(PairingLink.parse("not a link"))
         // Only hosts on this network.
         for host in ["8.8.8.8", "evil.example.com", "localhost", "127.0.0.1", "172.32.0.1", "100.128.0.1",
-                     "192.169.0.1", "2001:db8::1", "::1", "pc.local.example.com", "0x0a000001", "10.0.0.1.5"] {
+                     "192.169.0.1", "2001:db8::1", "::1", "pc.local.example.com", "0x0a000001", "10.0.0.1.5",
+                     "010.0.0.1", "192.168.001.1"] {
             XCTAssertNil(PairingLink.parse(good.replacingOccurrences(of: "h=192.168.1.2", with: "h=\(host)")), host)
         }
         for host in ["10.1.2.3", "172.16.0.9", "172.31.255.1", "192.168.0.4", "169.254.10.1", "100.64.0.1",
