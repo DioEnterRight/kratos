@@ -455,7 +455,12 @@ pub(crate) fn commit(e: &CapabilityEngine, pre: Pre, args: &Value, out: &Capabil
             if fresh.is_empty() {
                 one(format!("opened {name}"), Change::Kept { why: format!("{name} opened no new window I could track") })
             } else {
-                one(format!("opened {name}"), Change::Opened { windows: fresh })
+                // the title is kept (without secrets) to tell whether it was used since
+                let windows = fresh
+                    .into_iter()
+                    .map(|w| Win { title: redact_secrets(&w.title), folder: String::new(), url: String::new(), ..w })
+                    .collect();
+                one(format!("opened {name}"), Change::Opened { windows })
             }
         }
         Pre::Windows(before) => {
@@ -463,7 +468,9 @@ pub(crate) fn commit(e: &CapabilityEngine, pre: Pre, args: &Value, out: &Capabil
             if windows.is_empty() {
                 Vec::new()
             } else {
-                one(layout_line(&windows), Change::Layout { windows })
+                let line = layout_line(&windows);
+                let windows = windows.iter().map(|(a, b)| (a.bare(), b.bare())).collect();
+                one(line, Change::Layout { windows })
             }
         }
         Pre::Volume(p, m) => match read_volume(e) {
@@ -747,7 +754,7 @@ fn undo_opened(e: &CapabilityEngine, windows: &[Win]) -> Undone {
         let Some(current) = now.iter().find(|c| c.is(w)) else { continue };
         if current.unsaved() {
             left.push(format!("{} has unsaved work", w.name()));
-        } else if current.title != w.title {
+        } else if redact_secrets(&current.title) != w.title {
             left.push(format!("you've used {} since it opened", w.name()));
         } else if world::close(hooks, current.id).is_ok() {
             closed.push(w.name());

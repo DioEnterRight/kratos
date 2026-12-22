@@ -197,3 +197,16 @@ fn minimize_titled_this_uses_the_pointer_and_the_model_gets_a_note() {
     assert_eq!(note, "[What the user was pointing at. this/that: Chrome, the window \"Docs - Chrome\" at (900, 100)]");
     assert_eq!(grounding(&e, "what is the weather"), None);
 }
+
+#[test]
+fn final_only_transcripts_are_each_stamped_afresh() {
+    let ears = Ears::new(true);
+    let start = Instant::now();
+    ears.moved(10, 10);
+    ears.hear(start, "minimize this", true, Duration::ZERO);
+    ears.moved(900, 10);
+    ears.hear(at(500, start), "minimize this", true, Duration::ZERO);
+    assert_eq!(ears.words(at(600, start))[0].points[0], (10, 10), "delivered twice");
+    ears.hear(at(5_000, start), "minimize this", true, Duration::ZERO);
+    assert_eq!(ears.words(at(5_100, start))[0].points[0], (900, 10));
+}

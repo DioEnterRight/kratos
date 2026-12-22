@@ -62,6 +62,12 @@ impl Win {
         self.id == other.id && self.pid == other.pid
     }
 
+    /// The window without what it shows (title, folder, address): identity and
+    /// place are all a record kept on disk needs.
+    pub fn bare(&self) -> Win {
+        Win { title: self.name(), folder: String::new(), url: String::new(), ..self.clone() }
+    }
+
     /// Still where `other` says it was.
     pub fn same_place(&self, other: &Win) -> bool {
         self.state == other.state && (self.state != WinState::Normal || near(self.rect, other.rect))

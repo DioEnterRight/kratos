@@ -301,8 +301,8 @@ fn open(e: &CapabilityEngine, name: &str, tidy: bool, wait: Duration) -> Result<
         }
     }
 
-    store.launched = found.iter().flatten().filter(|w| !before.iter().any(|b| b.is(w))).cloned().collect();
-    store.before = before;
+    store.launched = found.iter().flatten().filter(|w| !before.iter().any(|b| b.is(w))).map(Win::bare).collect();
+    store.before = before.iter().map(Win::bare).collect();
     save_store(e, &store)?;
 
     let mut said = format!("The {name} desk is up: {placed} windows placed.");
@@ -344,7 +344,7 @@ fn back(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
         let _ = world::focus(hooks, front.id);
     }
     // going back twice returns to the desk
-    store.before = now;
+    store.before = now.iter().map(Win::bare).collect();
     store.launched.clear();
     save_store(e, &store)?;
     let mut said = format!("Back to how it was: {restored} windows.");

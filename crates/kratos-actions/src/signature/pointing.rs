@@ -25,6 +25,8 @@ const WORDS_FRESH: Duration = Duration::from_secs(20);
 /// Transcripts trail the voice by about this much.
 const SPEECH_LAG: Duration = Duration::from_millis(250);
 const UNKNOWN: u64 = u64::MAX;
+/// The same closing text this soon is the same request delivered twice.
+const REPEAT: Duration = Duration::from_secs(2);
 
 const THINGS: &[&str] = &["this", "that", "these", "those", "ye", "yeh", "yah", "isko", "ise", "isse", "wo", "woh", "usko", "usse"];
 const PLACES: &[&str] = &["here", "there", "yahan", "yaha", "yahaan", "idhar", "wahan", "waha", "wahaan", "udhar"];
@@ -46,6 +48,8 @@ struct Trail {
     words: Vec<Heard>,
     armed_at: Option<Instant>,
     closed: bool,
+    /// The last text heard, to tell a repeat from a new request.
+    said: String,
 }
 
 /// The pointer trail and the words heard over it.
@@ -169,11 +173,14 @@ impl Ears {
         let mut trail = self.trail();
         if trail.closed {
             // a new request unless this is the closing text repeated
-            if !closed {
+            let repeat = closed && trail.said == text && trail.words.iter().all(|w| now.saturating_duration_since(w.at) <= REPEAT);
+            if !repeat {
                 trail.words.clear();
                 trail.closed = false;
-            } else if trail.words.len() != words.len() || trail.words.iter().any(|w| now.saturating_duration_since(w.at) > WORDS_FRESH) {
-                trail.words.clear();
+                // nobody is listening any more: an old trail says nothing about now
+                if !self.armed.load(Ordering::Relaxed) && trail.armed_at.is_none_or(|at| now.saturating_duration_since(at) > KEEP * 3) {
+                    trail.samples.clear();
+                }
             }
         }
         if words.len() < trail.words.len() {
@@ -192,6 +199,7 @@ impl Ears {
             trail.words.push(Heard { place, at: now, points });
         }
         trail.closed = closed;
+        trail.said = text.to_string();
     }
 
     /// A typed command was sent: what it points at is now fixed.
@@ -452,6 +460,8 @@ pub(crate) fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
         },
         "open" => {
             if !spot.url.is_empty() {
+                // read off the screen: web addresses only
+                crate::host::validate_url(&spot.url)?;
                 e.ctx.hooks.open_url(&spot.url)?;
                 return outcome(sentence(&format!("opening {}", describe(&spot))), json!({ "url": spot.url }));
             }
