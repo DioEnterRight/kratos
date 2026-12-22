@@ -13,6 +13,7 @@
 use super::confirm::{ConfirmConfig, ConfirmVerdict, OrbConfirm};
 use super::gesture::{Gesture, GestureConfig, GestureEvent};
 use super::paint::{Painter, PanelContent};
+use super::pill::PillInfo;
 use super::panel::{self, CaptionGeom, MenuShape, PanelAnim, PanelItem, PanelLayout, WindowShape, PETALS};
 use super::render::OrbExtras;
 use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
@@ -94,6 +95,11 @@ pub struct OrbOverlay {
     _guard: InstanceGuard,
     /// The last frame's drive (geometry changes re-render with it at once).
     last_input: OrbInput,
+    /// What the live pill says and the tasks in orbit (both set by the HUD).
+    #[allow(dead_code)] // contract: read by the pill and satellite passes
+    pill: PillInfo,
+    #[allow(dead_code)]
+    tasks: crate::hud::frame::OrbitTasks,
     /// Screen origin of the window as last placed (physical px).
     origin: [i32; 2],
     /// The window has keyboard focus.
@@ -596,6 +602,8 @@ impl OrbOverlay {
             last_debug: None,
             _guard: guard,
             last_input: OrbInput::default(),
+            pill: PillInfo::default(),
+            tasks: Default::default(),
             origin,
             focused: false,
             prev_foreground: None,
@@ -726,6 +734,21 @@ impl OrbOverlay {
     }
 
     /// Live caption / status for the glass panel (repainted only on change).
+    /// The live pill's content (state, current step, the control to stay away
+    /// from). Cheap to call every frame.
+    #[allow(dead_code)] // contract: called by the wings layer
+    pub fn set_pill(&mut self, pill: PillInfo) {
+        if self.pill != pill {
+            self.pill = pill;
+        }
+    }
+
+    /// The tasks drawn in orbit around the desktop orb.
+    #[allow(dead_code)] // contract: called by the wings layer
+    pub fn set_tasks(&mut self, tasks: crate::hud::frame::OrbitTasks) {
+        self.tasks = tasks;
+    }
+
     pub fn set_panel_info(&mut self, info: OrbPanelInfo) {
         let listening = super::render::mode_weights(&self.last_input)[OrbInput::LISTENING] > 0.5;
         let text = info

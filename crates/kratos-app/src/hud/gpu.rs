@@ -75,6 +75,9 @@ pub struct FrameData {
     pub fx: FxParams,
     pub heart: Heart,
     pub layers: [Layer; LAYERS],
+    /// Tasks in orbit around the core (empty: nothing extra is drawn).
+    #[allow(dead_code)] // contract: the wings layer fills these in
+    pub tasks: crate::hud::frame::OrbitTasks,
 }
 
 impl FrameData {
@@ -84,6 +87,7 @@ impl FrameData {
             fx: FxParams::default(),
             heart: Heart { center: [0.0; 2], radius: 0.0, color: [1.0; 3], input: OrbInput::default() },
             layers: std::array::from_fn(|_| Layer::default()),
+            tasks: Default::default(),
         }
     }
 }

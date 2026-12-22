@@ -25,6 +25,16 @@ use crate::hud::text::FontFace;
 use crate::hud::theme::{mix, rgba, Rgb};
 use std::f32::consts::{PI, TAU};
 
+/// How much the HUD shows. `Calm` (the default) draws no decorative
+/// instruments at all; `Full` adds them, and they only ever show real data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Density {
+    #[default]
+    Calm,
+    #[allow(dead_code)] // chosen by the settings layer
+    Full,
+}
+
 /// Where the detail instruments go (physical px), derived from the main [`Layout`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DetailLayout {
@@ -43,6 +53,8 @@ pub struct DetailLayout {
     /// Hex data columns in the far margins (left, right) at the wings' rest pose; the
     /// inner edge is clamped to the live wing edge every frame.
     pub columns: [Option<Rect>; 2],
+    /// Set after [`DetailLayout::compute`]; nothing below is drawn in `Calm`.
+    pub density: Density,
 }
 
 /// Screen bounds a wing can reach at any cursor pose (boot and seal folds only shrink it).
@@ -101,7 +113,7 @@ impl DetailLayout {
             zone(edge, col_y0, lrest.x - 5.0 * k, col_y1, min_col, 120.0 * k),
             zone(rrest.right() + 5.0 * k, col_y0, l.width - edge, col_y1, min_col, 120.0 * k),
         ];
-        Self { corners, arm: 22.0 * k, top_left, top_right, scope, integrity, columns }
+        Self { corners, arm: 22.0 * k, top_left, top_right, scope, integrity, columns, density: Density::default() }
     }
 
     /// Every fixed detail rect that exists (layout tests).
@@ -184,10 +196,10 @@ pub(super) fn reticle(p: &mut Painter, x: f32, y: f32, r: f32, rot: f32, color: 
 /// The whole screen-space detail layer (drawn under captions, capsule and toasts).
 pub(super) fn overlay_details(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     let a = layer_alpha(c);
-    if a <= 0.01 {
+    let d = &c.l.detail;
+    if a <= 0.01 || d.density == Density::Calm {
         return;
     }
-    let d = &c.l.detail;
     corners(c, p, d, a);
     for side in 0..2 {
         if let Some(col) = d.columns[side] {
@@ -660,7 +672,7 @@ pub(super) fn pointer(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     let st = c.st;
     let vis = st.pointer_vis.value.clamp(0.0, 1.0) * c.boot;
     let Some([px, py]) = st.pointer else { return };
-    if vis <= 0.01 {
+    if vis <= 0.01 || c.l.detail.density == Density::Calm {
         return;
     }
     let l = c.l;
@@ -709,6 +721,9 @@ pub(super) fn pointer(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
 /// Target-lock brackets around the active-window block (wing-local px): they snap in
 /// with an overshoot every time the foreground app or title changes.
 pub(super) fn target_lock(c: &Ctx, p: &mut Painter, ink: &mut Ink, r: Rect, app: &str) {
+    if c.l.detail.density == Density::Calm {
+        return;
+    }
     let s = p.s;
     let st = c.st;
     let tst = ink.st(FontFace::Mono, 6.5, rgba(c.faint, 0.95)).tracking(0.1);
@@ -738,7 +753,7 @@ pub(super) fn target_lock(c: &Ctx, p: &mut Painter, ink: &mut Ink, r: Rect, app:
 /// Thin vertical sweep across the left wing on every telemetry sample (wing-local px).
 pub(super) fn telemetry_sweep(c: &Ctx, p: &mut Painter, size: [f32; 2]) {
     let pulse = c.st.telemetry_pulse;
-    if pulse <= 0.02 || !c.st.motion {
+    if pulse <= 0.02 || !c.st.motion || c.l.detail.density == Density::Calm {
         return;
     }
     let s = p.s;
