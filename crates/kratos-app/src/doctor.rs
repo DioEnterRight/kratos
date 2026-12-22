@@ -656,7 +656,7 @@ pub fn run_with(cfg: &KratosConfig, config_path: &Path, hooks: &dyn PlatformHook
     checks.push(brain_check(cfg, &brain_chain));
     if cfg.brain.local_model {
         checks.push(match kratos_actions::brain::local_model_problem(&cfg.brain) {
-            Some(problem) => HealthCheck::warn("local_model", "Local model", problem),
+            Some(problem) => HealthCheck::warn("local_model", "Local model", problem.detail),
             None => HealthCheck::ok("local_model", "Local model", format!("switched on · {}", cfg.brain.base_url)),
         });
     }

@@ -476,13 +476,39 @@ fn used_up_gemini_quota_moves_to_another_model_then_says_so_once() {
     assert_eq!((first.text.as_str(), first.provider.as_str()), ("Lite here.", "gemini · gemini-flash-lite-latest"));
 
     let second = chain.chat(&convo(), &tools()).unwrap();
-    assert!(second.text.starts_with("The model quota is used up, back in about "), "{}", second.text);
+    assert!(second.text.starts_with("Today's Gemini limit is used up. Full answers are back in about "), "{}", second.text);
     let third = chain.chat(&convo(), &tools()).unwrap();
-    assert!(!third.text.contains("quota"), "said once: {}", third.text);
+    assert!(!third.text.contains("limit"), "said once: {}", third.text);
 
     let paths: Vec<String> = server.requests().iter().map(|r| r.path.clone()).collect();
     assert_eq!(paths.len(), 3, "exhausted models are not asked again: {paths:?}");
     assert!(paths[0].contains("gemini-flash-latest:"));
     assert!(paths[1].contains("gemini-flash-lite-latest:"));
     assert!(paths[2].contains("gemini-flash-lite-latest:"), "the daily-quota model stays out until reset");
+}
+
+#[test]
+fn a_model_switch_mid_turn_survives_signatures_of_the_first_model() {
+    let limited = Reply::json(429, json!({ "error": { "message": "Rate limit reached" } })).header("retry-after", "30");
+    let foreign = Reply::json(400, json!({ "error": { "code": 400, "message": "Invalid thought signature in function call." } }));
+    let answer = Reply::ok(
+        json!({ "candidates": [{ "finishReason": "STOP", "content": { "role": "model", "parts": [{ "text": "CPU is calm." }] } }] }),
+    );
+    let server = MockServer::start(vec![limited, foreign, answer]);
+    let brain = gemini(&server, "gemini-flash-latest").with_alternates(&["gemini-flash-lite-latest"]);
+    let call = ToolCall { id: "c1".into(), name: "capability".into(), arguments: json!({"id": "system_monitor"}) };
+    let mut messages = convo();
+    let raw = json!({ "role": "model", "parts": [{ "functionCall": { "id": "c1", "name": "capability", "args": {"id": "system_monitor"} }, "thoughtSignature": "from-the-first-model" }] });
+    messages.push(ChatMessage { role: Role::Assistant, tool_calls: vec![call.clone()], raw: Some(raw), ..Default::default() });
+    messages.push(ChatMessage::tool(&call, "{\"ok\":true,\"summary\":\"CPU 3%\"}"));
+    let reply = brain.chat(&messages, &tools()).unwrap();
+    assert_eq!(reply.text, "CPU is calm.");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let signature = |i: usize| {
+        let contents = requests[i].body["contents"].as_array().unwrap();
+        contents.iter().find(|c| c["role"] == "model").unwrap()["parts"][0]["thoughtSignature"].clone()
+    };
+    assert_eq!(signature(1), "from-the-first-model");
+    assert_eq!(signature(2), GEMINI_DUMMY_SIGNATURE);
 }

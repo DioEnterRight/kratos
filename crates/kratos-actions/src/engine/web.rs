@@ -257,6 +257,7 @@ fn ensure_cdp(e: &CapabilityEngine) -> Result<String> {
 /// type, when its box can be mapped to the desktop. A Stop during the glide
 /// cancels the step (the returned fence also covers what follows).
 fn lead_to_element(e: &CapabilityEngine, cdp: &str, selector: &str, click: bool) -> Result<kratos_core::fence::Armed> {
+    e.guard.check_guide()?;
     let (fence, _) = kratos_core::fence::arm_now(&e.ctx.gate);
     if e.ghost_on_screen() {
         let sel = serde_json::to_string(selector)?;
@@ -406,6 +407,7 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
 /// no typing. The values never reach the model, the feed or the logs.
 fn type_saved_login(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     use kratos_core::autopilot::{login_script, login_vault_name, parse_saved_login, site_matches, web_origin};
+    e.guard.check_guide()?;
     let cdp = ensure_cdp(e)?;
     let here = network::browser_eval(&cdp, "location.href")?;
     let url = here["value"].as_str().unwrap_or("").to_string();

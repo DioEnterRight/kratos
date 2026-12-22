@@ -200,9 +200,22 @@ fn local_model_choice(b: &BrainConfig) -> &str {
     }
 }
 
+/// Why the switched-on local model cannot answer: `plain` is for the owner
+/// (toast), `detail` carries the address or full tag (log, doctor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalProblem {
+    pub plain: String,
+    pub detail: String,
+}
+
+/// "qwen3.5:4b-q4_K_M" → "qwen3.5:4b": the quantization suffix means nothing to the owner.
+fn short_tag(model: &str) -> &str {
+    model.split("-q").next().unwrap_or(model)
+}
+
 /// With the local model switched on: what stops it from answering, if anything.
 /// Asks the server which models it has (2 s budget); never downloads.
-pub fn local_model_problem(b: &BrainConfig) -> Option<String> {
+pub fn local_model_problem(b: &BrainConfig) -> Option<LocalProblem> {
     let provider = b.provider.to_ascii_lowercase();
     if !b.local_model || !matches!(provider.as_str(), "auto" | "ollama") || !is_loopback(&b.base_url) {
         return None;
@@ -213,8 +226,16 @@ pub fn local_model_problem(b: &BrainConfig) -> Option<String> {
         .ok()
         .and_then(|c| c.get(url).timeout(Duration::from_secs(2)).send().ok())
         .and_then(|r| r.json::<Value>().ok());
-    let Some(listed) = listed else { return Some(not_running(&b.base_url)) };
-    (!has_model(&listed, model)).then(|| not_installed(model))
+    let Some(listed) = listed else {
+        return Some(LocalProblem {
+            plain: "Ollama isn't running, so I can't use the local model.".into(),
+            detail: not_running(&b.base_url),
+        });
+    };
+    (!has_model(&listed, model)).then(|| LocalProblem {
+        plain: format!("The local model {} isn't installed in Ollama.", short_tag(model)),
+        detail: not_installed(model),
+    })
 }
 
 /// Is `model` in an OpenAI-style model list? A name without a tag means `:latest`.
@@ -305,8 +326,8 @@ pub const GEMINI_ALTERNATES: &[&str] = &["gemini-flash-lite-latest", "gemini-3.1
 /// A wait at least this long is reported as a used-up quota, not a busy minute.
 const QUOTA_WAIT: Duration = Duration::from_secs(300);
 
-/// Marker the fallback chain looks for to tell the owner about a used-up quota.
-const QUOTA_USED_UP: &str = "quota used up";
+/// Marker the fallback chain looks for to tell the owner about a used-up limit.
+const QUOTA_USED_UP: &str = "limit is used up";
 
 /// Seconds until the next midnight Pacific time, when Gemini's daily quotas
 /// reset (US daylight saving: second Sunday of March to first of November).
@@ -994,7 +1015,7 @@ impl GeminiRest {
         let wait = std::iter::once(&self.model).chain(&self.alternates).filter_map(|m| self.cooling_for(m)).min().unwrap_or_default();
         let secs = wait.as_secs().max(1);
         KratosError::Backend(if wait >= QUOTA_WAIT {
-            format!("Gemini {QUOTA_USED_UP}, back in {} (retry after {secs}s)", coarse_wait(wait))
+            format!("the Gemini {QUOTA_USED_UP}, back in about {} (retry after {secs}s)", coarse_wait(wait))
         } else {
             format!("Gemini is rate limited (HTTP 429); retry after {secs}s")
         })
@@ -1103,15 +1124,19 @@ impl GeminiRest {
         (system, contents)
     }
 
-    /// Give every model turn's first function call a signature (used after
-    /// the API reports a missing one).
+    /// Give every model turn's first function call the stand-in signature and
+    /// drop the others (used after the API reports a missing or foreign one,
+    /// e.g. history signed by another model).
     fn sign_all(contents: &mut [Value]) {
         for content in contents.iter_mut().filter(|c| c["role"] == "model") {
             if let Some(parts) = content["parts"].as_array_mut() {
-                if let Some(first) = parts.iter_mut().find(|p| p.get("functionCall").is_some()) {
-                    if first.get("thoughtSignature").is_none() {
-                        first["thoughtSignature"] = json!(GEMINI_DUMMY_SIGNATURE);
+                for part in parts.iter_mut() {
+                    if let Some(part) = part.as_object_mut() {
+                        part.remove("thoughtSignature");
                     }
+                }
+                if let Some(first) = parts.iter_mut().find(|p| p.get("functionCall").is_some()) {
+                    first["thoughtSignature"] = json!(GEMINI_DUMMY_SIGNATURE);
                 }
             }
         }
@@ -1226,7 +1251,7 @@ impl Brain for GeminiRest {
                     tracing::warn!("Gemini model {model} is rate limited; using {next}");
                     model = next;
                     thinking = self.thinking_ok.load(Ordering::Relaxed);
-                    waited = false;
+                    (waited, signed) = (false, false);
                     continue;
                 }
                 return Err(http_error("Gemini", status, delay, &text));
@@ -1481,7 +1506,10 @@ impl FallbackBrain {
         let soonest = self.quota_until.lock().ok().and_then(|q| q.iter().flatten().filter(|t| **t > now).min().copied());
         let Some(until) = soonest else { return };
         if !self.quota_told.swap(true, Ordering::Relaxed) {
-            let notice = format!("The model quota is used up, back in about {}. This is the offline engine.", coarse_wait(until - now));
+            let left = until - now;
+            let what =
+                if left >= Duration::from_secs(3600) { "Today's Gemini limit is used up." } else { "The Gemini limit is used up for now." };
+            let notice = format!("{what} Full answers are back in about {}; basic commands still work.", coarse_wait(left));
             reply.text = format!("{notice} {}", reply.text).trim_end().to_string();
         }
     }
@@ -1936,7 +1964,10 @@ mod tests {
         assert!(!has_model(&listed, "qwen3.5:9b"));
         assert!(local_model_problem(&cfg).is_none(), "off: nothing is asked");
         let on = BrainConfig { local_model: true, base_url: "http://127.0.0.1:9/v1".into(), ..BrainConfig::default() };
-        assert!(local_model_problem(&on).unwrap().contains("is not running"));
+        let problem = local_model_problem(&on).unwrap();
+        assert_eq!(problem.plain, "Ollama isn't running, so I can't use the local model.");
+        assert!(problem.detail.contains("is not running at http://127.0.0.1:9"), "{}", problem.detail);
+        assert_eq!(short_tag("qwen3.5:4b-q4_K_M"), "qwen3.5:4b");
     }
 
     #[test]

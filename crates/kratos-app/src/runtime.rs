@@ -214,8 +214,8 @@ impl KratosRuntime {
                 let (cfg, bus) = (config.brain.clone(), bus.clone());
                 std::thread::spawn(move || {
                     if let Some(problem) = kratos_actions::brain::local_model_problem(&cfg) {
-                        tracing::warn!("{problem}");
-                        bus.toast(ToastLevel::Warning, problem);
+                        tracing::warn!("{}", problem.detail);
+                        bus.toast(ToastLevel::Warning, problem.plain);
                     }
                 });
             }
@@ -449,7 +449,8 @@ impl KratosRuntime {
                     rt.bus.feed(FeedKind::Info, "Settings saved", format!("voice {route} · brain {}", rt.brain_chain()), Some(true), None);
                     let brain = rt.live_config.lock().map(|c| c.brain.clone()).unwrap_or_default();
                     if let Some(problem) = kratos_actions::brain::local_model_problem(&brain) {
-                        rt.bus.toast(ToastLevel::Warning, problem);
+                        tracing::warn!("{}", problem.detail);
+                        rt.bus.toast(ToastLevel::Warning, problem.plain);
                     }
                 }
                 Err(e) => {
@@ -1647,6 +1648,7 @@ impl VoiceHost for AppVoiceHost {
     fn tool_policy(&self, user_turn: &str, _name: &str, _args: &Value) -> Option<Value> {
         let engine = &self.agent.engine;
         engine.guard.set_utterance(user_turn);
+        engine.guard.owner_said(user_turn);
         if intent::is_feedback(&intent::clean(user_turn)) {
             engine.ctx.bus.feed(FeedKind::Safety, "Feedback, not a command", truncate(user_turn, 120), Some(true), None);
             return Some(json!({

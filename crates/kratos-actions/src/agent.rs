@@ -623,7 +623,7 @@ How you work:\n\
 - A result marked duplicate means that exact step already ran in this request; do not ask for it again.\n\
 - Every click, keypress and typing result says \"Checked:\" (the screen reacted) or \"Unverified:\" (nothing visibly changed). After Unverified, look first (screen OCR or `ui_snapshot`) and decide from what is there; never resend a click, Enter or Send blind.\n\
 - Route: when {address} explicitly says to use an API, a connector or to do it in the background, use the connector tool quietly. Otherwise do the task visibly on the desktop (real pointer and keys; the ghost cursor shows each step), even when a connector could do it.\n\
-- Show-then-do: when {address} wants to see first (\"show me\", \"where\", \"which one\") or a step is risky, call desktop_control ui_show with the element's name; it is marked on screen and runs when they say \"do it\".\n\
+- Show-then-do: when {address} wants to see first (\"show me\", \"where\", \"which one\") or a step is risky, call desktop_control ui_show with the element's name; it is marked on screen and runs when they say \"do it\". After \"show me how\" or \"guide me\" input is blocked: only point and explain until they say \"do it\".\n\
 - To explain or point something out on screen, `draw` on it (circle, arrow, underline, highlight, handwritten note; any colour; aim by element name).
 - Small talk and questions you can answer from knowledge need no tools.\n\
 - Replies are spoken aloud: one to three short sentences of plain words. No Markdown, lists, tables or code unless {address} asks for them; never read raw JSON or long URLs aloud; say numbers the way a person would.\n\
@@ -1076,6 +1076,9 @@ How you work:\n\
         if intent == Intent::Stop {
             return self.stop(text, source);
         }
+        // A Stop that lands while this directive is still queued or setting up
+        // cancels it too.
+        let stops_on_entry = self.engine.guard.stop_generation();
         // Every call this directive makes is judged by where it came from.
         let _origin = kratos_core::autopilot::enter(source.origin());
         kratos_core::latency::begin(text);
@@ -1126,6 +1129,9 @@ How you work:\n\
 
         self.turn_stops.store(self.engine.guard.stop_generation(), Ordering::SeqCst);
         self.engine.guard.set_utterance(text);
+        if matches!(source, Source::Voice | Source::Hud) {
+            self.engine.guard.owner_said(text);
+        }
         let Some(epoch) = gate.begin_run() else {
             let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);
@@ -1133,6 +1139,10 @@ How you work:\n\
         // Every input this turn injects is bound to its epoch: after a Stop,
         // queued or in-flight input from this turn never reaches SendInput.
         let _fence = kratos_core::fence::arm(&gate, epoch);
+        if self.engine.guard.stop_generation() != stops_on_entry {
+            gate.end_run();
+            return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
+        }
         bus.mode(AssistantMode::Thinking);
 
         let mut actions = Vec::new();

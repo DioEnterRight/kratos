@@ -1149,8 +1149,6 @@ fn draw_intent(t: &str) -> Option<Intent> {
     Some(cap("desktop_control", args))
 }
 
-/// True when the intent is a direct, low-ambiguity command that is safe to
-/// run as a reflex before (or instead of) asking the language model.
 /// "Do it" after a step was marked on screen (show-then-do). Exact short
 /// phrases only: "do it faster next time" stays feedback.
 pub fn is_go_ahead(text: &str) -> bool {
@@ -1161,6 +1159,43 @@ pub fn is_go_ahead(text: &str) -> bool {
     matches!(t, "do it" | "do that" | "go ahead" | "go" | "proceed" | "yes" | "click it" | "press it" | "kar do" | "haan kar do")
 }
 
+/// "Show me how", "guide me": the owner wants to do it with their own hands.
+pub fn is_guide_request(text: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "show me how",
+        "show me where",
+        "show me which",
+        "show me what to",
+        "show me first",
+        "just show me",
+        "guide me",
+        "walk me through",
+        "teach me how",
+        "dikhao kaise",
+        "karke dikhao",
+    ];
+    const PARTS: &[&str] = &[" button", " menu", " option", " setting", " tab", " icon", " field"];
+    let raw = text.to_lowercase();
+    let t = clean(text);
+    t == "show me" || PHRASES.iter().any(|p| raw.contains(p)) || (t.starts_with("show me ") && PARTS.iter().any(|n| t.contains(n)))
+}
+
+/// Words that hand a shown task back to KRATOS: "do it", "you do it", or a
+/// plain command.
+pub fn ends_guide(text: &str) -> bool {
+    if is_guide_request(text) {
+        return false;
+    }
+    if is_go_ahead(text) {
+        return true;
+    }
+    let t = clean(text);
+    matches!(t.as_str(), "do it" | "do it for me" | "do it now" | "you do it" | "do it yourself" | "tum kar do" | "kar do")
+        || ["open ", "launch ", "close ", "click ", "type ", "press ", "play "].iter().any(|v| t.starts_with(v))
+}
+
+/// True when the intent is a direct, low-ambiguity command that is safe to
+/// run as a reflex before (or instead of) asking the language model.
 pub fn is_reflex(intent: &Intent) -> bool {
     match intent {
         Intent::Halt | Intent::Stop | Intent::Feedback | Intent::Resume | Intent::Reply(_) => true,
@@ -1181,6 +1216,21 @@ mod tests {
 
     fn p(text: &str) -> Intent {
         parse(text, &IntentContext::default())
+    }
+
+    #[test]
+    fn guide_requests_and_their_end_are_told_apart() {
+        for ask in ["Show me how to export", "hey kratos, guide me", "show me the save button", "walk me through it", "just show me"] {
+            assert!(is_guide_request(ask), "{ask}");
+            assert!(!ends_guide(ask), "{ask}");
+        }
+        for other in ["show me my downloads", "what is the next step", "open notepad"] {
+            assert!(!is_guide_request(other), "{other}");
+        }
+        for release in ["do it", "can you do it", "you do it", "open notepad", "click save"] {
+            assert!(ends_guide(release), "{release}");
+        }
+        assert!(!ends_guide("what is the next step"));
     }
 
     #[test]
