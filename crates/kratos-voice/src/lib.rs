@@ -15,6 +15,7 @@ pub mod speaker;
 pub mod spectrum;
 pub mod speech;
 pub mod uplink_lock;
+pub mod vision;
 pub mod wake;
 pub mod wake_enroll;
 

@@ -93,6 +93,8 @@ pub struct LiveConfig {
     pub endpoint_base: String,
     /// End-of-speech silence in ms (`[voice].patience_ms`).
     pub silence_ms: u32,
+    /// Live screen frames will follow: the setup asks for them.
+    pub video: Option<crate::vision::VideoSetup>,
 }
 
 impl LiveConfig {
@@ -108,6 +110,7 @@ impl LiveConfig {
             tools: Vec::new(),
             endpoint_base: LIVE_ENDPOINT.to_string(),
             silence_ms: kratos_core::config::PATIENCE_DEFAULT_MS,
+            video: None,
         }
     }
 
@@ -158,7 +161,11 @@ pub fn setup_message(cfg: &LiveConfig) -> Value {
     if !cfg.tools.is_empty() {
         setup["tools"] = json!([{ "functionDeclarations": cfg.tools }]);
     }
-    json!({ "setup": setup })
+    let mut message = json!({ "setup": setup });
+    if let Some(video) = &cfg.video {
+        crate::vision::apply_video_setup(&mut message, video);
+    }
+    message
 }
 
 /// Reply to one or more `toolCall` function calls.
