@@ -126,9 +126,14 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
 
     fun geminiKey(): String? = readSecret("gemini")?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() }
 
-    fun setGeminiKey(k: String?) {
+    /** False when the Keystore refused to encrypt; nothing is stored then. */
+    fun setGeminiKey(k: String?): Boolean {
         val t = k?.trim().orEmpty()
-        writeSecret("gemini", if (t.isEmpty()) null else t.toByteArray(Charsets.UTF_8))
-        _hasGeminiKey.value = t.isNotEmpty()
+        val ok = try {
+            writeSecret("gemini", if (t.isEmpty()) null else t.toByteArray(Charsets.UTF_8))
+            true
+        } catch (e: Exception) { false }
+        if (ok) _hasGeminiKey.value = t.isNotEmpty()
+        return ok
     }
 }

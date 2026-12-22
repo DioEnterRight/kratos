@@ -53,6 +53,7 @@ fun HomeScreen(app: KratosApp) {
     val partial by a.partial.collectAsState()
     val speaking by app.speaker.speaking.collectAsState()
     val link by app.link.status.collectAsState()
+    val ringing by app.device.ringing.collectAsState()
     var text by remember { mutableStateOf("") }
     var problem by remember { mutableStateOf<String?>(null) }
     var micDenied by remember { mutableStateOf(false) }
@@ -100,6 +101,7 @@ fun HomeScreen(app: KratosApp) {
                 items(msgs.asReversed()) { m -> Bubble(m) }
             }
         }
+        if (ringing) PillButton("Stop ringing", { app.device.stopRing() }, Modifier.fillMaxWidth().padding(vertical = 6.dp), glyph = Glyph.Stop)
         problem?.let { Text(it, color = K.bad, fontSize = 14.sp, modifier = Modifier.padding(vertical = 6.dp)) }
         if (micDenied) {
             Glass(Modifier.fillMaxWidth().padding(vertical = 6.dp), radius = 18) {
@@ -113,7 +115,7 @@ fun HomeScreen(app: KratosApp) {
         }
         Segmented(listOf("This phone", "PC"), target.ordinal, { a.setTarget(Target.entries[it]) }, Modifier.fillMaxWidth().padding(vertical = 8.dp))
         Row(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Field(text, { text = it }, if (target == Target.PC) "Ask the PC" else "Ask or command", Modifier.weight(1f), onDone = { a.submit(text); text = "" })
+            Field(text, { text = it }, if (target == Target.PC) "Ask your PC" else "Ask or command", Modifier.weight(1f), onDone = { a.submit(text); text = "" })
             if (text.isBlank()) RoundGlyphButton(Glyph.Mic, if (listening) "Stop listening" else "Speak", ::onMic, size = 60)
             else RoundGlyphButton(Glyph.Send, "Send", { a.submit(text); text = "" }, size = 60)
         }
@@ -138,15 +140,15 @@ private fun Bubble(m: ChatMsg) {
 
 @Composable
 private fun Empty(app: KratosApp, onTry: (String) -> Unit) {
-    val paired = app.store.paired.value != null
+    val paired by app.store.paired.collectAsState()
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center) {
         Text("Say it or type it.", color = K.text, fontSize = 22.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Light)
         Text(
-            if (paired) "Phone commands work offline. The PC target runs your PC." else "Phone commands work offline. Pair a PC or add a Gemini key in Settings for open questions.",
+            if (paired != null) "Phone commands work offline. The PC target runs your PC." else "Phone commands work offline. Pair a PC or add a Gemini key in Settings for open questions.",
             color = K.sub, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp, bottom = 14.dp),
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (s in listOf("battery", "5 minute timer", "torch on")) {
+            for (s in listOf("Battery", "5 minute timer", "Torch on")) {
                 Box(
                     Modifier.heightIn(min = 44.dp).clip(RoundedCornerShape(22.dp)).background(K.glass).clickable { onTry(s) }.padding(horizontal = 14.dp),
                     contentAlignment = Alignment.Center,

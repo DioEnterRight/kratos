@@ -60,7 +60,7 @@ fun PcScreen(app: KratosApp, onOpenSettings: () -> Unit) {
     val busy by app.assistant.pcBusy.collectAsState()
     var q by remember { mutableStateOf("") }
     var shot by remember { mutableStateOf<Bitmap?>(null) }
-    var shotMsg by remember { mutableStateOf("Tap to look at the PC screen") }
+    var shotMsg by remember { mutableStateOf("Show the PC screen") }
     var loading by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("") }
     var hardDialog by remember { mutableStateOf(false) }
@@ -107,7 +107,7 @@ fun PcScreen(app: KratosApp, onOpenSettings: () -> Unit) {
         Label("Ask the PC")
         Field(q, { q = it }, "Ask or command the PC", Modifier.fillMaxWidth(), onDone = { app.assistant.askPcOnly(q); q = "" })
         PillButton(if (busy) "Waiting" else "Send to PC", { app.assistant.askPcOnly(q); q = "" }, Modifier.fillMaxWidth(), enabled = online && !busy && q.isNotBlank())
-        if (reply.isNotBlank()) Text(reply, color = K.text, fontSize = 17.sp, lineHeight = 24.sp)
+        reply?.let { Text(it.text, color = if (it.ok) K.text else K.bad, fontSize = 17.sp, lineHeight = 24.sp) }
 
         Label("Stop")
         Box(
@@ -146,7 +146,7 @@ fun PcScreen(app: KratosApp, onOpenSettings: () -> Unit) {
             else Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlyphIcon(Glyph.Refresh, K.sub, 20.dp)
-                    Text(if (loading) "Loading" else if (online) shotMsg else "Link the PC first", color = K.sub, fontSize = 15.sp)
+                    Text(if (loading) "Loading" else if (online) shotMsg else "Link your PC to see it", color = K.sub, fontSize = 15.sp)
                 }
             }
         }

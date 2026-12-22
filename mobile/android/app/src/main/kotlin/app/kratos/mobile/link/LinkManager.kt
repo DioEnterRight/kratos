@@ -44,7 +44,7 @@ class LinkManager(
     private val scope: CoroutineScope,
 ) {
     private val http: OkHttpClient = newLinkHttp()
-    private val _status = MutableStateFlow<LinkStatus>(if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("not connected yet"))
+    private val _status = MutableStateFlow<LinkStatus>(if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("Not connected yet."))
     val status: StateFlow<LinkStatus> = _status
     private val _pc = MutableStateFlow<PcState?>(null)
     val pc: StateFlow<PcState?> = _pc
@@ -54,12 +54,31 @@ class LinkManager(
     @Volatile private var session: LinkSession? = null
     private var loop: Job? = null
     private var settingsJob: Job? = null
+    private var idleStop: Job? = null
     private val wake = KChannel<Unit>(KChannel.CONFLATED)
     private val ids = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
     private var netRegistered = false
 
     private val deviceName: String get() = (Build.MODEL ?: "Android").take(40)
+
+    /** The app is on screen: keep the link up. */
+    fun onForeground() { idleStop?.cancel(); start() }
+
+    /**
+     * The app left the screen without the background service: hang up, but not at once, so a PC
+     * request that opened another app can still be answered.
+     */
+    fun onBackground() {
+        idleStop?.cancel()
+        idleStop = scope.launch {
+            delay(120_000)
+            if (!store.settings.value.background) stop()
+        }
+    }
+
+    /** Skips the backoff wait. */
+    fun retry() { start(); wake.trySend(Unit) }
 
     fun start() {
         registerNetwork()
@@ -68,11 +87,13 @@ class LinkManager(
         if (settingsJob == null) settingsJob = scope.launch { store.settings.collect { if (_status.value is LinkStatus.Online) sendHi() } }
     }
 
+    private fun restart() { stop(); start() }
+
     fun stop() {
         loop?.cancel(); loop = null
         session?.close(); session = null
         _pc.value = null
-        _status.value = if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("stopped")
+        _status.value = if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("Paused.")
     }
 
     fun unpair() {
@@ -87,7 +108,20 @@ class LinkManager(
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
         try {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) { wake.trySend(Unit) }
+                private var current: Network? = null
+
+                override fun onAvailable(network: Network) {
+                    // a socket opened on the old network is dead: drop it now, not after 60 s of silence
+                    if (current != null && current != network) session?.close()
+                    current = network
+                    wake.trySend(Unit)
+                }
+
+                override fun onLost(network: Network) {
+                    if (network != current) return
+                    current = null
+                    session?.close()
+                }
             })
         } catch (e: SecurityException) { /* reconnect still works on backoff */ }
     }
@@ -98,7 +132,7 @@ class LinkManager(
             val p = store.paired.value ?: return
             _status.value = LinkStatus.Connecting
             var connected = false
-            var lastReason = "PC not reachable"
+            var lastReason = UNREACHABLE
             for (host in p.hosts) {
                 val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) { handle(it) }
                 s.start()
@@ -110,16 +144,17 @@ class LinkManager(
                     _status.value = LinkStatus.Online(host)
                     sendHi()
                     watch(s)
-                    lastReason = s.closed.await()?.message ?: "link closed"
+                    lastReason = s.closed.await()?.message ?: "The PC closed the link."
                     break
                 } catch (e: LinkException) {
                     lastReason = e.message ?: e.code
                     s.close()
                 } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                    lastReason = "handshake timed out"
+                    lastReason = UNREACHABLE
                     s.close()
                 } finally {
-                    if (session === s) session = null
+                    s.close() // also runs when the loop is cancelled: never leave a socket behind
+                    if (session === s) { session = null; _pc.value = null }
                     failPending()
                 }
                 if (store.paired.value == null) return
@@ -144,7 +179,7 @@ class LinkManager(
     }
 
     private fun failPending() {
-        pending.values.forEach { it.completeExceptionally(LinkException("net", "link lost")) }
+        pending.values.forEach { it.completeExceptionally(LinkException("net", "The link to the PC dropped.")) }
         pending.clear()
     }
 
@@ -167,7 +202,7 @@ class LinkManager(
                 val r = try {
                     device.doOp(m.optString("op"), m.optJSONObject("args") ?: JSONObject(), store.settings.value.allowedOps)
                 } catch (e: Exception) {
-                    app.kratos.mobile.brain.Outcome(false, "Failed.")
+                    app.kratos.mobile.brain.Outcome(false, "That did not work on the phone.")
                 }
                 session?.send(Msg.did(id, r.ok, r.text, r.data))
             }
@@ -178,26 +213,27 @@ class LinkManager(
 
     /** Sends a request and waits for the reply with the same id. */
     private suspend fun request(build: (Int) -> String, timeoutMs: Long = 60_000): JSONObject {
-        val s = session ?: throw LinkException("net", "PC not linked right now")
+        val s = session ?: throw LinkException("net", "Your PC is not reachable right now.")
         val id = ids.getAndIncrement()
         val d = CompletableDeferred<JSONObject>()
         pending[id] = d
-        if (!s.send(build(id))) { pending.remove(id); throw LinkException("net", "PC not linked right now") }
+        if (!s.send(build(id))) { pending.remove(id); throw LinkException("net", "Your PC is not reachable right now.") }
         return try { withTimeout(timeoutMs) { d.await() } } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            pending.remove(id); throw LinkException("net", "PC did not answer in time")
+            pending.remove(id); throw LinkException("net", "The PC did not answer in time.")
         }
     }
 
     private fun check(m: JSONObject): JSONObject {
-        if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").ifBlank { "PC refused" })
+        if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").ifBlank { "The PC could not do that." })
         return m
     }
 
-    suspend fun ask(text: String): String = check(request({ Msg.ask(it, text) }, 120_000)).optString("text", "Done.")
+    suspend fun ask(text: String): Reply = check(request({ Msg.ask(it, text.take(MAX_ASK)) }, 120_000))
+        .let { Reply(it.optString("text").ifBlank { "Done." }, it.optBoolean("ok", true)) }
     suspend fun clipSet(text: String) { check(request({ Msg.clipSet(it, text) })) }
     suspend fun clipGet(): String = check(request({ Msg.clipGet(it) })).optString("text")
     suspend fun screen(): ByteArray = check(request({ Msg.screen(it) }, 30_000)).let {
-        if (it.optString("t") != "screen") throw LinkException("screen_off", "Screen capture is off on the PC")
+        if (it.optString("t") != "screen") throw LinkException("screen_off", "Screen viewing is off on the PC.")
         B64.stdDec(it.getString("jpeg"))
     }
     fun cancel(): Boolean = session?.send(Msg.cancel()) ?: false
@@ -208,8 +244,10 @@ class LinkManager(
     suspend fun pair(link: PairingLink): Result<String> = withContext(Dispatchers.IO) {
         try {
             val r = LinkOps.pair(http, link, deviceName, BuildConfig.VERSION_NAME)
-            store.savePaired(Paired(r.id, r.key, link.hosts, link.port, r.name))
-            withContext(Dispatchers.Main) { start() }
+            // the host that answered goes first next time
+            val hosts = listOf(r.host) + link.hosts.filter { it != r.host }
+            store.savePaired(Paired(r.id, r.key, hosts, link.port, r.name))
+            withContext(Dispatchers.Main) { restart() }
             Result.success(r.name)
         } catch (e: LinkException) {
             Result.failure(e)

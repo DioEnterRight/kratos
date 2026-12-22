@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import app.kratos.mobile.KratosApp
 import app.kratos.mobile.MainActivity
 import app.kratos.mobile.R
+import app.kratos.mobile.brain.AppVisibility
 import app.kratos.mobile.brain.Device
 
 /** Keeps the PC link alive in the background (foreground service, type connectedDevice). */
@@ -21,7 +22,9 @@ class LinkService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            (application as KratosApp).store.update { it.copy(background = false) }
+            val app = application as KratosApp
+            app.store.update { it.copy(background = false) }
+            if (!AppVisibility.visible) app.link.onBackground()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY

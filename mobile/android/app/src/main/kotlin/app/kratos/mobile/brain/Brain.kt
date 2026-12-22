@@ -1,6 +1,8 @@
 package app.kratos.mobile.brain
 
+import app.kratos.mobile.link.LinkException
 import app.kratos.mobile.link.LinkManager
+import app.kratos.mobile.link.Reply
 import app.kratos.mobile.store.Store
 import org.json.JSONObject
 
@@ -21,23 +23,28 @@ class Brain(
         "battery" -> device.battery()
         "open_url" -> device.openUrl(a.optString("url"))
         "web_search" -> device.search(a.optString("query"))
+        "navigate" -> device.navigate(a.optString("place"))
         "open_settings" -> device.openSettings(a.optString("page"))
         "get_time" -> device.timeText()
         "get_date" -> device.dateText()
-        else -> Outcome(false, "Unknown function.")
+        else -> Outcome(false, "This phone cannot do that.")
     }
 
     /** "This phone": local intents first, then Gemini (key), then the PC (linked), else an honest limit. */
-    suspend fun askPhone(text: String): String {
-        Intents.parse(text)?.let { return device.run(it).text }
+    suspend fun askPhone(text: String): Reply {
+        Intents.parse(text)?.let { a -> return device.run(a).let { Reply(it.text, it.ok) } }
         if (store.geminiKey() != null) {
-            return try { gemini.ask(text) } catch (e: GeminiException) { e.message ?: "Gemini failed." }
+            return try { Reply(gemini.ask(text)) } catch (e: GeminiException) { Reply(e.message ?: "Gemini is having trouble.", false) }
         }
         if (link.isOnline()) return askPc(text)
-        return if (store.paired.value != null) "The PC is offline and I have no Gemini key. I only know phone commands offline: apps, call, timer, alarm, torch, volume, battery, settings, time."
-        else "I only know phone commands without a key: apps, call, timer, alarm, torch, volume, battery, settings, time. Add a Gemini key or pair with the PC for the rest."
+        val offline = "Offline I can handle apps, calls, timers, alarms, the torch, volume, maths, maps and the time."
+        return Reply(
+            if (store.paired.value != null) "Your PC is not reachable right now. $offline"
+            else "$offline For anything else, pair a PC or add a Gemini key in Settings.",
+            false,
+        )
     }
 
-    suspend fun askPc(text: String): String =
-        try { link.ask(text) } catch (e: app.kratos.mobile.link.LinkException) { e.message ?: "PC unreachable." }
+    suspend fun askPc(text: String): Reply =
+        try { link.ask(text) } catch (e: LinkException) { Reply(e.message ?: "Your PC is not reachable right now.", false) }
 }

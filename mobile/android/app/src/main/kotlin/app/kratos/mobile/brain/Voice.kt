@@ -71,16 +71,16 @@ class Listener(private val ctx: Context, private val lang: () -> String) {
             override fun onResults(results: Bundle?) {
                 val t = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                 cleanup()
-                if (t.isBlank()) onError("I did not catch that.") else onFinal(t)
+                if (t.isBlank()) onError("I did not catch that. Try again.") else onFinal(t)
             }
             override fun onError(error: Int) {
                 cleanup()
                 onError(when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I did not catch that."
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is off."
-                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech recognition needs a network on this phone."
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Voice is busy. Try again."
-                    else -> "Voice input failed."
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "I did not catch that. Try again."
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Turn on the microphone for KRATOS to use voice."
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Voice needs an internet connection on this phone."
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Voice is busy. Try again in a moment."
+                    else -> "Voice did not work. Try again, or type."
                 })
             }
         })

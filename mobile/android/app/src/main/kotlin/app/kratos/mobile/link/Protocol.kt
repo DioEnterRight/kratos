@@ -6,6 +6,9 @@ import org.json.JSONObject
 
 const val DEFAULT_PORT = 47815
 const val MAX_FRAME = 4 * 1024 * 1024
+/** What the PC accepts in one `ask`, and what the phone puts on its clipboard. */
+const val MAX_ASK = 4000
+const val MAX_CLIP = 20_000
 
 /** Every `do` op the phone can execute. Anything else is answered ok:false. */
 val ALL_DO_OPS = listOf(
@@ -47,6 +50,21 @@ object PairingLinks {
     }
 }
 
+/** An answer to show in the transcript; `ok` false means it did not do what was asked. */
+data class Reply(val text: String, val ok: Boolean = true)
+
+/** The PC's handshake errors carry only a code; this is what a person reads. */
+fun linkErrorText(code: String, text: String = ""): String = text.ifBlank {
+    when (code) {
+        "version" -> "This app and the PC are different versions. Update both."
+        "unknown" -> "The PC does not know this phone. Pair again."
+        "expired" -> "That pairing code was used or has expired. Make a new one on the PC."
+        "auth" -> "The PC could not verify this phone. Pair again."
+        "busy" -> "The PC is busy. Trying again shortly."
+        else -> "The link to the PC failed. Try again."
+    }
+}
+
 class Channel(val send: FrameCipher, val recv: FrameCipher, val phoneMac: ByteArray)
 
 /** Phone side of the handshake. Ephemeral key and nonce are injectable so tests can pin them. */
@@ -63,8 +81,11 @@ class PhoneHandshake(
 
     /** Verifies the PC's hello (mac) and returns the sealed channel. Throws [LinkException]. */
     fun complete(pc: JSONObject): Channel {
-        if (pc.optString("t") == "error") throw LinkException(pc.optString("code", "error"), pc.optString("text", "link error"))
-        if (pc.optString("t") != "hello") throw LinkException("version", "unexpected handshake message")
+        if (pc.optString("t") == "error") {
+            val code = pc.optString("code", "error")
+            throw LinkException(code, linkErrorText(code, pc.optString("text")))
+        }
+        if (pc.optString("t") != "hello") throw LinkException("version", linkErrorText("version"))
         val pcEpk: ByteArray
         val pcNonce: ByteArray
         val pcMac: ByteArray
@@ -73,12 +94,12 @@ class PhoneHandshake(
             pcNonce = B64.dec(pc.getString("n"))
             pcMac = B64.dec(pc.getString("mac"))
         } catch (e: Exception) {
-            throw LinkException("auth", "malformed hello")
+            throw LinkException("auth", linkErrorText("auth"))
         }
         val shared = Crypto.ecdh(eph.priv, pcEpk)
         val th = Crypto.transcriptHash(mode, id, eph.epk, nonce, pcEpk, pcNonce)
         val keys = Crypto.deriveKeys(psk, shared, th)
-        if (!Crypto.constantTimeEquals(keys.pcMac, pcMac)) throw LinkException("auth", "PC authentication failed")
+        if (!Crypto.constantTimeEquals(keys.pcMac, pcMac)) throw LinkException("auth", linkErrorText("auth"))
         return Channel(FrameCipher(keys.phoneToPc), FrameCipher(keys.pcToPhone), keys.phoneMac)
     }
 

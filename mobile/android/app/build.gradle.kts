@@ -59,6 +59,8 @@ android {
 
 
 tasks.withType<Test>().configureEach {
+    // the link URL changes every run: it must be an input, or a cached result would stand in for the e2e test
+    inputs.property("kratosLinkUrl", System.getenv("KRATOS_LINK_URL") ?: "")
     systemProperty("kratos.vectors", rootProject.file("../protocol/vectors.json").absolutePath)
     environment("KRATOS_LINK_URL", System.getenv("KRATOS_LINK_URL") ?: "")
 }

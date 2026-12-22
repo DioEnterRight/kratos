@@ -1,6 +1,7 @@
 package app.kratos.mobile.ui
 
 import app.kratos.mobile.KratosApp
+import app.kratos.mobile.link.Reply
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -20,8 +21,8 @@ class Assistant(private val app: KratosApp) {
     val listening: StateFlow<Boolean> = _listening
     private val _partial = MutableStateFlow("")
     val partial: StateFlow<String> = _partial
-    private val _pcReply = MutableStateFlow("")
-    val pcReply: StateFlow<String> = _pcReply
+    private val _pcReply = MutableStateFlow<Reply?>(null)
+    val pcReply: StateFlow<Reply?> = _pcReply
     private val _pcBusy = MutableStateFlow(false)
     val pcBusy: StateFlow<Boolean> = _pcBusy
 
@@ -37,17 +38,17 @@ class Assistant(private val app: KratosApp) {
         app.scope.launch {
             val reply = try {
                 if (target == Target.PC) app.brain.askPc(t) else app.brain.askPhone(t)
-            } catch (e: Exception) { "Something went wrong." }
-            add(ChatMsg(false, reply))
+            } catch (e: Exception) { Reply("That did not work. Try again.", false) }
+            add(ChatMsg(false, reply.text, !reply.ok))
             _thinking.value = false
-            if (app.store.settings.value.spoken) app.speaker.speak(reply)
+            if (app.store.settings.value.spoken) app.speaker.speak(reply.text)
         }
     }
 
     fun askPcOnly(text: String) {
         val t = text.trim()
         if (t.isEmpty() || _pcBusy.value) return
-        _pcBusy.value = true; _pcReply.value = ""
+        _pcBusy.value = true; _pcReply.value = null
         app.scope.launch {
             _pcReply.value = app.brain.askPc(t)
             _pcBusy.value = false
@@ -55,7 +56,7 @@ class Assistant(private val app: KratosApp) {
     }
 
     fun startVoice(onProblem: (String) -> Unit) {
-        if (!app.listener.available()) { onProblem("Speech recognition is not available on this phone."); return }
+        if (!app.listener.available()) { onProblem("This phone has no speech recognition. Type instead."); return }
         app.speaker.stop()
         _listening.value = true; _partial.value = ""
         app.listener.start(

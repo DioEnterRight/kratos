@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
@@ -33,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -47,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import app.kratos.mobile.brain.AppVisibility
+import app.kratos.mobile.brain.Device
 import app.kratos.mobile.link.PairingLink
 import app.kratos.mobile.link.PairingLinks
 import app.kratos.mobile.store.Accents
@@ -68,8 +71,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        incoming.value = intent?.dataString
+        // the app is always dark: never let a light system theme paint dark icons on it
+        val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(bars, bars)
+        // a rotation or a restore must not offer the same pairing link again
+        if (savedInstanceState == null) incoming.value = intent?.dataString
+        handleStopRing(intent)
         val app = application as KratosApp
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) {}.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -81,23 +88,33 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.dataString?.let { incoming.value = it }
+        handleStopRing(intent)
+    }
+
+    private fun handleStopRing(intent: Intent?) {
+        if (intent?.getBooleanExtra(Device.EXTRA_STOP_RING, false) == true) (application as KratosApp).device.stopRing()
     }
 
     override fun onStart() {
         super.onStart()
         AppVisibility.visible = true
         val app = application as KratosApp
+        app.link.onForeground()
         if (app.store.settings.value.background && app.store.paired.value != null) LinkService.sync(this, true)
     }
 
-    override fun onStop() { AppVisibility.visible = false; super.onStop() }
+    override fun onStop() {
+        AppVisibility.visible = false
+        if (!isChangingConfigurations) (application as KratosApp).link.onBackground()
+        super.onStop()
+    }
 }
 
 @Composable
 private fun Root(app: KratosApp, startTab: Int, incoming: androidx.compose.runtime.MutableState<String?>) {
     val s by app.store.settings.collectAsState()
     val accent = Color(Accents.colors[s.accent])
-    var tab by remember { mutableIntStateOf(startTab) }
+    var tab by rememberSaveable { mutableIntStateOf(startTab) }
     var pending by remember { mutableStateOf<PairingLink?>(null) }
     var bad by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }

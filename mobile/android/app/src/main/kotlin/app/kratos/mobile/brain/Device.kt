@@ -30,11 +30,15 @@ import android.provider.AlarmClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import app.kratos.mobile.MainActivity
 import app.kratos.mobile.R
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
 
 data class Outcome(val ok: Boolean, val text: String, val data: JSONObject? = null)
@@ -45,12 +49,20 @@ object AppVisibility { @Volatile var visible: Boolean = false }
 class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
-    private var torchOn = false
+    private var alarmVolumeBefore: Int? = null
+    private val autoStop = Runnable { stopRing() }
+    private val _ringing = MutableStateFlow(false)
+    /** True while this phone is ringing, so the UI can offer to stop it. */
+    val ringing: StateFlow<Boolean> = _ringing
 
     companion object {
         const val CH_ALERTS = "kratos_alerts"
         const val CH_LINK = "kratos_link"
         private var nid = 1000
+        private const val RING_ID = 78
+        const val EXTRA_STOP_RING = "kratos.stop_ring"
+        private const val HELP = "Try: open WhatsApp, 5 minute timer, alarm 7 am, torch on, volume 40, battery, 12 x 7, " +
+            "navigate to the station, play lofi, wifi settings, what time is it. Hinglish works too."
     }
 
     init {
@@ -63,7 +75,7 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
     fun notify(title: String, text: String, tap: Intent? = null): Outcome {
-        if (!canNotify()) return Outcome(false, "Notification permission is off.")
+        if (!canNotify()) return Outcome(false, "Turn on notifications for KRATOS first.")
         val b = NotificationCompat.Builder(ctx, CH_ALERTS)
             .setSmallIcon(R.drawable.ic_stat).setContentTitle(title.take(80)).setContentText(text.take(300))
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(600))).setAutoCancel(true)
@@ -81,19 +93,30 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
                 ctx.startActivity(i); Outcome(true, done)
             } else {
                 val n = notify(title, "Tap to continue.", i)
-                if (n.ok) Outcome(true, "$done (tap the notification)") else Outcome(false, "App is in the background and notifications are off.")
+                if (n.ok) Outcome(true, "$done (tap the notification)") else Outcome(false, "Open KRATOS first, or turn on its notifications.")
             }
         } catch (e: ActivityNotFoundException) {
             Outcome(false, "No app can do that on this phone.")
         } catch (e: SecurityException) {
-            Outcome(false, "Not allowed on this phone.")
+            Outcome(false, "This phone does not allow that.")
         }
     }
 
     fun openUrl(url: String): Outcome {
-        if (!Intents.safeUrl(url)) return Outcome(false, "Blocked: only http, https, tel, mailto and geo links.")
-        return launch(Intent(Intent.ACTION_VIEW, Uri.parse(url.trim())), "Opening it.", "Open link")
+        if (!Intents.safeUrl(url)) return Outcome(false, "I only open web, phone, email and map links.")
+        val uri = Uri.parse(url.trim()).normalizeScheme()
+        // * and # make dialer codes, which can act on the phone by themselves
+        if (uri.scheme == "tel" && uri.schemeSpecificPart.any { it == '*' || it == '#' }) return Outcome(false, "I do not open dialer codes.")
+        return launch(Intent(Intent.ACTION_VIEW, uri), "Opening it.", "Open link")
     }
+
+    fun navigate(place: String): Outcome {
+        if (place.isBlank()) return Outcome(false, "Where to?")
+        return launch(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(place))), "Opening the map for $place.", "Directions")
+    }
+
+    fun play(query: String): Outcome =
+        launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(query))), "Looking for $query on YouTube.", "YouTube")
 
     fun search(q: String): Outcome =
         launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))), "Searching.", "Search")
@@ -107,12 +130,13 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         val pm = ctx.packageManager
         val q = name.trim().lowercase()
         if (q.isEmpty()) return Outcome(false, "Which app?")
+        val flat = q.replace(" ", "")
         val list = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
         val match = list.map { it to it.loadLabel(pm).toString().lowercase() }
-            .filter { it.second == q || it.second.startsWith(q) || it.second.contains(q) }
-            .minByOrNull { if (it.second == q) 0 else if (it.second.startsWith(q)) 1 else 2 }
-            ?: return Outcome(false, "No app called \"$name\".")
-        val li = pm.getLaunchIntentForPackage(match.first.activityInfo.packageName) ?: return Outcome(false, "Cannot launch ${match.second}.")
+            .filter { it.second.replace(" ", "").contains(flat) }
+            .minByOrNull { val l = it.second.replace(" ", ""); if (l == flat) 0 else if (l.startsWith(flat)) 1 else 2 }
+            ?: return Outcome(false, "I could not find an app called $name.")
+        val li = pm.getLaunchIntentForPackage(match.first.activityInfo.packageName) ?: return Outcome(false, "I could not open ${match.second}.")
         return launch(li, "Opening ${match.second}.", "Open ${match.second}")
     }
 
@@ -152,18 +176,16 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         else -> "$s s"
     }
 
-    fun torch(on: Boolean): Outcome {
+    fun torch(on: Boolean): Outcome = try {
         val cm = ctx.getSystemService(CameraManager::class.java)
         val id = cm.cameraIdList.firstOrNull {
             val c = cm.getCameraCharacteristics(it)
             c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true && c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-        } ?: return Outcome(false, "This phone has no torch.")
-        return try {
-            cm.setTorchMode(id, on); torchOn = on
-            Outcome(true, if (on) "Torch on." else "Torch off.")
-        } catch (e: Exception) {
-            Outcome(false, "Torch unavailable right now.")
         }
+        if (id == null) Outcome(false, "This phone has no torch.")
+        else { cm.setTorchMode(id, on); Outcome(true, if (on) "Torch on." else "Torch off.") }
+    } catch (e: Exception) {
+        Outcome(false, "The torch is busy. Close the camera and try again.")
     }
 
     fun volume(level: Int?, delta: Int): Outcome {
@@ -175,8 +197,12 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
             delta != 0 -> (cur * 100 / max + delta).coerceIn(0, 100)
             else -> return Outcome(true, "Volume is ${cur * 100 / max}%.")
         }
-        am.setStreamVolume(AudioManager.STREAM_MUSIC, (pct * max / 100.0).toInt().coerceIn(0, max), AudioManager.FLAG_SHOW_UI)
-        return Outcome(true, "Volume $pct%.")
+        return try {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, (pct * max / 100.0).roundToInt().coerceIn(0, max), AudioManager.FLAG_SHOW_UI)
+            Outcome(true, "Volume $pct%.")
+        } catch (e: SecurityException) {
+            Outcome(false, "Do Not Disturb is blocking volume changes.")
+        }
     }
 
     fun battery(): Outcome {
@@ -203,31 +229,65 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
     fun say(text: String): Outcome { speaker(text); return Outcome(true, "Spoken.") }
 
     fun ring(on: Boolean): Outcome {
-        main.post { stopRing() }
-        if (!on) return Outcome(true, "Ring stopped.")
         main.post {
-            try {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                val p = MediaPlayer()
-                p.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
-                p.setDataSource(ctx, uri)
-                p.isLooping = true
-                p.prepare(); p.start()
-                player = p
-                vibrator().vibrate(VibrationEffect.createWaveform(longArrayOf(0, 800, 600), 0))
-                main.postDelayed({ stopRing() }, 120_000)
-            } catch (e: Exception) { /* ring is best effort */ }
+            stopRing()
+            if (on) startRing()
         }
-        return Outcome(true, "Ringing. Say stop on the PC to end it.")
+        return Outcome(true, if (on) "Ringing until it is stopped on the phone or from the PC." else "Ring stopped.")
+    }
+
+    /** Main thread only. Loud on the alarm stream, so it is heard even with the ringer on silent. */
+    private fun startRing() {
+        _ringing.value = true
+        main.postDelayed(autoStop, 120_000)
+        try {
+            val am = ctx.getSystemService(AudioManager::class.java)
+            alarmVolumeBefore = am.getStreamVolume(AudioManager.STREAM_ALARM)
+            try { am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0) } catch (_: SecurityException) {}
+            val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            @Suppress("DEPRECATION")
+            vibrator().vibrate(VibrationEffect.createWaveform(longArrayOf(0, 800, 600), 0), attrs)
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            val p = MediaPlayer()
+            player = p
+            p.setAudioAttributes(attrs)
+            p.setDataSource(ctx, uri)
+            p.isLooping = true
+            p.prepare()
+            p.start()
+        } catch (e: Exception) { /* best effort: the vibration may still be running */ }
+        if (canNotify()) {
+            val stop = PendingIntent.getActivity(
+                ctx, RING_ID,
+                Intent(ctx, MainActivity::class.java).putExtra(EXTRA_STOP_RING, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            val n = NotificationCompat.Builder(ctx, CH_ALERTS)
+                .setSmallIcon(R.drawable.ic_stat).setContentTitle("Ringing this phone").setContentText("Tap to stop.")
+                .setOngoing(true).setContentIntent(stop).addAction(0, "Stop", stop)
+                .setSilent(true)
+                .build()
+            ctx.getSystemService(NotificationManager::class.java).notify(RING_ID, n)
+        }
     }
 
     private fun vibrator(): Vibrator =
-        if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(VibratorManager::class.java).defaultVibrator else @Suppress("DEPRECATION") ctx.getSystemService(Vibrator::class.java)
+        if (Build.VERSION.SDK_INT >= 31) ctx.getSystemService(VibratorManager::class.java).defaultVibrator
+        else @Suppress("DEPRECATION") ctx.getSystemService(Vibrator::class.java)
 
+    /** Main thread only. */
     fun stopRing() {
-        try { player?.stop(); player?.release() } catch (_: Exception) {}
+        main.removeCallbacks(autoStop)
+        try { player?.stop() } catch (_: Exception) {}
+        try { player?.release() } catch (_: Exception) {}
         player = null
         try { vibrator().cancel() } catch (_: Exception) {}
+        alarmVolumeBefore?.let {
+            try { ctx.getSystemService(AudioManager::class.java).setStreamVolume(AudioManager.STREAM_ALARM, it, 0) } catch (_: SecurityException) {}
+        }
+        alarmVolumeBefore = null
+        ctx.getSystemService(NotificationManager::class.java).cancel(RING_ID)
+        _ringing.value = false
     }
 
     fun timeText(): Outcome = Outcome(true, LocalTime.now().format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)))
@@ -249,12 +309,16 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         is LocalAction.OpenUrl -> openUrl(a.url)
         is LocalAction.Search -> search(a.query)
         is LocalAction.Settings -> openSettings(a.page)
+        is LocalAction.Navigate -> navigate(a.place)
+        is LocalAction.Play -> play(a.query)
+        is LocalAction.Calc -> Outcome(true, a.result)
+        LocalAction.Help -> Outcome(true, HELP)
     }
 
     /** PC -> phone `do` ops. Unknown or disabled ops answer ok:false; arguments are validated here. */
     fun doOp(op: String, args: JSONObject, allowed: Set<String>): Outcome {
-        if (op !in app.kratos.mobile.link.ALL_DO_OPS) return Outcome(false, "Unsupported op.")
-        if (op !in allowed) return Outcome(false, "This op is switched off on the phone.")
+        if (op !in app.kratos.mobile.link.ALL_DO_OPS) return Outcome(false, "This phone cannot do that.")
+        if (op !in allowed) return Outcome(false, "That is switched off in KRATOS on the phone.")
         return when (op) {
             "notify" -> notify(args.optString("title", "KRATOS"), args.optString("text"))
             "say" -> say(args.optString("text").take(600))
@@ -265,11 +329,11 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
             "clip_set" -> clipSet(args.optString("text").take(20000))
             "clip_get" -> clipGet()
             "battery" -> battery()
-            "volume" -> volume(args.optInt("level", -1).takeIf { it in 0..100 } ?: return Outcome(false, "level must be 0-100"), 0)
+            "volume" -> volume(args.optInt("level", -1).takeIf { it in 0..100 } ?: return Outcome(false, "Volume goes from 0 to 100."), 0)
             "timer" -> timer(args.optInt("seconds"), args.optString("label"))
             "alarm" -> alarm(args.optInt("hour", -1), args.optInt("minute", -1), args.optString("label"))
             "dial" -> dial(args.optString("number").filter { it.isDigit() || it == '+' || it == '*' || it == '#' }.ifEmpty { null })
-            else -> Outcome(false, "Unsupported op.")
+            else -> Outcome(false, "This phone cannot do that.")
         }
     }
 }

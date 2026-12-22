@@ -16,6 +16,9 @@ class ProtocolTest {
             val pcEpk = B64.dec(v.getString("pc_epk"))
             val ss = Crypto.ecdh(phone.priv, pcEpk)
             assertEquals(v.getString("shared_secret"), B64.enc(ss))
+            // the PC's side of the same exchange, from its private key
+            val pc = Crypto.ephemeralFromScalar(B64.dec(v.getString("pc_private")), pcEpk)
+            assertEquals(v.getString("shared_secret"), B64.enc(Crypto.ecdh(pc.priv, phone.epk)))
             val th = Crypto.transcriptHash(v.getString("mode"), v.getString("id"), phone.epk, B64.dec(v.getString("phone_nonce")), pcEpk, B64.dec(v.getString("pc_nonce")))
             assertEquals(v.getString("transcript_hash"), B64.enc(th))
             val k = Crypto.deriveKeys(B64.dec(v.getString("psk")), ss, th)
@@ -70,12 +73,14 @@ class ProtocolTest {
     }
 
     @Test fun pairingLinkVector() {
+        assertEquals(1, vec.getInt("version"))
         val p = vec.getJSONObject("pairing_link")
         val l = PairingLinks.parse(p.getString("link"))!!
         assertEquals(p.getString("id"), l.id)
         assertEquals(p.getString("key"), B64.enc(l.key))
         assertEquals(p.getInt("port"), l.port)
-        assertEquals(listOf("192.168.1.20", "my-pc.local"), l.hosts)
+        val hosts = p.getJSONArray("hosts")
+        assertEquals((0 until hosts.length()).map { hosts.getString(it) }, l.hosts)
         assertEquals(p.getString("name"), l.name)
     }
 
@@ -101,6 +106,14 @@ class ProtocolTest {
         val did = JSONObject(Msg.did(7, true, "ok", JSONObject().put("level", 80)))
         assertEquals(7, did.getInt("id")); assertTrue(did.getBoolean("ok")); assertEquals(80, did.getJSONObject("data").getInt("level"))
         assertEquals("pair", JSONObject(Msg.pair("P", "android", "1")).getString("t"))
+    }
+
+    @Test fun handshakeErrorsReadAsSentences() {
+        for (code in listOf("version", "unknown", "expired", "auth", "busy", "something_new")) {
+            val t = linkErrorText(code)
+            assertTrue(t, t.endsWith(".") && !t.contains(code + ")"))
+        }
+        assertEquals("Screen viewing is off.", linkErrorText("x", "Screen viewing is off."))
     }
 
     @Test fun pcStateParses() {

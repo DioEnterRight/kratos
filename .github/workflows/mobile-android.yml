@@ -28,12 +28,12 @@ jobs:
       run:
         working-directory: mobile/android
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
       - name: Version from tag
@@ -58,13 +58,13 @@ jobs:
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/kratos-android.apk
           cd dist && sha256sum kratos-android.apk > kratos-android.apk.sha256 && cat kratos-android.apk.sha256 && ls -l
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: kratos-android
           path: |
             mobile/android/dist/kratos-android.apk
             mobile/android/dist/kratos-android.apk.sha256
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: android-reports
@@ -79,11 +79,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v6
+      # TEMPORARY (removed before review): test against the PC side before feat/phone is merged
+      - name: Overlay feat/phone
+        run: |
+          [ -f crates/kratos-phone/examples/link_server.rs ] && exit 0
+          git fetch --depth=1 origin feat/phone
+          git checkout FETCH_HEAD -- crates/kratos-phone Cargo.toml Cargo.lock
+      - uses: actions/download-artifact@v7
         with:
           name: kratos-android
           path: apk
+      - name: Build the loopback link server (when the PC side is in this checkout)
+        run: |
+          if [ -f crates/kratos-phone/examples/link_server.rs ]; then
+            cargo build --release -p kratos-phone --example link_server
+            echo "LINK_SERVER=$GITHUB_WORKSPACE/target/release/examples/link_server" >> "$GITHUB_ENV"
+          fi
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -95,8 +107,8 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
-          script: bash mobile/android/ci/smoke.sh apk/kratos-android.apk shots
-      - uses: actions/upload-artifact@v4
+          script: bash mobile/android/ci/smoke.sh apk/kratos-android.apk shots "${LINK_SERVER:-}"
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: android-screenshots
@@ -108,46 +120,61 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      # TEMPORARY (removed before review): test against the PC side before feat/phone is merged
+      - name: Overlay feat/phone
+        run: |
+          [ -f crates/kratos-phone/examples/link_server.rs ] && exit 0
+          git fetch --depth=1 origin feat/phone
+          git checkout FETCH_HEAD -- crates/kratos-phone Cargo.toml Cargo.lock
       - name: Is the Rust link server present?
         id: chk
         run: |
           if [ -f crates/kratos-phone/examples/link_server.rs ]; then echo "have=true" >> "$GITHUB_OUTPUT"; else echo "have=false" >> "$GITHUB_OUTPUT"; echo "no link_server example yet, skipping"; fi
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         if: steps.chk.outputs.have == 'true'
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         if: steps.chk.outputs.have == 'true'
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: Build the server and the tests
+        if: steps.chk.outputs.have == 'true'
+        run: |
+          cargo build --release -p kratos-phone --example link_server
+          cd mobile/android && gradle --stacktrace testDebugUnitTest --tests '*ProtocolTest'
       - name: Run server and e2e test
         if: steps.chk.outputs.have == 'true'
         run: |
-          cargo run --release -p kratos-phone --example link_server > server.log 2>&1 &
-          for i in $(seq 1 240); do
+          target/release/examples/link_server --seconds 900 > server.log 2>&1 &
+          for i in $(seq 1 30); do
             LINK=$(grep -m1 -o 'kratos://pair?[^ ]*' server.log || true)
             [ -n "$LINK" ] && break
             sleep 1
           done
           [ -n "${LINK:-}" ] || { echo "server printed no pairing link"; cat server.log; exit 1; }
           cd mobile/android
-          KRATOS_LINK_URL="$LINK" gradle --stacktrace testDebugUnitTest --tests '*LinkE2eTest'
+          KRATOS_LINK_URL="$LINK" gradle --stacktrace testDebugUnitTest --tests '*LinkE2eTest' --rerun || { cat ../../server.log; exit 1; }
+          # a skipped test would pass silently: require that it really ran
+          RESULT=$(ls app/build/test-results/testDebugUnitTest/*LinkE2eTest.xml)
+          grep -q 'tests="1" skipped="0" failures="0" errors="0"' "$RESULT" || { echo "e2e did not run"; cat "$RESULT"; exit 1; }
+          cat ../../server.log
 
   release:
     name: Attach APK to the release (v* tags)
-    needs: [build, smoke]
+    needs: [build, smoke, link-e2e]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: kratos-android
           path: apk
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: |
             apk/kratos-android.apk

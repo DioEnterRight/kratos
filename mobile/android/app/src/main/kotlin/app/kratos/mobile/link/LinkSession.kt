@@ -13,6 +13,8 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONException
 import org.json.JSONObject
 
+const val UNREACHABLE = "Could not reach the PC. Check that both are on the same Wi-Fi."
+
 fun newLinkHttp(): OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(4, TimeUnit.SECONDS)
     .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -43,6 +45,7 @@ class LinkSession(
     fun start() {
         ws = http.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                ws = webSocket
                 lastRx = System.nanoTime()
                 webSocket.send(hs.helloJson())
             }
@@ -51,27 +54,29 @@ class LinkSession(
                 lastRx = System.nanoTime()
                 if (ch != null) return // text frames after the handshake are ignored
                 try {
-                    val j = try { JSONObject(text) } catch (e: JSONException) { throw LinkException("version", "bad handshake") }
+                    val j = try { JSONObject(text) } catch (e: JSONException) { throw LinkException("version", linkErrorText("version")) }
                     val c = hs.complete(j)
                     ch = c
                     webSocket.send(hs.authJson(c))
                     ready.complete(Unit)
                 } catch (e: LinkException) {
                     fail(e)
+                } catch (e: Exception) {
+                    fail(LinkException("auth", linkErrorText("auth")))
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 lastRx = System.nanoTime()
-                val c = ch ?: return fail(LinkException("auth", "frame before handshake"))
-                if (bytes.size > MAX_FRAME) return fail(LinkException("auth", "frame too large"))
+                val c = ch ?: return fail(LinkException("auth", linkErrorText("")))
+                if (bytes.size > MAX_FRAME) return fail(LinkException("auth", linkErrorText("")))
                 try {
                     val j = JSONObject(c.recv.openText(bytes.toByteArray()))
                     handler(j)
                 } catch (e: LinkException) {
                     fail(e)
-                } catch (e: JSONException) {
-                    fail(LinkException("auth", "bad frame"))
+                } catch (e: Exception) {
+                    fail(LinkException("auth", linkErrorText("")))
                 }
             }
 
@@ -83,13 +88,13 @@ class LinkSession(
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = finish(null)
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                fail(LinkException("net", t.message ?: "network error"))
+                fail(LinkException("net", UNREACHABLE))
             }
         })
     }
 
     private fun finish(e: LinkException?) {
-        if (!ready.isCompleted) ready.completeExceptionally(e ?: LinkException("closed", "closed before ready"))
+        if (!ready.isCompleted) ready.completeExceptionally(e ?: LinkException("closed", "The PC closed the link."))
         closed.complete(e)
     }
 
@@ -103,9 +108,11 @@ class LinkSession(
     fun send(plain: String): Boolean {
         val c = ch ?: return false
         val w = ws ?: return false
+        val bytes = plain.toByteArray(Charsets.UTF_8)
+        // checked before sealing: a skipped frame would leave the two counters out of step
+        if (bytes.size + 16 > MAX_FRAME) return false
         synchronized(sendLock) {
-            val frame = c.send.seal(plain.toByteArray(Charsets.UTF_8))
-            if (frame.size > MAX_FRAME) return false
+            val frame = c.send.seal(bytes)
             return w.send(frame.toByteString(0, frame.size))
         }
     }
@@ -123,26 +130,27 @@ class PairResult(val id: String, val key: ByteArray, val name: String, val host:
 object LinkOps {
     /** Pairs with the PC from a pairing link, trying each host in order. Throws [LinkException]. */
     suspend fun pair(http: OkHttpClient, link: PairingLink, deviceName: String, appVersion: String): PairResult {
-        var last: LinkException = LinkException("net", "PC not reachable")
+        var last: LinkException = LinkException("net", UNREACHABLE)
         for (host in link.hosts) {
             val got = CompletableDeferred<JSONObject>()
             val s = LinkSession(http, linkUrl(host, link.port), PhoneHandshake("pair", link.id, link.key)) { m ->
                 if (m.optString("t") == "paired" || m.optString("t") == "error") got.complete(m)
             }
+            s.closed.invokeOnCompletion { got.completeExceptionally(LinkException("net", "The PC closed the link.")) }
             s.start()
             try {
                 withTimeout(10_000) { s.ready.await() }
                 s.send(Msg.pair(deviceName, "android", appVersion))
                 val m = withTimeout(10_000) { got.await() }
-                if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text", "pairing refused"))
+                if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), linkErrorText(m.optString("code", "error"), m.optString("text")))
                 val key = B64.dec(m.getString("key"))
-                if (key.size != 32) throw LinkException("auth", "bad device key")
+                if (key.size != 32) throw LinkException("auth", linkErrorText("auth"))
                 return PairResult(m.getString("id"), key, m.optString("name").ifBlank { link.name }, host)
             } catch (e: LinkException) {
                 last = e
-                if (e.code in setOf("expired", "auth", "unknown", "busy")) throw e
+                if (e.code in setOf("expired", "auth", "unknown", "busy", "storage", "version")) throw e
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                last = LinkException("net", "timed out")
+                last = LinkException("net", UNREACHABLE)
             } finally {
                 s.close()
             }
