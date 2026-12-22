@@ -4,13 +4,15 @@
 //! Moves are sent as absolute `MOUSEEVENTF_VIRTUALDESK` events (so apps and
 //! raw-input consumers see real motion) and finished with `SetCursorPos` for
 //! pixel-exact landing. Every operation checks the safety gate before it
-//! starts and between steps: after a double-Esc hard stop or a physical
-//! takeover the motor refuses to move, and buttons it holds are released.
+//! starts and between steps: after a double-Esc hard stop, a physical
+//! takeover or a soft Stop the motor refuses to move, and the buttons and
+//! keys it holds are released.
 
 use super::hotkeys;
 use crate::platform::logic::{keys, motion};
 use kratos_core::{Button, KratosError, MediaAction, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -32,6 +34,13 @@ const MAX_TYPE_CHARS: usize = 20_000;
 
 /// Mouse buttons currently held down by Kratos (bit 0 left, 1 right, 2 middle).
 static HELD_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+/// Virtual keys (modifiers included) currently held down by Kratos.
+static HELD_KEYS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+fn held_keys() -> std::sync::MutexGuard<'static, Vec<u16>> {
+    HELD_KEYS.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 fn halted() -> KratosError {
     KratosError::Denied(
@@ -101,6 +110,40 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 fn scan_code(vk: u16) -> u16 {
     // SAFETY: pure keyboard-layout translation.
     unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 }
+}
+
+/// One key edge, remembered while the key is down.
+fn key_edge(vk: u16, down: bool) -> Result<()> {
+    let ext = if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 };
+    send(&[key_input(vk, scan_code(vk), if down { ext } else { ext | KEYEVENTF_KEYUP })])?;
+    let mut held = held_keys();
+    held.retain(|k| *k != vk);
+    if down {
+        held.push(vk);
+    }
+    Ok(())
+}
+
+/// Press `chord` key by key (asking `gate` before each), hold it for `hold`,
+/// release in reverse order. What went down comes up however this ends: a
+/// refused key, a Stop between two keys, or success.
+fn play_chord(chord: &[u16], hold: Duration, gate: impl Fn() -> Result<()>, mut edge: impl FnMut(u16, bool) -> Result<()>) -> Result<()> {
+    let mut down = 0;
+    let mut outcome = Ok(());
+    for &vk in chord {
+        outcome = gate().and_then(|()| edge(vk, true));
+        if outcome.is_err() {
+            break;
+        }
+        down += 1;
+    }
+    if outcome.is_ok() {
+        std::thread::sleep(hold);
+    }
+    for &vk in chord[..down].iter().rev() {
+        outcome = outcome.and(edge(vk, false));
+    }
+    outcome
 }
 
 fn vk_down_up(vk: u16) -> [INPUT; 2] {
@@ -216,11 +259,17 @@ pub fn button(button: Button, down: bool) -> Result<()> {
     Ok(())
 }
 
-/// Release every mouse button Kratos holds. Called by the safety brakes;
-/// returns how many were released.
+/// Release every key and mouse button Kratos holds. Called by the safety
+/// brakes and by a soft Stop; returns how many were released.
 pub fn release_held() -> usize {
     let held = HELD_BUTTONS.swap(0, Ordering::SeqCst);
+    let held_now: Vec<u16> = std::mem::take(&mut *held_keys());
     let mut released = 0;
+    for vk in held_now.into_iter().rev() {
+        if key_edge(vk, false).is_ok() {
+            released += 1;
+        }
+    }
     for b in [Button::Left, Button::Right, Button::Middle] {
         let (_, up, bit) = button_flags(b);
         if held & bit != 0 && send(&[mouse_input(0, 0, 0, up)]).is_ok() {
@@ -304,6 +353,7 @@ pub fn type_text(text: &str) -> Result<usize> {
             check()?;
         }
     }
+    check()?;
     send(&batch)?;
     Ok(count)
 }
@@ -357,19 +407,8 @@ pub fn hotkey(names: &[String]) -> Result<()> {
         vks.extend(resolve_key(name)?);
     }
     let chord = keys::order_chord(&vks);
-    let downs: Vec<INPUT> =
-        chord.iter().map(|&vk| key_input(vk, scan_code(vk), if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 })).collect();
-    let ups: Vec<INPUT> = chord
-        .iter()
-        .rev()
-        .map(|&vk| key_input(vk, scan_code(vk), KEYEVENTF_KEYUP | if keys::is_extended(vk) { KEYEVENTF_EXTENDEDKEY } else { 0 }))
-        .collect();
-    let pressed = send(&downs);
-    std::thread::sleep(Duration::from_millis(if chord.len() > 1 { 25 } else { 8 }));
-    // Keys are always released, even if the press was only partly accepted
-    // or a Stop landed meanwhile: a chord never stays held.
-    let released = send(&ups);
-    pressed.and(released)
+    let hold = Duration::from_millis(if chord.len() > 1 { 25 } else { 8 });
+    play_chord(&chord, hold, check, key_edge)
 }
 
 /// Send a media or volume key.
@@ -386,4 +425,48 @@ pub fn media_key(action: MediaAction) -> Result<String> {
         MediaAction::Mute => "mute toggle",
     };
     Ok(format!("media key sent: {label}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    fn run(chord: &[u16], stop_after: usize, refuse: Option<u16>) -> (bool, Vec<(u16, bool)>) {
+        let (asked, log) = (Cell::new(0), RefCell::new(Vec::new()));
+        let gate = || {
+            asked.set(asked.get() + 1);
+            if asked.get() > stop_after {
+                return Err(halted());
+            }
+            Ok(())
+        };
+        let edge = |vk: u16, down: bool| {
+            if down && refuse == Some(vk) {
+                return Err(halted());
+            }
+            log.borrow_mut().push((vk, down));
+            Ok(())
+        };
+        let ok = play_chord(chord, Duration::ZERO, gate, edge).is_ok();
+        (ok, log.into_inner())
+    }
+
+    #[test]
+    fn a_chord_releases_in_reverse_order() {
+        let (ok, log) = run(&[17, 16, 83], 9, None);
+        assert!(ok);
+        assert_eq!(log, [(17, true), (16, true), (83, true), (83, false), (16, false), (17, false)]);
+    }
+
+    #[test]
+    fn a_stop_or_refusal_mid_chord_leaves_nothing_held() {
+        // Stop lands after the two modifiers: the letter is never pressed.
+        let (ok, log) = run(&[17, 16, 83], 2, None);
+        assert!(!ok);
+        assert_eq!(log, [(17, true), (16, true), (16, false), (17, false)]);
+        let (ok, log) = run(&[17, 83], 9, Some(83));
+        assert!(!ok);
+        assert_eq!(log, [(17, true), (17, false)]);
+    }
 }

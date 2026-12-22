@@ -219,6 +219,38 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_while_the_arrival_is_held_past_the_timeout_sends_zero_clicks() {
+        let board: &'static ArrivalBoard = Box::leak(Box::new(ArrivalBoard::new()));
+        use_test_board(board);
+        let _presenter = board.register();
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, mut e) = engine_with(hooks.clone());
+        let (bus, rx) = EventBus::channel();
+        e.ctx.bus = bus;
+        let gate = e.ctx.gate.clone();
+        gate.begin_run().expect("a run starts");
+        // the presenter never reports arrival: the lead gives up, the fence still holds
+        let overlay = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(5)).expect("pointer event");
+            gate.cancel_run();
+        });
+        let out = e.invoke("desktop_control", &json!({"op": "click", "x": 300, "y": 200}));
+        overlay.join().expect("overlay thread");
+        assert!(!out.ok, "{}", out.summary);
+        assert_eq!(hooks.calls_of("act").len(), 0);
+    }
+
+    #[test]
+    fn a_soft_stop_asks_the_platform_to_release_what_it_holds() {
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, e) = engine_with(hooks.clone());
+        let brain = Arc::new(crate::brain::FallbackBrain::new(Vec::new()));
+        let agent = crate::agent::Agent::new(Arc::new(e), brain);
+        agent.stop("stop", crate::Source::Hud);
+        assert_eq!(hooks.calls_of("release_input").len(), 1);
+    }
+
+    #[test]
     fn a_physical_takeover_during_the_glide_sends_zero_clicks() {
         let (out, clicks) = stop_while_the_ghost_glides(|g| {
             g.on_physical_activity();

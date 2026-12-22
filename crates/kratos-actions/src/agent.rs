@@ -529,6 +529,9 @@ impl Agent {
         let bus = &self.engine.ctx.bus;
         self.engine.ctx.gate.cancel_run();
         self.engine.guard.stopped();
+        // A soft Stop lets go of anything KRATOS still holds down (an earlier
+        // "button down", a modifier mid-chord).
+        let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
         bus.confirm(None);
         // Stop also takes down show-then-do marks and the step they wait for
         self.engine.uia.clear_shown();
