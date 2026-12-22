@@ -56,7 +56,9 @@ DisableReadyPage=yes
 WizardStyle=modern dynamic
 SetupIconFile=..\..\crates\kratos-app\assets\kratos.ico
 WizardImageFile={#BinDir}\wizard.png
+WizardImageFileDynamicDark={#BinDir}\wizard.png
 WizardSmallImageFile={#BinDir}\wizard.png
+WizardSmallImageFileDynamicDark={#BinDir}\wizard.png
 
 UninstallDisplayIcon={app}\kratos.exe
 UninstallDisplayName={#AppName}
