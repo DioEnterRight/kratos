@@ -108,7 +108,7 @@ pub enum EventKind {
 pub enum PcMessage {
     Paired {
         id: String,
-        key: String,
+        key: Key,
         name: String,
     },
     State(State),
@@ -150,6 +150,17 @@ pub enum PcMessage {
     },
     #[serde(other)]
     Unknown,
+}
+
+/// The new device key on its way to the phone. Never printed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Key(pub String);
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Key(…)")
+    }
 }
 
 impl PcMessage {

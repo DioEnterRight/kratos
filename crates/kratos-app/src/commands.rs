@@ -937,7 +937,7 @@ mod tests {
     #[test]
     fn capability_table_lists_every_capability_with_its_ops() {
         let text = render_capabilities();
-        assert!(text.contains("53 capabilities"));
+        assert!(text.contains(&format!("{} capabilities", kratos_actions::CAPABILITIES.len())));
         for cap in CAPABILITIES {
             assert!(text.contains(cap.id), "{} missing", cap.id);
         }

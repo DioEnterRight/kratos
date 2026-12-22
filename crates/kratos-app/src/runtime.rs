@@ -2398,7 +2398,7 @@ mod tests {
         let (rt, _, _) = runtime(dir.path());
         let info = rt.hud_info();
         assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(info.capabilities, 52);
+        assert_eq!(info.capabilities, CAPABILITIES.len());
         assert!(info.brain.contains("offline"), "brain chain: {}", info.brain);
         assert!(info.voice_route.starts_with("disabled"), "voice: {}", info.voice_route);
         assert!(info.plugins >= 3, "Prometheus examples are seeded: {}", info.plugins);
@@ -2727,7 +2727,7 @@ mod tests {
         assert_eq!(decls[6]["parameters"]["properties"]["action"]["enum"].as_array().map(Vec::len), Some(10));
         // Gemini rejects free-form objects: `args` becomes a JSON-encoded string.
         assert_eq!(decls[0]["parameters"]["properties"]["args"]["type"], "string");
-        assert_eq!(decls[0]["parameters"]["properties"]["id"]["enum"].as_array().map(Vec::len), Some(52));
+        assert_eq!(decls[0]["parameters"]["properties"]["id"]["enum"].as_array().map(Vec::len), Some(CAPABILITIES.len()));
         let out = host.tool_call("capability", &json!({ "id": "system_monitor", "args": { "op": "snapshot" } }));
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(rt.gate.mode(), SafetyMode::Idle, "the tool call's run ended");

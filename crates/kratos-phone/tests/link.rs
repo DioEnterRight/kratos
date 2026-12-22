@@ -18,6 +18,8 @@ struct Pc {
     cancelled: Mutex<bool>,
     wake: Condvar,
     changes: AtomicUsize,
+    no_clipboard: AtomicBool,
+    removed: Mutex<Vec<String>>,
 }
 
 impl LinkHost for Pc {
@@ -46,11 +48,17 @@ impl LinkHost for Pc {
     fn screen(&self, _: &Device) -> Option<Result<Shot, String>> {
         self.screen.load(Ordering::SeqCst).then(|| Ok(Shot { width: 2, height: 1, jpeg: vec![0xFF, 0xD8, 0xFB] }))
     }
-    fn clip_get(&self) -> Result<String, String> {
-        Ok("from the pc".into())
+    fn clip_get(&self, _: &Device) -> Option<Result<String, String>> {
+        (!self.no_clipboard.load(Ordering::SeqCst)).then(|| Ok("from the pc".into()))
     }
-    fn clip_set(&self, _: &str) -> Result<(), String> {
-        Err("no clipboard".into())
+    fn clip_set(&self, _: &Device, text: &str) -> Option<Result<(), String>> {
+        (!self.no_clipboard.load(Ordering::SeqCst)).then(|| if text.len() > 1000 { Ok(()) } else { Err("no clipboard".into()) })
+    }
+    fn urgent(&self, text: &str) -> bool {
+        text == "stop"
+    }
+    fn removed(&self, phone: &Device) {
+        self.removed.lock().unwrap().push(phone.id.clone());
     }
     fn phones_changed(&self) {
         self.changes.fetch_add(1, Ordering::SeqCst);
@@ -60,6 +68,7 @@ impl LinkHost for Pc {
 fn start(limits: Limits) -> (Arc<Pc>, Arc<DeviceBook>, LinkServer) {
     let pc = Arc::new(Pc::default());
     let book = Arc::new(DeviceBook::new(Arc::new(MemoryStore::default())));
+    let limits = Limits { loopback_hosts: true, ..limits };
     let server = LinkServer::start(([127, 0, 0, 1], 0).into(), "My PC", pc.clone(), book.clone(), limits).unwrap();
     (pc, book, server)
 }
@@ -324,4 +333,116 @@ fn an_answer_too_big_for_one_frame_is_an_error_not_silence() {
     assert!(matches!(phone.recv().unwrap(), PcMessage::Error { id: Some(1), code, .. } if code == "too_large"));
     phone.send(&PhoneMessage::Ping).unwrap();
     assert_eq!(phone.recv().unwrap(), PcMessage::Pong, "the link survives");
+}
+
+/// Send one HTTP upgrade by hand; returns the socket and the status line.
+fn upgrade(server: &LinkServer, extra: &str) -> (std::net::TcpStream, String) {
+    use std::io::{Read as _, Write as _};
+    let mut tcp = std::net::TcpStream::connect(server.addr()).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let request = format!(
+        "GET /link HTTP/1.1\r\nHost: pc\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{extra}\r\n"
+    );
+    tcp.write_all(request.as_bytes()).unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") && tcp.read(&mut byte).is_ok_and(|n| n == 1) {
+        head.push(byte[0]);
+    }
+    let status = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+    (tcp, status)
+}
+
+/// The server hangs up: end of stream or a reset, not a timeout.
+fn closed(tcp: &mut std::net::TcpStream) -> bool {
+    use std::io::Read as _;
+    let mut sink = [0; 512];
+    loop {
+        match tcp.read(&mut sink) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e) => return !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut),
+        }
+    }
+}
+
+#[test]
+fn a_web_page_and_an_oversized_hello_are_turned_away() {
+    use std::io::Write as _;
+    let (_, _, server) = start(Limits::default());
+    let (_, status) = upgrade(&server, "Origin: http://evil.example\r\n");
+    assert!(status.contains("403"), "{status}");
+    let (mut tcp, status) = upgrade(&server, "");
+    assert!(status.contains("101"), "{status}");
+    // a masked text frame of 3000 bytes, past the 2 KiB a stranger may send
+    let mut frame = vec![0x81, 0xfe];
+    frame.extend(3000u16.to_be_bytes());
+    frame.extend([0; 4]);
+    frame.extend(std::iter::repeat_n(b' ', 3000));
+    let _ = tcp.write_all(&frame);
+    assert!(closed(&mut tcp), "the socket stayed open");
+}
+
+#[test]
+fn silent_strangers_cannot_hold_the_door_shut() {
+    let (_, _, server) = start(Limits { handshakes: 2, handshakes_per_ip: 8, ..Limits::default() });
+    let code = link(&server);
+    let (mut first, _) = upgrade(&server, "");
+    let (_second, _) = upgrade(&server, "");
+    assert!(Client::pair(server.addr(), &code, "Pixel 9").is_ok());
+    assert!(closed(&mut first), "the oldest stranger made room");
+}
+
+#[test]
+fn full_size_frames_work_after_authentication() {
+    let (_, _, server) = start(Limits::default());
+    let (id, key) = paired(&server);
+    let mut phone = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    phone.send(&PhoneMessage::ClipSet { id: 1, text: "y".repeat(100_000) }).unwrap();
+    assert_eq!(phone.recv_until(|m| !is_state(m)).unwrap(), PcMessage::Ok { id: 1 });
+}
+
+#[test]
+fn a_closed_clipboard_says_why() {
+    let (pc, _, server) = start(Limits::default());
+    pc.no_clipboard.store(true, Ordering::SeqCst);
+    let (id, key) = paired(&server);
+    let mut phone = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    for message in [PhoneMessage::ClipGet { id: 1 }, PhoneMessage::ClipSet { id: 1, text: "x".into() }] {
+        phone.send(&message).unwrap();
+        let PcMessage::Error { code, text, .. } = phone.recv_until(|m| !is_state(m)).unwrap() else { panic!("no refusal") };
+        assert_eq!(code, "clipboard_off");
+        assert!(text.contains("Allow it on the PC"), "{text}");
+    }
+}
+
+#[test]
+fn stopping_never_waits_for_asks_and_reconnecting_buys_no_more_of_them() {
+    let (pc, _, server) = start(Limits::default());
+    let (id, key) = paired(&server);
+    let mut phone = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    for n in 1..=4 {
+        phone.send(&PhoneMessage::Ask { id: n, text: "long task".into() }).unwrap();
+    }
+    let mut phone = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    let answer = |phone: &mut Client| phone.recv_until(|m| !is_state(m)).unwrap();
+    phone.send(&PhoneMessage::Ask { id: 5, text: "one more".into() }).unwrap();
+    assert!(matches!(answer(&mut phone), PcMessage::Error { code, .. } if code == "busy"));
+    phone.send(&PhoneMessage::Ask { id: 6, text: "stop".into() }).unwrap();
+    assert!(matches!(answer(&mut phone), PcMessage::Reply { id: 6, .. }));
+    phone.send(&PhoneMessage::HardStop).unwrap();
+    phone.recv_until(|m| matches!(m, PcMessage::State(s) if s.halted)).unwrap();
+    assert!(pc.halted.load(Ordering::SeqCst));
+    phone.send(&PhoneMessage::Cancel).unwrap();
+    wait("the asks were not stopped", || *pc.cancelled.lock().unwrap());
+}
+
+#[test]
+fn removing_a_phone_tells_the_pc_to_stop_its_work() {
+    let (pc, _, server) = start(Limits::default());
+    let (id, _) = paired(&server);
+    assert!(server.unpair(&id).unwrap());
+    wait("the PC was not told", || *pc.removed.lock().unwrap() == [id.clone()]);
+    assert!(!server.unpair(&id).unwrap());
 }

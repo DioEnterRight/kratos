@@ -63,6 +63,7 @@ pub enum HudCommand {
     /// Settings › ROUTINES & ALERTS.
     Routines(kratos_core::proactive::RoutinesCommand),
     /// The PHONE sheet: open, switches, pairing and paired phones.
+    #[allow(dead_code)] // sent by the PHONE sheet
     Phone(kratos_core::phone::PhoneCommand),
     /// SETTINGS: the Full access switch (true = run as administrator, false = normally).
     FullAccess(bool),

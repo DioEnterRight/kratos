@@ -991,7 +991,7 @@ mod tests {
         let report = run_with(&cfg, &dir.path().join("kratos.toml"), &PortableHooks::default(), &secrets, &test_env(dir.path()));
         let text = render_text(&report);
         let json = serde_json::to_string(&report).unwrap();
-        assert!(text.contains("53 native capabilities"), "{text}");
+        assert!(text.contains(&format!("{} native capabilities", kratos_actions::CAPABILITIES.len())), "{text}");
         assert!(text.contains("GEMINI_API_KEY"), "doctor should name the credential source");
         assert!(!text.contains("super-secret-value") && !json.contains("super-secret-value"), "doctor leaked a secret value");
         assert!(report.ok, "default configuration should be healthy:\n{text}");
