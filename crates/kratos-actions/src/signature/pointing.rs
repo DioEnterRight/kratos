@@ -531,10 +531,23 @@ pub(crate) fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
     }
 }
 
+/// "remind me that …" and "this week" point at nothing on screen.
+fn talk_only(text: &str) -> bool {
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let pointing = |i: usize| !pointing_words(&words[i]).is_empty();
+    let talk = |i: usize| {
+        let before = i.checked_sub(1).map_or("", |j| words[j].as_str());
+        let after = words.get(i + 1).map_or("", String::as_str);
+        (words[i] == "that" && matches!(before, "me" | "so" | "sure" | "say" | "said" | "know" | "think" | "him" | "her" | "them"))
+            || (words[i] == "this" && matches!(after, "morning" | "afternoon" | "evening" | "week" | "weekend" | "month" | "year" | "time"))
+    };
+    (0..words.len()).filter(|&i| pointing(i)).all(talk)
+}
+
 /// The pointing words of a request, described for the model. `None` when the
 /// request points at nothing.
 pub(crate) fn grounding(e: &CapabilityEngine, text: &str) -> Option<String> {
-    if pointing_words(text).is_empty() {
+    if talk_only(text) {
         return None;
     }
     let words = e.signature.ears.words(Instant::now());

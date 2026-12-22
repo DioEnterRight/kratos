@@ -196,6 +196,8 @@ fn minimize_titled_this_uses_the_pointer_and_the_model_gets_a_note() {
     let note = grounding(&e, "summarise what this says").expect("note");
     assert_eq!(note, "[What the user was pointing at. this/that: Chrome, the window \"Docs - Chrome\" at (900, 100)]");
     assert_eq!(grounding(&e, "what is the weather"), None);
+    // ordinary talk never sends a window title to the model
+    assert_eq!(grounding(&e, "remind me that I need milk this evening"), None);
 }
 
 #[test]
