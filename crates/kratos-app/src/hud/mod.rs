@@ -30,6 +30,8 @@ mod memory;
 mod moments;
 pub mod orb;
 mod presence;
+#[cfg(test)]
+mod render_tests;
 mod routines;
 mod settings;
 mod state;

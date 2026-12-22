@@ -484,7 +484,7 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
             return true;
         }
         Key::Named(NamedKey::PageDown) => {
-            state.feed_scroll = (state.feed_scroll + 3.0).min(state.feed.len().saturating_sub(1) as f32);
+            state.feed_scroll = (state.feed_scroll + 3.0).min(state.presence.activity.len().saturating_sub(1) as f32);
             return true;
         }
         _ => {}
@@ -810,7 +810,7 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
 /// Mouse wheel (`lines` > 0 scrolls up/back to newer entries).
 pub fn wheel(state: &mut HudState, hit: Option<Hit>, lines: f32) {
     if hit == Some(Hit::Feed) {
-        let max = state.feed.len().saturating_sub(1) as f32;
+        let max = state.presence.activity.len().saturating_sub(1) as f32;
         state.feed_scroll = (state.feed_scroll - lines).clamp(0.0, max);
     }
 }

@@ -1,0 +1,354 @@
+//! The calm wings: "Now" on the left (the task in hand, or what is coming) and
+//! "Activity" on the right (what KRATOS did). Only real data, each fact once.
+//! Sizes are reference px of a 340 px wide wing.
+
+use super::{issue_line, Ctx, Hit, Ink, Painter, Rect, Region, WingOut};
+use crate::hud::presence::Row;
+use crate::hud::state::local_time_label;
+use crate::hud::text::FontFace;
+use crate::hud::theme::{rgba, Rgb};
+use kratos_core::presence::{Issue, IssueSource, Outcome, StepState, TaskView, UpItem, UpKind};
+use std::f32::consts::TAU;
+
+const PAD: f32 = 24.0;
+const HEADING: f32 = 18.0;
+const BODY: f32 = 15.0;
+const SMALL: f32 = 13.0;
+const TINY: f32 = 12.0;
+
+/// The part of a long step list that is drawn: it keeps the current step, and
+/// the one before it, on screen.
+pub(super) fn step_window(total: usize, current: usize, max: usize) -> (usize, usize) {
+    let max = max.max(1);
+    if total <= max {
+        return (0, total);
+    }
+    let start = current.saturating_sub(1).min(total - max);
+    (start, start + max)
+}
+
+/// "in 12 min" for something close, else the clock time.
+pub(super) fn when(item: &UpItem, now_unix: i64) -> String {
+    let secs = (item.at_unix - now_unix).max(0);
+    match item.kind {
+        UpKind::Timer if secs < 60 => format!("{secs} s"),
+        _ if secs < 3600 => format!("in {} min", (secs + 59) / 60),
+        _ => local_time_label(item.at_unix.max(0) as u64 * 1000).chars().take(5).collect(),
+    }
+}
+
+/// A quiet edge on the hinge side and a corner mark: a hologram, not a panel.
+pub(super) fn frame(c: &Ctx, p: &mut Painter, size: [f32; 2], wing: usize) {
+    let s = p.s;
+    let [tw, th] = size;
+    let hx = if wing == 0 { tw - 6.0 * s } else { 6.0 * s };
+    p.rule(hx, 24.0 * s, hx, th - 24.0 * s, 0.8 * s, rgba(c.acc, 0.35), 3.0 * s);
+    let (ox, dir) = if wing == 0 { (8.0 * s, 1.0) } else { (tw - 8.0 * s, -1.0) };
+    p.line(ox, 10.0 * s, ox + 22.0 * s * dir, 10.0 * s, 1.2 * s, rgba(c.acc, 0.7));
+    p.line(ox, 10.0 * s, ox, 32.0 * s, 1.2 * s, rgba(c.acc, 0.7));
+}
+
+/// Wrapped text, at most `lines` lines (the last one ellipsized). Returns the y after it.
+fn block(ink: &mut Ink, p: &Painter, text: &str, x: f32, y: f32, w: f32, size: f32, color: [f32; 4], lines: usize) -> f32 {
+    let _ = p;
+    let st = ink.st(FontFace::Body, size, color);
+    let lh = ink.lh(&st);
+    let wrapped = ink.wrap(text, &st, w);
+    let mut y = y;
+    for (i, line) in wrapped.iter().take(lines).enumerate() {
+        if i + 1 == lines && wrapped.len() > lines {
+            let cut = ink.fit(&format!("{line}…"), &st, w);
+            ink.put(&cut, x, y, &st);
+        } else {
+            ink.put(line, x, y, &st);
+        }
+        y += lh;
+    }
+    y
+}
+
+fn heading(c: &Ctx, p: &mut Painter, ink: &mut Ink, text: &str, x: f32, y: f32, w: f32) -> f32 {
+    let s = p.s;
+    let st = ink.st(FontFace::Body, HEADING, rgba(c.text, 1.0));
+    ink.put(text, x, y, &st);
+    let rule = y + ink.lh(&st) + 6.0 * s;
+    p.rule(x, rule, x + w, rule, 0.8 * s, rgba(c.acc, 0.5), 2.0 * s);
+    rule + 12.0 * s
+}
+
+/// Colour is never the only signal: every state has its own shape.
+fn step_mark(c: &Ctx, p: &mut Painter, state: StepState, x: f32, y: f32) {
+    let s = p.s;
+    match state {
+        StepState::Done | StepState::Checked => check(p, x, y, rgba(c.dim, 1.0)),
+        StepState::Doing => {
+            let pulse = if c.st.motion { 0.75 + 0.25 * (c.t * 4.0).sin() } else { 1.0 };
+            p.arc(x, y, 2.0 * s, 4.0 * s, 0.0, TAU, rgba(c.acc, pulse), 4.0 * s);
+        }
+        StepState::Waiting => p.arc(x, y, 4.0 * s, 1.2 * s, 0.0, TAU, rgba(c.faint, 1.0), 0.0),
+        StepState::Unsure => dashed_ring(p, x, y, rgba(c.warn, 1.0)),
+        StepState::Failed => cross(p, x, y, rgba(c.alert, 1.0)),
+        StepState::NeedsYou => p.diamond(x, y, 10.0 * s, 0.0, rgba(c.warn, 1.0), 3.0 * s),
+    }
+}
+
+fn check(p: &mut Painter, x: f32, y: f32, color: [f32; 4]) {
+    let s = p.s;
+    p.line(x - 4.0 * s, y, x - 1.2 * s, y + 3.0 * s, 1.6 * s, color);
+    p.line(x - 1.2 * s, y + 3.0 * s, x + 4.5 * s, y - 3.5 * s, 1.6 * s, color);
+}
+
+fn cross(p: &mut Painter, x: f32, y: f32, color: [f32; 4]) {
+    let s = p.s;
+    let r = 3.5 * s;
+    p.line(x - r, y - r, x + r, y + r, 1.6 * s, color);
+    p.line(x - r, y + r, x + r, y - r, 1.6 * s, color);
+}
+
+fn dashed_ring(p: &mut Painter, x: f32, y: f32, color: [f32; 4]) {
+    let s = p.s;
+    for i in 0..4 {
+        let a = i as f32 * TAU / 4.0;
+        p.arc(x, y, 4.5 * s, 1.4 * s, a, a + TAU / 7.0, color, 0.0);
+    }
+}
+
+fn outcome_colour(c: &Ctx, outcome: Outcome) -> Rgb {
+    match outcome {
+        Outcome::Done => c.dim,
+        Outcome::Checked => c.good,
+        Outcome::Unsure | Outcome::NeedsYou => c.warn,
+        Outcome::Failed => c.alert,
+    }
+}
+
+// ---------------------------------------------------------------- Now ------
+
+pub(super) fn now(c: &Ctx, p: &mut Painter, ink: &mut Ink, size: [f32; 2]) {
+    let s = p.s;
+    let [tw, th] = size;
+    let x = PAD * s;
+    let w = tw - 2.0 * x;
+    let foot = machine_line(c, p, ink, x, th - 18.0 * s, w);
+    let y = heading(c, p, ink, "Now", x, 22.0 * s, w);
+    match c.st.presence.focus(c.st.now) {
+        Some(task) => task_block(c, p, ink, task, x, y, w, foot - 12.0 * s),
+        None => up_next(c, p, ink, x, y, w, foot - 12.0 * s),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn task_block(c: &Ctx, p: &mut Painter, ink: &mut Ink, task: &TaskView, x: f32, y: f32, w: f32, limit: f32) {
+    let s = p.s;
+    let mut y = y;
+    if !task.goal.is_empty() {
+        y = block(ink, p, &task.goal, x, y, w, BODY, rgba(c.text, 1.0), 2) + 10.0 * s;
+    }
+    // a long task knows its length; a turn does not
+    if task.id >> 63 == 1 {
+        let (done, total) = task.progress();
+        let st = ink.st(FontFace::Body, TINY, rgba(c.dim, 1.0));
+        ink.put_fmt(format_args!("{done} of {total} steps"), x, y, &st, 0);
+        y += ink.lh(&st) + 6.0 * s;
+    }
+    let row = ink.lh(&ink.st(FontFace::Body, SMALL, [1.0; 4]));
+    // two text lines per step at most
+    let fit = ((limit - y - row) / (row * 2.0 + 6.0 * s)).floor().max(1.0) as usize;
+    let (start, end) = step_window(task.steps.len(), task.current().unwrap_or(0), fit);
+    if start > 0 {
+        let st = ink.st(FontFace::Body, TINY, rgba(c.faint, 1.0));
+        ink.put_fmt(format_args!("{start} earlier"), x + 18.0 * s, y, &st, 0);
+        y += ink.lh(&st) + 4.0 * s;
+    }
+    for step in &task.steps[start..end] {
+        if y + row > limit {
+            break;
+        }
+        step_mark(c, p, step.state, x + 5.0 * s, y + row * 0.5);
+        let colour = match step.state {
+            StepState::Doing => rgba(c.text, 1.0),
+            StepState::NeedsYou => rgba(c.warn, 1.0),
+            StepState::Failed => rgba(c.alert, 1.0),
+            _ => rgba(c.dim, 1.0),
+        };
+        y = block(ink, p, &step.label, x + 18.0 * s, y, w - 18.0 * s, SMALL, colour, 2) + 6.0 * s;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn up_next(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, y: f32, w: f32, limit: f32) {
+    let s = p.s;
+    let items = &c.st.presence.up_next;
+    if items.is_empty() {
+        let y = block(ink, p, "Nothing scheduled.", x, y, w, BODY, rgba(c.text, 1.0), 2) + 6.0 * s;
+        block(ink, p, "Say “remind me at 6 to call back”.", x, y, w, SMALL, rgba(c.dim, 1.0), 2);
+        return;
+    }
+    let st = ink.st(FontFace::Body, SMALL, rgba(c.dim, 1.0));
+    ink.put("Up next", x, y, &st);
+    let mut y = y + ink.lh(&st) + 8.0 * s;
+    let now_unix = chrono::Utc::now().timestamp();
+    for item in items.iter().take(3) {
+        let time = ink.st(FontFace::Mono, TINY, rgba(c.acc, 1.0));
+        let body = ink.lh(&ink.st(FontFace::Body, BODY, [1.0; 4]));
+        if y + ink.lh(&time) + body > limit {
+            break;
+        }
+        ink.put(&when(item, now_unix), x, y, &time);
+        y += ink.lh(&time);
+        y = block(ink, p, &item.label, x, y, w, BODY, rgba(c.text, 1.0), 2) + 10.0 * s;
+    }
+}
+
+/// CPU, memory, disk and battery, bottom aligned. Returns its top.
+fn machine_line(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, bottom: f32, w: f32) -> f32 {
+    let s = p.s;
+    let t = &c.st.telemetry;
+    let st = ink.st(FontFace::Mono, TINY, rgba(c.dim, 1.0));
+    let mut y = bottom - ink.lh(&st);
+    if let Some(b) = c.st.battery {
+        let low = b.percent < 15.0 && !b.charging;
+        let colour = st.color(rgba(if low { c.warn } else { c.dim }, 1.0));
+        let word = if b.charging { "Charging" } else { "Battery" };
+        ink.put_fmt(format_args!("{word} {:.0}%", b.percent), x, y, &colour, 0);
+        y -= ink.lh(&st);
+    }
+    let cells = [("CPU", t.cpu.value), ("Memory", t.mem.value), ("Disk", t.disk.value)];
+    for (i, (name, value)) in cells.into_iter().enumerate() {
+        let cx = x + i as f32 * w / 3.0;
+        let colour = st.color(rgba(if t.received && value > 0.9 { c.warn } else { c.dim }, 1.0));
+        if t.received {
+            ink.put_fmt(format_args!("{name} {:.0}%", value * 100.0), cx, y, &colour, 0);
+        } else {
+            ink.put_fmt(format_args!("{name} —"), cx, y, &colour, 0);
+        }
+    }
+    p.rule(x, y - 8.0 * s, x + w, y - 8.0 * s, 0.6 * s, rgba(c.acc, 0.25), 0.0);
+    y - 8.0 * s
+}
+
+// ------------------------------------------------------------ Activity -----
+
+pub(super) fn activity(c: &Ctx, p: &mut Painter, ink: &mut Ink, size: [f32; 2], wo: &mut WingOut) {
+    let s = p.s;
+    let [tw, th] = size;
+    let x = PAD * s;
+    let w = tw - 2.0 * x;
+    let foot = status_foot(c, p, ink, x, th - 18.0 * s, w);
+    let y = heading(c, p, ink, "Activity", x, 22.0 * s, w);
+    let area = Rect::new(x - 8.0 * s, y - 4.0 * s, w + 16.0 * s, (foot - 8.0 * s - y).max(0.0));
+    wo.regions.push(Region::wing(wo.wing, Hit::Feed, area));
+    let rows = &c.st.presence.activity;
+    if rows.is_empty() {
+        block(ink, p, "What KRATOS does will show here.", x, y, w, BODY, rgba(c.dim, 1.0), 2);
+        return;
+    }
+    p.clip(Some(area));
+    ink.set_clip(Some(area));
+    let skip = (c.st.feed_scroll.max(0.0).round() as usize).min(rows.len() - 1);
+    let mut y = y;
+    for (i, row) in rows.iter().enumerate().skip(skip) {
+        if y >= area.bottom() - ink.lh(&ink.st(FontFace::Body, SMALL, [1.0; 4])) {
+            break;
+        }
+        y = activity_row(c, p, ink, row, i == 0, x, y, w) + 12.0 * s;
+    }
+    p.clip(None);
+    ink.set_clip(None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activity_row(c: &Ctx, p: &mut Painter, ink: &mut Ink, row: &Row, newest: bool, x: f32, y: f32, w: f32) -> f32 {
+    let s = p.s;
+    let item = &row.item;
+    let time = ink.st(FontFace::Mono, TINY, rgba(c.faint, 1.0));
+    let label = local_time_label(item.at_unix_ms);
+    ink.put(label.get(..5).unwrap_or(""), x, y + 1.0 * s, &time);
+    let tx = x + 46.0 * s;
+    let tw = w - 46.0 * s;
+    let mut y = if row.count > 1 {
+        let text = format!("{} ({} times)", item.sentence, row.count);
+        block(ink, p, &text, tx, y, tw, SMALL, rgba(c.text, 1.0), 2)
+    } else {
+        block(ink, p, &item.sentence, tx, y, tw, SMALL, rgba(c.text, 1.0), 2)
+    };
+    // a plain notice has nothing to claim; a result says how sure it is
+    if item.outcome != Outcome::Done || !item.asked.is_empty() {
+        let colour = rgba(outcome_colour(c, item.outcome), 1.0);
+        let st = ink.st(FontFace::Body, TINY, colour);
+        let my = y + ink.lh(&st) * 0.5;
+        match item.outcome {
+            Outcome::Checked => check(p, tx + 4.0 * s, my, colour),
+            Outcome::Done => p.arc(tx + 4.0 * s, my, 1.5 * s, 3.0 * s, 0.0, TAU, colour, 0.0),
+            Outcome::Unsure => dashed_ring(p, tx + 4.0 * s, my, colour),
+            Outcome::Failed => cross(p, tx + 4.0 * s, my, colour),
+            Outcome::NeedsYou => p.diamond(tx + 4.0 * s, my, 9.0 * s, 0.0, colour, 0.0),
+        }
+        ink.put(item.outcome.word(), tx + 14.0 * s, y, &st);
+        y += ink.lh(&st);
+    }
+    if newest && !item.asked.is_empty() {
+        let st = ink.st(FontFace::Body, TINY, rgba(c.faint, 1.0));
+        let line = ink.fit(&format!("You asked: {}", item.asked), &st, tw);
+        ink.put(&line, tx, y, &st);
+        y += ink.lh(&st);
+    }
+    y
+}
+
+/// What is wrong, most urgent first; or that all is well. Returns its top.
+fn status_foot(c: &Ctx, p: &mut Painter, ink: &mut Ink, x: f32, bottom: f32, w: f32) -> f32 {
+    let s = p.s;
+    let st = ink.st(FontFace::Body, TINY, rgba(c.dim, 1.0));
+    let lh = ink.lh(&st);
+    let issues = &c.st.presence.issues;
+    let mut lines: Vec<(String, Rgb)> = Vec::new();
+    for issue in issues.iter().take(2) {
+        for line in ink.wrap(&issue_line(issue), &st, w).iter().take(2) {
+            lines.push((line.clone(), c.warn));
+        }
+    }
+    if lines.is_empty() {
+        lines.push((ready_line(c.st.voice_active, &c.st.voice_route, issues).into(), c.dim));
+    }
+    let top = bottom - lines.len() as f32 * lh;
+    for (i, (line, colour)) in lines.iter().enumerate() {
+        ink.put(line, x, top + i as f32 * lh, &st.color(rgba(*colour, 1.0)));
+    }
+    p.rule(x, top - 8.0 * s, x + w, top - 8.0 * s, 0.6 * s, rgba(c.acc, 0.25), 0.0);
+    top - 8.0 * s
+}
+
+fn ready_line(voice_active: bool, route: &str, issues: &[Issue]) -> &'static str {
+    let voice_off = !voice_active && (route.is_empty() || route.starts_with("unavailable") || route.starts_with("off"));
+    let brain_fine = !issues.iter().any(|i| i.source() == IssueSource::Brain);
+    match (voice_off, brain_fine) {
+        (false, true) => "Voice ready · Brain ready",
+        (true, true) => "Voice off · Brain ready",
+        (false, false) => "Voice ready",
+        (true, false) => "Voice off",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_step_list_keeps_the_current_step_on_screen() {
+        for (total, current, max) in [(3, 0, 5), (40, 0, 5), (40, 20, 5), (40, 39, 5), (40, 20, 1), (0, 0, 4)] {
+            let (start, end) = step_window(total, current, max);
+            assert!(end <= total && end - start <= max.max(1));
+            assert!(total == 0 || (start..end).contains(&current), "{total} {current} {max}: {start}..{end}");
+        }
+    }
+
+    #[test]
+    fn upcoming_times_read_like_a_person_says_them() {
+        let item = |kind, at_unix| UpItem { kind, label: "Tea".into(), at_unix };
+        assert_eq!(when(&item(UpKind::Timer, 1_030), 1_000), "30 s");
+        assert_eq!(when(&item(UpKind::Timer, 1_700), 1_000), "in 12 min");
+        assert_eq!(when(&item(UpKind::Reminder, 999), 1_000), "in 0 min");
+        assert_eq!(when(&item(UpKind::Meeting, 90_000), 1_000).len(), 5);
+    }
+}

@@ -23,6 +23,7 @@ use crate::hud::presence::Presence;
 use crate::hud::ui::Density;
 use crate::hud::words;
 use crate::link::{HudCommand, HudInfo};
+use kratos_core::presence::Activity;
 use kratos_core::{
     ActiveContext, AssistantMode, ConfirmView, FeedEntry, KratosConfig, KratosEvent, LiveLevels, LiveStats, SafetyMode, Speaker,
     SystemSnapshot, ToastLevel,
@@ -1027,6 +1028,15 @@ impl HudState {
         }
     }
 
+    /// Add an Activity row, keeping the rows the owner scrolled to in place.
+    fn record_activity(&mut self, item: Activity) {
+        let rows = self.presence.activity.len();
+        self.presence.record(item);
+        if self.feed_scroll > 0.0 && self.presence.activity.len() > rows {
+            self.feed_scroll = (self.feed_scroll + 1.0).min(self.presence.activity.len().saturating_sub(1) as f32);
+        }
+    }
+
     /// Apply one runtime event.
     pub fn apply(&mut self, event: KratosEvent) {
         let now = self.now;
@@ -1064,7 +1074,7 @@ impl HudState {
             },
             KratosEvent::Feed { entry } => {
                 if let Some(item) = words::notice(&entry) {
-                    self.presence.record(item);
+                    self.record_activity(item);
                 }
                 let mut appear = Spring::omega(0.0, 13.0, 0.86);
                 appear.set(1.0);
@@ -1078,10 +1088,6 @@ impl HudState {
                 self.event_pulse = 1.0;
                 self.wing_event_at[1] = Some(now);
                 self.note_activity();
-                if self.feed_scroll > 0.0 {
-                    // keep the rows the user scrolled to in place
-                    self.feed_scroll = (self.feed_scroll + 1.0).min(self.feed.len().saturating_sub(1) as f32);
-                }
             }
             KratosEvent::Confirm { pending } => match pending {
                 Some(view) => {
@@ -1136,7 +1142,7 @@ impl HudState {
             }
             KratosEvent::Brain { label } => self.brain = label,
             KratosEvent::Task { task } => self.presence.task(task.map(|t| *t), now),
-            KratosEvent::Activity { item } => self.presence.record(item),
+            KratosEvent::Activity { item } => self.record_activity(item),
             KratosEvent::UpNext { items } => self.presence.up_next = items,
             KratosEvent::Health { issues } => self.presence.issues = issues,
             KratosEvent::Looking { on } => self.presence.looking = on,

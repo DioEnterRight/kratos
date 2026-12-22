@@ -53,6 +53,8 @@ mod settings_view;
 mod voicelock_view;
 #[path = "wake_view.rs"]
 mod wake_view;
+#[path = "wings.rs"]
+mod wings;
 pub use detail::{Density, DetailLayout};
 
 const WHITE: Rgb = [1.0, 1.0, 1.0];
@@ -67,7 +69,7 @@ pub const WING_SUPERSAMPLE: f32 = 1.25;
 /// Largest wing texture edge.
 pub const MAX_WING_TEX: f32 = 2048.0;
 /// Resting wing yaw / pitch (rad) and the extra swing the cursor adds.
-pub const WING_YAW: f32 = 0.33;
+pub const WING_YAW: f32 = 0.16;
 pub const WING_PITCH: f32 = 0.05;
 pub const PARALLAX_TILT: f32 = 0.04;
 /// Extra yaw of a folded wing (boot / sealed vault).
@@ -1309,7 +1311,8 @@ pub fn build(
         let inv_h = frame::wing_fx_matrix(corners[i]);
         out.wings[i] = WingMap { inv_h, size: [wl.tex.0 as f32, wl.tex.1 as f32] };
         let glitch = state.wing_glitch(i).map(|p| (1.0 - p).powi(2)).unwrap_or(0.0);
-        let opacity = c.boot * (1.0 - 0.75 * seal);
+        // locked hides the wings: nothing about the owner's work shows
+        let opacity = c.boot * (1.0 - if state.density() == Density::Calm { seal } else { 0.75 * seal });
         wings_fx[i] = WingFx {
             inv_h,
             corners: frame::pack_corners(corners[i]),
@@ -1335,13 +1338,22 @@ pub fn build(
         let text_scale = cs.max(layout.text_k * ss * 0.92);
         let mut ink = Ink::new(tr, cache, text_scale, layout.min_text * ss);
         let mut wo = WingOut { wing: i, regions: &mut out.regions, lenses: [None, None] };
-        wing_frame(&c, &mut p, size, i);
-        if i == 0 {
-            left_wing(&c, &mut p, &mut ink, size, &mut wo);
+        if state.density() == Density::Calm {
+            wings::frame(&c, &mut p, size, i);
+            if i == 0 {
+                wings::now(&c, &mut p, &mut ink, size);
+            } else {
+                wings::activity(&c, &mut p, &mut ink, size, &mut wo);
+            }
         } else {
-            right_wing(&c, &mut p, &mut ink, size, &mut wo);
+            wing_frame(&c, &mut p, size, i);
+            if i == 0 {
+                left_wing(&c, &mut p, &mut ink, size, &mut wo);
+            } else {
+                right_wing(&c, &mut p, &mut ink, size, &mut wo);
+            }
+            wing_effects(&c, &mut p, size, i);
         }
-        wing_effects(&c, &mut p, size, i);
         lenses[i] = wo.lenses;
         drop(ink);
         frame.layers[layer].ui =
