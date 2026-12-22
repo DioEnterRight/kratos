@@ -12,6 +12,7 @@ import app.kratos.mobile.ui.Assistant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class KratosApp : Application() {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -33,6 +34,7 @@ class KratosApp : Application() {
         val gemini = Gemini({ store.geminiKey() }, { n, a -> brain.execTool(n, a) })
         brain = Brain(store, device, gemini, link)
         assistant = Assistant(this)
+        scope.launch { link.events.collect { assistant.pcEvent(it.title, it.text) } }
         link.start()
     }
 }

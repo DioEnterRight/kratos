@@ -5,4 +5,6 @@
     <string name="svc_title">KRATOS is linked</string>
     <string name="svc_text">Keeping the PC link alive</string>
     <string name="svc_stop">Stop</string>
+    <string name="shortcut_talk">Talk</string>
+    <string name="shortcut_pc">Your PC</string>
 </resources>

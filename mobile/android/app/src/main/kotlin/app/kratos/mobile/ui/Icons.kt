@@ -10,65 +10,61 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-enum class Glyph { Mic, Send, Stop, Home, Pc, Sliders, Refresh, Copy, Paste, Qr }
+enum class Glyph { Mic, Send, Stop, Home, Pc, Sliders, Refresh, Copy, Paste, Qr, Expand, Close, Down, Up }
 
-/** Decorative icons drawn as strokes; the parent supplies the content description. */
+/** One family: 24 grid, one stroke weight, round caps. Decorative; the parent supplies the label. */
 @Composable
 fun GlyphIcon(g: Glyph, tint: Color, size: Dp = 24.dp, modifier: Modifier = Modifier) {
     Canvas(modifier.size(size)) {
         val u = this.size.minDimension / 24f
-        val sw = Stroke(width = 1.9f * u, cap = StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round)
+        val w = 1.75f * u
+        val sw = Stroke(width = w, cap = StrokeCap.Round, join = StrokeJoin.Round)
         fun o(x: Float, y: Float) = Offset(x * u, y * u)
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) = drawLine(tint, o(x1, y1), o(x2, y2), w, StrokeCap.Round)
+        fun rect(x: Float, y: Float, wd: Float, h: Float, r: Float) =
+            drawRoundRect(tint, o(x, y), Size(wd * u, h * u), CornerRadius(r * u), style = sw)
+        fun path(vararg p: Float, close: Boolean = false) {
+            val out = Path()
+            out.moveTo(p[0] * u, p[1] * u)
+            var i = 2
+            while (i < p.size) { out.lineTo(p[i] * u, p[i + 1] * u); i += 2 }
+            if (close) out.close()
+            drawPath(out, tint, style = sw)
+        }
         when (g) {
             Glyph.Mic -> {
-                drawRoundRect(tint, o(9f, 3f), Size(6f * u, 11f * u), CornerRadius(3f * u), style = sw)
-                val p = Path().apply { moveTo(5.5f * u, 11f * u); cubicTo(5.5f * u, 17f * u, 18.5f * u, 17f * u, 18.5f * u, 11f * u) }
+                rect(9f, 3f, 6f, 11f, 3f)
+                val p = Path().apply { moveTo(5.5f * u, 11f * u); cubicTo(5.5f * u, 19.6f * u, 18.5f * u, 19.6f * u, 18.5f * u, 11f * u) }
                 drawPath(p, tint, style = sw)
-                drawLine(tint, o(12f, 16.5f), o(12f, 20.5f), 1.9f * u, StrokeCap.Round)
+                line(12f, 17.6f, 12f, 21f)
             }
-            Glyph.Send -> {
-                val p = Path().apply { moveTo(4f * u, 12f * u); lineTo(20f * u, 4f * u); lineTo(14f * u, 20f * u); lineTo(11f * u, 13f * u); close() }
-                drawPath(p, tint, style = sw)
-            }
-            Glyph.Stop -> drawRoundRect(tint, o(6f, 6f), Size(12f * u, 12f * u), CornerRadius(2.5f * u))
-            Glyph.Home -> {
-                drawCircle(tint, 8f * u, o(12f, 12f), style = sw)
-                drawCircle(tint, 2.6f * u, o(12f, 12f))
-            }
-            Glyph.Pc -> {
-                drawRoundRect(tint, o(3f, 4f), Size(18f * u, 12f * u), CornerRadius(2.5f * u), style = sw)
-                drawLine(tint, o(8f, 20f), o(16f, 20f), 1.9f * u, StrokeCap.Round)
-                drawLine(tint, o(12f, 16f), o(12f, 20f), 1.9f * u, StrokeCap.Round)
-            }
+            Glyph.Send -> { line(12f, 19f, 12f, 5f); path(6f, 11f, 12f, 5f, 18f, 11f) }
+            Glyph.Stop -> rect(6.5f, 6.5f, 11f, 11f, 2.5f)
+            Glyph.Home -> { drawCircle(tint, 8.5f * u, o(12f, 12f), style = sw); drawCircle(tint, 3f * u, o(12f, 12f), style = sw) }
+            Glyph.Pc -> { rect(3f, 4.5f, 18f, 12f, 2.5f); line(8.5f, 20f, 15.5f, 20f); line(12f, 16.5f, 12f, 20f) }
             Glyph.Sliders -> {
-                for ((y, x) in listOf(6f to 8f, 12f to 15f, 18f to 10f)) {
-                    drawLine(tint, o(4f, y), o(20f, y), 1.9f * u, StrokeCap.Round)
-                    drawCircle(Color(0xFF050608), 2.9f * u, o(x, y))
-                    drawCircle(tint, 2.9f * u, o(x, y), style = sw)
-                }
+                line(4f, 8f, 6f, 8f); line(12f, 8f, 20f, 8f); drawCircle(tint, 3f * u, o(9f, 8f), style = sw)
+                line(4f, 16f, 12f, 16f); line(18f, 16f, 20f, 16f); drawCircle(tint, 3f * u, o(15f, 16f), style = sw)
             }
             Glyph.Refresh -> {
-                drawArc(tint, 40f, 280f, false, o(5f, 5f), Size(14f * u, 14f * u), style = sw)
-                val p = Path().apply { moveTo(17f * u, 3f * u); lineTo(18.5f * u, 7.8f * u); lineTo(13.8f * u, 6.5f * u) }
-                drawPath(p, tint, style = sw)
+                drawArc(tint, 20f, 290f, false, o(5f, 5f), Size(14f * u, 14f * u), style = sw)
+                path(19f, 4f, 18.6f, 8.6f, 14f, 8.2f)
             }
-            Glyph.Copy -> {
-                drawRoundRect(tint, o(8f, 8f), Size(11f * u, 12f * u), CornerRadius(2.5f * u), style = sw)
-                val p = Path().apply { moveTo(16f * u, 5f * u); lineTo(16f * u, 4.5f * u); lineTo(6f * u, 4.5f * u); lineTo(5f * u, 5.5f * u); lineTo(5f * u, 15f * u) }
-                drawPath(p, tint, style = sw)
-            }
-            Glyph.Paste -> {
-                drawRoundRect(tint, o(5f, 5f), Size(14f * u, 15f * u), CornerRadius(2.5f * u), style = sw)
-                drawRoundRect(tint, o(9f, 3f), Size(6f * u, 4f * u), CornerRadius(1.5f * u), style = sw)
-            }
+            Glyph.Copy -> { rect(8f, 8f, 12f, 12f, 3f); path(16f, 5f, 15f, 4f, 5.5f, 4f, 4f, 5.5f, 4f, 15f, 5f, 16f) }
+            Glyph.Paste -> { rect(5f, 5f, 14f, 16f, 3f); rect(9f, 3f, 6f, 4f, 1.5f); line(9f, 12f, 15f, 12f); line(9f, 16f, 13f, 16f) }
             Glyph.Qr -> {
-                for ((x, y) in listOf(4f to 4f, 14f to 4f, 4f to 14f)) drawRoundRect(tint, o(x, y), Size(6f * u, 6f * u), CornerRadius(1.5f * u), style = sw)
-                drawCircle(tint, 1.4f * u, o(16f, 16f)); drawCircle(tint, 1.4f * u, o(19f, 19f)); drawCircle(tint, 1.4f * u, o(14.5f, 19.5f))
+                rect(4f, 4f, 6f, 6f, 1.5f); rect(14f, 4f, 6f, 6f, 1.5f); rect(4f, 14f, 6f, 6f, 1.5f)
+                line(14f, 14f, 16f, 14f); line(20f, 14f, 20f, 16f); line(14f, 18f, 14f, 20f); line(18f, 20f, 20f, 20f); line(17f, 17f, 17f, 17f)
             }
+            Glyph.Expand -> { path(14f, 4f, 20f, 4f, 20f, 10f); path(10f, 20f, 4f, 20f, 4f, 14f); line(20f, 4f, 14f, 10f); line(4f, 20f, 10f, 14f) }
+            Glyph.Close -> { line(6f, 6f, 18f, 18f); line(18f, 6f, 6f, 18f) }
+            Glyph.Down -> path(6f, 9f, 12f, 15f, 18f, 9f)
+            Glyph.Up -> path(6f, 15f, 12f, 9f, 18f, 15f)
         }
     }
 }

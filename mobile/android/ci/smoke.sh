@@ -71,7 +71,8 @@ if [ -n "$LINK_SERVER" ] && [ -x "$LINK_SERVER" ]; then
     adb shell "am start -W -a android.intent.action.VIEW -d '$link' -n $PKG/.MainActivity" >/dev/null
     shot pair-confirm
     tap "Pair"; shot pc-linked 8
-    tap "Show the PC screen"; shot pc-screen-view 5
+    tap "Show the PC screen"; shot pc-screen-preview 5
+    tap "Open the PC screen full size"; shot pc-screen-full 3
     adb shell input keyevent KEYCODE_BACK
     scroll_down; shot pc-linked-end
     screen home; shot home-linked 6

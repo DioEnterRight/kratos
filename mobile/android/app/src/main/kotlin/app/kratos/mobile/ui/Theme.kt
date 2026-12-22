@@ -1,32 +1,27 @@
 package app.kratos.mobile.ui
 
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.background
 
+/** Colour tokens. Surfaces are neutral; the one accent belongs to the core and the active control. */
 object K {
-    val bg = Color(0xFF050608)
-    val glass = Color(0x14FFFFFF)
-    val glassStrong = Color(0x24FFFFFF)
-    val stroke = Color(0x26FFFFFF)
-    val text = Color(0xFFF2F4F7)
-    val sub = Color(0xFFA1A9B5)     // 8.6:1 on bg
+    val bg = Color(0xFF050607)
+    val surface = Color(0xFF0E1013)
+    val surfaceHigh = Color(0xFF171A1F)
+    val hairline = Color(0x14FFFFFF)
+    val highlight = Color(0x24FFFFFF)
+    val text = Color(0xFFF3F4F6)
+    val sub = Color(0xFFA6ADB8) // over 7:1 on bg and on both surfaces
+    val faint = Color(0xFF6B7280) // decoration and disabled only
     val ok = Color(0xFF6EE7B7)
     val warn = Color(0xFFFBBF24)
     val bad = Color(0xFFFCA5A5)
@@ -35,31 +30,33 @@ object K {
 
 val LocalAccent = staticCompositionLocalOf { Color(0xFF7DD3FC) }
 
-private val type = Typography(
-    displayLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Light, fontSize = 34.sp, letterSpacing = (-0.5).sp),
-    titleLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium, fontSize = 20.sp, letterSpacing = (-0.2).sp),
-    titleMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium, fontSize = 16.sp),
-    bodyLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Normal, fontSize = 17.sp, lineHeight = 24.sp, letterSpacing = (-0.1).sp),
-    bodyMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Normal, fontSize = 15.sp, lineHeight = 21.sp),
-    labelLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium, fontSize = 15.sp),
-    labelSmall = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Medium, fontSize = 12.sp, letterSpacing = 1.2.sp),
-)
+/** Type scale: 12 minimum, 13 secondary, 15 body, 18 title, 28 state word. Platform face, sentence case. */
+object T {
+    private val face = FontFamily.SansSerif
+    val state = TextStyle(fontFamily = face, fontWeight = FontWeight.Light, fontSize = 28.sp, lineHeight = 36.sp, letterSpacing = (-0.4).sp)
+    val screen = TextStyle(fontFamily = face, fontWeight = FontWeight.Normal, fontSize = 28.sp, lineHeight = 36.sp, letterSpacing = (-0.4).sp)
+    val reply = TextStyle(fontFamily = face, fontSize = 18.sp, lineHeight = 26.sp)
+    val title = TextStyle(fontFamily = face, fontWeight = FontWeight.Medium, fontSize = 18.sp, lineHeight = 24.sp)
+    val body = TextStyle(fontFamily = face, fontSize = 15.sp, lineHeight = 22.sp)
+    val label = TextStyle(fontFamily = face, fontWeight = FontWeight.Medium, fontSize = 15.sp, lineHeight = 20.sp)
+    val small = TextStyle(fontFamily = face, fontSize = 13.sp, lineHeight = 18.sp)
+    val tiny = TextStyle(fontFamily = face, fontWeight = FontWeight.Medium, fontSize = 12.sp, lineHeight = 16.sp)
+    /** Numbers that change keep their width. */
+    val figure = TextStyle(fontFamily = face, fontWeight = FontWeight.Light, fontSize = 24.sp, lineHeight = 30.sp, fontFeatureSettings = "tnum")
+    val wordmark = TextStyle(fontFamily = face, fontWeight = FontWeight.Medium, fontSize = 13.sp, letterSpacing = 5.sp)
+}
 
 @Composable
 fun KratosTheme(accent: Color, content: @Composable () -> Unit) {
     val scheme = darkColorScheme(
-        primary = accent, onPrimary = K.onAccent, background = K.bg, onBackground = K.text,
-        surface = K.bg, onSurface = K.text, onSurfaceVariant = K.sub, outline = K.stroke,
-        error = K.bad,
+        primary = accent, onPrimary = K.onAccent, secondary = accent, onSecondary = K.onAccent,
+        background = K.bg, onBackground = K.text, surface = K.surface, onSurface = K.text, onSurfaceVariant = K.sub,
+        surfaceVariant = K.surfaceHigh, surfaceContainerLowest = K.bg, surfaceContainerLow = K.surface, surfaceContainer = K.surface,
+        surfaceContainerHigh = K.surfaceHigh, surfaceContainerHighest = K.surfaceHigh, surfaceTint = Color.Transparent,
+        outline = K.highlight, outlineVariant = K.hairline, error = K.bad,
     )
+    val type = Typography(headlineSmall = T.title, bodyLarge = T.body, bodyMedium = T.body, labelLarge = T.label)
     CompositionLocalProvider(LocalAccent provides accent) {
         MaterialTheme(colorScheme = scheme, typography = type, content = content)
     }
-}
-
-/** Glass surface: translucent fill, hairline border. No glow, no gradient box. */
-@Composable
-fun Glass(modifier: Modifier = Modifier, radius: Int = 22, strong: Boolean = false, content: @Composable BoxScope.() -> Unit) {
-    val shape = RoundedCornerShape(radius.dp)
-    Box(modifier.clip(shape).background(if (strong) K.glassStrong else K.glass).border(1.dp, K.stroke, shape), content = content)
 }

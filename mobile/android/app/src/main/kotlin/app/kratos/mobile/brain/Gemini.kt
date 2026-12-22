@@ -3,6 +3,7 @@ package app.kratos.mobile.brain
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -24,7 +25,8 @@ class Gemini(
     private val http: OkHttpClient = OkHttpClient.Builder().callTimeout(40, TimeUnit.SECONDS).build(),
     private val base: String = "https://generativelanguage.googleapis.com/v1beta/models/",
 ) {
-    private val history = JSONArray()
+    /** Committed turns only. A turn works on a copy, so a stopped or failed one leaves no trace. */
+    @Volatile private var history = JSONArray()
 
     /** The rolling Flash alias; a pinned GA model covers the day the alias is withdrawn. */
     private var models = listOf("gemini-flash-latest", "gemini-3.8-flash")
@@ -60,59 +62,56 @@ class Gemini(
 
     suspend fun ask(text: String): String = withContext(Dispatchers.IO) {
         val key = keyProvider() ?: throw GeminiException("Add a Gemini key in Settings first.")
-        val mark = history.length()
-        var done = false
+        val turn = JSONArray(history.toString())
         try {
-            history.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text))))
+            turn.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text))))
             var last = ""
             for (round in 0 until 5) {
-                val content = call(key)
-                history.put(content) // verbatim: it carries the thought signatures the next round needs
+                val content = call(key, turn)
+                turn.put(content) // verbatim: it carries the thought signatures the next round needs
                 val parts = content.optJSONArray("parts") ?: JSONArray()
                 val all = (0 until parts.length()).map { parts.getJSONObject(it) }
                 val calls = all.filter { it.has("functionCall") }
                 if (calls.isEmpty()) {
                     val out = all.filterNot { it.optBoolean("thought") }.mapNotNull { it.optString("text").ifBlank { null } }.joinToString(" ").trim()
                     if (out.isEmpty()) throw GeminiException("Gemini had no answer. Try saying it another way.")
-                    trim()
-                    done = true
+                    history = trimmed(turn)
                     return@withContext out
                 }
                 val replies = JSONArray()
                 for (c in calls) {
                     val fc = c.getJSONObject("functionCall")
+                    ensureActive() // "Stop" must also stop actions that have not happened yet
                     val r = exec(fc.getString("name"), fc.optJSONObject("args") ?: JSONObject())
                     last = r.text
                     val fr = JSONObject().put("name", fc.getString("name")).put("response", JSONObject().put("ok", r.ok).put("result", r.text))
                     if (fc.has("id")) fr.put("id", fc.getString("id"))
                     replies.put(JSONObject().put("functionResponse", fr))
                 }
-                history.put(JSONObject().put("role", "user").put("parts", replies))
+                turn.put(JSONObject().put("role", "user").put("parts", replies))
             }
             last.ifEmpty { "I stopped after several steps." }
         } catch (e: JSONException) {
             throw GeminiException("Gemini sent an answer I could not read. Try again.")
-        } finally {
-            // a failed or unfinished turn must not stay in the history
-            if (!done) while (history.length() > mark) history.remove(history.length() - 1)
         }
     }
 
-    private fun trim() {
-        while (history.length() > 16) history.remove(0)
-        // history must start with a plain user text turn
-        while (history.length() > 0) {
-            val h = history.getJSONObject(0)
+    /** The recent past, starting with something the person said. */
+    private fun trimmed(turns: JSONArray): JSONArray {
+        while (turns.length() > 16) turns.remove(0)
+        while (turns.length() > 0) {
+            val h = turns.getJSONObject(0)
             val first = h.optJSONArray("parts")?.optJSONObject(0)
             if (h.optString("role") == "user" && first != null && first.has("text")) break
-            history.remove(0)
+            turns.remove(0)
         }
+        return turns
     }
 
-    private fun call(key: String): JSONObject {
+    private fun call(key: String, contents: JSONArray): JSONObject {
         while (true) {
             try {
-                return call(key, models.first())
+                return call(key, contents, models.first())
             } catch (e: ModelGone) {
                 if (models.size == 1) throw GeminiException("Gemini is not answering this version of the app. Update KRATOS.")
                 models = models.drop(1)
@@ -120,10 +119,10 @@ class Gemini(
         }
     }
 
-    private fun call(key: String, model: String): JSONObject {
+    private fun call(key: String, contents: JSONArray, model: String): JSONObject {
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM))))
-            .put("contents", history)
+            .put("contents", contents)
             .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", declarations)))
             .toString()
         val req = Request.Builder()

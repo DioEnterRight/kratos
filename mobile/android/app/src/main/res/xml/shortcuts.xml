@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="talk" android:icon="@drawable/ic_shortcut_talk" android:shortcutShortLabel="@string/shortcut_talk">
+        <intent android:action="app.kratos.mobile.TALK" android:targetPackage="app.kratos.mobile" android:targetClass="app.kratos.mobile.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="pc" android:icon="@drawable/ic_shortcut_pc" android:shortcutShortLabel="@string/shortcut_pc">
+        <intent android:action="app.kratos.mobile.PC" android:targetPackage="app.kratos.mobile" android:targetClass="app.kratos.mobile.MainActivity" />
+    </shortcut>
+</shortcuts>
