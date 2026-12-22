@@ -4,6 +4,8 @@
 //! best-effort screen: it cannot know what a page shows if nothing in the
 //! title says so.
 
+use crate::pixels::Rect;
+
 /// What is known about one window.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowFacts {
@@ -102,6 +104,53 @@ pub fn sensitive(window: &WindowFacts, rules: &PrivacyRules) -> Option<Why> {
     None
 }
 
+/// One visible window on the desktop.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    pub facts: WindowFacts,
+    /// Frame bounds on the virtual desktop.
+    pub rect: Rect,
+    /// Nothing shows through it.
+    pub opaque: bool,
+    pub foreground: bool,
+}
+
+/// What a capture of one area may contain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Screened {
+    /// The window in front is private: send nothing at all.
+    pub front: Option<Why>,
+    /// Areas to black out, relative to the captured area.
+    pub blank: Vec<Rect>,
+}
+
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    let w = (a.x.saturating_add(a.w)).min(b.x.saturating_add(b.w)).saturating_sub(x);
+    let h = (a.y.saturating_add(a.h)).min(b.y.saturating_add(b.h)).saturating_sub(y);
+    (w > 0 && h > 0).then_some(Rect { x, y, w, h })
+}
+
+/// Judge `windows` (front first, as Windows enumerates them) against the
+/// captured `area`. A private window that is wholly behind an opaque one is
+/// not on screen; any other visible part of it is blacked out.
+pub fn screen_windows(windows: &[Shown], area: Rect, rules: &PrivacyRules) -> Screened {
+    let mut out = Screened::default();
+    for (depth, window) in windows.iter().enumerate() {
+        let Some(part) = overlap(window.rect, area) else { continue };
+        let Some(why) = sensitive(&window.facts, rules) else { continue };
+        if window.foreground {
+            out.front = Some(why);
+            continue;
+        }
+        let covered = windows[..depth].iter().any(|above| above.opaque && overlap(above.rect, part) == Some(part));
+        if !covered {
+            out.blank.push(Rect { x: part.x - area.x, y: part.y - area.y, ..part });
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LookCommand {
     Pause,
@@ -194,6 +243,31 @@ mod tests {
         assert_eq!(sensitive(&win("signal.exe", "chat"), &rules), Some(Why::Listed));
         assert_eq!(sensitive(&win("winword.exe", "My Diary.docx"), &rules), Some(Why::Listed));
         assert_eq!(sensitive(&win("winword.exe", "report.docx"), &rules), None);
+    }
+
+    fn shown(title: &str, x: i32, w: i32, opaque: bool, foreground: bool) -> Shown {
+        Shown { facts: win("a.exe", title), rect: Rect { x, y: 0, w, h: 100 }, opaque, foreground }
+    }
+
+    #[test]
+    fn a_private_window_in_front_stops_the_frame_and_one_behind_is_blacked_out() {
+        let area = Rect { x: 1000, y: 0, w: 800, h: 600 };
+        let rules = PrivacyRules::default();
+        let front = screen_windows(&[shown("My Bank", 1100, 200, true, true)], area, &rules);
+        assert_eq!(front.front, Some(Why::Banking));
+        let beside = [shown("editor", 1000, 300, true, true), shown("KeePass", 1400, 200, true, false)];
+        let got = screen_windows(&beside, area, &rules);
+        assert_eq!(got, Screened { front: None, blank: vec![Rect { x: 400, y: 0, w: 200, h: 100 }] });
+        // fully behind an opaque window: nothing of it is on screen
+        let behind = [shown("editor", 1000, 800, true, true), shown("KeePass", 1400, 200, true, false)];
+        assert!(screen_windows(&behind, area, &rules).blank.is_empty());
+        // behind a see-through overlay, or only partly covered: still blacked out
+        let glass = [shown("overlay", 1000, 800, false, false), shown("KeePass", 1400, 200, true, false)];
+        assert_eq!(screen_windows(&glass, area, &rules).blank.len(), 1);
+        let partly = [shown("editor", 1000, 500, true, true), shown("KeePass", 1400, 200, true, false)];
+        assert_eq!(screen_windows(&partly, area, &rules).blank.len(), 1);
+        // on another display: ignored
+        assert_eq!(screen_windows(&[shown("KeePass", 0, 200, true, true)], area, &rules), Screened::default());
     }
 
     #[test]

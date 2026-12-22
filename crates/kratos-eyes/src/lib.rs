@@ -15,7 +15,7 @@ pub mod tiles;
 
 pub use ledger::{FrameBook, FrameMeta, Stale};
 pub use policy::{Policy, Scheduler, Verdict, Want};
-pub use privacy::{look_command, sensitive, LookCommand, PrivacyRules, Why, WindowFacts};
+pub use privacy::{look_command, screen_windows, sensitive, LookCommand, PrivacyRules, Screened, Shown, Why, WindowFacts};
 pub use tiles::TileGrid;
 
 /// A borrowed top-down 32-bit BGRA picture.
