@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use kratos_core::appearance::Appearance;
-use kratos_core::presence::{Activity, Issue, TaskState, TaskView, UpItem};
+use kratos_core::presence::{Activity, Issue, Outcome, TaskState, TaskView, UpItem};
 use kratos_core::SafetyMode;
 
 use super::frame::{OrbitTask, OrbitTasks, TaskPhase};
@@ -23,6 +23,17 @@ const TARGET_SECS: f64 = 3.0;
 /// Long tasks followed at once.
 const TASKS_CAP: usize = 8;
 
+/// Identical results this close together become one row with a count.
+const BATCH_MS: u64 = 2_000;
+
+/// One Activity row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub item: Activity,
+    /// How many identical results it stands for.
+    pub count: u32,
+}
+
 /// One task and when it last moved (state clock).
 #[derive(Clone, Debug)]
 pub struct Tracked {
@@ -39,7 +50,7 @@ fn has_known_length(view: &TaskView) -> bool {
 pub struct Presence {
     pub tasks: Vec<Tracked>,
     /// Newest first.
-    pub activity: VecDeque<Activity>,
+    pub activity: VecDeque<Row>,
     pub up_next: Vec<UpItem>,
     pub issues: Vec<Issue>,
     /// A screen capture is in progress.
@@ -67,7 +78,19 @@ impl Presence {
     }
 
     pub fn record(&mut self, item: Activity) {
-        self.activity.push_front(item);
+        if let Some(last) = self.activity.front_mut() {
+            let near = item.at_unix_ms.saturating_sub(last.item.at_unix_ms) < BATCH_MS;
+            if near && last.item.sentence == item.sentence && last.item.outcome == item.outcome {
+                last.item.at_unix_ms = item.at_unix_ms;
+                last.count += 1;
+                return;
+            }
+            // one approval is announced by the action and by its safety notice
+            if near && item.outcome == Outcome::NeedsYou && last.item.outcome == Outcome::NeedsYou {
+                return;
+            }
+        }
+        self.activity.push_front(Row { item, count: 1 });
         self.activity.truncate(ACTIVITY_CAP);
     }
 
@@ -190,6 +213,19 @@ mod tests {
         assert_eq!(orbit.as_slice()[1].progress, Some(0.5));
         assert!(orbit.as_slice()[0].activity > 0.99);
         assert!(p.orbit(20.0).as_slice()[0].activity < 0.01, "quiet tasks dim");
+    }
+
+    #[test]
+    fn identical_results_share_a_row() {
+        let mut p = Presence::default();
+        let item = |at, sentence: &str, outcome| Activity { at_unix_ms: at, sentence: sentence.into(), asked: String::new(), outcome };
+        for at in [0, 500, 900] {
+            p.record(item(at, "Opened Chrome", Outcome::Done));
+        }
+        p.record(item(1_000, "Couldn't open Chrome.", Outcome::Failed));
+        p.record(item(9_000, "Opened Chrome", Outcome::Done));
+        let counts: Vec<u32> = p.activity.iter().map(|r| r.count).collect();
+        assert_eq!(counts, [1, 1, 3]);
     }
 
     #[test]

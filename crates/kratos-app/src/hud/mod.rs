@@ -39,6 +39,7 @@ mod ui;
 mod voicelock;
 mod wake;
 mod wakefx;
+mod words;
 
 use crate::link::{HudCommand, HudLink};
 use anyhow::{anyhow, Context};
@@ -632,7 +633,7 @@ impl App {
                 }
                 Effect::Copy(text) => {
                     if !clipboard_set(&text) {
-                        self.state.push_toast(ToastLevel::Warning, "Clipboard unavailable");
+                        self.state.push_toast(ToastLevel::Warning, "Couldn't reach the clipboard.");
                     }
                 }
             }
@@ -1025,7 +1026,7 @@ impl App {
         if let Some(orb) = self.orb.as_mut() {
             orb.abort_confirm_hold();
         }
-        self.state.push_toast(ToastLevel::Warning, "Confirmation needs a physical press");
+        self.state.push_toast(ToastLevel::Warning, "Approve with your own mouse or keyboard.");
         self.request_redraw();
     }
 

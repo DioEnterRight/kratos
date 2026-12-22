@@ -24,6 +24,7 @@ use super::orb::OrbInput;
 use super::state::{ease_in_out, Caption, FeedItem, Hit, HudState, Kinetic, HISTORY_LEN, HOLD_SECS};
 use super::text::{FontFace, TextRenderer, TextStyle};
 use super::theme::{mix, rgba, Rgb};
+use kratos_core::presence::Issue;
 use kratos_core::{AssistantMode, FeedKind, SafetyMode, ToastLevel};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -533,17 +534,12 @@ fn skey(tag: u32, text: &str, parts: &[u64]) -> u64 {
 /// Memo key of the status line: every input it reads.
 fn status_key(st: &HudState) -> u64 {
     let mut h = DefaultHasher::new();
-    (st.mode as u8, st.halted(), st.confirm_pending(), st.sealed, st.autopilot).hash(&mut h);
+    (st.mode as u8, st.halted(), st.confirm_pending(), st.sealed, st.autopilot, st.gate_mode as u8).hash(&mut h);
     st.halted_reason.hash(&mut h);
     st.prefs.hotkey.hash(&mut h);
-    st.prefs.honorific.hash(&mut h);
-    st.voice_detail.hash(&mut h);
-    st.voice_route.hash(&mut h);
-    st.brain.hash(&mut h);
-    if let Some(f) = st.feed.front() {
-        f.entry.title.hash(&mut h);
-        f.entry.detail.hash(&mut h);
-    }
+    st.prefs.ptt.hash(&mut h);
+    st.presence.issues.first().map(issue_line).hash(&mut h);
+    st.presence.focus(st.now).and_then(|t| t.current().and_then(|i| t.steps.get(i))).map(|s| &s.label).hash(&mut h);
     h.finish()
 }
 
@@ -1096,46 +1092,71 @@ pub fn clock_hms(secs: u64) -> String {
 pub fn status_line(state: &HudState) -> String {
     let line = status_text(state);
     if state.autopilot && !state.halted() && !state.confirm_pending() {
-        return format!("AUTOPILOT · {line}");
+        return format!("Autopilot on · {line}");
     }
     line
 }
 
 fn status_text(state: &HudState) -> String {
     if state.halted() {
-        let reason = state.halted_reason.clone().unwrap_or_else(|| "Hard stop engaged".into());
-        return format!("{reason} — press RESUME to re-arm");
+        return stopped_line(state.halted_reason.as_deref());
     }
     if state.confirm_pending() {
-        return "Authorization required — hold the core to confirm, Esc aborts".into();
+        return "Needs your OK. Hold to approve, Esc cancels.".into();
     }
     if state.sealed {
-        return format!("Vault sealed · {} or a click on the core wakes KRATOS", hotkey_label(&state.prefs.hotkey));
+        return format!("Locked. Press {} or click the core.", hotkey_label(&state.prefs.hotkey));
+    }
+    if state.gate_mode == SafetyMode::PausedPhysical {
+        return "You have control. Say continue.".into();
     }
     match state.mode {
-        AssistantMode::Idle => {
-            if let Some(entry) = state.feed.front() {
-                format!("Last · {} — {}", entry.entry.title, entry.entry.detail)
-            } else if state.prefs.honorific.trim().is_empty() {
-                "Awaiting your directive.".into()
-            } else {
-                format!("Awaiting your directive, {}.", state.prefs.honorific.trim())
-            }
-        }
-        AssistantMode::Listening => {
-            if state.voice_detail.trim().is_empty() {
-                format!("Listening · {}", state.voice_route)
-            } else {
-                state.voice_detail.clone()
-            }
-        }
-        AssistantMode::Thinking => format!("Reasoning · {}", state.brain.split('→').next().unwrap_or("").trim()),
-        AssistantMode::Executing => match state.feed.front() {
-            Some(entry) => format!("Executing · {} — move the mouse to take over", entry.entry.title),
-            None => "Executing — move the mouse or press a key to take over".into(),
+        AssistantMode::Idle => match state.presence.issues.first() {
+            Some(issue) => issue_line(issue),
+            None if state.prefs.ptt.trim().is_empty() => "What can I do?".into(),
+            None => format!("Hold {} and talk, or type.", state.prefs.ptt.trim()),
         },
-        AssistantMode::Speaking => format!("Speaking · {}", state.voice_route),
-        AssistantMode::Halted => "Hard stop engaged".into(),
+        AssistantMode::Listening => "Go ahead.".into(),
+        AssistantMode::Thinking => "Working it out".into(),
+        AssistantMode::Executing => {
+            let step = state.presence.focus(state.now).and_then(|t| t.current().and_then(|i| t.steps.get(i)));
+            match step {
+                Some(step) => format!("{}. Touch the mouse to take over.", step.label.trim_end_matches('.')),
+                None => "Touch the mouse or keyboard to take over.".into(),
+            }
+        }
+        AssistantMode::Speaking => "Say or type to interrupt.".into(),
+        AssistantMode::Halted => stopped_line(None),
+    }
+}
+
+/// Why everything stopped, in one sentence.
+fn stopped_line(reason: Option<&str>) -> String {
+    let reason = reason.unwrap_or_default().to_ascii_lowercase();
+    if reason.contains("esc") {
+        "You pressed Esc twice. Nothing is running.".into()
+    } else if reason.contains("phone") {
+        "Stopped from your phone. Nothing is running.".into()
+    } else if reason.contains("stop pressed") {
+        "You pressed Stop. Nothing is running.".into()
+    } else {
+        "Stopped. Nothing is running.".into()
+    }
+}
+
+/// The one line that says what is wrong and what still works.
+pub fn issue_line(issue: &Issue) -> String {
+    match issue {
+        Issue::Offline => "No internet. Apps, files and timers still work.".into(),
+        Issue::MicBlocked => "No microphone access. Allow it in Windows privacy settings.".into(),
+        Issue::NoKey => "Basic commands only. Add a key in Settings.".into(),
+        Issue::BadKey => "Your key was refused. Check it in Settings.".into(),
+        Issue::Quota { until_unix } => match until_unix.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+            Some(t) => format!("Cloud limit is used up until {}.", t.with_timezone(&chrono::Local).format("%H:%M")),
+            None => "Cloud limit is used up for now.".into(),
+        },
+        Issue::LocalModel => "The local model isn't running.".into(),
+        Issue::VoiceReconnecting => "Voice is reconnecting. Typing still works.".into(),
     }
 }
 
@@ -3381,28 +3402,22 @@ mod tests {
         use kratos_core::KratosEvent;
         let mut s = HudState::new(HudInfo::default(), Theme::ion(), true, AssistantMode::Idle);
         s.configure(Prefs { lock_on_start: false, ..Prefs::default() });
-        assert!(status_line(&s).starts_with("Awaiting your directive"));
-        s.apply(KratosEvent::Feed {
-            entry: kratos_core::FeedEntry {
-                kind: FeedKind::Result,
-                title: "volume".into(),
-                detail: "set to 40%".into(),
-                ok: Some(true),
-                elapsed_ms: None,
-                at_unix_ms: 0,
-            },
-        });
-        assert_eq!(status_line(&s), "Last · volume — set to 40%");
+        assert_eq!(status_line(&s), "Hold Ctrl+Space and talk, or type.");
+        let key = status_key(&s);
+        s.apply(KratosEvent::Health { issues: vec![Issue::Offline] });
+        assert_eq!(status_line(&s), "No internet. Apps, files and timers still work.");
+        assert_ne!(status_key(&s), key, "the memo sees a health change");
+        s.apply(KratosEvent::Health { issues: Vec::new() });
         let key = status_key(&s);
         s.autopilot = true;
-        assert_eq!(status_line(&s), "AUTOPILOT · Last · volume — set to 40%");
+        assert_eq!(status_line(&s), "Autopilot on · Hold Ctrl+Space and talk, or type.");
         assert_ne!(status_key(&s), key, "the memo sees Autopilot change");
         s.autopilot = false;
         s.lock();
-        assert!(status_line(&s).contains("Alt+Space"), "{}", status_line(&s));
+        assert_eq!(status_line(&s), "Locked. Press Alt+Space or click the core.");
         s.apply(KratosEvent::Halted { reason: "Double Esc".into() });
         s.autopilot = true;
-        assert!(status_line(&s).starts_with("Double Esc"), "a stop is not dressed as Autopilot");
+        assert_eq!(status_line(&s), "You pressed Esc twice. Nothing is running.", "a stop is not dressed as Autopilot");
     }
 
     #[test]

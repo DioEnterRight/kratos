@@ -39,7 +39,8 @@ use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
 use kratos_core::connectors::ConnectorRequest;
-use kratos_core::presence::{IssueSource, UpItem, UpKind};
+use kratos_core::phrases::plain_reason;
+use kratos_core::presence::{IssueSource, Outcome, StepState, UpItem, UpKind};
 use kratos_core::settings::{apply_to_toml, validate_update};
 use kratos_core::{
     Action, AssistantMode, CapabilityOutcome, EventBus, FeedKind, KratosConfig, KratosError, KratosEvent, LiveStats, SafetyGate,
@@ -702,6 +703,7 @@ impl KratosRuntime {
         let cancelled = self.gate.cancel_local(id);
         self.bus.confirm(self.gate.pending_view());
         if cancelled {
+            self.bus.task_finish(true);
             self.bus.feed(FeedKind::Safety, "Cancelled", "The pending action was dismissed; nothing ran.", Some(true), None);
             self.announce(&format!("Cancelled{}.", self.comma_address()), false);
             self.settle_mode();
@@ -728,6 +730,15 @@ impl KratosRuntime {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let kind = if outcome.ok { FeedKind::Result } else { FeedKind::Error };
         self.bus.feed(kind, action.summary(), truncate(&outcome.summary, 220), Some(outcome.ok), Some(ms));
+        // the step that waited for this OK, and its row in Activity
+        let (sentence, step, result) = if outcome.ok {
+            (format!("Approved: {}", action.summary()), StepState::Done, Outcome::Done)
+        } else {
+            (format!("Couldn't finish that. {}", plain_reason(&outcome.summary)), StepState::Failed, Outcome::Failed)
+        };
+        self.bus.task_settle(&sentence, step);
+        self.bus.activity(sentence, result);
+        self.bus.task_finish(false);
         let line = if outcome.ok { outcome.summary.clone() } else { format!("Failed. {}", outcome.summary) };
         self.announce(&truncate(&line, 400), self.speak_replies());
         self.settle_mode();
@@ -1155,6 +1166,7 @@ impl KratosRuntime {
             }
             Chore::Reap => {
                 if self.gate.reap_expired() {
+                    self.bus.task_finish(true);
                     self.bus.confirm(None);
                     self.bus.feed(
                         FeedKind::Safety,

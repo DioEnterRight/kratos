@@ -21,6 +21,7 @@ use super::settings::{SettingsHit, SettingsPanel};
 use super::theme::{Rgb, Theme};
 use crate::hud::presence::Presence;
 use crate::hud::ui::Density;
+use crate::hud::words;
 use crate::link::{HudCommand, HudInfo};
 use kratos_core::{
     ActiveContext, AssistantMode, ConfirmView, FeedEntry, KratosConfig, KratosEvent, LiveLevels, LiveStats, SafetyMode, Speaker,
@@ -701,6 +702,8 @@ pub struct Prefs {
     pub lock_on_start: bool,
     /// Re-seal after this many idle seconds; 0 = never (`[hud].relock_after_secs`).
     pub relock_after_secs: u64,
+    /// Hold-to-talk keys, empty in the hands-free voice modes.
+    pub ptt: String,
     /// `[hud] density = "full"`.
     pub full_detail: bool,
 }
@@ -723,6 +726,7 @@ impl Prefs {
             confirm_ttl: cfg.safety.confirm_ttl_secs as f64,
             lock_on_start: cfg.hud.lock_on_start,
             relock_after_secs: cfg.hud.relock_after_secs,
+            ptt: if cfg.voice.voice_mode == "push_to_talk" { cfg.voice.ptt_hotkey.clone() } else { String::new() },
             full_detail: cfg.hud.density.eq_ignore_ascii_case("full"),
         }
     }
@@ -1131,8 +1135,9 @@ impl HudState {
                 }
                 self.set_mode(mode);
             }
-            KratosEvent::Caption { who, text, partial } => match who {
-                Speaker::User => {
+            // a model that writes "\n" means a new line
+            KratosEvent::Caption { who, text, partial } => match (who, text.replace("\\n", "\n")) {
+                (Speaker::User, text) => {
                     let was_partial = self.captions.user.partial || self.captions.user.text.is_empty();
                     self.captions.user.set(&text, partial, now, false);
                     self.kinetic.update(&self.captions.user.text, partial, now);
@@ -1143,7 +1148,7 @@ impl HudState {
                         self.trigger_shockwave();
                     }
                 }
-                Speaker::Kratos | Speaker::System => {
+                (who, text) => {
                     self.captions.kratos_is_system = who == Speaker::System;
                     let motion = self.motion;
                     self.captions.kratos.set(&text, partial, now, motion);
@@ -1153,6 +1158,9 @@ impl HudState {
                 }
             },
             KratosEvent::Feed { entry } => {
+                if let Some(item) = words::notice(&entry) {
+                    self.presence.record(item);
+                }
                 let mut appear = Spring::omega(0.0, 13.0, 0.86);
                 appear.set(1.0);
                 if !self.motion {
@@ -1228,7 +1236,7 @@ impl HudState {
                 }
                 self.context = Some((context, now));
             }
-            KratosEvent::Toast { text, level } => self.push_toast(level, text),
+            KratosEvent::Toast { text, level } => self.push_toast(level, words::say(&text)),
             KratosEvent::Voice { active, route, detail } => {
                 self.voice_active = active;
                 if !route.trim().is_empty() {
