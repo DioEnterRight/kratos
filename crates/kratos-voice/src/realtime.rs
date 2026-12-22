@@ -18,20 +18,18 @@ const LIVE_ENDPOINT: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /// Live models tried in order after the configured one when session setup
-/// fails because a preview model was renamed, retired or is not enabled for
-/// the key's project.
-pub const FALLBACK_LIVE_MODELS: [&str; 3] =
-    ["models/gemini-3.1-flash-live-preview", "models/gemini-3.8-live", "models/gemini-2.5-flash-native-audio-latest"];
-
-/// The default of releases up to 0.2.5. The service closes it (`1008 Requested
-/// entity was not found`) as soon as it calls one of KRATOS's tools, so a
-/// config that still names it gets the current default instead.
-const RETIRED_DEFAULT_MODEL: &str = "models/gemini-2.5-flash-native-audio-preview-12-2025";
+/// fails because a model was renamed, retired or is not enabled for the key's
+/// project: stable ones first, the legacy preview last.
+pub const FALLBACK_LIVE_MODELS: [&str; 4] =
+    ["models/gemini-live-1", "models/gemini-4-live", "models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"];
 
 /// Models that keep talking while a tool call runs unless told to wait. The
-/// engine answers calls in order, so these are told to block.
+/// engine answers calls in order, so these are told to block. The extended
+/// thinking and duplex variants only work without blocking.
 fn async_tools_by_default(model: &str) -> bool {
-    ["3.8-live", "4-live", "live-1", "duplex"].iter().any(|family| model.contains(family))
+    let name = model.trim_start_matches("models/");
+    ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"].iter().any(|family| name.starts_with(family))
+        && !["extended-thinking", "translate"].iter().any(|variant| name.contains(variant))
 }
 
 /// `gemini-2.5-flash` → `models/gemini-2.5-flash`; already-prefixed names and
@@ -53,7 +51,7 @@ pub fn live_model_candidates(preferred: Option<&str>, configured: &str) -> Vec<S
     let all = preferred.into_iter().chain(std::iter::once(configured)).chain(FALLBACK_LIVE_MODELS.iter().copied());
     for model in all {
         let mut m = normalize_model_name(model);
-        if m == RETIRED_DEFAULT_MODEL {
+        if kratos_core::config::is_retired_live_model(&m) {
             m = FALLBACK_LIVE_MODELS[0].to_string();
         }
         if !m.is_empty() && !out.contains(&m) {
@@ -865,10 +863,27 @@ mod tests {
     }
 
     #[test]
+    fn tools_block_on_the_models_that_would_keep_talking() {
+        let behavior = |model: &str| {
+            let mut cfg = LiveConfig::new("k", model, "Charon");
+            cfg.tools = vec![json!({ "name": "capability" })];
+            setup_message(&cfg)["setup"]["tools"][0]["functionDeclarations"][0]["behavior"].clone()
+        };
+        for model in ["gemini-live-1", "models/gemini-4-live", "gemini-3.8-live"] {
+            assert_eq!(behavior(model), json!("BLOCKING"), "{model}");
+        }
+        for model in ["gemini-3.1-flash-live-preview", "gemini-3.8-live-extended-thinking", "gemini-live-duplex-1"] {
+            assert_eq!(behavior(model), Value::Null, "{model}");
+        }
+    }
+
+    #[test]
     fn model_candidates_dedupe_and_prefer_last_good() {
         let c = live_model_candidates(None, "gemini-2.5-flash-native-audio-preview-12-2025");
-        assert_eq!(c[0], FALLBACK_LIVE_MODELS[0], "the retired default is replaced: it breaks on tool calls");
-        assert!(c.iter().all(|m| !m.ends_with("native-audio-preview-12-2025")), "{c:?}");
+        assert_eq!(c[0], kratos_core::config::DEFAULT_LIVE_MODEL, "a retired default is replaced: it breaks on tool calls");
+        assert!(c.iter().all(|m| !m.contains("native-audio")), "{c:?}");
+        let old = "[voice]\ngemini_model = \"gemini-2.5-flash-native-audio-preview-09-2025\"\n";
+        assert_eq!(kratos_core::KratosConfig::from_toml(old).unwrap().voice.gemini_model, FALLBACK_LIVE_MODELS[0]);
         assert_eq!(c.len(), FALLBACK_LIVE_MODELS.len(), "configured model already in the list must not repeat: {c:?}");
         let c = live_model_candidates(Some("models/gemini-live-2.5-flash-preview"), "my-custom-live");
         assert_eq!(c[0], "models/gemini-live-2.5-flash-preview");

@@ -133,7 +133,7 @@ output_sample_rate = 24000
 # Let you interrupt KRATOS mid-sentence by speaking.
 barge_in = true
 # Gemini Live model. If the session refuses it, KRATOS tries the other Live models.
-gemini_model = "models/gemini-3.1-flash-live-preview"
+gemini_model = "models/gemini-live-1"
 # Gemini Live websocket endpoint.
 gemini_endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 # Name of the secret holding the Gemini API key (voice, Gemini brain, Gemini TTS, vision).

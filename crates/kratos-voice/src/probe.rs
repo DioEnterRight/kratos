@@ -266,11 +266,12 @@ pub async fn run(plan: ProbePlan, mut log: impl FnMut(String)) -> Result<(Option
                     }
                 }
                 if let Some(calls) = value.pointer("/toolCall/functionCalls").and_then(Value::as_array) {
-                    let calls = calls
-                        .iter()
-                        .map(|c| (c["id"].as_str().unwrap_or("").to_string(), c["name"].as_str().unwrap_or("").to_string()))
-                        .collect();
-                    pending = Some((calls, Instant::now(), false));
+                    // some models send one `toolCall` message per call: collect them
+                    let mut waiting = pending.take().unwrap_or_else(|| (Vec::new(), Instant::now(), false));
+                    waiting.0.extend(
+                        calls.iter().map(|c| (c["id"].as_str().unwrap_or("").to_string(), c["name"].as_str().unwrap_or("").to_string())),
+                    );
+                    pending = Some(waiting);
                     quiet_since = None;
                 }
                 if value.pointer("/serverContent/turnComplete").and_then(Value::as_bool) == Some(true) && pending.is_none() {

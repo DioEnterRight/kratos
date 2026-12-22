@@ -116,7 +116,8 @@ pub fn run(cfg: &KratosConfig, secrets: &Secrets, args: ProbeArgs) -> Result<Exi
         let mut second = patch;
         second["sessionResumption"] = json!({ "handle": handle });
         println!("--- resumed session");
-        let plan = plan(vec!["Which setting did I just ask about, and what was its value? Do not call a tool.".into()], second)?;
+        let plan =
+            plan(vec!["What did I just ask you to do, and what came back? Answer in one sentence. Do not call a tool.".into()], second)?;
         let (_, end) = rt.block_on(probe::run(plan, |l| println!("{l}"))).map_err(|e| anyhow!(e))?;
         println!("END: {end}");
     }

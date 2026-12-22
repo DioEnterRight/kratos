@@ -225,7 +225,7 @@ impl Default for VoiceConfig {
             input_sample_rate: 16_000,
             output_sample_rate: 24_000,
             barge_in: true,
-            gemini_model: "models/gemini-3.1-flash-live-preview".into(),
+            gemini_model: DEFAULT_LIVE_MODEL.into(),
             gemini_endpoint:
                 "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
                     .into(),
@@ -620,6 +620,19 @@ pub fn clean_instructions(raw: &str) -> String {
 }
 
 /// Parses `#RRGGBB` (or `RRGGBB`) into linear-ish 0..1 sRGB components.
+/// The Gemini Live model used unless the config names another.
+pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-live-1";
+
+/// Defaults of earlier releases. The service closes these sessions (`1008
+/// Requested entity was not found`) as soon as they call one of KRATOS's tools,
+/// so a config that still names one gets the current default.
+pub fn is_retired_live_model(model: &str) -> bool {
+    matches!(
+        model.trim().trim_start_matches("models/"),
+        "gemini-2.5-flash-native-audio-preview-09-2025" | "gemini-2.5-flash-native-audio-preview-12-2025"
+    )
+}
+
 pub fn parse_hex_color(text: &str) -> Option<[f32; 3]> {
     let hex = text.trim().trim_start_matches('#');
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -828,7 +841,10 @@ impl KratosConfig {
     }
 
     pub fn from_toml(text: &str) -> crate::Result<Self> {
-        let cfg: Self = toml::from_str(text).map_err(|e| crate::KratosError::Config(e.to_string()))?;
+        let mut cfg: Self = toml::from_str(text).map_err(|e| crate::KratosError::Config(e.to_string()))?;
+        if is_retired_live_model(&cfg.voice.gemini_model) {
+            cfg.voice.gemini_model = DEFAULT_LIVE_MODEL.into();
+        }
         cfg.validate()?;
         Ok(cfg)
     }
