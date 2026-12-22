@@ -4,6 +4,7 @@
 //! is pure (the clock and the signals are passed in), so it is tested on every
 //! platform; the engine and the app only feed it.
 
+pub mod away;
 pub mod cue;
 pub mod eta;
 pub mod habit;
@@ -58,6 +59,8 @@ impl Default for SenseConfig {
 pub enum SenseNote {
     /// A phone or other device has just linked.
     Linked { device: String },
+    /// What happened while the owner was away.
+    AwayCard { report: away::AwayReport },
     /// The same request has been made three times: an offer to name it.
     HabitOffer { request: String },
     /// A task that usually takes a while has started: "about 40 s, usually".

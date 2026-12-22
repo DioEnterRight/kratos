@@ -191,6 +191,12 @@ impl ProactiveHub {
         Ok(s)
     }
 
+    /// Routines that ran since `since` (unix seconds), and whether each worked.
+    pub(crate) fn runs_since(&self, since: i64) -> Vec<(String, bool)> {
+        let Ok(rows) = self.store().and_then(|s| s.list().map_err(mem_err)) else { return Vec::new() };
+        rows.into_iter().filter(|r| r.last_run.is_some_and(|t| t >= since)).map(|r| (r.name, r.last_status == "ok")).collect()
+    }
+
     /// Use an explicit store (tests, alternative paths).
     pub fn with_store(&self, store: RoutineStore) {
         *lock(&self.store) = Some(Arc::new(store));
@@ -737,12 +743,13 @@ pub fn macro_routines(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
 
 /// `proactive` operations handled here.
 pub fn is_alert_op(a: &Args) -> bool {
-    matches!(a.op("briefing").as_str(), "alerts" | "alert" | "dnd" | "do_not_disturb" | "quiet" | "watch" | "heartbeat" | "status")
+    matches!(a.op("briefing").as_str(), "alerts" | "alert" | "dnd" | "do_not_disturb" | "quiet" | "watch" | "heartbeat" | "status" | "away")
 }
 
 pub fn proactive_op(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     let hub = &e.proactive;
     match a.op("alerts").as_str() {
+        "away" => outcome(e.sense.away_answer(), json!({})),
         "alerts" | "status" => {
             let cfg = hub.proactive_config();
             let on: Vec<&str> = AlertKind::ALL.iter().filter(|k| cfg.alert_enabled(**k)).map(|k| k.id()).collect();

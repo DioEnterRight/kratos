@@ -5,6 +5,7 @@
 //! thread or a timer: the proactive worker's existing one second tick pumps it,
 //! and only looks at the machine while something is actually waiting.
 
+mod away;
 mod eta;
 mod habit;
 mod settings;
@@ -31,6 +32,7 @@ pub struct Sense {
     gate: Mutex<PauseGate>,
     timings: Mutex<std::collections::HashMap<String, Vec<u64>>>,
     habits: Mutex<habit::Habits>,
+    away: Mutex<away::Away>,
     started: Instant,
 }
 
@@ -43,6 +45,7 @@ impl Sense {
             gate: Mutex::new(PauseGate::default()),
             timings: Mutex::default(),
             habits: Mutex::default(),
+            away: Mutex::default(),
             started: Instant::now(),
         }
     }
@@ -108,8 +111,15 @@ impl Sense {
 
     /// Say and toast a notice now, or hold it for a natural break.
     pub fn notify(&self, e: &CapabilityEngine, notice: Notice) {
-        let wait = self.gating.load(Ordering::SeqCst) && self.config().natural_pause && notice.urgency != Urgency::Critical;
-        match wait.then(|| Self::input_idle_ms(e)).flatten() {
+        let routine = self.gating.load(Ordering::SeqCst) && notice.urgency != Urgency::Critical;
+        let idle = routine.then(|| Self::input_idle_ms(e)).flatten();
+        if idle.is_some_and(|ms| self.nobody_there(ms)) {
+            // no talking to an empty room: show it, and keep it for the card
+            self.noticed_while_away(&notice.text);
+            e.ctx.bus.toast(ToastLevel::Warning, notice.text);
+            return;
+        }
+        match idle.filter(|_| self.config().natural_pause) {
             // Already at a break, with nothing else in the queue: no reason to hold.
             Some(idle) if idle >= PAUSE_MS && !Self::screen_busy(e) && self.waiting() == 0 => self.deliver(e, &notice),
             Some(_) => lock(&self.gate).push(notice, self.now_ms(), self.focus_seq.load(Ordering::Relaxed)),

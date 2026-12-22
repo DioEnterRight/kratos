@@ -273,6 +273,7 @@ pub fn run(rt: Arc<KratosRuntime>) {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(event) => {
                 engine.sense.observe_event(&event);
+                engine.sense.observe_presence(&engine, &event);
                 engine.proactive.observe_event(&engine, &event);
                 for fire in engine.proactive.fires_for(&event) {
                     run_fire(&engine, fire);
