@@ -164,7 +164,9 @@ class ProtocolTest {
 
     @Test fun pairingTheSamePcAgainIsRecognised() {
         val l = PairingLinks.parse(vec.getJSONObject("pairing_link").getString("link"))!!
-        assertTrue(l.samePc(listOf("10.0.0.9", "MY-PC.local"), 47815))
+        assertTrue(l.samePc(listOf("10.0.0.9", "MY-PC.local", "192.168.1.20"), 47815))
+        // a known name beside an address this phone has never used may be a stranger's code dressed up
+        assertFalse(l.samePc(listOf("10.0.0.9", "MY-PC.local"), 47815))
         assertFalse(l.samePc(listOf("my-pc.local"), 47816))
         assertFalse(l.samePc(listOf("other-pc.local"), 47815))
     }

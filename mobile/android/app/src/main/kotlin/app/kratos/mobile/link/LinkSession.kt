@@ -215,8 +215,8 @@ object LinkOps {
                 s.send(Msg.pair(deviceName, "android", appVersion))
                 val m = withTimeout(10_000) { got.await() }
                 if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").ifBlank { linkErrorText(m.optString("code", "error")) })
-                val key = B64.dec(m.getString("key"))
-                val id = m.getString("id")
+                val key = try { B64.dec(m.optString("key")) } catch (e: IllegalArgumentException) { ByteArray(0) }
+                val id = m.optString("id")
                 if (key.size != 32 || id.isEmpty() || id.length > 64) throw LinkException("auth", linkErrorText("auth"))
                 return PairResult(id, key, cleanName(m.optString("name"), link.name), host)
             } catch (e: LinkException) {

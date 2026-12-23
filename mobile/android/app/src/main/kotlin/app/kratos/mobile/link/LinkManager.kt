@@ -10,9 +10,6 @@ import app.kratos.mobile.brain.PcLink
 import app.kratos.mobile.brain.clipTo
 import app.kratos.mobile.store.Paired
 import app.kratos.mobile.store.Store
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,11 +21,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
-import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 sealed interface LinkStatus {
@@ -37,6 +35,8 @@ sealed interface LinkStatus {
     data class Online(val host: String) : LinkStatus
     data class Offline(val reason: String) : LinkStatus
 }
+
+const val NO_PICTURE = "The picture from the PC did not open. Try again."
 
 data class PcEvent(val kind: String, val title: String, val text: String)
 
@@ -59,8 +59,9 @@ class LinkManager(
     private var settingsJob: Job? = null
     private var idleStop: Job? = null
     private val wake = KChannel<Unit>(KChannel.CONFLATED)
-    private val ids = AtomicInteger(1)
-    private val pending = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
+    private val asks = Asks()
+    /** How many of the PC's requests this phone carries out at the same time. */
+    private val doing = Semaphore(8)
     private var netRegistered = false
 
     private val deviceName: String get() = (Build.MODEL ?: "Android").take(40)
@@ -137,7 +138,7 @@ class LinkManager(
             var connected = false
             var lastReason = UNREACHABLE
             for (host in p.hosts) {
-                val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) { handle(it) }
+                val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) { handle(p.id, it) }
                 s.start()
                 try {
                     withTimeout(10_000) { s.ready.await() }
@@ -157,7 +158,7 @@ class LinkManager(
                     if (s.proven) connected = true
                     s.close() // also runs when the loop is cancelled: never leave a socket behind
                     if (session === s) { session = null; _pc.value = null }
-                    failPending()
+                    asks.drop()
                 }
                 if (store.paired.value == null) return
             }
@@ -179,17 +180,12 @@ class LinkManager(
         }
     }
 
-    private fun failPending() {
-        pending.values.forEach { it.completeExceptionally(LinkException("net", "The link to the PC dropped.")) }
-        pending.clear()
-    }
-
     private fun sendHi() {
         val can = ALL_DO_OPS.filter { it in store.settings.value.allowedOps }
         session?.send(Msg.hi(deviceName, "android", BuildConfig.VERSION_NAME, can))
     }
 
-    private fun handle(m: JSONObject) {
+    private fun handle(pairedAs: String, m: JSONObject) {
         when (m.optString("t")) {
             "state" -> _pc.value = PcState.from(m)
             "event" -> {
@@ -197,31 +193,28 @@ class LinkManager(
                 _events.tryEmit(e)
                 if ("notify" in store.settings.value.allowedOps) scope.launch(Dispatchers.Default) { device.notify(e.title, e.text) }
             }
-            "unpaired" -> scope.launch(Dispatchers.Main) { unpair() }
-            "do" -> scope.launch(Dispatchers.Default) {
+            // said about this pairing: it must not undo a newer one that was made in the meantime
+            "unpaired" -> scope.launch(Dispatchers.Main) { if (store.paired.value?.id == pairedAs) unpair() }
+            "do" -> if (!doing.tryAcquire()) session?.send(Msg.did(m.optInt("id"), false, "The phone is still busy with the last requests.")) else scope.launch(Dispatchers.Default) {
                 val id = m.optInt("id")
                 val r = try {
                     device.doOp(m.optString("op"), m.optJSONObject("args") ?: JSONObject(), store.settings.value.allowedOps)
                 } catch (e: Exception) {
                     app.kratos.mobile.brain.Outcome(false, "That did not work on the phone.")
+                } finally {
+                    doing.release()
                 }
                 session?.send(Msg.did(id, r.ok, r.text, r.data))
             }
             "pong" -> {}
-            else -> if (m.has("id")) pending.remove(m.optInt("id"))?.complete(m)
+            else -> asks.answer(m)
         }
     }
 
     /** Sends a request and waits for the reply with the same id. */
     private suspend fun request(build: (Int) -> String, timeoutMs: Long = 60_000): JSONObject {
         val s = session ?: throw LinkException("net", "Your PC is not reachable right now.")
-        val id = ids.getAndIncrement()
-        val d = CompletableDeferred<JSONObject>()
-        pending[id] = d
-        if (!s.send(build(id))) { pending.remove(id); throw LinkException("net", "Your PC is not reachable right now.") }
-        return try { withTimeout(timeoutMs) { d.await() } } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-            pending.remove(id); throw LinkException("net", "The PC did not answer in time.")
-        }
+        return asks.ask(timeoutMs) { s.send(build(it)) }
     }
 
     private fun check(m: JSONObject): JSONObject {
@@ -239,7 +232,13 @@ class LinkManager(
     suspend fun clipGet(): String = check(request({ Msg.clipGet(it) })).optString("text")
     suspend fun screen(): ByteArray = check(request({ Msg.screen(it) }, 30_000)).let {
         if (it.optString("t") != "screen") throw LinkException("screen_off", "Screen viewing is off on the PC.")
-        B64.stdDec(it.getString("jpeg"))
+        try {
+            B64.stdDec(it.getString("jpeg"))
+        } catch (e: JSONException) {
+            throw LinkException("picture", NO_PICTURE)
+        } catch (e: IllegalArgumentException) {
+            throw LinkException("picture", NO_PICTURE)
+        }
     }
     fun cancel(): Boolean = session?.send(Msg.cancel()) ?: false
     fun hardStop(): Boolean = session?.send(Msg.hardStop()) ?: false

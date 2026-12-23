@@ -58,9 +58,12 @@ object Hosts {
 
 data class PairingLink(val id: String, val key: ByteArray, val port: Int, val hosts: List<String>, val name: String)
 
-/** Whether this code comes from the PC the phone already knows: one of its addresses on the same port. */
+/**
+ * Whether this code can only lead to the PC the phone already knows: same port, and no address it has
+ * not used before. One known address is not enough, or a stranger's code could add it and look familiar.
+ */
 fun PairingLink.samePc(knownHosts: List<String>, knownPort: Int): Boolean =
-    port == knownPort && hosts.any { h -> knownHosts.any { it.equals(h, ignoreCase = true) } }
+    port == knownPort && hosts.all { h -> knownHosts.any { it.equals(h, ignoreCase = true) } }
 
 object PairingLinks {
     /** Returns null when the text is not a valid v1 pairing link. */

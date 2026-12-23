@@ -4,7 +4,9 @@ import app.kratos.mobile.link.B64
 import app.kratos.mobile.link.Crypto
 import app.kratos.mobile.link.FrameCipher
 import app.kratos.mobile.link.LinkException
+import app.kratos.mobile.link.LinkOps
 import app.kratos.mobile.link.LinkSession
+import app.kratos.mobile.link.PairingLink
 import app.kratos.mobile.link.PhoneHandshake
 import app.kratos.mobile.link.newLinkHttp
 import java.util.concurrent.CountDownLatch
@@ -43,7 +45,7 @@ class LinkSessionTest {
     }
 
     /** Answers the hello properly, then hands the test a sealed sender once the phone has authenticated. */
-    private fun pc(hello: ((WebSocket) -> Unit)? = null, linked: (send: (ByteArray) -> Unit) -> Unit = {}) {
+    private fun pc(hello: ((WebSocket) -> Unit)? = null, mode: String = "device", id: String = "d1", linked: (send: (ByteArray) -> Unit) -> Unit = {}) {
         val listener = object : WebSocketListener() {
             private var keys: FrameCipher? = null
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
@@ -55,7 +57,7 @@ class LinkSessionTest {
                     val eph = Crypto.newEphemeral()
                     val nonce = Crypto.random(16)
                     val phone = B64.dec(m.getString("epk"))
-                    val th = Crypto.transcriptHash("device", "d1", phone, B64.dec(m.getString("n")), eph.epk, nonce)
+                    val th = Crypto.transcriptHash(mode, id, phone, B64.dec(m.getString("n")), eph.epk, nonce)
                     val k = Crypto.deriveKeys(psk, Crypto.ecdh(eph.priv, phone), th)
                     keys = FrameCipher(k.pcToPhone)
                     webSocket.send(JSONObject().put("t", "hello").put("v", 1).put("epk", B64.enc(eph.epk)).put("n", B64.enc(nonce)).put("mac", B64.enc(k.pcMac)).toString())
@@ -107,6 +109,13 @@ class LinkSessionTest {
         withTimeout(10_000) { s.ready.await() }
         assertNull(server.takeRequest().headers["Sec-WebSocket-Extensions"])
         s.close()
+    }
+
+    @Test fun aBrokenPairingAnswerIsAProblemNotACrash() = runBlocking {
+        pc(mode = "pair", id = "p1") { send -> send("""{"t":"paired","id":"d1","key":"%"}""".toByteArray()) }
+        val url = server.url("/link")
+        val link = PairingLink("p1", psk, url.port, listOf(url.host), "PC")
+        try { LinkOps.pair(newLinkHttp(), link, "Phone", "1"); fail("paired without a key") } catch (e: LinkException) { assertEquals("auth", e.code) }
     }
 
     @Test fun anOversizedHelloIsCutOff() = runBlocking {
