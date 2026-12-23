@@ -94,7 +94,27 @@ const GAVE_UP: &str = "I could not finish that. Say carry on and I will try agai
 const MODEL_STRIKE_WINDOW: Duration = Duration::from_secs(120);
 const PREBUFFER_BYTES: usize = STREAM_RATE as usize * 2 * 4;
 const TTS_COOLDOWN: Duration = Duration::from_secs(90);
-const TTS_STUCK: Duration = Duration::from_secs(120);
+/// A cloud voice that keeps failing is left alone for longer each time, up to this.
+const TTS_COOLDOWN_MAX: Duration = Duration::from_secs(15 * 60);
+const TTS_STUCK: Duration = Duration::from_secs(45);
+/// A streamed stop word that may still become a command ("stop" … "the music")
+/// is acted on after this long without new words.
+const STOP_SETTLE: Duration = Duration::from_millis(350);
+/// After the talk key is released the recognizer gets this long to finish the sentence.
+const SYSTEM_DRAIN: Duration = Duration::from_millis(1_500);
+/// Hands-free: how long a spoken request may stay unanswered.
+const SPOKEN_REPLY_WAIT: Duration = Duration::from_secs(15);
+/// Hands-free: an utterance with no transcript after this long was noise.
+const UNHEARD_WAIT: Duration = Duration::from_secs(4);
+/// Pauses between attempts to get a lost microphone back.
+const MIC_RETRY: [Duration; 4] =
+    [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5)];
+/// Audio flowing this long means the microphone is healthy again.
+const MIC_HEALTHY: Duration = Duration::from_secs(5);
+/// How long a new engine lets the old one finish its turn.
+const HANDOVER_MAX: Duration = Duration::from_secs(20);
+/// The word a waiting Whisper server is announced with.
+const WHISPER_WAITING: &str = "Waiting for your Whisper server";
 const ERROR_REPEAT_WINDOW: Duration = Duration::from_secs(10);
 const MAX_RECONNECTS: u32 = 4;
 /// Spectrum publishing period (~60 Hz).
@@ -283,6 +303,10 @@ struct LinkShared {
     done: Vec<(String, String)>,
     /// A session was recapped: an effect already done is not repeated.
     guard_repeats: bool,
+    /// Calls the model made in the current turn: the fast path does not run them again.
+    turn_calls: Vec<(String, Value)>,
+    /// A stop word that may still turn into a command: nothing starts meanwhile.
+    stop_open: Option<Instant>,
 }
 
 /// How long a fast-path claim answers the model's duplicate call.
@@ -332,6 +356,30 @@ impl LinkShared {
         )
     }
 
+    /// Whether tool calls wait for the end of a possible stop word (it expires by itself).
+    fn stop_unsure(&self) -> bool {
+        self.stop_open.is_some_and(|at| at.elapsed() < STOP_SETTLE * 2)
+    }
+
+    /// The local run's answer for a call it covers; otherwise the call belongs
+    /// to the model and the fast path keeps away from it.
+    fn claim_call(&mut self, name: &str, args: &Value, now: Instant) -> Option<Value> {
+        let answer = self.fast_answer(name, args, now);
+        if answer.is_none() && self.turn_calls.len() < 64 {
+            self.turn_calls.push((name.to_string(), args.clone()));
+        }
+        answer
+    }
+
+    /// Take a command for the local fast path; false when the model already called it.
+    fn claim_fast(&mut self, claim: FastClaim, now: Instant) -> bool {
+        if self.turn_calls.iter().any(|(name, args)| claim_covers(&claim, name, args)) {
+            return false;
+        }
+        self.fast = Some((claim, now, None));
+        true
+    }
+
     fn new_task(&mut self) {
         self.done.clear();
         self.guard_repeats = false;
@@ -363,13 +411,16 @@ pub enum SystemSttEvent {
     Partial(String),
     /// A finished utterance.
     Final(String),
-    /// Recognition cannot run or stopped with an error (an actionable message).
+    /// Recognition ended for a reason that passes (network, device, silence).
+    Lost(String),
+    /// Recognition cannot run until the user changes something (an actionable message).
     Failed(String),
 }
 
 /// Callback the platform recognizer reports through (any thread).
 pub type SystemSttSink = Box<dyn Fn(SystemSttEvent) + Send + Sync + 'static>;
-/// Keeps a platform recognition session alive; dropping it stops recognition.
+/// Keeps a platform recognition session alive; dropping it stops listening, and
+/// the words already heard are still reported.
 pub type SystemSttGuard = Box<dyn Send + 'static>;
 
 /// What the host found out about the machine before choosing a route.
@@ -426,9 +477,10 @@ pub fn whisper_reachable(url: &str, timeout: Duration) -> bool {
 
 /// The route for the configuration plus what the host probed, in priority order:
 /// `windows_speech` when asked for and available → a configured Whisper server
-/// when `stt_provider` asks for it and it answers → Gemini Live with a key → a
-/// reachable Whisper server → the platform recognizer → an unreachable Whisper
-/// server (it may come up later) → unavailable.
+/// when `stt_provider` asks for it (`whisper` keeps speech on this PC, so it
+/// never gives way to a cloud route: the engine waits for the server instead)
+/// → Gemini Live with a key → a reachable Whisper server → the platform
+/// recognizer → an unreachable Whisper server (it may come up later) → unavailable.
 pub fn select_route_probed(
     enabled: bool,
     stt_provider: &str,
@@ -451,7 +503,10 @@ pub fn select_route_probed(
         }
     }
     let whisper_up = local.is_some() && probe.whisper_reachable;
-    if matches!(stt.as_str(), "whisper" | "openai_stt") && whisper_up {
+    if stt == "whisper" {
+        return whisper_route(local);
+    }
+    if stt == "openai_stt" && whisper_up {
         return realtime::choose_route(None, live_model, live_voice, local, true);
     }
     if gemini_key.is_some_and(|k| !k.trim().is_empty()) {
@@ -499,6 +554,13 @@ pub struct VoiceSettings {
     pub wake: Option<WakeConfig>,
     /// `[voice].patience_ms`: the pause that ends a spoken sentence (local VAD and Gemini Live).
     pub patience_ms: u32,
+    /// The Whisper server on this PC did not answer: probe it until it does.
+    pub whisper_waiting: bool,
+    /// Where to listen when the Whisper server goes away (never set when the
+    /// owner chose Whisper).
+    pub fallback_route: Option<VoiceRoute>,
+    /// Refuse to open the default device in place of a configured one that is missing.
+    pub strict_devices: bool,
 }
 
 fn redacted(value: &Option<String>) -> &'static str {
@@ -542,14 +604,22 @@ impl std::fmt::Debug for VoiceSettings {
     }
 }
 
+/// The route of an explicit Whisper choice: that server or nothing.
+fn whisper_route(url: Option<&str>) -> VoiceRoute {
+    match url {
+        Some(url) => VoiceRoute::LocalStt { url: url.trim_end_matches('/').to_string() },
+        None => VoiceRoute::Unavailable { reason: "Whisper is chosen for speech but [voice].whisper_url is empty".into() },
+    }
+}
+
 fn is_loopback_url(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
     u.contains("://127.") || u.contains("://localhost") || u.contains("://[::1]") || u.contains("://0.0.0.0")
 }
 
-/// Pick the route for `[voice].stt_provider`: `whisper`/`openai_stt` prefer
-/// the transcription endpoint when one is configured; everything else
-/// prefers Gemini Live and falls back to the local endpoint.
+/// Pick the route for `[voice].stt_provider`: `whisper` is always the
+/// configured server, `openai_stt` prefers the transcription endpoint;
+/// everything else prefers Gemini Live and falls back to the local endpoint.
 pub fn select_route(
     enabled: bool,
     stt_provider: &str,
@@ -561,7 +631,8 @@ pub fn select_route(
     let url = whisper_url.trim();
     let local = (!url.is_empty()).then_some(url);
     match stt_provider.trim().to_ascii_lowercase().as_str() {
-        "whisper" | "openai_stt" if local.is_some() => realtime::choose_route(None, live_model, live_voice, local, enabled),
+        "whisper" if enabled => whisper_route(local),
+        "openai_stt" if local.is_some() => realtime::choose_route(None, live_model, live_voice, local, enabled),
         _ => realtime::choose_route(gemini_key, live_model, live_voice, local, enabled),
     }
 }
@@ -612,6 +683,9 @@ impl VoiceSettings {
             patience_ms: v.patience_ms.clamp(kratos_core::config::PATIENCE_MIN_MS, kratos_core::config::PATIENCE_MAX_MS),
             voice_lock: None,
             wake: None,
+            whisper_waiting: false,
+            fallback_route: None,
+            strict_devices: false,
         }
     }
 }
@@ -626,15 +700,23 @@ impl VoiceSettings {
     /// Re-pick the route with what the host probed (Whisper reachability, the
     /// platform recognizer); see [`select_route_probed`].
     pub fn apply_probe(&mut self, probe: &RouteProbe) {
-        self.route = select_route_probed(
-            self.enabled,
-            &self.stt_provider,
-            self.gemini_key.as_deref(),
-            &self.live_model,
-            &self.live_voice,
-            &self.whisper_url,
-            probe,
-        );
+        let pick = |probe: &RouteProbe| {
+            select_route_probed(
+                self.enabled,
+                &self.stt_provider,
+                self.gemini_key.as_deref(),
+                &self.live_model,
+                &self.live_voice,
+                &self.whisper_url,
+                probe,
+            )
+        };
+        let route = pick(probe);
+        let without = pick(&RouteProbe { whisper_reachable: false, ..probe.clone() });
+        let whisper = matches!(route, VoiceRoute::LocalStt { .. }) && is_local_url(&self.whisper_url);
+        self.whisper_waiting = whisper && !probe.whisper_reachable;
+        self.fallback_route = (whisper && !matches!(without, VoiceRoute::LocalStt { .. })).then_some(without);
+        self.route = route;
     }
 }
 
@@ -690,6 +772,10 @@ pub struct VoiceStatus {
     /// Last measured end-of-speech → first reply audio (ms, 0 = none yet).
     pub last_latency_ms: AtomicU64,
     accepted: AtomicU64,
+    /// Someone is talking, being answered or waiting for an answer.
+    mid_turn: AtomicBool,
+    /// The microphone stays open between turns.
+    hands_free: AtomicBool,
 }
 
 impl VoiceStatus {
@@ -728,6 +814,19 @@ impl VoiceEngine {
     /// Spawn the voice thread. Never fails: without hardware or credentials
     /// the engine still runs and reports what is missing.
     pub fn start(settings: VoiceSettings, host: Arc<dyn VoiceHost>, bus: EventBus, gate: Arc<SafetyGate>) -> Self {
+        Self::start_after(None, settings, host, bus, gate)
+    }
+
+    /// [`Self::start`] in place of `previous` (a setting changed): the turn in
+    /// progress is finished by the old engine first, and hands-free listening
+    /// goes on in the new one. Any command, or a hard stop, ends the wait.
+    pub fn start_after(
+        previous: Option<Arc<VoiceEngine>>,
+        settings: VoiceSettings,
+        host: Arc<dyn VoiceHost>,
+        bus: EventBus,
+        gate: Arc<SafetyGate>,
+    ) -> Self {
         let status = Arc::new(VoiceStatus::default());
         let route = effective_route(&settings);
         if let Ok(mut r) = status.route.lock() {
@@ -737,7 +836,9 @@ impl VoiceEngine {
         let worker_tx = tx.clone();
         let worker_status = status.clone();
         let thread = std::thread::Builder::new().name("kratos-voice".into()).spawn(move || {
-            Worker::new(settings, route, host, bus, gate, worker_status, worker_tx).run(rx);
+            let mut worker = Worker::new(settings, route, host, bus, gate, worker_status, worker_tx);
+            let (held, listening) = previous.map(|old| worker.hand_over(old, &rx)).unwrap_or_default();
+            worker.run(rx, held, listening);
         });
         let thread = match thread {
             Ok(handle) => Some(handle),
@@ -880,12 +981,14 @@ pub fn tts_order(provider: &str, has_gemini_key: bool, has_openai_key: bool) -> 
 pub struct TtsChain {
     order: Vec<TtsBackend>,
     cooling: HashMap<TtsBackend, Instant>,
+    /// Failures in a row per backend: each doubles its pause.
+    failures: HashMap<TtsBackend, u32>,
     cooldown: Duration,
 }
 
 impl TtsChain {
     pub fn new(order: Vec<TtsBackend>, cooldown: Duration) -> Self {
-        Self { order, cooling: HashMap::new(), cooldown }
+        Self { order, cooling: HashMap::new(), failures: HashMap::new(), cooldown }
     }
 
     /// Backends to try now, in order. Cooling cloud backends are skipped; the
@@ -906,12 +1009,16 @@ impl TtsChain {
 
     pub fn failed(&mut self, backend: TtsBackend, now: Instant) {
         if backend.is_cloud() {
-            self.cooling.insert(backend, now + self.cooldown);
+            let failures = self.failures.entry(backend).or_insert(0);
+            let pause = self.cooldown.saturating_mul(1 << (*failures).min(8)).min(TTS_COOLDOWN_MAX.max(self.cooldown));
+            *failures += 1;
+            self.cooling.insert(backend, now + pause);
         }
     }
 
     pub fn succeeded(&mut self, backend: TtsBackend) {
         self.cooling.remove(&backend);
+        self.failures.remove(&backend);
     }
 }
 
@@ -1020,11 +1127,17 @@ pub enum EchoDecision {
 /// Half-duplex echo guard. While speech plays, microphone frames are muted
 /// unless barge-in is enabled and the microphone stays well above the level
 /// the speaker can plausibly leak into it for several consecutive frames.
+/// What leaks is measured while KRATOS talks: with a headset (or a quiet
+/// speaker) almost nothing does, and a normal voice is then enough.
 #[derive(Debug, Clone)]
 pub struct EchoGuard {
     barge_in: bool,
     loud_run: u32,
     open: bool,
+    /// Loudest microphone frames of this speech that were not a barge-in (slowly forgotten).
+    leak: f32,
+    /// Audible frames measured in this speech.
+    measured: u32,
 }
 
 impl EchoGuard {
@@ -1032,9 +1145,22 @@ impl EchoGuard {
     pub const BARGE_FLOOR: f32 = 0.6;
     /// Consecutive loud frames required (60 ms).
     pub const ONSET_FRAMES: u32 = 3;
+    /// The leak is trusted after this many audible frames (half a second).
+    pub const MEASURE_FRAMES: u32 = 25;
+    /// Lowest meter a barge-in can have however little leaks (−36 dBFS).
+    pub const QUIET_FLOOR: f32 = 0.4;
+    /// How far above the measured leak the user must be (9 dB).
+    pub const LEAK_MARGIN: f32 = 0.15;
+    /// Loud frames required when only the measured bar was passed (100 ms).
+    pub const MEASURED_ONSET: u32 = 5;
 
     pub fn new(barge_in: bool) -> Self {
-        Self { barge_in, loud_run: 0, open: false }
+        Self { barge_in, loud_run: 0, open: false, leak: 0.0, measured: 0 }
+    }
+
+    /// The user took the floor and still has it.
+    pub fn is_open(&self) -> bool {
+        self.open
     }
 
     /// `mic` and `output` are meter values (0..1) of the microphone frame and
@@ -1043,6 +1169,8 @@ impl EchoGuard {
         if !speaking {
             self.loud_run = 0;
             self.open = false;
+            self.leak = 0.0;
+            self.measured = 0;
             return EchoDecision::Pass;
         }
         if self.open {
@@ -1051,16 +1179,26 @@ impl EchoGuard {
         if !self.barge_in {
             return EchoDecision::Mute;
         }
-        let threshold = Self::BARGE_FLOOR.max(output * 0.9 + 0.08);
-        if mic >= threshold {
+        let strict = Self::BARGE_FLOOR.max(output * 0.9 + 0.08);
+        let bar = if self.measured >= Self::MEASURE_FRAMES {
+            strict.min(Self::QUIET_FLOOR.max(self.leak + Self::LEAK_MARGIN))
+        } else {
+            strict
+        };
+        if mic >= bar {
             self.loud_run += 1;
-            if self.loud_run >= Self::ONSET_FRAMES {
+            let needed = if mic >= strict { Self::ONSET_FRAMES } else { Self::MEASURED_ONSET };
+            if self.loud_run >= needed {
                 self.loud_run = 0;
                 self.open = true;
                 return EchoDecision::BargeIn;
             }
         } else {
             self.loud_run = 0;
+            self.leak = mic.max(self.leak - 0.001);
+            if output > 0.05 {
+                self.measured = self.measured.saturating_add(1);
+            }
         }
         EchoDecision::Mute
     }
@@ -1413,6 +1551,8 @@ enum Msg {
         session: u64,
         event: SystemSttEvent,
     },
+    /// Whether the Whisper server on this PC answers now.
+    WhisperProbe(bool),
     /// Test-only microphone: 16 kHz samples fed as if captured.
     #[cfg(test)]
     TestMic(Vec<f32>),
@@ -1425,7 +1565,8 @@ struct TtsJob {
 
 enum SpeechOut {
     Chunk { gen: u64, samples: Vec<f32>, rate: u32 },
-    Done { error: Option<String> },
+    /// `worker` is the synthesis thread that finished a job.
+    Done { worker: u64, error: Option<String> },
 }
 
 enum LinkIn {
@@ -1517,12 +1658,12 @@ struct LiveLink {
     cancelled: Arc<AtomicBool>,
 }
 
-fn tts_worker(rx: Receiver<TtsJob>, out: Sender<Msg>, host: Arc<dyn VoiceHost>, settings: VoiceSettings, current: Arc<AtomicU64>) {
+fn tts_worker(worker: u64, rx: Receiver<TtsJob>, out: Sender<Msg>, host: Arc<dyn VoiceHost>, settings: VoiceSettings, current: Arc<AtomicU64>) {
     let mut chain =
         TtsChain::new(tts_order(&settings.tts_provider, settings.gemini_key.is_some(), settings.openai_key.is_some()), TTS_COOLDOWN);
     while let Ok(job) = rx.recv() {
         if job.gen != current.load(Ordering::SeqCst) {
-            let _ = out.send(Msg::Speech(SpeechOut::Done { error: None }));
+            let _ = out.send(Msg::Speech(SpeechOut::Done { worker, error: None }));
             continue;
         }
         let preset = if settings.jarvis_fx { VoicePreset::parse(&host.dsp_preset()).unwrap_or_default() } else { VoicePreset::Bypass };
@@ -1541,7 +1682,7 @@ fn tts_worker(rx: Receiver<TtsJob>, out: Sender<Msg>, host: Arc<dyn VoiceHost>, 
             let _ = out.send(Msg::Speech(SpeechOut::Chunk { gen, samples, rate }));
         };
         let (_, error) = run_tts_job(&job.text, gen, &current, &mut chain, fx, synth, emit);
-        let _ = out.send(Msg::Speech(SpeechOut::Done { error }));
+        let _ = out.send(Msg::Speech(SpeechOut::Done { worker, error }));
     }
 }
 
@@ -1723,6 +1864,9 @@ async fn live_link_main(
     let Some((mut sink, mut stream, model)) = session else {
         return Err(format!("{ALL_REFUSED}: {last_error}"));
     };
+    if let Ok(mut s) = shared.lock() {
+        s.turn_calls.clear();
+    }
     send(LiveOut::Ready { model, resumed });
     while let Some(msg) = pending.pop_front() {
         forward(&mut sink, msg).await?;
@@ -1813,14 +1957,14 @@ async fn live_link_main(
                                 }
                                 continue;
                             }
-                            let stop_said = kratos_core::stop_command(&turn_user).is_some();
+                            let stop_said = matches!(kratos_core::stop_partial(&turn_user), Some((_, true)));
                             let answer = if cancelled.load(Ordering::SeqCst) || stop_said {
                                 Some(cancelled_payload())
                             } else {
                                 shared
                                     .lock()
                                     .ok()
-                                    .and_then(|s| s.fast_answer(&name, &args, Instant::now()))
+                                    .and_then(|mut s| s.claim_call(&name, &args, Instant::now()))
                                     .or_else(|| host.tool_policy(&turn_user, &name, &args))
                             };
                             let key = format!("{name} {args}");
@@ -1850,6 +1994,10 @@ async fn live_link_main(
                             send(LiveOut::Run { name: name.clone() });
                             tokio::task::spawn_blocking(move || {
                                 let _turn = lanes.enter(slot, &|| gone.load(Ordering::SeqCst));
+                                // "stop…" is being said: start only once it is clear that it was a command
+                                while !gone.load(Ordering::SeqCst) && ledger.lock().is_ok_and(|s| s.stop_unsure()) {
+                                    std::thread::sleep(Duration::from_millis(10));
+                                }
                                 let effect = kratos_core::tool_lane::lane(&name, &args) == kratos_core::tool_lane::Lane::Effect;
                                 // A session dropped before the call started never runs it.
                                 let ran = !gone.load(Ordering::SeqCst);
@@ -1885,18 +2033,31 @@ async fn live_link_main(
                         LiveEvent::Transcript { who, text } => {
                             if who == TranscriptSource::User {
                                 turn_user.push_str(&text);
-                                if kratos_core::stop_command(&turn_user).is_some() {
-                                    // Calls queued but not started are dropped before the voice thread acts.
-                                    cancelled.store(true, Ordering::SeqCst);
+                                // Calls queued but not started are dropped (or wait) before the voice thread acts.
+                                match kratos_core::stop_partial(&turn_user) {
+                                    Some((_, true)) => cancelled.store(true, Ordering::SeqCst),
+                                    open => {
+                                        if let Ok(mut s) = shared.lock() {
+                                            s.stop_open = open.map(|_| Instant::now());
+                                        }
+                                    }
                                 }
                             }
                             send(LiveOut::Transcript { who, text });
                         }
                         LiveEvent::TurnComplete => {
                             turn_user.clear();
+                            if let Ok(mut s) = shared.lock() {
+                                s.turn_calls.clear();
+                            }
                             send(LiveOut::TurnComplete);
                         }
-                        LiveEvent::Interrupted => send(LiveOut::Interrupted),
+                        LiveEvent::Interrupted => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.turn_calls.clear();
+                            }
+                            send(LiveOut::Interrupted);
+                        }
                         LiveEvent::GoAway => send(LiveOut::GoAway),
                         LiveEvent::Resumption { handle } => send(LiveOut::Resumption { handle }),
                         LiveEvent::Closed => return Ok(()),
@@ -2072,6 +2233,8 @@ impl ListenState {
 
 /// Continuous mode keeps LISTENING on screen this long after the last speech.
 const HEARING_HOLD: Duration = Duration::from_millis(900);
+/// Muted audio kept for the start of an interruption.
+const BARGE_PREROLL: usize = STREAM_RATE as usize / 5;
 /// Continuous Live mode: pre-roll sent when the VAD opens.
 const LIVE_PREROLL: usize = STREAM_RATE as usize * 3 / 10;
 
@@ -2091,6 +2254,8 @@ struct LiveTurn {
     tool_used: bool,
     awaiting_reply: bool,
     reply_deadline: Option<Instant>,
+    /// Hands-free: no transcript of the utterance yet; by then it was noise.
+    unheard_until: Option<Instant>,
     /// The user's utterance ended (local VAD or push-to-talk release).
     speech_end: Option<Instant>,
     /// The last input-transcription fragment of this turn.
@@ -2115,6 +2280,50 @@ impl LiveTurn {
 struct UtteranceJob {
     id: u64,
     gen: u64,
+    /// The words are known and the host is answering them.
+    answering: bool,
+}
+
+/// A streamed stop word waiting for a possible object.
+struct StopHold {
+    text: String,
+    hard: bool,
+    at: Instant,
+}
+
+/// What a streamed transcript means for the stop reflex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopStep {
+    /// It was a stop word and everything was stopped.
+    Stopped,
+    /// Speech is silenced; the next words decide.
+    Held,
+    /// Not a stop word.
+    Clear,
+}
+
+/// The microphone closed on the platform recognizer mid-sentence: its last
+/// result is still welcome.
+struct SystemDrain {
+    until: Instant,
+    /// The latest hypothesis, used when no result comes.
+    partial: String,
+    /// The voice lock's verdict when the microphone closed.
+    owner: bool,
+    /// The user held the key long enough to have said something.
+    tell: bool,
+}
+
+/// Watching a Whisper server on this PC that does not answer.
+struct WhisperWatch {
+    waiting: bool,
+    probing: bool,
+    next: Instant,
+    tries: u32,
+    /// Failed transcriptions in a row.
+    failures: u32,
+    /// The Whisper route while the engine listens another way.
+    home: Option<VoiceRoute>,
 }
 
 /// The two live spectra (microphone as captured, speech as played) and the
@@ -2239,6 +2448,30 @@ struct Worker {
     voice_lock: Option<UplinkLock>,
     /// Wake word mode: the on-device spotter that opens turns.
     wake: Option<wake_glue::WakeArm>,
+    stop_hold: Option<StopHold>,
+    system_drain: Option<SystemDrain>,
+    /// The latest hypothesis of the platform recognizer (until its result).
+    system_partial: String,
+    system_ready_at: Option<Instant>,
+    /// Hands-free: when to try the lost microphone again.
+    mic_retry: Option<Instant>,
+    mic_tries: u32,
+    capture_since: Instant,
+    /// Muted microphone audio just before a barge-in (its first syllable).
+    echo_roll: VecDeque<f32>,
+    /// The audio playing came from the synthesis chain, not from the Live session.
+    synth_audio: bool,
+    ducked: bool,
+    /// Someone started talking: have the speaker open for the answer.
+    want_player: bool,
+    player_lost_at: Option<Instant>,
+    /// Missing devices already reported.
+    device_told: std::collections::HashSet<String>,
+    /// The synthesis thread whose reports count.
+    tts_worker: u64,
+    /// Transcriptions made while another utterance is being answered.
+    side_transcripts: std::collections::HashSet<u64>,
+    whisper: WhisperWatch,
 }
 
 impl Worker {
@@ -2258,6 +2491,22 @@ impl Worker {
             voice_lock: s.voice_lock.as_ref().map(UplinkLock::new),
             wake: s.wake.as_ref().map(wake_glue::WakeArm::new),
             echo: EchoGuard::new(s.barge_in),
+            whisper: WhisperWatch { waiting: s.whisper_waiting, probing: false, next: now, tries: 0, failures: 0, home: None },
+            stop_hold: None,
+            system_drain: None,
+            system_partial: String::new(),
+            system_ready_at: None,
+            mic_retry: None,
+            mic_tries: 0,
+            capture_since: now,
+            echo_roll: VecDeque::new(),
+            synth_audio: false,
+            ducked: false,
+            want_player: false,
+            player_lost_at: None,
+            device_told: Default::default(),
+            tts_worker: 0,
+            side_transcripts: Default::default(),
             s,
             route,
             host,
@@ -2316,14 +2565,57 @@ impl Worker {
         }
     }
 
-    fn run(mut self, rx: Receiver<Msg>) {
+    /// Wait for the engine this one replaces to finish its turn, then close it.
+    /// Returns the messages that came in meanwhile and whether to go on listening.
+    fn hand_over(&mut self, old: Arc<VoiceEngine>, rx: &Receiver<Msg>) -> (VecDeque<Msg>, bool) {
+        let deadline = Instant::now() + HANDOVER_MAX;
+        let mut held = VecDeque::new();
+        let mut quiet = 0u32;
+        let mut take_over = false;
+        while !take_over && quiet < 4 && Instant::now() < deadline && self.gate.mode() != SafetyMode::Stopped {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(msg) => {
+                    // speech can wait for the old engine's sentence, the user cannot
+                    take_over = !matches!(msg, Msg::Cmd(VoiceCommand::Speak(_)));
+                    held.push_back(msg);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => take_over = true,
+            }
+            let caught_up = old.status.accepted.load(Ordering::SeqCst) >= old.sent.load(Ordering::SeqCst);
+            let busy = !caught_up || old.status.mid_turn.load(Ordering::SeqCst);
+            // until then this engine's status is the old one's
+            for (mine, theirs) in [
+                (&self.status.listening, &old.status.listening),
+                (&self.status.speaking, &old.status.speaking),
+                (&self.status.thinking, &old.status.thinking),
+                (&self.status.mid_turn, &old.status.mid_turn),
+                (&self.status.hands_free, &old.status.hands_free),
+            ] {
+                mine.store(theirs.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            quiet = if busy { 0 } else { quiet + 1 };
+        }
+        let listening = self.s.continuous && !take_over && old.status.hands_free.load(Ordering::SeqCst);
+        old.send(VoiceCommand::Shutdown);
+        let closing = Instant::now() + Duration::from_secs(2);
+        while old.thread.as_ref().is_some_and(|t| !t.is_finished()) && Instant::now() < closing {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (held, listening)
+    }
+
+    fn run(mut self, rx: Receiver<Msg>, mut held: VecDeque<Msg>, listening: bool) {
         let detail = match &self.route {
             VoiceRoute::Unavailable { reason } => reason.clone(),
             _ => "ready".to_string(),
         };
         self.voice_event(detail);
+        if listening {
+            self.listen_start();
+        }
         loop {
-            let message = rx.recv_timeout(self.tick());
+            let message = held.pop_front().map_or_else(|| rx.recv_timeout(self.tick()), Ok);
             let mut was_command = false;
             match message {
                 Ok(Msg::Cmd(VoiceCommand::Shutdown)) => {
@@ -2347,11 +2639,14 @@ impl Worker {
 
     /// Poll fast only while audio (or a spectrum on screen) is moving.
     fn tick(&self) -> Duration {
-        if self.capture.is_some() {
+        if self.capture.is_some() && self.wake_listening() && !self.audio_active() {
+            // only the wake word spotter listens: nothing on screen moves with it
+            Duration::from_millis(40)
+        } else if self.capture.is_some() {
             CAPTURE_TICK
         } else if self.audio_active() || self.spectra.animating() {
             ANIMATION_TICK
-        } else if self.tts_inflight > 0 || self.typed_inflight > 0 {
+        } else if self.tts_inflight > 0 || self.typed_inflight > 0 || self.stop_hold.is_some() || self.system_drain.is_some() {
             Duration::from_millis(30)
         } else if self.listen.is_some() || self.live.is_some() || self.player.is_some() || self.utterance.is_some() {
             Duration::from_millis(200)
@@ -2377,10 +2672,15 @@ impl Worker {
             Msg::Answered { id, reply } => self.on_answered(id, reply),
             Msg::TypedAnswered { gen, reply } => self.on_typed_answered(gen, reply),
             Msg::System { session, event } => {
-                if session == self.system_session && self.system_stt.is_some() {
-                    self.on_system(event);
+                if session == self.system_session {
+                    if self.system_stt.is_some() {
+                        self.on_system(event);
+                    } else if self.system_drain.is_some() {
+                        self.on_drained(event);
+                    }
                 }
             }
+            Msg::WhisperProbe(up) => self.on_whisper_probe(up),
             #[cfg(test)]
             Msg::TestMic(samples) => {
                 if self.listen.is_some() || self.wake_listening() {
@@ -2448,11 +2748,17 @@ impl Worker {
         let thinking = self.utterance.is_some()
             || !self.utterance_queue.is_empty()
             || !self.transcript_queue.is_empty()
+            || !self.side_transcripts.is_empty()
+            || self.system_drain.is_some()
             || self.typed_inflight > 0
             || self.turn.awaiting_reply
             || self.turn.tools_running > 0;
         self.status.thinking.store(thinking, Ordering::SeqCst);
         self.status.live.store(self.live.as_ref().is_some_and(|l| l.ready), Ordering::SeqCst);
+        let hearing = self.listen.as_ref().is_some_and(|l| l.hearing(Instant::now()));
+        let mid_turn = thinking || hearing || self.turn.in_progress() || self.audio_active() || self.tts_inflight > 0;
+        self.status.mid_turn.store(mid_turn, Ordering::SeqCst);
+        self.status.hands_free.store(self.listen.as_ref().is_some_and(|l| !l.one_turn), Ordering::SeqCst);
     }
 
     /// Emit the engine's mode when it changes. The HUD keeps HALTED while
@@ -2469,7 +2775,7 @@ impl Worker {
         } else if self.listen.as_ref().is_some_and(|l| l.hearing(Instant::now())) && !self.turn.awaiting_reply {
             // continuous mode: LISTENING only while the user actually speaks
             AssistantMode::Listening
-        } else if self.utterance.is_some() || self.typed_inflight > 0 || self.turn.awaiting_reply {
+        } else if self.utterance.is_some() || self.typed_inflight > 0 || self.turn.awaiting_reply || self.system_drain.is_some() {
             AssistantMode::Thinking
         } else if self.tts_inflight > 0 {
             return;
@@ -2489,9 +2795,16 @@ impl Worker {
     fn pump(&mut self) {
         let now = Instant::now();
         self.check_halt();
+        self.check_stop_hold(now);
+        self.check_drain(now);
         self.wake_pump(now);
         self.drain_capture(now);
         self.check_listen(now);
+        self.check_mic_retry(now);
+        self.check_whisper(now);
+        if std::mem::take(&mut self.want_player) {
+            self.warm_player();
+        }
         self.wake_check_turn(now);
         self.check_player(now);
         self.check_live(now);
@@ -2509,6 +2822,7 @@ impl Worker {
         if self.speech_started && !self.player.as_ref().is_some_and(|p| !p.is_idle()) && self.tts_inflight == 0 && !self.turn.responding {
             self.speech_started = false;
         }
+        self.synth_audio &= self.speech_started;
         self.sync_status();
         self.sync_mode();
     }
@@ -2533,6 +2847,7 @@ impl Worker {
             self.listen.is_some() || self.live.is_some() || self.audio_active() || self.tts_inflight > 0 || self.utterance.is_some();
         self.stop_capture();
         self.listen = None;
+        self.forget_pending();
         self.interrupt_speech();
         self.close_live();
         self.drop_gap_audio();
@@ -2554,6 +2869,65 @@ impl Worker {
         }
     }
 
+    /// Drop everything that waits for more words, a result or a device.
+    fn forget_pending(&mut self) {
+        self.release_stop_hold();
+        self.system_drain = None;
+        self.system_partial.clear();
+        self.side_transcripts.clear();
+        self.mic_retry = None;
+        self.echo_roll.clear();
+        if let Some(lock) = self.voice_lock.as_mut() {
+            lock.reset();
+        }
+    }
+
+    /// The words after a possible stop word made it a command: work goes on.
+    fn release_stop_hold(&mut self) {
+        self.stop_hold = None;
+        if let Ok(mut s) = self.shared.lock() {
+            s.stop_open = None;
+        }
+    }
+
+    /// The stop reflex for a transcript that is still arriving. A bare "stop"
+    /// silences KRATOS and holds new tool calls at once; the rest follows when
+    /// the words are settled ([`STOP_SETTLE`]).
+    fn stop_streaming(&mut self, text: &str) -> StopStep {
+        match kratos_core::stop_partial(text) {
+            Some((word, true)) => {
+                self.local_stop(text.trim(), word == kratos_core::StopWord::Hard, true);
+                StopStep::Stopped
+            }
+            Some((word, false)) => {
+                if self.stop_hold.is_none() {
+                    self.interrupt_speech();
+                }
+                let at = Instant::now();
+                if let Ok(mut s) = self.shared.lock() {
+                    s.stop_open = Some(at);
+                }
+                self.stop_hold = Some(StopHold { text: text.trim().to_string(), hard: word == kratos_core::StopWord::Hard, at });
+                StopStep::Held
+            }
+            None => {
+                if self.stop_hold.is_some() {
+                    self.release_stop_hold();
+                }
+                StopStep::Clear
+            }
+        }
+    }
+
+    /// Nothing followed the stop word: it was one.
+    fn check_stop_hold(&mut self, now: Instant) {
+        if self.stop_hold.as_ref().is_some_and(|h| now.duration_since(h.at) >= STOP_SETTLE) {
+            if let Some(h) = self.stop_hold.take() {
+                self.local_stop(&h.text, h.hard, true);
+            }
+        }
+    }
+
     /// A stop word: silence KRATOS, answer pending Live calls as cancelled,
     /// drop the session (a fresh one opens if the microphone stays open) and
     /// every queued turn, then let the host cancel the agent turn. Never
@@ -2566,6 +2940,14 @@ impl Worker {
         }
         self.live_send(LinkIn::CancelTools);
         self.close_live();
+        self.forget_pending();
+        if let Some(l) = self.listen.as_mut() {
+            // what is left of the stop word is not the start of a request
+            l.barge_until = None;
+            l.vad.reset();
+            l.preroll.clear();
+            l.live_frames.clear();
+        }
         self.turn = LiveTurn::default();
         self.pending_typed.clear();
         self.end_task();
@@ -2577,6 +2959,7 @@ impl Worker {
         self.transcript_queue.clear();
         if let Ok(mut s) = self.shared.lock() {
             s.fast = None;
+            s.turn_calls.clear();
         }
         if notify_host {
             self.host.stop_now(heard, hard);
@@ -2613,6 +2996,14 @@ impl Worker {
         {
             return;
         }
+        if self.turn.tool_used || self.turn.tools_running > 0 {
+            // the model is already on it: a second "play/pause" would undo the first
+            self.turn.fast_tried = true;
+            return;
+        }
+        if self.stop_hold.is_some() {
+            return;
+        }
         let (Some(end), Some(last)) = (self.turn.speech_end, self.turn.last_user_at) else { return };
         if now.duration_since(last) < FAST_SETTLE {
             return;
@@ -2623,8 +3014,9 @@ impl Worker {
             return;
         }
         let Some(claim) = self.host.fast_path_claim(&text) else { return };
-        if let Ok(mut s) = self.shared.lock() {
-            s.fast = Some((claim, now, None));
+        // decided under one lock with the session thread: the call runs there or here
+        if !self.shared.lock().is_ok_and(|mut s| s.claim_fast(claim, now)) {
+            return;
         }
         let heard_ms = now.duration_since(end).as_secs_f64() * 1000.0;
         tracing::info!("fast path: action started {heard_ms:.0} ms after end of speech: {text}");
@@ -2653,8 +3045,7 @@ impl Worker {
             self.capture_failures += 1;
             let reopened = self.capture_failures <= 2 && self.open_capture().is_ok();
             if !reopened {
-                self.report_error("Microphone silent", "the microphone stopped delivering audio");
-                self.stop_listening_now("microphone silent");
+                self.mic_lost("Microphone silent", "the microphone stopped delivering audio".into());
                 return;
             }
         }
@@ -2667,13 +3058,30 @@ impl Worker {
     }
 
     fn check_player(&mut self, now: Instant) {
-        let Some(p) = &self.player else { return };
-        if p.has_failed() {
+        if let Some(p) = self.player.take_if(|p| p.has_failed()) {
             let why = p.failure();
-            self.player = None;
+            let (rest, rate) = p.into_unplayed();
             self.player_retry_at = None;
+            let again = self.player_lost_at.replace(now).is_some_and(|t| now.duration_since(t) < Duration::from_secs(3));
+            // the user switched devices: go on where the sound goes now
+            if !again && self.open_speaker().is_ok() {
+                tracing::info!("speaker changed ({why}); going on with the new one");
+                if let Some(p) = self.player.as_ref().filter(|_| !rest.is_empty()) {
+                    p.push(&rest, rate);
+                    self.player_idle_since = None;
+                }
+                return;
+            }
             self.report_error("Speaker lost", why);
             return;
+        }
+        let listen = self.listen.as_ref();
+        let floor = listen.is_some_and(|l| l.vad.is_active() || l.barge_until.is_some_and(|t| now < t));
+        let Some(p) = &self.player else { return };
+        if self.ducked && !floor {
+            // nobody took the floor after all
+            p.duck(false);
+            self.ducked = false;
         }
         let played = p.played();
         if !p.is_idle() {
@@ -2689,8 +3097,9 @@ impl Worker {
         }
         self.player_progress = (played, now);
         let idle_since = *self.player_idle_since.get_or_insert(now);
-        if now.duration_since(idle_since) > PLAYER_IDLE_CLOSE && self.tts_inflight == 0 && !self.turn.in_progress() && self.listen.is_none()
-        {
+        // hands-free: the speaker opens again when someone starts to talk
+        let resting = listen.is_none_or(|l| !l.hearing(now));
+        if now.duration_since(idle_since) > PLAYER_IDLE_CLOSE && self.tts_inflight == 0 && !self.turn.in_progress() && resting {
             self.player = None;
             self.player_idle_since = None;
         }
@@ -2727,12 +3136,19 @@ impl Worker {
             self.close_live();
             self.warm_until = None;
         }
+        if self.turn.awaiting_reply && self.turn.unheard_until.is_some_and(|t| now >= t) {
+            // a door or a cough: no words came of it, so no answer will
+            self.turn.awaiting_reply = false;
+            self.turn.reply_deadline = None;
+            self.turn.unheard_until = None;
+        }
         if self.turn.awaiting_reply && self.turn.reply_deadline.is_some_and(|d| now >= d) {
             self.turn.awaiting_reply = false;
             self.turn.reply_deadline = None;
             // with a task open the watchdog asks again instead
             if self.turn.tools_running == 0 && !self.turn.responding && !self.task_running() {
                 self.report_error("No reply", "the voice model did not answer in time");
+                self.bus.caption(Speaker::System, "No answer. Say it again.", false);
             }
         }
     }
@@ -2741,7 +3157,9 @@ impl Worker {
         if self.tts_inflight > 0 && now.duration_since(self.tts_activity) > TTS_STUCK {
             self.tts_inflight = 0;
             self.tts_tx = None;
-            self.report_error("Speech synthesis stalled", "no audio for two minutes; the synthesizer was restarted");
+            // whatever the stuck thread still delivers is too late to be spoken
+            self.gen.fetch_add(1, Ordering::SeqCst);
+            self.report_error("Speech synthesis stalled", "no audio came back; the synthesizer was restarted");
         }
     }
 
@@ -2856,10 +3274,72 @@ impl Worker {
         if is_test_mic(self.s.input_device.as_deref()) {
             return Ok(());
         }
-        let capture = audio::start_capture(self.s.input_device.as_deref()).map_err(mic_hint)?;
+        let capture = audio::open_capture(self.s.input_device.as_deref(), self.s.strict_devices).map_err(mic_hint)?;
+        self.capture_since = Instant::now();
+        self.device_note("microphone", capture.missing.clone());
         self.downsampler = Some(Downsampler::new(capture.sample_rate, STREAM_RATE));
         self.capture = Some(capture);
         Ok(())
+    }
+
+    /// Say once that a configured device is not there; it is used again as
+    /// soon as a stream opens while it is connected.
+    fn device_note(&mut self, kind: &str, missing: Option<String>) {
+        let Some(name) = missing else {
+            self.device_told.retain(|k| !k.starts_with(kind));
+            return;
+        };
+        if self.device_told.insert(format!("{kind}|{name}")) {
+            self.bus.toast(ToastLevel::Info, format!("{name} is not connected. Using the default {kind}."));
+        }
+    }
+
+    /// The microphone (or the recognizer) went away. A push-to-talk turn ends
+    /// with the reason; hands-free listening stays on and tries again.
+    fn mic_lost(&mut self, title: &str, why: String) {
+        if self.listen.as_ref().is_none_or(|l| l.one_turn) {
+            self.report_error(title, why);
+            self.stop_listening_now("microphone lost");
+            return;
+        }
+        self.capture = None;
+        self.frame_buf.clear();
+        self.bus.levels.set_input(0.0);
+        let pause = MIC_RETRY[(self.mic_tries as usize).min(MIC_RETRY.len() - 1)];
+        self.mic_tries = self.mic_tries.saturating_add(1);
+        self.mic_retry = Some(Instant::now() + pause);
+        // a blip is over before anyone notices; say so when it is not
+        if self.mic_tries == 2 {
+            self.report_error("Waiting for the microphone", why);
+        } else {
+            tracing::warn!("{title} ({why}); trying again in {} ms", pause.as_millis());
+            self.voice_event("waiting for the microphone".into());
+        }
+    }
+
+    fn check_mic_retry(&mut self, now: Instant) {
+        if self.mic_retry.is_none_or(|at| now < at) {
+            return;
+        }
+        self.mic_retry = None;
+        if self.listen.is_none() {
+            return;
+        }
+        let opened = if self.capture.is_some() { Ok(()) } else { self.open_capture() };
+        if matches!(self.route, VoiceRoute::SystemStt { .. }) {
+            // the recognizer opens the microphone itself; the capture only drives the meters
+            if self.system_stt.is_none() && !self.start_system_stt() {
+                self.stop_listening_now("speech recognition unavailable");
+            }
+            return;
+        }
+        match opened {
+            Ok(()) => {
+                self.capture_failures = 0;
+                self.voice_event("listening".into());
+            }
+            Err(e) => self.mic_lost("Microphone lost", e),
+        }
     }
 
     fn stop_capture(&mut self) {
@@ -2876,9 +3356,14 @@ impl Worker {
             let why = capture.failure();
             self.capture = None;
             self.capture_failures += 1;
-            if self.capture_failures > 2 || self.open_capture().is_err() {
-                self.report_error("Microphone lost", why);
-                self.stop_listening_now("microphone lost");
+            if self.capture_failures <= 2 && self.open_capture().is_ok() {
+                return;
+            }
+            if matches!(self.route, VoiceRoute::SystemStt { .. }) && self.system_stt.is_some() {
+                // only the meters are lost
+                self.mic_retry = Some(now + MIC_RETRY[3]);
+            } else {
+                self.mic_lost("Microphone lost", why);
             }
             return;
         }
@@ -2893,6 +3378,10 @@ impl Worker {
             return;
         }
         self.last_chunk_at = now;
+        if self.capture_failures > 0 && now.duration_since(self.capture_since) >= MIC_HEALTHY {
+            self.capture_failures = 0;
+            self.mic_tries = 0;
+        }
         for (rate, data) in chunks {
             self.bus.levels.set_input(audio::meter(&data));
             self.spectra.capture(rate, &data, now);
@@ -2927,24 +3416,61 @@ impl Worker {
         let mic = audio::meter(&frame);
         let output = self.player.as_ref().map(|p| rms_meter(p.level())).unwrap_or(0.0);
         let decision = self.echo.admit(speaking, mic, output);
+        if decision == EchoDecision::Mute {
+            // the first syllable of an interruption is muted before it is recognised as one
+            self.echo_roll.extend(frame.iter().copied());
+            let excess = self.echo_roll.len().saturating_sub(BARGE_PREROLL);
+            self.echo_roll.drain(..excess);
+        }
+        let roll: Vec<f32> = if decision == EchoDecision::Mute { Vec::new() } else { self.echo_roll.drain(..).collect() };
         match self.route {
             VoiceRoute::GeminiLive { .. } => {
                 let now = Instant::now();
+                if decision == EchoDecision::BargeIn {
+                    self.barged_in();
+                }
+                // once the user has the floor the detector follows them, so the
+                // interruption ends like any other utterance
+                let follow = !speaking || self.echo.is_open();
                 let Some(l) = self.listen.as_mut() else { return };
-                let event = if speaking { VadEvent::Silence } else { l.vad.push(&frame) };
+                let event = if follow { l.vad.push(&frame) } else { VadEvent::Silence };
                 let mut turn_over = false;
                 match event {
                     VadEvent::SpeechStart | VadEvent::Speech => {
                         l.heard_speech = true;
                         l.last_speech = Some(now);
+                        if event == VadEvent::SpeechStart && !l.one_turn {
+                            self.want_player = true;
+                            if !self.turn.tool_used && self.turn.tools_running == 0 {
+                                // still talking: the last pause was not the end of the request
+                                self.turn.awaiting_reply = false;
+                                self.turn.reply_deadline = None;
+                                self.turn.unheard_until = None;
+                            }
+                            if let Some(lock) = self.voice_lock.as_mut().filter(|_| l.barge_until.is_none()) {
+                                lock.reset();
+                            }
+                        }
                     }
-                    VadEvent::SpeechEnd => turn_over = !l.one_turn,
+                    VadEvent::SpeechEnd => {
+                        turn_over = !l.one_turn;
+                        l.barge_until = None;
+                    }
                     VadEvent::Silence => {}
                 }
                 if decision == EchoDecision::BargeIn || (speaking && decision == EchoDecision::Pass && l.barge_until.is_some()) {
                     l.heard_speech = true;
                     l.last_speech = Some(now);
                     l.barge_until = Some(now + HEARING_HOLD);
+                }
+                if l.barge_until.is_some_and(|t| now >= t) {
+                    // too short for the detector to have opened: it ends with its window
+                    l.barge_until = None;
+                    turn_over |= !l.one_turn && !l.vad.is_active();
+                }
+                if decision == EchoDecision::BargeIn && !l.one_turn {
+                    l.preroll.clear();
+                    l.preroll.extend(roll);
                 }
                 let muted = decision == EchoDecision::Mute;
                 // Continuous mode sends audio only around real speech: silence and
@@ -2998,6 +3524,10 @@ impl Worker {
                     self.turn.speech_end = Some(now);
                     kratos_core::latency::heard(now);
                     self.turn.latency_logged = false;
+                    // an answer is due; without a transcript it was only noise
+                    self.turn.awaiting_reply = true;
+                    self.turn.reply_deadline = Some(now + SPOKEN_REPLY_WAIT);
+                    self.turn.unheard_until = self.turn.last_user_at.is_none().then(|| now + UNHEARD_WAIT);
                 }
             }
             VoiceRoute::LocalStt { .. } => {
@@ -3006,9 +3536,12 @@ impl Worker {
                     EchoDecision::BargeIn => self.interrupt_speech(),
                     EchoDecision::Pass => {}
                 }
-                for event in self.segmenter.push(&frame) {
+                let mut heard = if decision == EchoDecision::BargeIn { roll } else { Vec::new() };
+                heard.extend_from_slice(&frame);
+                for event in self.segmenter.push(&heard) {
                     match event {
                         SegmentEvent::SpeechStarted => {
+                            self.want_player = true;
                             if let Some(l) = self.listen.as_mut() {
                                 l.heard_speech = true;
                             }
@@ -3041,6 +3574,27 @@ impl Worker {
         }
     }
 
+    /// The user talks over KRATOS on the Live route. Speech from the synthesis
+    /// chain stops here (the service does not know about it, so it will never
+    /// report an interruption); a Live answer goes quiet until it does.
+    fn barged_in(&mut self) {
+        if let Some(lock) = self.voice_lock.as_mut().filter(|_| self.listen.as_ref().is_some_and(|l| !l.one_turn)) {
+            // an interruption is a new utterance: the last verdict does not cover it
+            lock.reset();
+        }
+        if self.tts_inflight > 0 || self.synth_audio {
+            self.gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(p) = &self.player {
+                p.clear();
+            }
+            self.synth_audio = false;
+            self.speech_started = self.turn.responding && !self.turn.muted;
+        } else if let Some(p) = &self.player {
+            p.duck(true);
+            self.ducked = true;
+        }
+    }
+
     fn listen_start(&mut self) {
         if self.gate.mode() == SafetyMode::Stopped {
             self.report_error("Voice input blocked", "the hard stop is latched; press RESUME in the HUD first");
@@ -3057,6 +3611,10 @@ impl Worker {
         }
         // Talking over KRATOS cuts it off.
         self.interrupt_speech();
+        if let Some(d) = self.system_drain.take() {
+            // pressed again before the last sentence was finished
+            self.submit_drained(d.partial, d.owner);
+        }
         let system = matches!(self.route, VoiceRoute::SystemStt { .. });
         // the wake word spotter's microphone stays open for the turn it started
         let opened = if self.capture.is_some() { Ok(()) } else { self.open_capture() };
@@ -3073,6 +3631,9 @@ impl Worker {
             return;
         }
         self.capture_failures = 0;
+        self.mic_tries = 0;
+        self.mic_retry = None;
+        self.echo_roll.clear();
         self.warm_player();
         if let Some(lock) = self.voice_lock.as_mut() {
             lock.reset();
@@ -3125,7 +3686,22 @@ impl Worker {
                     }
                 }
             }
-            VoiceRoute::SystemStt { .. } | VoiceRoute::Unavailable { .. } => {}
+            VoiceRoute::SystemStt { .. } => {
+                // the recognizer reports a sentence only after a pause: wait for it, or use what it had so far
+                let now = Instant::now();
+                let mut owner = true;
+                if let Some(lock) = self.voice_lock.as_mut().filter(|g| g.applies(l.one_turn)) {
+                    lock.settle(now);
+                    owner = lock.recognized_ok(now) && (self.capture.is_some() || is_test_mic(self.s.input_device.as_deref()));
+                }
+                let partial = std::mem::take(&mut self.system_partial);
+                let tell = l.one_turn && now.duration_since(l.started) > Duration::from_millis(600);
+                let drain = self.system_stt.is_some().then(|| SystemDrain { until: now + SYSTEM_DRAIN, partial, owner, tell });
+                self.stop_listening_now("standby");
+                self.system_drain = drain;
+                return;
+            }
+            VoiceRoute::Unavailable { .. } => {}
         }
         self.stop_listening_now("standby");
     }
@@ -3134,6 +3710,7 @@ impl Worker {
     fn stop_listening_now(&mut self, detail: &str) {
         let was_listening = self.listen.take().is_some();
         self.stop_capture();
+        self.mic_retry = None;
         self.segmenter.reset();
         self.drop_gap_audio();
         if self.live.is_some() {
@@ -3191,7 +3768,15 @@ impl Worker {
 
     fn submit_utterance(&mut self, samples: Vec<f32>) {
         kratos_core::latency::heard(Instant::now());
-        if self.utterance.is_some() {
+        if let Some(job) = self.utterance {
+            if job.answering && self.side_transcripts.len() < 2 {
+                // read it now although its turn comes later: it may be "stop"
+                self.next_utterance += 1;
+                if self.transcribe(self.next_utterance, samples) {
+                    self.side_transcripts.insert(self.next_utterance);
+                }
+                return;
+            }
             if self.utterance_queue.len() >= 2 {
                 self.utterance_queue.pop_front();
             }
@@ -3200,7 +3785,14 @@ impl Worker {
         }
         self.next_utterance += 1;
         let id = self.next_utterance;
-        self.utterance = Some(UtteranceJob { id, gen: self.gen.load(Ordering::SeqCst) });
+        self.utterance = Some(UtteranceJob { id, gen: self.gen.load(Ordering::SeqCst), answering: false });
+        if !self.transcribe(id, samples) {
+            self.utterance = None;
+        }
+    }
+
+    /// Transcribe on a thread of its own. False when it could not start (reported).
+    fn transcribe(&mut self, id: u64, samples: Vec<f32>) -> bool {
         let (url, model, key) = (self.s.whisper_url.clone(), self.s.whisper_model.clone(), self.s.whisper_key.clone());
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new().name("kratos-stt".into()).spawn(move || {
@@ -3209,8 +3801,91 @@ impl Worker {
             let _ = tx.send(Msg::Transcribed { id, result });
         });
         if let Err(e) = spawned {
-            self.utterance = None;
             self.report_error("Transcription unavailable", format!("cannot start the transcription thread: {e}"));
+            return false;
+        }
+        true
+    }
+
+    // ----- waiting for a Whisper server on this PC -------------------------------
+
+    /// Ask the server whether it is there, only while it is not.
+    fn check_whisper(&mut self, now: Instant) {
+        if !self.whisper.waiting || self.whisper.probing || now < self.whisper.next {
+            return;
+        }
+        let (url, tx) = (self.s.whisper_url.clone(), self.tx.clone());
+        let spawned = std::thread::Builder::new().name("kratos-stt-probe".into()).spawn(move || {
+            let _ = tx.send(Msg::WhisperProbe(whisper_reachable(&url, Duration::from_millis(300))));
+        });
+        self.whisper.probing = spawned.is_ok();
+        self.whisper.next = now + Duration::from_secs(5);
+    }
+
+    fn on_whisper_probe(&mut self, up: bool) {
+        let now = Instant::now();
+        self.whisper.probing = false;
+        if !self.whisper.waiting {
+            return;
+        }
+        if self.listen.as_ref().is_some_and(|l| l.one_turn) {
+            // never change the route under someone who is talking
+            self.whisper.next = now + Duration::from_secs(1);
+            return;
+        }
+        if up {
+            self.whisper.waiting = false;
+            self.whisper.tries = 0;
+            self.whisper.failures = 0;
+            if let Some(home) = self.whisper.home.take() {
+                self.switch_route(home);
+            }
+            self.bus.feed(FeedKind::Voice, "Whisper server is up", "Speech is transcribed on this PC.", Some(true), None);
+            self.voice_event("ready".into());
+            return;
+        }
+        self.whisper.tries = self.whisper.tries.saturating_add(1);
+        self.whisper.next = now + Duration::from_secs(5 * u64::from(self.whisper.tries.min(6)));
+        if self.whisper.tries > 1 {
+            return;
+        }
+        match self.s.fallback_route.clone() {
+            Some(other) if self.whisper.home.is_none() => {
+                self.whisper.home = Some(self.route.clone());
+                let detail = format!("nothing answers at {}; listening with {} until it does", self.s.whisper_url, describe_route(&other));
+                self.switch_route(other);
+                self.report_error("Whisper server is down", detail);
+            }
+            _ => {
+                let detail = format!("nothing answers at {}. Speech stays on this PC and works as soon as the server runs", self.s.whisper_url);
+                self.bus.toast(ToastLevel::Warning, format!("{WHISPER_WAITING}."));
+                self.report_error(WHISPER_WAITING, detail);
+            }
+        }
+    }
+
+    /// Two transcriptions in a row failed: see whether the server is gone.
+    fn whisper_failed(&mut self) {
+        self.whisper.failures += 1;
+        if self.whisper.failures >= 2 && !self.whisper.waiting && is_local_url(&self.s.whisper_url) {
+            self.whisper.waiting = true;
+            self.whisper.tries = 0;
+            self.whisper.next = Instant::now();
+        }
+    }
+
+    fn switch_route(&mut self, route: VoiceRoute) {
+        let hands_free = self.listen.as_ref().is_some_and(|l| !l.one_turn);
+        if self.listen.is_some() {
+            self.stop_listening_now("switching the speech route");
+        }
+        self.route_label = describe_route(&route);
+        self.route = route;
+        if let Ok(mut label) = self.status.route.lock() {
+            label.clone_from(&self.route_label);
+        }
+        if hands_free {
+            self.listen_start();
         }
     }
 
@@ -3226,6 +3901,9 @@ impl Worker {
 
     /// Run the agent turn for transcribed text on its own thread.
     fn answer_text(&mut self, job: UtteranceJob, text: String) {
+        if let Some(current) = self.utterance.as_mut() {
+            current.answering = true;
+        }
         let host = self.host.clone();
         let tx = self.tx.clone();
         let spawned = std::thread::Builder::new().name("kratos-voice-turn".into()).spawn(move || {
@@ -3245,6 +3923,8 @@ impl Worker {
     /// platform refused (the reason was reported).
     fn start_system_stt(&mut self) -> bool {
         self.system_session += 1;
+        self.system_partial.clear();
+        self.system_ready_at = None;
         let session = self.system_session;
         let tx = self.tx.clone();
         let sink: SystemSttSink = Box::new(move |event| {
@@ -3277,23 +3957,38 @@ impl Worker {
             return;
         }
         self.next_utterance += 1;
-        let job = UtteranceJob { id: self.next_utterance, gen: self.gen.load(Ordering::SeqCst) };
+        let job = UtteranceJob { id: self.next_utterance, gen: self.gen.load(Ordering::SeqCst), answering: true };
         self.utterance = Some(job);
         self.answer_text(job, text);
     }
 
     fn on_system(&mut self, event: SystemSttEvent) {
         match event {
-            SystemSttEvent::Ready => self.voice_event("listening".into()),
+            SystemSttEvent::Ready => {
+                let now = Instant::now();
+                self.system_ready_at = Some(now);
+                if let Some(l) = self.listen.as_mut().filter(|l| l.wake) {
+                    // the recognizer could not hear what came right after the wake word
+                    l.started = now;
+                    self.bus.caption(Speaker::System, "Go ahead.", true);
+                }
+                self.voice_event("listening".into());
+            }
             SystemSttEvent::Partial(text) => {
                 // KRATOS's own voice coming back through the speakers is not the user
-                if self.audio_active() || text.trim().is_empty() || !self.recognizer_owner(false) {
+                if self.audio_active() || text.trim().is_empty() {
                     return;
                 }
-                if self.stop_reflex(&text) {
+                self.mic_tries = 0;
+                self.system_partial.clone_from(&text);
+                if !self.recognizer_owner(false) {
                     return;
                 }
-                self.host.speculate(&text);
+                match self.stop_streaming(&text) {
+                    StopStep::Stopped => return,
+                    StopStep::Held => {}
+                    StopStep::Clear => self.host.speculate(&text),
+                }
                 if let Some(l) = self.listen.as_mut() {
                     l.heard_speech = true;
                     l.last_speech = Some(Instant::now());
@@ -3301,9 +3996,12 @@ impl Worker {
                 self.bus.caption(Speaker::User, tidy_caption(&text), true);
             }
             SystemSttEvent::Final(text) => {
+                self.mic_tries = 0;
+                self.system_partial.clear();
                 if self.stop_reflex(&text) || self.audio_active() {
                     return;
                 }
+                self.release_stop_hold();
                 kratos_core::latency::heard(Instant::now());
                 let Some(text) = clean_transcript(&text) else { return };
                 if !self.recognizer_owner(true) {
@@ -3321,14 +4019,92 @@ impl Worker {
                     self.stop_listening_now("thinking");
                 }
             }
-            SystemSttEvent::Failed(detail) => {
+            SystemSttEvent::Lost(why) if self.listen.as_ref().is_some_and(|l| !l.one_turn) => {
+                // hands-free: a passing problem never ends listening
+                self.system_stt = None;
+                if self.system_ready_at.is_some_and(|at| at.elapsed() > Duration::from_secs(10)) {
+                    self.mic_tries = 0;
+                }
+                self.mic_lost("Speech recognition stopped", why);
+            }
+            SystemSttEvent::Lost(detail) | SystemSttEvent::Failed(detail) => {
                 self.system_failed(detail);
                 self.stop_listening_now("speech recognition unavailable");
             }
         }
     }
 
+    /// The recognizer finishes the sentence the key was released on.
+    fn on_drained(&mut self, event: SystemSttEvent) {
+        match event {
+            SystemSttEvent::Ready => {}
+            SystemSttEvent::Partial(text) => {
+                if !text.trim().is_empty() && self.stop_streaming(&text) != StopStep::Stopped {
+                    if let Some(d) = self.system_drain.as_mut() {
+                        d.partial = text;
+                    }
+                }
+            }
+            SystemSttEvent::Final(text) => {
+                if let Some(d) = self.system_drain.take() {
+                    self.submit_drained(text, d.owner);
+                }
+            }
+            SystemSttEvent::Lost(_) | SystemSttEvent::Failed(_) => self.end_drain(),
+        }
+    }
+
+    fn check_drain(&mut self, now: Instant) {
+        if self.system_drain.as_ref().is_some_and(|d| now >= d.until) {
+            self.end_drain();
+        }
+    }
+
+    /// No result came: the last hypothesis is the sentence.
+    fn end_drain(&mut self) {
+        let Some(d) = self.system_drain.take() else { return };
+        if d.partial.trim().is_empty() {
+            if d.tell {
+                self.bus.caption(Speaker::Kratos, DIDNT_CATCH, false);
+            }
+            return;
+        }
+        self.submit_drained(d.partial, d.owner);
+    }
+
+    fn submit_drained(&mut self, text: String, owner: bool) {
+        if self.stop_reflex(&text) {
+            return;
+        }
+        self.release_stop_hold();
+        let Some(text) = clean_transcript(&text) else { return };
+        if !owner {
+            if let Some(lock) = self.voice_lock.as_mut() {
+                lock.notice(&self.bus);
+            }
+            return;
+        }
+        kratos_core::latency::heard(Instant::now());
+        self.submit_transcript(text);
+    }
+
     fn on_transcribed(&mut self, id: u64, result: Result<String, String>) {
+        match &result {
+            Ok(_) => self.whisper.failures = 0,
+            Err(_) => self.whisper_failed(),
+        }
+        if self.side_transcripts.remove(&id) {
+            match result.map(|t| clean_transcript(&t)) {
+                Ok(Some(text)) => {
+                    if !self.stop_reflex(&text) {
+                        self.submit_transcript(text);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => self.report_error("Transcription failed", stt_hint(&e, &self.s.whisper_url)),
+            }
+            return;
+        }
         let Some(job) = self.utterance.filter(|j| j.id == id) else { return };
         match result.map(|t| clean_transcript(&t)) {
             Ok(Some(text)) if kratos_core::stop_command(&text).is_some() => {
@@ -3372,7 +4148,9 @@ impl Worker {
             let host = self.host.clone();
             let settings = self.s.clone();
             let gen = self.gen.clone();
-            match std::thread::Builder::new().name("kratos-voice-tts".into()).spawn(move || tts_worker(rx, out, host, settings, gen)) {
+            self.tts_worker += 1;
+            let id = self.tts_worker;
+            match std::thread::Builder::new().name("kratos-voice-tts".into()).spawn(move || tts_worker(id, rx, out, host, settings, gen)) {
                 Ok(_) => self.tts_tx = Some(tx),
                 Err(e) => self.report_error("Speech synthesis unavailable", format!("cannot start the speech thread: {e}")),
             }
@@ -3397,20 +4175,26 @@ impl Worker {
                     // The synthesis thread died: start a fresh one and retry once.
                     job = back;
                     self.tts_tx = None;
+                    self.tts_inflight = 0;
                 }
             }
         }
     }
 
     fn on_speech(&mut self, out: SpeechOut) {
-        self.tts_activity = Instant::now();
         match out {
             SpeechOut::Chunk { gen, samples, rate } => {
                 if gen == self.gen.load(Ordering::SeqCst) {
+                    self.tts_activity = Instant::now();
                     self.play(&samples, rate);
+                    self.synth_audio = self.speech_started;
                 }
             }
-            SpeechOut::Done { error } => {
+            SpeechOut::Done { worker, error } => {
+                if worker != self.tts_worker {
+                    return;
+                }
+                self.tts_activity = Instant::now();
                 self.tts_inflight = self.tts_inflight.saturating_sub(1);
                 if let Some(e) = error {
                     self.report_error("Speech synthesis failed", e);
@@ -3431,6 +4215,8 @@ impl Worker {
             self.turn.fx = None;
         }
         self.speech_started = false;
+        self.synth_audio = false;
+        self.ducked = false;
     }
 
     /// Open the speaker before the first reply and keep it running (it
@@ -3440,34 +4226,34 @@ impl Worker {
         if self.player.is_some() || self.player_retry_at.is_some_and(|at| Instant::now() < at) {
             return;
         }
-        match audio::start_streaming_player(self.s.output_device.as_deref()) {
-            Ok(p) => {
-                self.player_progress = (p.played(), Instant::now());
-                self.player_idle_since = Some(Instant::now());
-                self.player = Some(p);
-            }
-            Err(_) => self.player_retry_at = Some(Instant::now() + PLAYER_RETRY),
+        if self.open_speaker().is_err() {
+            self.player_retry_at = Some(Instant::now() + PLAYER_RETRY);
         }
     }
 
+    fn open_speaker(&mut self) -> Result<(), String> {
+        let p = audio::open_player(self.s.output_device.as_deref(), self.s.strict_devices)?;
+        self.device_note("speaker", p.missing.clone());
+        self.player_progress = (p.played(), Instant::now());
+        self.player_idle_since = Some(Instant::now());
+        self.player = Some(p);
+        self.player_retry_at = None;
+        self.ducked = false;
+        Ok(())
+    }
+
     fn ensure_player(&mut self) -> bool {
-        if self.player.as_ref().is_some_and(|p| !p.has_failed()) {
-            return true;
+        if self.player.as_ref().is_some_and(|p| p.has_failed()) {
+            self.check_player(Instant::now());
         }
-        if let Some(p) = self.player.take() {
-            let why = p.failure();
-            self.report_error("Speaker lost", why);
+        if self.player.is_some() {
+            return true;
         }
         if self.player_retry_at.is_some_and(|at| Instant::now() < at) {
             return false;
         }
-        match audio::start_streaming_player(self.s.output_device.as_deref()) {
-            Ok(p) => {
-                self.player_progress = (p.played(), Instant::now());
-                self.player = Some(p);
-                self.player_retry_at = None;
-                true
-            }
+        match self.open_speaker() {
+            Ok(()) => true,
             Err(e) => {
                 self.player_retry_at = Some(Instant::now() + PLAYER_RETRY);
                 self.report_error("Speaker unavailable", e);
@@ -3624,11 +4410,17 @@ impl Worker {
                 }
                 match who {
                     TranscriptSource::User => {
-                        let so_far = format!("{}{text}", self.turn.captions.user_text());
-                        if self.stop_reflex(&so_far) {
-                            return;
+                        self.turn.unheard_until = None;
+                        if let Some(h) = self.stop_hold.as_ref().filter(|_| self.turn.captions.user_text().is_empty()) {
+                            // the interrupted turn closed between "stop" and its object
+                            self.turn.captions.push(TranscriptSource::User, &h.text);
                         }
-                        self.host.speculate(&so_far);
+                        let so_far = format!("{}{text}", self.turn.captions.user_text());
+                        match self.stop_streaming(&so_far) {
+                            StopStep::Stopped => return,
+                            StopStep::Held => {}
+                            StopStep::Clear => self.host.speculate(&so_far),
+                        }
                         self.turn.last_user_at = Some(Instant::now());
                         if let Some(l) = self.listen.as_mut() {
                             l.heard_speech = true;
@@ -3672,6 +4464,7 @@ impl Worker {
                 if let Some(p) = &self.player {
                     p.clear();
                 }
+                self.ducked = false;
                 self.speech_started = false;
                 self.finish_live_turn(true);
             }
@@ -4106,6 +4899,7 @@ impl Worker {
         self.gen.fetch_add(1, Ordering::SeqCst);
         self.stop_capture();
         self.listen = None;
+        self.forget_pending();
         if let Some(p) = self.player.take() {
             p.clear();
         }
@@ -4131,6 +4925,10 @@ impl Worker {
 }
 
 #[cfg(test)]
+#[path = "engine_flow_tests.rs"]
+mod flow_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
@@ -4142,20 +4940,20 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MockHost {
-        synth_calls: AtomicUsize,
-        synth_delay_ms: u64,
-        utterances: Mutex<Vec<String>>,
-        tools: Mutex<Vec<(String, Value)>>,
-        live_turns: Mutex<Vec<(String, String)>>,
+    pub(super) struct MockHost {
+        pub(super) synth_calls: AtomicUsize,
+        pub(super) synth_delay_ms: u64,
+        pub(super) utterances: Mutex<Vec<String>>,
+        pub(super) tools: Mutex<Vec<(String, Value)>>,
+        pub(super) live_turns: Mutex<Vec<(String, String)>>,
         /// How long a tool call takes.
-        tool_delay_ms: u64,
+        pub(super) tool_delay_ms: u64,
         /// An unfinished task from an earlier run.
-        stored: Option<ActiveTask>,
+        pub(super) stored: Option<ActiveTask>,
         /// Scripted platform recognizer: `None` = the platform has none.
-        system_script: Option<Vec<SystemSttEvent>>,
-        system_starts: AtomicUsize,
-        stops: Mutex<Vec<(String, bool)>>,
+        pub(super) system_script: Option<Vec<SystemSttEvent>>,
+        pub(super) system_starts: AtomicUsize,
+        pub(super) stops: Mutex<Vec<(String, bool)>>,
     }
 
     impl VoiceHost for MockHost {
@@ -4213,19 +5011,20 @@ mod tests {
         }
     }
 
-    fn gate() -> Arc<SafetyGate> {
+    pub(super) fn gate() -> Arc<SafetyGate> {
         Arc::new(SafetyGate::new(4.0, Duration::from_millis(450), Duration::from_secs(30)))
     }
 
-    fn offline_settings() -> VoiceSettings {
+    pub(super) fn offline_settings() -> VoiceSettings {
         VoiceSettings {
             input_device: Some("definitely-not-a-real-microphone-xyz".into()),
             output_device: Some("definitely-not-a-real-speaker-xyz".into()),
+            strict_devices: true,
             ..VoiceSettings::default()
         }
     }
 
-    fn drain(rx: &Receiver<KratosEvent>) -> Vec<KratosEvent> {
+    pub(super) fn drain(rx: &Receiver<KratosEvent>) -> Vec<KratosEvent> {
         rx.try_iter().collect()
     }
 
@@ -4275,7 +5074,7 @@ mod tests {
         cfg.voice.stt_provider = "whisper".into();
         cfg.voice.whisper_url = String::new();
         let s = VoiceSettings::from_config(&cfg, &secrets);
-        assert!(matches!(s.route, VoiceRoute::GeminiLive { .. }), "whisper without an endpoint falls back to live");
+        assert!(matches!(s.route, VoiceRoute::Unavailable { .. }), "whisper without an endpoint never sends speech to the cloud");
 
         cfg.voice.enabled = false;
         let s = VoiceSettings::from_config(&cfg, &secrets);
@@ -4472,7 +5271,7 @@ mod tests {
         assert!((rms_meter(1.0) - 1.0).abs() < 1e-6 && rms_meter(0.0) == 0.0);
     }
 
-    fn quiet(seconds: f32) -> Vec<f32> {
+    pub(super) fn quiet(seconds: f32) -> Vec<f32> {
         (0..(16_000.0 * seconds) as usize).map(|i| if i % 2 == 0 { 0.0005 } else { -0.0005 }).collect()
     }
 
@@ -5000,10 +5799,10 @@ mod tests {
         assert!(host.live_turns.lock().unwrap().is_empty());
     }
 
-    type LinkedWorker = (Worker, Receiver<Msg>, tokio::sync::mpsc::UnboundedReceiver<LinkIn>, Receiver<KratosEvent>);
+    pub(super) type LinkedWorker = (Worker, Receiver<Msg>, tokio::sync::mpsc::UnboundedReceiver<LinkIn>, Receiver<KratosEvent>);
 
     /// A worker whose Live session is a channel the test reads.
-    fn worker_with_link(host: Arc<MockHost>) -> LinkedWorker {
+    pub(super) fn worker_with_link(host: Arc<MockHost>) -> LinkedWorker {
         let (bus, events) = EventBus::channel();
         let (tx, msgs) = mpsc::channel();
         let mut settings = offline_settings();
@@ -5125,7 +5924,7 @@ mod tests {
 
     // ----- stop reflex, fast path, VAD-gated uplink ---------------------------
 
-    fn link_messages(link: &mut tokio::sync::mpsc::UnboundedReceiver<LinkIn>) -> Vec<LinkIn> {
+    pub(super) fn link_messages(link: &mut tokio::sync::mpsc::UnboundedReceiver<LinkIn>) -> Vec<LinkIn> {
         let mut out = Vec::new();
         while let Ok(m) = link.try_recv() {
             out.push(m);
@@ -5224,7 +6023,7 @@ mod tests {
     }
 
     /// Deterministic noise for the fan test.
-    fn noise(seed: &mut u32, n: usize, amp: f32) -> Vec<f32> {
+    pub(super) fn noise(seed: &mut u32, n: usize, amp: f32) -> Vec<f32> {
         (0..n)
             .map(|_| {
                 *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -5234,7 +6033,7 @@ mod tests {
     }
 
     /// A vowel-like burst: 140 Hz voice with harmonics, 16 kHz.
-    fn voice(n: usize, offset: usize) -> Vec<f32> {
+    pub(super) fn voice(n: usize, offset: usize) -> Vec<f32> {
         (0..n)
             .map(|i| {
                 let t = (i + offset) as f32 / 16_000.0;
@@ -5371,7 +6170,8 @@ mod tests {
         // a key wins over everything but an explicit, reachable whisper choice
         assert!(matches!(pick("gemini_live", Some("k"), &up), VoiceRoute::GeminiLive { .. }));
         assert!(matches!(pick("whisper", Some("k"), &up), VoiceRoute::LocalStt { .. }));
-        assert!(matches!(pick("whisper", Some("k"), &sys), VoiceRoute::GeminiLive { .. }), "an unreachable whisper server does not win");
+        assert!(matches!(pick("whisper", Some("k"), &sys), VoiceRoute::LocalStt { .. }), "a chosen local server never gives way to the cloud");
+        assert!(matches!(pick("openai_stt", Some("k"), &sys), VoiceRoute::GeminiLive { .. }));
         // a reachable server beats the platform recognizer
         assert!(matches!(pick("auto", None, &up), VoiceRoute::LocalStt { .. }));
         // asking for windows_speech gets it even with a key

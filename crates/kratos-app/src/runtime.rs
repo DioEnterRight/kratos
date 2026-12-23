@@ -503,13 +503,15 @@ impl KratosRuntime {
         if self.with_voice {
             let next = cfg.voice.enabled.then(|| {
                 let host: Arc<dyn VoiceHost> = Arc::new(AppVoiceHost::new(self.agent.clone(), self.lock.clone()).with_config(cfg.clone()));
-                Arc::new(VoiceEngine::start(probed_voice_settings(&cfg, &secrets), host, self.bus.clone(), self.gate.clone()))
+                // the old engine finishes its sentence; hands-free listening carries over
+                let settings = probed_voice_settings(&cfg, &secrets);
+                Arc::new(VoiceEngine::start_after(self.voice(), settings, host, self.bus.clone(), self.gate.clone()))
             });
             if let Some(voice) = &next {
                 install_speaker(&self.engine, Arc::downgrade(voice));
             }
             let previous = self.voice.write().ok().map(|mut slot| std::mem::replace(&mut *slot, next));
-            // dropping the old engine joins its thread (microphone and speaker released)
+            // the new engine closes the old one; with voice off, dropping it joins its thread
             drop(previous);
             if self.voice().is_none() {
                 self.bus.emit(KratosEvent::Voice {
