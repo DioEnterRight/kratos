@@ -353,8 +353,9 @@ jobs:
           if ($code -ne 0) { Write-Host "::warning::kratos ask exited with $code" }
           exit 0
 
+      # Must work: the software renderer uses the same DX12 shader compiler as a real GPU, so a
+      # failure here is a HUD that cannot start on DX12 PCs.
       - name: Offscreen HUD snapshot (WARP)
-        continue-on-error: true
         timeout-minutes: 5
         env:
           KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
@@ -364,7 +365,7 @@ jobs:
           if ($code -eq 0 -and (Test-Path dist\hud.png)) {
             Write-Host ("hud.png: {0:N0} bytes" -f (Get-Item dist\hud.png).Length)
           } else {
-            Write-Host "::warning::kratos snapshot did not produce dist\hud.png (exit $code)"
+            throw "kratos snapshot did not produce dist\hud.png (exit $code)"
           }
           exit 0
 
