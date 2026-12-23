@@ -29,8 +29,8 @@ final class EndToEndTests: XCTestCase {
         try await mgr.clipSet("from the phone ✓")
         let clip = try await mgr.clipGet()
         XCTAssertEqual(clip, "from the phone ✓")
-        let shot = try await mgr.screen()
-        XCTAssertGreaterThan(shot.size.width, 0)
+        try await mgr.refreshPicture()
+        XCTAssertGreaterThan(mgr.picture?.size.width ?? 0, 0)
         XCTAssertTrue(mgr.hardStop())
         try await waitFor(10, "the halted state") { mgr.state?.halted == true }
         mgr.stop()

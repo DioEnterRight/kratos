@@ -23,12 +23,12 @@ concurrency:
   group: mobile-ios-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-# Three jobs side by side: the tests, the screens of two phones, and the unsigned app.
+# Side by side: the tests with the unsigned app, and the screens of two phones.
 jobs:
   test:
-    name: Unit and link tests
+    name: Tests and unsigned app
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: mobile/ios
@@ -92,6 +92,28 @@ jobs:
             || { grep -E "error:|failed" build/e2e.log | head -40; exit 1; }
           if grep -q "testRealPC.*skipped" build/e2e.log; then echo "::error::e2e was skipped"; exit 1; fi
           grep -q "did ok=true" build/server.log || { echo "::error::the PC never got an answer to its do"; exit 1; }
+
+      - name: Unsigned device build
+        run: |
+          set -o pipefail
+          VERSION=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION=(MARKETING_VERSION="${GITHUB_REF_NAME#v}" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"); fi
+          xcodebuild build -project Kratos.xcodeproj -scheme Kratos -configuration Release \
+            -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ${VERSION[@]+"${VERSION[@]}"} > build/device.log 2>&1 \
+            || { grep -E "error:" build/device.log | head -40; tail -40 build/device.log; exit 1; }
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R build/dd/Build/Products/Release-iphoneos/Kratos.app build/ipa/Payload/
+          (cd build/ipa && zip -qry ../kratos-ios-unsigned.ipa Payload)
+          (cd build && shasum -a 256 kratos-ios-unsigned.ipa > kratos-ios-unsigned.ipa.sha256 && cat kratos-ios-unsigned.ipa.sha256 && ls -l kratos-ios-unsigned.ipa)
+
+      - name: Upload ipa
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kratos-ios
+          path: |
+            mobile/ios/build/kratos-ios-unsigned.ipa
+            mobile/ios/build/kratos-ios-unsigned.ipa.sha256
 
       - name: Upload logs on failure
         if: failure()
@@ -174,56 +196,9 @@ jobs:
           name: kratos-ios-logs-${{ matrix.phone }}
           path: mobile/ios/build/*.log
 
-  ipa:
-    name: Unsigned app
-    runs-on: macos-15
-    timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: mobile/ios
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Generate the project
-        run: |
-          brew install xcodegen
-          mkdir -p Tests/Resources build
-          cp ../protocol/vectors.json Tests/Resources/vectors.json
-          xcodegen generate
-          xcodebuild -version
-
-      - name: Unsigned device build
-        run: |
-          set -o pipefail
-          VERSION=()
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION=(MARKETING_VERSION="${GITHUB_REF_NAME#v}" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"); fi
-          xcodebuild build -project Kratos.xcodeproj -scheme Kratos -configuration Release \
-            -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/dd \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ${VERSION[@]+"${VERSION[@]}"} > build/device.log 2>&1 \
-            || { grep -E "error:" build/device.log | head -40; tail -40 build/device.log; exit 1; }
-          rm -rf build/ipa && mkdir -p build/ipa/Payload
-          cp -R build/dd/Build/Products/Release-iphoneos/Kratos.app build/ipa/Payload/
-          (cd build/ipa && zip -qry ../kratos-ios-unsigned.ipa Payload)
-          (cd build && shasum -a 256 kratos-ios-unsigned.ipa > kratos-ios-unsigned.ipa.sha256 && cat kratos-ios-unsigned.ipa.sha256 && ls -l kratos-ios-unsigned.ipa)
-
-      - name: Upload ipa
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: kratos-ios
-          path: |
-            mobile/ios/build/kratos-ios-unsigned.ipa
-            mobile/ios/build/kratos-ios-unsigned.ipa.sha256
-
-      - name: Upload logs on failure
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: kratos-ios-logs-ipa
-          path: mobile/ios/build/*.log
-
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, screens, ipa]
+    needs: [test, screens]
     runs-on: ubuntu-latest
     permissions:
       contents: write
