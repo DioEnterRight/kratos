@@ -15,5 +15,6 @@ A free Apple ID signs apps for **7 days** (3 apps at most), so re-sign before th
 
 Open the **PC** tab, press **Pair a PC** and scan the code your PC shows. Both must be on the same network. Allow Local Network when asked.
 
-- Timers, the torch and the other phone actions are on by default. The clipboard and opening links are off: turn them on under Settings > What the PC may do here.
+- Timers, the torch and the other phone actions are on by default. The clipboard and opening links are off: turn them on under Settings > What KRATOS may use.
 - iOS pauses the link while KRATOS is in the background. It reconnects when you come back.
+- Text you paste into KRATOS is treated as something to read, never as a command. Your PC gets it only if its KRATOS can keep the two apart; otherwise this iPhone answers with a Gemini key, or says that it cannot.
