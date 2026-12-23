@@ -3,6 +3,7 @@ package app.kratos.mobile.ui
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
@@ -11,7 +12,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -25,6 +28,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
@@ -33,38 +37,63 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 
-/** The PC screen, large: pinch to look closer, refresh once or follow it live. */
+/**
+ * The PC screen, large: pinch or double-tap to look closer, refresh once or follow it live, and Stop
+ * while the PC is working. Kept out of screenshots; only the debug showcase, which shows a drawing, lifts that.
+ */
 @Composable
-fun ScreenViewer(shot: Bitmap, live: Boolean, status: String, onLive: (Boolean) -> Unit, onRefresh: () -> Unit, onClose: () -> Unit) {
+fun ScreenViewer(shot: Bitmap, live: Boolean, status: String, stop: StopControl?, onLive: (Boolean) -> Unit, onRefresh: () -> Unit, onClose: () -> Unit, secure: Boolean = true) {
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false, securePolicy = if (secure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
+    ) {
+        Column(Modifier.fillMaxSize().background(K.bg).safeDrawingPadding()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                RoundButton(Glyph.Close, "Close", onClose)
+                Text("PC screen", color = K.text, style = T.title, modifier = Modifier.weight(1f).padding(start = 8.dp), maxLines = 1)
+                RoundButton(Glyph.Refresh, "Refresh", onRefresh)
+            }
+            Zoomable(shot, Modifier.fillMaxWidth().weight(1f))
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (status.isNotEmpty()) Text(status, color = K.warn, style = T.small)
+                ToggleRow("Follow live", "Refreshes every two seconds while this is open.", live, onLive)
+                if (stop != null) StopButton(stop.onStop, stop.onHold, Modifier.fillMaxWidth().heightIn(min = 56.dp), hint = if (stop.onHold != null) "Hold for a hard stop" else null)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Zoomable(shot: Bitmap, modifier: Modifier) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var box by remember { mutableStateOf(IntSize.Zero) }
-    val gestures = rememberTransformableState { zoom, pan, _ ->
-        scale = (scale * zoom).coerceIn(1f, 5f)
+    fun held(at: Offset): Offset {
         val maxX = box.width * (scale - 1f) / 2f
         val maxY = box.height * (scale - 1f) / 2f
-        val next = offset + pan
-        offset = Offset(next.x.coerceIn(-maxX, maxX), next.y.coerceIn(-maxY, maxY))
+        return Offset(at.x.coerceIn(-maxX, maxX), at.y.coerceIn(-maxY, maxY))
     }
-    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
-        Column(Modifier.fillMaxSize().background(K.bg).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                RoundButton(Glyph.Close, "Close", onClose)
-                Text("PC screen", color = K.text, style = T.title, modifier = Modifier.weight(1f).padding(start = 8.dp))
-                RoundButton(Glyph.Refresh, "Refresh", onRefresh)
+    val gestures = rememberTransformableState { zoom, pan, _ ->
+        scale = (scale * zoom).coerceIn(1f, 5f)
+        offset = held(offset + pan)
+    }
+    Box(
+        modifier.clipToBounds().onSizeChanged { box = it; offset = held(offset) }
+            .pointerInput(Unit) {
+                detectTapGestures(onDoubleTap = { p ->
+                    if (scale > 1f) { scale = 1f; offset = Offset.Zero } else {
+                        scale = 2.5f
+                        offset = held(Offset(box.width / 2f - p.x, box.height / 2f - p.y) * 2.5f)
+                    }
+                })
             }
-            Box(
-                Modifier.fillMaxWidth().weight(1f).clipToBounds().onSizeChanged { box = it }.transformable(gestures),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    shot.asImageBitmap(), "PC screen",
-                    Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
-                    contentScale = ContentScale.Fit,
-                )
-            }
-            if (status.isNotEmpty()) Text(status, color = K.sub, style = T.small)
-            ToggleRow("Follow live", "Refreshes every two seconds while this is open.", live, onLive)
-        }
+            .transformable(gestures),
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            shot.asImageBitmap(), "PC screen",
+            Modifier.fillMaxSize().graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
+            contentScale = ContentScale.Fit,
+        )
     }
 }

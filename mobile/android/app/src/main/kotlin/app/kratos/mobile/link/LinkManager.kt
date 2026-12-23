@@ -6,6 +6,8 @@ import android.net.Network
 import android.os.Build
 import app.kratos.mobile.BuildConfig
 import app.kratos.mobile.brain.Device
+import app.kratos.mobile.brain.PcLink
+import app.kratos.mobile.brain.clipTo
 import app.kratos.mobile.store.Paired
 import app.kratos.mobile.store.Store
 import java.util.concurrent.ConcurrentHashMap
@@ -16,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel as KChannel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -42,9 +45,9 @@ class LinkManager(
     private val store: Store,
     private val device: Device,
     private val scope: CoroutineScope,
-) {
+) : PcLink {
     private val http: OkHttpClient = newLinkHttp()
-    private val _status = MutableStateFlow<LinkStatus>(if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("Not connected yet."))
+    private val _status = MutableStateFlow<LinkStatus>(if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("Looking for your PC."))
     val status: StateFlow<LinkStatus> = _status
     private val _pc = MutableStateFlow<PcState?>(null)
     val pc: StateFlow<PcState?> = _pc
@@ -127,19 +130,14 @@ class LinkManager(
     }
 
     private suspend fun runLoop() {
-        var backoff = 1_000L
+        val backoff = Backoff()
         while (true) {
             val p = store.paired.value ?: return
             _status.value = LinkStatus.Connecting
             var connected = false
             var lastReason = UNREACHABLE
             for (host in p.hosts) {
-                // the wait only starts over once the PC has said something real on this link
-                val proven = java.util.concurrent.atomic.AtomicBoolean(false)
-                val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) {
-                    if (it.optString("t") != "error") proven.set(true)
-                    handle(it)
-                }
+                val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) { handle(it) }
                 s.start()
                 try {
                     withTimeout(10_000) { s.ready.await() }
@@ -156,7 +154,7 @@ class LinkManager(
                     lastReason = UNREACHABLE
                     s.close()
                 } finally {
-                    if (proven.get()) connected = true
+                    if (s.proven) connected = true
                     s.close() // also runs when the loop is cancelled: never leave a socket behind
                     if (session === s) { session = null; _pc.value = null }
                     failPending()
@@ -165,9 +163,7 @@ class LinkManager(
             }
             if (store.paired.value == null) return
             _status.value = LinkStatus.Offline(lastReason)
-            if (connected) backoff = 1_000L
-            withTimeoutOrNull(backoff) { wake.receive() }
-            if (!connected) backoff = (backoff * 2).coerceAtMost(30_000L)
+            withTimeoutOrNull(backoff.after(connected)) { wake.receive() }
         }
     }
 
@@ -233,8 +229,12 @@ class LinkManager(
         return m
     }
 
-    suspend fun ask(text: String): Reply = check(request({ Msg.ask(it, text.take(MAX_ASK)) }, 120_000))
-        .let { Reply(it.optString("text").ifBlank { "Done." }, it.optBoolean("ok", true)) }
+    override suspend fun ask(text: String, quote: String?): Reply {
+        // a PC that does not know the field would ignore it and answer without the text: say so instead
+        if (quote != null && !can("quote")) throw LinkException("quote", "Your PC cannot read shared text yet. Update KRATOS there.")
+        return check(request({ Msg.ask(it, text.clipTo(MAX_ASK), quote?.clipTo(MAX_ASK)) }, 120_000))
+            .let { Reply(it.optString("text").ifBlank { "Done." }, it.optBoolean("ok", true)) }
+    }
     suspend fun clipSet(text: String) { check(request({ Msg.clipSet(it, text) })) }
     suspend fun clipGet(): String = check(request({ Msg.clipGet(it) })).optString("text")
     suspend fun screen(): ByteArray = check(request({ Msg.screen(it) }, 30_000)).let {
@@ -243,12 +243,15 @@ class LinkManager(
     }
     fun cancel(): Boolean = session?.send(Msg.cancel()) ?: false
     fun hardStop(): Boolean = session?.send(Msg.hardStop()) ?: false
-    fun isOnline(): Boolean = _status.value is LinkStatus.Online
+    override fun isOnline(): Boolean = _status.value is LinkStatus.Online
+    override fun can(ability: String): Boolean = ability in (_pc.value?.can ?: emptySet())
 
     /** Pairs from a confirmed link, stores the device key, starts the device link. */
     suspend fun pair(link: PairingLink): Result<String> = withContext(Dispatchers.IO) {
         try {
             val r = LinkOps.pair(http, link, deviceName, BuildConfig.VERSION_NAME)
+            // cancelled while the PC was answering: nothing may be paired behind the person's back
+            ensureActive()
             // the host that answered goes first next time
             val hosts = listOf(r.host) + link.hosts.filter { it != r.host }
             store.savePaired(Paired(r.id, r.key, hosts, link.port, r.name))

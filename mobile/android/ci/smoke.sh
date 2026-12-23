@@ -42,27 +42,24 @@ for n in ET.parse(sys.argv[1]).iter("node"):
   adb shell input tap $xy
 }
 scroll_down() { adb shell input swipe 500 1800 500 500 300; adb shell input swipe 500 1800 500 500 300; }
-walk() { # suffix: the three screens, empty state
-  screen home; shot "home$1"
-  screen pc; shot "pc$1"
-  screen settings; shot "settings$1"
-  scroll_down; shot "settings-end$1"
-}
 
-# 1. first run: no key, no PC
-walk ""
-screen home; tap "Battery"; shot home-reply
-tap "Ask or command"; shot home-keyboard
-adb shell input keyevent KEYCODE_BACK
+# 1. first run: no key, no PC. The states themselves are shot by showcase.sh; this walks the real app.
+screen home; shot home
+tap "Battery"; shot home-reply
+tap "New chat"; shot home-new-chat
+tap "Ask anything"; shot home-keyboard
+adb shell input text "volume%s40"; tap "Send"; shot home-typed-reply
+screen pc; shot pc
+screen settings; shot settings
+scroll_down; shot settings-end
 
-# 2. large text, then large text on a 360 dp wide phone
-adb shell settings put system font_scale 1.3
-walk "-font13"
-adb shell wm density 480
-walk "-360dp-font13"
-screen home; tap "Battery"; shot home-reply-360dp-font13
-adb shell wm density reset
-adb shell settings put system font_scale 1.0
+# 2. text from another app is quoted, not run: with no PC and no key the app says what would help
+screen home
+adb shell "am start -W -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT 'torch on' -n $PKG/.MainActivity" >/dev/null
+shot shared
+tap "Send"; shot shared-answer
+adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; adb shell cat /sdcard/ui.xml > "$OUT/ui.xml"
+grep -q "To talk about shared text" "$OUT/ui.xml" || { echo "shared text was not treated as a quote"; fail=1; }
 
 # 3. pairing and the linked PC
 if [ -n "$LINK_SERVER" ] && [ -x "$LINK_SERVER" ]; then
@@ -74,27 +71,19 @@ if [ -n "$LINK_SERVER" ] && [ -x "$LINK_SERVER" ]; then
     screen home
     adb shell "am start -W -a android.intent.action.VIEW -d '$link' -n $PKG/.MainActivity" >/dev/null
     shot pair-confirm
+    scroll_down; sleep 1
     tap "Pair"; shot pc-linked 8
-    scroll_down; shot pc-linked-end
-    adb shell input swipe 500 600 500 1900 200; adb shell input swipe 500 600 500 1900 200; sleep 1
     # from here on the window is secure: these two shots must come out black
     tap "Show the PC screen"; shot pc-screen-preview 5
     tap "Open the PC screen full size"; shot pc-screen-full 3
     adb shell input keyevent KEYCODE_BACK
     screen home; shot home-linked 6
-    tap "PC"; tap "Ask your PC"; adb shell input text "open%schrome"; tap "Send"; shot home-pc-reply 6
+    screen pc; sleep 4; tap "Ask your PC anything"; adb shell input text "open%schrome"; tap "Send to your PC"; shot pc-reply 6
     screen settings; shot settings-linked
-    # the dialog at its longest: replacing a PC, large text, narrow phone
-    adb shell settings put system font_scale 1.3; adb shell wm density 480
-    screen home
-    adb shell "am start -W -a android.intent.action.VIEW -d '$link' -n $PKG/.MainActivity" >/dev/null
-    shot pair-replace-360dp-font13
-    adb shell input keyevent KEYCODE_BACK
-    adb shell wm density reset; adb shell settings put system font_scale 1.0
   fi
   kill $server 2>/dev/null || true
 else
-  echo "no link server: pairing screens not captured"
+  echo "no link server: pairing is not walked"
   screen home
   adb shell "am start -W -a android.intent.action.VIEW -d 'kratos://pair?v=1&i=p-0123456789abcdef&k=gYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6A&h=192.168.1.20&n=My%20PC' -n $PKG/.MainActivity" >/dev/null
   shot pair-confirm

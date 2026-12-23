@@ -8,6 +8,7 @@ import app.kratos.mobile.link.LinkSession
 import app.kratos.mobile.link.PhoneHandshake
 import app.kratos.mobile.link.newLinkHttp
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockResponse
@@ -19,7 +20,9 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
@@ -66,6 +69,25 @@ class LinkSessionTest {
         withTimeout(10_000) { s.closed.await() }
         Thread.sleep(300)
         assertEquals(1, seen.get())
+    }
+
+    /** Reconnecting waits longer and longer unless the PC said something real; an error is not that. */
+    @Test fun onlyARealMessageProvesTheLink() = runBlocking {
+        pc { send -> send("{\"t\":\"error\",\"code\":\"busy\"}".toByteArray()) }
+        val heard = CompletableDeferred<Unit>()
+        val s = session { heard.complete(Unit) }
+        withTimeout(10_000) { heard.await() }
+        assertFalse(s.proven)
+        s.close()
+    }
+
+    @Test fun aRealMessageProvesTheLink() = runBlocking {
+        pc { send -> send("{\"t\":\"state\"}".toByteArray()) }
+        val heard = CompletableDeferred<Unit>()
+        val s = session { heard.complete(Unit) }
+        withTimeout(10_000) { heard.await() }
+        assertTrue(s.proven)
+        s.close()
     }
 
     @Test fun compressionIsNeverOffered() = runBlocking {

@@ -22,9 +22,12 @@ private class ModelGone : Exception()
 class Gemini(
     private val keyProvider: () -> String?,
     private val exec: (String, JSONObject) -> Outcome,
+    private val hasKey: () -> Boolean = { keyProvider() != null },
     private val http: OkHttpClient = OkHttpClient.Builder().callTimeout(40, TimeUnit.SECONDS).build(),
     private val base: String = "https://generativelanguage.googleapis.com/v1beta/models/",
-) {
+) : Mind {
+    override val ready: Boolean get() = hasKey()
+
     /** Committed turns only. A turn works on a copy, so a stopped or failed one leaves no trace. */
     @Volatile private var history = JSONArray()
 
@@ -60,7 +63,7 @@ class Gemini(
             .put(fn("get_date", "Current local date."))
     }
 
-    suspend fun ask(text: String, tools: Boolean = true): String = withContext(Dispatchers.IO) {
+    override suspend fun ask(text: String, tools: Boolean): String = withContext(Dispatchers.IO) {
         val key = keyProvider() ?: throw GeminiException("Add a Gemini key in Settings first.")
         val turn = JSONArray(history.toString())
         try {

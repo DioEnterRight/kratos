@@ -162,6 +162,13 @@ class ProtocolTest {
         assertEquals("evil", PairingLinks.parse(good.replace("&n=My%20PC", "&n=%E2%80%AEevil%0A"))!!.name)
     }
 
+    @Test fun pairingTheSamePcAgainIsRecognised() {
+        val l = PairingLinks.parse(vec.getJSONObject("pairing_link").getString("link"))!!
+        assertTrue(l.samePc(listOf("10.0.0.9", "MY-PC.local"), 47815))
+        assertFalse(l.samePc(listOf("my-pc.local"), 47816))
+        assertFalse(l.samePc(listOf("other-pc.local"), 47815))
+    }
+
     @Test fun clipboardAndLinksStartSwitchedOff() {
         assertEquals(setOf("clip_set", "clip_get", "open_url"), ALL_DO_OPS.toSet() - DEFAULT_DO_OPS)
     }

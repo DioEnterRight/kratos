@@ -89,6 +89,9 @@ class LinkSession(
     @Volatile private var ch: Channel? = null
     /** The PC proved it knows the key; only then are its words its own. */
     val verified: Boolean get() = ch != null
+    /** The PC said something real on this link, so the link works; an error alone does not count. */
+    @Volatile var proven = false
+        private set
     @Volatile private var ws: WebSocket? = null
     private val sendLock = Any()
     /** Set by close() and by any failure: whatever is still buffered is dropped, not acted on. */
@@ -137,6 +140,7 @@ class LinkSession(
                 if (bytes.size > MAX_FRAME) return fail(LinkException("auth", linkErrorText("")))
                 try {
                     val j = JSONObject(c.recv.openText(bytes.toByteArray()))
+                    if (j.optString("t") != "error") proven = true
                     handler(j)
                 } catch (e: LinkException) {
                     fail(e)

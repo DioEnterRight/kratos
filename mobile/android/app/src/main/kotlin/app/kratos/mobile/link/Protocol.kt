@@ -58,6 +58,10 @@ object Hosts {
 
 data class PairingLink(val id: String, val key: ByteArray, val port: Int, val hosts: List<String>, val name: String)
 
+/** Whether this code comes from the PC the phone already knows: one of its addresses on the same port. */
+fun PairingLink.samePc(knownHosts: List<String>, knownPort: Int): Boolean =
+    port == knownPort && hosts.any { h -> knownHosts.any { it.equals(h, ignoreCase = true) } }
+
 object PairingLinks {
     /** Returns null when the text is not a valid v1 pairing link. */
     fun parse(text: String, loopback: Boolean = false): PairingLink? {
@@ -88,8 +92,8 @@ object PairingLinks {
     }
 }
 
-/** An answer to show in the transcript; `ok` false means it did not do what was asked. */
-data class Reply(val text: String, val ok: Boolean = true)
+/** An answer to show in the transcript; `ok` false means it did not do what was asked, `note` is a quiet line under it. */
+data class Reply(val text: String, val ok: Boolean = true, val note: String? = null)
 
 /**
  * A handshake error is not authenticated, so anything on the network could have written it: only
@@ -157,7 +161,12 @@ data class PcState(
     val halted: Boolean = false,
     val pending: String? = null,
     val screen: Boolean = false,
+    /** Optional abilities this PC listed; empty for one that does not know about them. */
+    val can: Set<String> = emptySet(),
 ) {
+    /** Something is running there that Stop would end. */
+    val busy: Boolean get() = !halted && mode in setOf("thinking", "executing", "speaking")
+
     companion object {
         fun from(j: JSONObject) = PcState(
             name = j.optString("name"),
@@ -169,6 +178,7 @@ data class PcState(
             halted = j.optBoolean("halted"),
             pending = if (j.isNull("pending") || !j.has("pending")) null else j.optString("pending").ifBlank { null },
             screen = j.optBoolean("screen"),
+            can = j.optJSONArray("can")?.let { a -> (0 until minOf(a.length(), 32)).mapNotNull { a.opt(it) as? String }.toSet() } ?: emptySet(),
         )
     }
 }
@@ -182,7 +192,9 @@ object Msg {
     fun pair(name: String, platform: String, app: String): String =
         JSONObject().put("t", "pair").put("name", name).put("platform", platform).put("app", app).toString()
 
-    fun ask(id: Int, text: String): String = JSONObject().put("t", "ask").put("id", id).put("text", text).toString()
+    /** `text` is the person's own words; anything from another app goes into `quote`. */
+    fun ask(id: Int, text: String, quote: String? = null): String =
+        JSONObject().put("t", "ask").put("id", id).put("text", text).apply { if (quote != null) put("quote", quote) }.toString()
     fun cancel(): String = JSONObject().put("t", "cancel").toString()
     fun hardStop(): String = JSONObject().put("t", "hard_stop").toString()
     fun screen(id: Int): String = JSONObject().put("t", "screen").put("id", id).toString()

@@ -61,8 +61,9 @@ data class Settings(
 )
 
 object Accents {
-    val names = listOf("Ice", "Mint", "Amber", "Violet", "Rose")
-    val colors = listOf(0xFF7DD3FC, 0xFF6EE7B7, 0xFFFBBF24, 0xFFC4B5FD, 0xFFFDA4AF)
+    // red, green and amber are left out on purpose: they mean danger, success and attention
+    val names = listOf("Cyan", "Violet", "Blue", "Rose", "White")
+    val colors = listOf(0xFF00E5FF, 0xFFA66BFF, 0xFF4D8DFF, 0xFFFF5C8A, 0xFFE8EEF5)
 }
 
 class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
@@ -80,7 +81,7 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
     private fun loadSettings(): Settings {
         val ops = sp.getString("ops", null)?.split(',')?.filter { it in ALL_DO_OPS }?.toSet() ?: DEFAULT_DO_OPS
         return Settings(
-            accent = sp.getInt("accent", 0).coerceIn(0, Accents.colors.size - 1),
+            accent = sp.getInt("accent2", 0).coerceIn(0, Accents.colors.size - 1),
             spoken = sp.getBoolean("spoken", true),
             lang = sp.getString("lang", "system") ?: "system",
             background = sp.getBoolean("background", false),
@@ -91,7 +92,7 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
     fun update(f: (Settings) -> Settings) {
         val s = f(_settings.value)
         sp.edit()
-            .putInt("accent", s.accent).putBoolean("spoken", s.spoken).putString("lang", s.lang)
+            .putInt("accent2", s.accent).putBoolean("spoken", s.spoken).putString("lang", s.lang)
             .putBoolean("background", s.background).putString("ops", s.allowedOps.joinToString(","))
             .apply()
         _settings.value = s
