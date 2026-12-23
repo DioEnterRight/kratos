@@ -5,7 +5,8 @@
 ;        /DOutputDir=<folder> packaging\windows\kratos.iss
 ;
 ; Upgrades run in place: a running KRATOS from the install folder is asked to quit, then
-; started again. Uninstalling keeps %APPDATA%\Kratos unless the user chooses to delete it.
+; started again. Uninstalling keeps %APPDATA%\Kratos unless the user chooses to delete it
+; (silently: /DELETEDATA). Files in the KRATOS trash are the user's own; they are never deleted.
 
 #ifndef AppVersion
   #error Pass /DAppVersion=x.y.z
@@ -341,6 +342,94 @@ begin
     end;
 end;
 
+{ Files KRATOS removed for the user wait in its trash, with the promise that they can be restored. }
+function TrashedItems(const Data: String): Integer;
+var
+  Item: TFindRec;
+begin
+  Result := 0;
+  if FindFirst(Data + '\trash\*', Item) then
+  try
+    repeat
+      if (Item.Name <> '.') and (Item.Name <> '..') and (CompareText(Item.Name, 'manifest.jsonl') <> 0) then
+        Result := Result + 1;
+    until not FindNext(Item);
+  finally
+    FindClose(Item);
+  end;
+end;
+
+{ Move the trash to the desktop. The list of original places (manifest.jsonl) goes with it. }
+function RescueTrash(const Data: String): Boolean;
+var
+  Wanted, Target: String;
+  I: Integer;
+begin
+  Wanted := ExpandConstant('{userdesktop}') + '\Files deleted with KRATOS';
+  Target := Wanted;
+  I := 2;
+  while DirExists(Target) or FileExists(Target) do
+  begin
+    Target := Wanted + ' (' + IntToStr(I) + ')';
+    I := I + 1;
+  end;
+  Result := RenameFile(Data + '\trash', Target);
+  if Result then
+    Log('The KRATOS trash was moved to ' + Target)
+  else
+    Log('The KRATOS trash could not be moved to ' + Target);
+end;
+
+{ Delete the KRATOS data, never the user's own files: a trash that cannot be moved stays. }
+procedure DeleteData(const Data: String);
+var
+  Item: TFindRec;
+begin
+  if (TrashedItems(Data) = 0) or RescueTrash(Data) then
+  begin
+    DelTree(Data, True, True, True);
+    Exit;
+  end;
+  if FindFirst(Data + '\*', Item) then
+  try
+    repeat
+      if (Item.Name <> '.') and (Item.Name <> '..') and (CompareText(Item.Name, 'trash') <> 0) then
+        DelTree(Data + '\' + Item.Name, (Item.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0, True, True);
+    until not FindNext(Item);
+  finally
+    FindClose(Item);
+  end;
+  if not UninstallSilent then
+    MsgBox('Your KRATOS data was deleted. The files you deleted with KRATOS could not be moved to the desktop; they are still in' +
+      #13#10#13#10 + Data + '\trash', mbInformation, MB_OK);
+end;
+
+function DeleteDataQuestion(const Data: String): String;
+var
+  Count: Integer;
+begin
+  Result := 'Also delete your KRATOS data?' + #13#10#13#10 +
+    'Settings, memory, saved keys, voice profile, screenshots, the KRATOS browser profile (with its sign-ins) and logs in' + #13#10 +
+    Data + #13#10#13#10;
+  Count := TrashedItems(Data);
+  if Count = 1 then
+    Result := Result + '1 file you deleted with KRATOS is still in its trash. It is not deleted: it moves to a folder on your desktop.' + #13#10#13#10
+  else if Count > 1 then
+    Result := Result + IntToStr(Count) + ' files you deleted with KRATOS are still in its trash. They are not deleted: they move to a folder on your desktop.' + #13#10#13#10;
+  Result := Result + 'This cannot be undone. Choose No to keep everything for a later reinstall.';
+end;
+
+{ /DELETEDATA answers the question for a silent uninstall, which keeps the data otherwise. }
+function DeleteDataParam: Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/DELETEDATA') = 0 then
+      Result := True;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Dir, Data: String;
@@ -357,15 +446,17 @@ begin
     RemoveFullAccess(Dir);
     RemoveStartupEntry(Dir);
   end
-  else if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
+  else if CurUninstallStep = usPostUninstall then
   begin
     Data := ExpandConstant('{userappdata}\Kratos');
     if DirExists(Data) then
-      if MsgBox('Also delete your KRATOS data?' + #13#10#13#10 +
-        'Settings, memory, saved keys, voice profile and logs in' + #13#10 + Data + #13#10#13#10 +
-        'This cannot be undone. Choose No to keep it for a later reinstall.',
-        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-        DelTree(Data, True, True, True);
+      if UninstallSilent then
+      begin
+        if DeleteDataParam then
+          DeleteData(Data);
+      end
+      else if MsgBox(DeleteDataQuestion(Data), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DeleteData(Data);
   end;
   if (CurUninstallStep = usPostUninstall) and FullAccessLeft then
     ReportLeftover;

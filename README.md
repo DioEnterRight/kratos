@@ -41,7 +41,7 @@ What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 Windows 11 x64. Get the files from the latest release on the repository's **Releases** page.
 
-Run `kratos-setup.exe`. It installs for your user only, with no administrator prompt, and upgrades an existing installation in place. Uninstall it from Settings > Apps; your data in `%APPDATA%\Kratos` is kept unless you choose to delete it.
+Run `kratos-setup.exe`. It installs for your user only, with no administrator prompt, and upgrades an existing installation in place. Uninstall it from Settings > Apps; your data in `%APPDATA%\Kratos` is kept unless you choose to delete it (a silent uninstall deletes it only with `/DELETEDATA`). Files you deleted with KRATOS are never lost that way: they move from its trash to a folder on your desktop.
 
 Prefer no installer? Download `kratos.exe` and `kratos.com` into one folder.
 
