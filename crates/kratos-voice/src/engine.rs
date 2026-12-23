@@ -107,6 +107,35 @@ const ANIMATION_TICK: Duration = Duration::from_millis(16);
 const SPECTRUM_STALE: Duration = Duration::from_millis(120);
 const DIDNT_CATCH: &str = "Didn't catch that.";
 const LINK_OFFLINE: &str = "Voice link down.";
+const LINK_REFUSED: &str = "The voice service refused the connection. Check the Gemini key and quota in Settings.";
+/// A session that stayed up this long was healthy: its drop is not a failure streak.
+const HEALTHY_SESSION: Duration = Duration::from_secs(60);
+/// The first words of the error when every candidate model was turned down.
+const ALL_REFUSED: &str = "no live model accepted the session";
+
+/// Whether trying again cannot help: the key, the account or the quota.
+fn link_error_is_fatal(error: &str, failures: u32) -> bool {
+    let e = error.to_ascii_lowercase();
+    let account = [
+        "api key",
+        "api_key",
+        "permission denied",
+        "permission_denied",
+        "unauthenticated",
+        "401 unauthorized",
+        "403 forbidden",
+        "billing",
+        "quota",
+    ];
+    account.iter().any(|needle| e.contains(needle)) || (failures >= 2 && e.starts_with(ALL_REFUSED))
+}
+
+/// The models a session is opened with, the ones that keep failing last.
+fn model_order(preferred: Option<&str>, configured: &str, demoted: &[String]) -> Vec<String> {
+    let mut models = realtime::live_model_candidates(preferred, configured);
+    models.sort_by_key(|m| demoted.contains(m));
+    models
+}
 const OPENAI_TRANSCRIPTIONS_URL: &str = "https://api.openai.com/v1/audio/transcriptions";
 
 // ---------------------------------------------------------------------------
@@ -250,6 +279,10 @@ struct LinkShared {
     order: VecDeque<String>,
     /// The local fast path running or done for the current turn.
     fast: Option<(FastClaim, Instant, Option<String>)>,
+    /// Side effects that worked for the task in progress: call, what it did.
+    done: Vec<(String, String)>,
+    /// A session was recapped: an effect already done is not repeated.
+    guard_repeats: bool,
 }
 
 /// How long a fast-path claim answers the model's duplicate call.
@@ -280,6 +313,28 @@ impl LinkShared {
         if let Some(slot) = self.ledger.get_mut(id) {
             *slot = Some(response.clone());
         }
+    }
+
+    fn record_effect(&mut self, key: String, what: String) {
+        self.done.push((key, what));
+        if self.done.len() > kratos_core::task::MAX_TASK_STEPS {
+            self.done.remove(0);
+        }
+    }
+
+    /// The answer for a recapped session that asks for an effect again. Each
+    /// effect is refused once: a task may well need the same call later on.
+    fn repeat_of(&mut self, key: &str) -> Option<Value> {
+        let at = self.done.iter().position(|(k, _)| self.guard_repeats && k == key)?;
+        let (_, what) = self.done.remove(at);
+        Some(
+            json!({ "ok": true, "duplicate": true, "summary": format!("Already done before the link dropped: {what}. Do not call it again.") }),
+        )
+    }
+
+    fn new_task(&mut self) {
+        self.done.clear();
+        self.guard_repeats = false;
     }
 
     /// The cached answer of a repeated id (`Some(None)` = still running).
@@ -1576,8 +1631,7 @@ async fn live_link_main(
     let mut pending_bytes = 0usize;
     let mut last_error = String::from("no live model answered");
     let mut session = None;
-    let mut candidates = realtime::live_model_candidates(plan.preferred_model.as_deref(), &plan.configured_model);
-    candidates.sort_by_key(|m| plan.demoted.contains(m));
+    let candidates = model_order(plan.preferred_model.as_deref(), &plan.configured_model, &plan.demoted);
     // the model that holds the session is first tried with its handle, then fresh
     let mut attempts: Vec<(String, Option<String>)> = Vec::new();
     for model in candidates {
@@ -1667,7 +1721,7 @@ async fn live_link_main(
         }
     }
     let Some((mut sink, mut stream, model)) = session else {
-        return Err(last_error);
+        return Err(format!("{ALL_REFUSED}: {last_error}"));
     };
     send(LiveOut::Ready { model, resumed });
     while let Some(msg) = pending.pop_front() {
@@ -1770,7 +1824,10 @@ async fn live_link_main(
                                     .or_else(|| host.tool_policy(&turn_user, &name, &args))
                             };
                             let key = format!("{name} {args}");
-                            if let Some(response) = answer.or_else(|| calls.take_finished(&key)) {
+                            let answer = answer
+                                .or_else(|| calls.take_finished(&key))
+                                .or_else(|| shared.lock().ok().and_then(|mut s| s.repeat_of(&key)));
+                            if let Some(response) = answer {
                                 if let Ok(mut s) = shared.lock() {
                                     s.answered(&call_id, &response);
                                 }
@@ -1788,14 +1845,21 @@ async fn live_link_main(
                             let gone = cancelled.clone();
                             let lanes = lanes.clone();
                             let late = out.clone();
+                            let ledger = shared.clone();
                             let slot = lanes.admit(kratos_core::tool_lane::lane(&name, &args));
                             send(LiveOut::Run { name: name.clone() });
                             tokio::task::spawn_blocking(move || {
                                 let _turn = lanes.enter(slot, &|| gone.load(Ordering::SeqCst));
+                                let effect = kratos_core::tool_lane::lane(&name, &args) == kratos_core::tool_lane::Lane::Effect;
                                 // A session dropped before the call started never runs it.
                                 let ran = !gone.load(Ordering::SeqCst);
                                 let result = if ran { host.tool_call(&name, &args) } else { cancelled_payload() };
                                 let response = tool_response_payload(result);
+                                if ran && effect && succeeded(&response) {
+                                    if let Ok(mut s) = ledger.lock() {
+                                        s.record_effect(format!("{name} {args}"), step_line(&name, &response));
+                                    }
+                                }
                                 // the session is gone but the action happened: the next one must know
                                 if let Err(lost) = tx.send((call_id, response)) {
                                     let outcome = ran.then(|| (step_line(&name, &lost.0 .1), succeeded(&lost.0 .1)));
@@ -2135,6 +2199,11 @@ struct Worker {
     ready_model: Option<(String, Instant)>,
     /// Server closes per model that struck during tool work.
     strikes: HashMap<String, u8>,
+    /// Models already reported as unavailable since the last good turn.
+    fallback_told: std::collections::HashSet<String>,
+    /// Speech captured while no session exists, sent to the next one.
+    gap_audio: VecDeque<LinkIn>,
+    gap_bytes: usize,
     turn: LiveTurn,
     warm_until: Option<Instant>,
     /// When the current Live session opened (recycled before the server's
@@ -2223,6 +2292,9 @@ impl Worker {
             preferred_model: None,
             ready_model: None,
             strikes: HashMap::new(),
+            fallback_told: Default::default(),
+            gap_audio: VecDeque::new(),
+            gap_bytes: 0,
             turn: LiveTurn::default(),
             warm_until: None,
             live_opened: None,
@@ -2463,6 +2535,7 @@ impl Worker {
         self.listen = None;
         self.interrupt_speech();
         self.close_live();
+        self.drop_gap_audio();
         self.turn = LiveTurn::default();
         self.pending_typed.clear();
         self.utterance = None;
@@ -2498,6 +2571,7 @@ impl Worker {
         self.end_task();
         self.resume = None;
         self.request.clear();
+        self.drop_gap_audio();
         self.utterance = None;
         self.utterance_queue.clear();
         self.transcript_queue.clear();
@@ -3038,6 +3112,9 @@ impl Worker {
                     kratos_core::latency::heard(Instant::now());
                     self.turn.awaiting_reply = true;
                     self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
+                } else if l.heard_speech && self.live.is_none() {
+                    // released between two sessions: nobody can answer it
+                    self.bus.caption(Speaker::Kratos, DIDNT_CATCH, false);
                 }
             }
             VoiceRoute::LocalStt { .. } => {
@@ -3058,6 +3135,7 @@ impl Worker {
         let was_listening = self.listen.take().is_some();
         self.stop_capture();
         self.segmenter.reset();
+        self.drop_gap_audio();
         if self.live.is_some() {
             self.warm_until = Some(Instant::now() + WARM_SESSION);
         }
@@ -3436,6 +3514,10 @@ impl Worker {
         };
         match spawn_live_link(id, plan, self.host.clone(), self.tx.clone(), self.shared.clone()) {
             Ok(link) => {
+                while let Some(msg) = self.gap_audio.pop_front() {
+                    let _ = link.tx.send(msg);
+                }
+                self.gap_bytes = 0;
                 self.live = Some(link);
                 self.live_opened = Some(Instant::now());
                 self.voice_event("connecting voice link".into());
@@ -3458,7 +3540,16 @@ impl Worker {
         if let Some(link) = &self.live {
             // A send error means the thread is exiting; its Closed event follows.
             let _ = link.tx.send(msg);
+        } else if self.listen.is_some() && matches!(msg, LinkIn::Audio(_) | LinkIn::StreamEnd) {
+            // between sessions: the last few seconds wait for the next one
+            buffer_input(&mut self.gap_audio, &mut self.gap_bytes, msg);
         }
+    }
+
+    /// Speech held for the next session is not wanted any more.
+    fn drop_gap_audio(&mut self) {
+        self.gap_audio.clear();
+        self.gap_bytes = 0;
     }
 
     fn on_live(&mut self, event: LiveOut) {
@@ -3467,7 +3558,6 @@ impl Worker {
                 if let Some(link) = self.live.as_mut() {
                     link.ready = true;
                 }
-                self.reconnect.reset();
                 self.reconnect_at = None;
                 self.voice_event(format!("live · {}", short_model(&model)));
                 tracing::info!("voice link ready on {model}");
@@ -3489,6 +3579,9 @@ impl Worker {
             }
             LiveOut::Step { name, what, ok, waiting } => self.step_done(&name, Some((&what, ok)), waiting),
             LiveOut::Fallback { model, error } => {
+                if !self.fallback_told.insert(model.clone()) {
+                    return;
+                }
                 self.bus.feed(
                     FeedKind::Voice,
                     "Live model fallback",
@@ -3633,7 +3726,12 @@ impl Worker {
                 t.seen = Instant::now();
                 return;
             }
-            _ => self.task = Some(LiveTask::new(&self.request)),
+            previous => {
+                if previous.is_some() {
+                    self.forget_effects();
+                }
+                self.task = Some(LiveTask::new(&self.request));
+            }
         }
         self.publish_task();
     }
@@ -3699,18 +3797,35 @@ impl Worker {
         }
     }
 
+    /// The next request may do again what this task did.
+    fn forget_effects(&mut self) {
+        if let Ok(mut s) = self.shared.lock() {
+            s.new_task();
+        }
+    }
+
     fn end_task(&mut self) {
+        self.forget_effects();
         if self.task.take().is_some() {
             self.publish_task();
         }
     }
 
+    /// Stop working on the task but keep it stored as stuck. False: there was none.
+    fn shelve_task(&mut self) -> bool {
+        let Some(mut t) = self.task.take() else { return false };
+        t.task.status = TaskStatus::Stuck;
+        self.host.task_changed(Some(&t.task));
+        self.forget_effects();
+        true
+    }
+
     /// Out of retries: say so instead of going quiet. The task stays stored,
     /// so "carry on" picks it up.
     fn give_up_task(&mut self) {
-        let Some(mut t) = self.task.take() else { return };
-        t.task.status = TaskStatus::Stuck;
-        self.host.task_changed(Some(&t.task));
+        if !self.shelve_task() {
+            return;
+        }
         self.reconnect_at = None;
         self.bus.caption(Speaker::Kratos, GAVE_UP, false);
         self.enqueue_speech(GAVE_UP.into());
@@ -3733,6 +3848,9 @@ impl Worker {
             "The voice link was reset and you remember nothing from before. Finish this task now without asking again, and do not repeat what is already done."
         };
         let text = format!("(KRATOS system note: {lead})\n{}", t.recap());
+        if let Ok(mut s) = self.shared.lock() {
+            s.guard_repeats = true;
+        }
         tracing::info!("voice link back: carrying on the task in progress");
         self.live_send(LinkIn::Note(text));
         self.expect_reply();
@@ -3825,6 +3943,11 @@ impl Worker {
             self.end_task();
             self.host.drop_task();
         }
+        if !cut {
+            // a whole turn went through: the link works
+            self.reconnect.reset();
+            self.fallback_told.clear();
+        }
         if !cut && self.turn.tool_used {
             if let Some((model, _)) = &self.ready_model {
                 self.strikes.remove(model);
@@ -3876,16 +3999,22 @@ impl Worker {
 
     fn on_live_closed(&mut self, error: Option<String>) {
         let was_ready = self.live.as_ref().is_some_and(|l| l.ready);
-        self.live = None;
+        if let Some(link) = self.live.take() {
+            // calls it had queued must not run behind a Stop's back
+            link.cancelled.store(true, Ordering::SeqCst);
+        }
         // a handle that leads straight into a protocol close is not used again
         let refused = error.as_deref().is_some_and(|e| e.contains("(1008)") || e.contains("(1007)"));
         if refused && self.resumed_session && self.ready_model.as_ref().is_some_and(|(_, at)| at.elapsed() < MODEL_STRIKE_WINDOW) {
             self.resume = None;
         }
+        if self.ready_model.as_ref().is_some_and(|(_, at)| at.elapsed() >= HEALTHY_SESSION) {
+            self.reconnect.reset();
+        }
         self.strike_model(error.as_deref());
         // Typed directives the link never got to answer go to the host.
         let mut unanswered = Vec::new();
-        if !self.turn.responding {
+        if !self.turn.responding && !self.turn.tool_used {
             if let Some(text) = self.turn.typed.take() {
                 self.turn.captions.take();
                 self.turn.awaiting_reply = false;
@@ -3897,7 +4026,8 @@ impl Worker {
         let mid_turn = self.turn.in_progress();
         if mid_turn {
             // a dropped link never ends the task: the next session carries it on
-            if error.is_some() && !self.turn.captions.user_text().is_empty() {
+            let still_wanted = self.turn.tool_used || self.listen.is_some();
+            if error.is_some() && still_wanted && !self.turn.captions.user_text().is_empty() {
                 self.ensure_task();
             }
             self.turn.tools_running = 0;
@@ -3910,6 +4040,10 @@ impl Worker {
         self.turn.tools_running = 0;
         for text in unanswered {
             self.answer_typed(text);
+        }
+        if error.as_deref().is_some_and(|e| link_error_is_fatal(e, self.reconnect.failures())) {
+            self.refuse_link(error.unwrap_or_default());
+            return;
         }
         let Some(l) = &self.listen else {
             if self.task_running() {
@@ -3949,8 +4083,23 @@ impl Worker {
                     tracing::warn!("voice link dropped ({err}); reconnecting in {} s", delay.as_secs());
                 }
             }
-            None => self.reconnect_at = Some(Instant::now()),
+            // closed without a reason: quick once, then backed off, never a busy loop
+            None => {
+                let first = self.reconnect.failures() == 0;
+                let delay = self.reconnect.next_delay().min(if first { Duration::from_millis(400) } else { Duration::from_secs(10) });
+                self.reconnect_at = Some(Instant::now() + delay);
+            }
         }
+    }
+
+    /// Stop retrying: say why, once. The task stays stored for "carry on".
+    fn refuse_link(&mut self, error: String) {
+        self.shelve_task();
+        self.reconnect_at = None;
+        self.report_error("Voice link refused", error);
+        self.stop_listening_now("voice link offline");
+        self.bus.caption(Speaker::Kratos, LINK_REFUSED, false);
+        self.enqueue_speech(LINK_REFUSED.into());
     }
 
     fn teardown(&mut self) {
@@ -3961,6 +4110,7 @@ impl Worker {
             p.clear();
         }
         self.close_live();
+        self.drop_gap_audio();
         self.tts_tx = None;
         self.tts_inflight = 0;
         self.utterance = None;
@@ -5607,5 +5757,101 @@ mod tests {
         assert!(matches!(events.last(), Some(LiveOut::Resumption { handle }) if handle == "h-2"), "{events:?}");
         assert_eq!(seen[0].1.pointer("/setup/sessionResumption/handle"), Some(&json!("h-1")));
         assert_eq!(seen[1].1.pointer("/setup/sessionResumption"), Some(&json!({})));
+    }
+
+    #[test]
+    fn a_recapped_session_cannot_repeat_an_effect_that_already_worked() {
+        let shared = Arc::new(Mutex::new(LinkShared::default()));
+        let play = json!({ "id": "media_control", "args": { "op": "next" } });
+        let key = format!("capability {play}");
+        shared.lock().unwrap().record_effect(key.clone(), "capability: skipped".into());
+        assert!(shared.lock().unwrap().repeat_of(&key).is_none(), "an ordinary session may repeat");
+        shared.lock().unwrap().guard_repeats = true;
+        let call = json!({ "toolCall": { "functionCalls": [{ "id": "again", "name": "capability", "args": play }] } });
+        let (endpoint, server) = scripted_server(1, move |_, msg| {
+            if msg.get("setup").is_some() {
+                vec![json!({ "setupComplete": {} }), call.clone()]
+            } else if msg.get("toolResponse").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost::default());
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host.clone(), tx, shared.clone()).expect("link thread");
+        events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        assert!(host.tools.lock().unwrap().is_empty(), "not run again");
+        assert!(shared.lock().unwrap().repeat_of(&key).is_none(), "refused once; a later step may need it");
+        assert_eq!(seen[1].1.pointer("/toolResponse/functionResponses/0/response/duplicate"), Some(&json!(true)), "{seen:?}");
+    }
+
+    #[test]
+    fn a_dropped_session_never_runs_its_queued_calls_or_reruns_a_typed_turn() {
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, mut link, _events) = worker_with_link(host.clone());
+        w.live_text("delete the old logs".into());
+        w.on_live(LiveOut::ToolStarted { name: "capability".into() });
+        link_messages(&mut link);
+        let cancelled = w.live.as_ref().unwrap().cancelled.clone();
+        w.on_live_closed(Some("socket reset".into()));
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!((w.turn.tools_running, w.typed_inflight), (0, 0), "the tools ran: the recap carries it, the host does not");
+        assert!(w.task.is_some());
+    }
+
+    #[test]
+    fn reconnecting_backs_off_until_a_turn_works_and_stops_on_a_bad_key() {
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, mut link, events) = worker_with_link(host);
+        w.listen = Some(ListenState::new(false, 1_000));
+        for _ in 0..3 {
+            w.on_live(LiveOut::Ready { model: "m".into(), resumed: false });
+            w.on_live_closed(Some("live session closed by server: Requested entity was not found. (1008)".into()));
+        }
+        assert!(w.reconnect.failures() >= 3, "setting up again is not success");
+        for n in 4..7 {
+            w.on_live(LiveOut::Ready { model: "m".into(), resumed: false });
+            w.on_live_closed(None);
+            assert_eq!(w.reconnect.failures(), n, "a close without a reason counts too");
+            assert!(w.reconnect_at.unwrap() > Instant::now() + Duration::from_secs(5));
+        }
+        // speech in the gap reaches the next session
+        w.live_send(LinkIn::Audio(vec![1, 2]));
+        assert_eq!(w.gap_audio.len(), 1);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        w.live = Some(LiveLink { id: 9, tx, ready: true, going_away: false, cancelled: Arc::default() });
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::Model, text: "Done.".into() });
+        w.on_live(LiveOut::TurnComplete);
+        assert_eq!(w.reconnect.failures(), 0, "a whole turn is");
+        w.stop_listening_now("standby");
+        assert_eq!((w.gap_audio.len(), w.gap_bytes), (0, 0), "a closed microphone leaves nothing for a later session");
+        w.listen = Some(ListenState::new(false, 1_000));
+        w.request = "play the next song".into();
+        w.ensure_task();
+        {
+            let mut s = w.shared.lock().unwrap();
+            s.record_effect("k".into(), "skipped".into());
+            s.guard_repeats = true;
+        }
+        w.on_live_closed(Some("live session closed by server: API key not valid. (1007)".into()));
+        assert!(w.reconnect_at.is_none() && w.listen.is_none() && w.task.is_none());
+        assert!(w.shared.lock().unwrap().repeat_of("k").is_none(), "the next request may do it again");
+        assert!(events.try_iter().any(|e| matches!(e, KratosEvent::Caption { text, .. } if text == LINK_REFUSED)));
+        link_messages(&mut link);
+    }
+
+    #[test]
+    fn models_that_keep_failing_are_tried_last() {
+        let demoted = vec![realtime::FALLBACK_LIVE_MODELS[0].to_string()];
+        let order = model_order(None, realtime::FALLBACK_LIVE_MODELS[0], &demoted);
+        assert_eq!(order.len(), realtime::FALLBACK_LIVE_MODELS.len());
+        assert_eq!(order[0], realtime::FALLBACK_LIVE_MODELS[1]);
+        assert_eq!(order.last(), Some(&demoted[0]));
+        assert!(link_error_is_fatal("no live model accepted the session: gone", 2));
+        assert!(!link_error_is_fatal("no live model accepted the session: gone", 0));
+        assert!(!link_error_is_fatal("live voice read failed: connection reset", 9));
     }
 }
