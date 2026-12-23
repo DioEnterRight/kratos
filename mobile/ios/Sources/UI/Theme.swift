@@ -187,6 +187,48 @@ struct BottomBar: ViewModifier {
     }
 }
 
+/// A text button in a settings list. Its disabled label keeps 3:1; the system would dim it once more.
+struct RowButtonStyle: ButtonStyle {
+    var color: Color
+
+    func makeBody(configuration: Configuration) -> some View { Chrome(configuration: configuration, color: color) }
+
+    private struct Chrome: View {
+        let configuration: ButtonStyleConfiguration
+        let color: Color
+        @Environment(\.isEnabled) private var enabled
+
+        var body: some View {
+            configuration.label
+                .foregroundStyle(enabled ? color : Theme.disabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .opacity(configuration.isPressed ? 0.6 : 1)
+        }
+    }
+}
+
+/// Fades what scrolls under the title and the tab bar instead of cutting it. The bars take the page's own colour.
+struct FadedEdges: ViewModifier {
+    var bottom = true
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .top) { edge(12, from: .top) }
+            .overlay(alignment: .bottom) { if bottom { edge(28, from: .bottom) } }
+            .toolbarBackground(Theme.background, for: .navigationBar)
+            .toolbarBackground(Theme.background, for: .tabBar)
+    }
+
+    private func edge(_ height: CGFloat, from side: UnitPoint) -> some View {
+        LinearGradient(colors: [Theme.background, Theme.background.opacity(0)], startPoint: side, endPoint: side == .top ? .bottom : .top)
+            .frame(height: height)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 extension View {
     func bottomBar() -> some View { modifier(BottomBar()) }
+    func fadedEdges(bottom: Bool = true) -> some View { modifier(FadedEdges(bottom: bottom)) }
 }

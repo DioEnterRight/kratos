@@ -285,8 +285,8 @@ final class LinkManager {
         case "state":
             state = PCState(m)
         case "event":
-            let e = PCEvent(kind: m["kind"] as? String ?? "info", title: m["title"] as? String ?? "KRATOS",
-                            text: m["text"] as? String ?? "")
+            let e = PCEvent(kind: m["kind"] as? String ?? "info", title: cleanName(m["title"] as? String ?? "", fallback: "KRATOS"),
+                            text: cleanText(m["text"] as? String ?? "", limit: 2000))
             events.append(e)
             if events.count > 50 { events.removeFirst() }
             onEvent?(e)

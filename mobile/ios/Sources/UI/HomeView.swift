@@ -17,8 +17,8 @@ struct HomeView: View {
     private var messages: [ChatMessage] { model.assistant.messages }
     private var toPC: Bool { model.link.pc != nil && model.assistant.target == .pc }
     private var linked: Bool { model.link.status == .connected }
-    /// With a conversation, or while typing, the header is one line and the words get the room.
-    private var collapsed: Bool { focused || messages.contains { $0.role == .assistant } }
+    /// With a conversation, shared text or while typing, the header is one line and the words get the room.
+    private var collapsed: Bool { focused || quote != nil || messages.contains { $0.role == .assistant } }
 
     var body: some View {
         GeometryReader { geo in
@@ -103,7 +103,7 @@ struct HomeView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(word).font(.headline).fixedSize()
                     if !typeSize.isAccessibilitySize {
-                        Text(statusLine).font(.subheadline).foregroundStyle(.secondary).truncationMode(.middle)
+                        Text(shortStatus).font(.subheadline).foregroundStyle(.secondary).truncationMode(.middle)
                     }
                 }
             }
@@ -121,6 +121,8 @@ struct HomeView: View {
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .truncationMode(model.voice.listening ? .head : .middle)
+                    // Takes its second line before it gives up letters.
+                    .fixedSize(horizontal: false, vertical: true)
                 if case .offline = model.link.status {
                     Button("Try again") { model.link.nudge(force: true) }
                         .buttonStyle(QuietButtonStyle())
@@ -144,24 +146,35 @@ struct HomeView: View {
         }
     }
 
+    /// Beside the state word, where the whole sentence does not fit.
+    private var shortStatus: String {
+        guard !model.voice.listening, let pc = model.link.pc else { return statusLine }
+        switch model.link.status {
+        case .connected: return model.link.state?.halted == true ? "Hard stop is on" : pc.name
+        case .connecting: return "Connecting"
+        default: return "PC not reachable"
+        }
+    }
+
     // MARK: transcript
 
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 if messages.isEmpty {
-                    ideas
+                    // Not while listening or asking about shared text: then there is something to say already.
+                    if !model.voice.listening, quote == nil { ideas }
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 20) {
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        // The space above a message is part of it: scrolled to the top, its first line is below the fade.
                         ForEach(messages) { m in
-                            MessageRow(message: m).id(m.id)
+                            MessageRow(message: m).padding(.top, 16).id(m.id)
                         }
                         if model.voice.listening, !model.voice.partial.isEmpty {
-                            MessageRow(message: ChatMessage(role: .user, text: model.voice.partial)).id("live")
+                            MessageRow(message: ChatMessage(role: .user, text: model.voice.partial)).padding(.top, 16).id("live")
                         }
                     }
                     .padding(.horizontal, Theme.margin)
-                    .padding(.top, 16)
                     .padding(.bottom, 28)
                 }
             }
@@ -218,8 +231,7 @@ struct HomeView: View {
             if model.link.pc != nil {
                 TargetSwitch(target: $assistant.target)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                AskBox(text: $input, quote: $quote, focused: $focused, prompt: toPC ? "Ask your PC" : "Ask anything", accent: accent, send: send)
+            AskBox(text: $input, quote: $quote, focused: $focused, prompt: toPC ? "Ask your PC" : "Ask anything", accent: accent, send: send) {
                 if model.phase.running {
                     StopButton(hold: linked ? { confirmHard = true } : nil, stop: stop)
                         .transition(.opacity)

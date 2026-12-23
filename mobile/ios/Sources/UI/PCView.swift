@@ -56,22 +56,27 @@ struct PCView: View {
                 Text("Pair your PC")
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("Ask it from here, see its screen and share the clipboard. KRATOS works on this iPhone without it.")
+                Text("Ask it from here, see its screen and share the clipboard.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 32)
                 if let why = link.lastError {
                     Text(why).font(.footnote).foregroundStyle(Theme.attention).multilineTextAlignment(.center)
                 }
                 Button("Pair a PC") { model.showPair = true }
                     .buttonStyle(PrimaryButtonStyle(accent: accent))
                     .padding(.top, 12)
+                Text("KRATOS works on this iPhone without it.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
             .padding(Theme.margin)
         }
         .scrollBounceBehavior(.basedOnSize)
+        .fadedEdges()
     }
 
     private var content: some View {
@@ -87,10 +92,12 @@ struct PCView: View {
                 }
             }
             .padding(.horizontal, Theme.margin)
-            .padding(.top, 8)
+            .padding(.top, 12)
             .padding(.bottom, 28)
         }
         .scrollDismissesKeyboard(.interactively)
+        // The Stop bar brings its own fade.
+        .fadedEdges(bottom: !running)
         // Stays reachable above the keyboard too.
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if running {
@@ -205,7 +212,7 @@ struct PCView: View {
 
     private var askCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            AskBox(text: $ask, quote: $quote, focused: $focused, prompt: "Ask your PC", accent: accent, alwaysShowsSend: true, send: sendAsk)
+            AskBox(text: $ask, quote: $quote, focused: $focused, prompt: "Ask your PC", accent: accent, alwaysShowsSend: true, send: sendAsk) { EmptyView() }
             if let reply = model.assistant.pcReply, !model.assistant.waitsForPC {
                 Text(reply.text)
                     .font(.body)

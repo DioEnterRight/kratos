@@ -61,6 +61,17 @@ func cleanName(_ raw: String, fallback: String = "PC") -> String {
     return name.isEmpty ? fallback : name
 }
 
+/// Longer text from the PC for a card or a notification: bounded, and without characters that change the reading
+/// direction, which could make a file name in an approval read as another one. Joiners stay: Hindi needs them.
+func cleanText(_ raw: String, limit: Int) -> String {
+    let turning: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+    var kept = String.UnicodeScalarView()
+    for scalar in raw.unicodeScalars.prefix(limit) where !turning.contains(scalar.value) {
+        if scalar.properties.generalCategory != .control || scalar == "\n" { kept.append(scalar) }
+    }
+    return String(kept).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 func linkURL(host: String, port: Int) -> URL? {
     let h = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
     return URL(string: "ws://\(h):\(port)/link")
@@ -114,7 +125,12 @@ struct PCState: Equatable {
         ram = (o["ram"] as? NSNumber)?.intValue ?? 0
         battery = (o["battery"] as? NSNumber)?.intValue
         halted = o["halted"] as? Bool ?? false
-        pending = o["pending"] as? String
+        // An approval whose summary is nothing but odd characters still needs an OK.
+        pending = (o["pending"] as? String).flatMap { raw -> String? in
+            if raw.isEmpty { return nil }
+            let text = cleanText(raw, limit: 1000)
+            return text.isEmpty ? "Something on your PC" : text
+        }
         screen = o["screen"] as? Bool ?? false
         can = Set(o["can"] as? [String] ?? [])
     }

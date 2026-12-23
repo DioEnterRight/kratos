@@ -101,7 +101,7 @@ struct OwnWordsField: UIViewRepresentable {
 }
 
 /// The question field used on Home and on the PC tab: own words in the field, shared text in a card above it.
-struct AskBox: View {
+struct AskBox<Trailing: View>: View {
     @Binding var text: String
     @Binding var quote: Quote?
     @Binding var focused: Bool
@@ -110,8 +110,10 @@ struct AskBox: View {
     /// Keeps the send arrow in place, dimmed, while there is nothing to send.
     var alwaysShowsSend = false
     let send: () -> Void
+    /// Sits beside the field only, so shared text above it has the full width.
+    @ViewBuilder var trailing: Trailing
 
-    private static let asks = ["Explain it", "Summarise it", "Translate it"]
+    private let asks = ["Explain it", "Summarise it", "Translate it"]
     private var ready: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
@@ -120,7 +122,7 @@ struct AskBox: View {
                 QuoteCard(quote: quote) { self.quote = nil }
                 if !ready {
                     ChipFlow(centred: false) {
-                        ForEach(Self.asks, id: \.self) { ask in
+                        ForEach(asks, id: \.self) { ask in
                             Button(ask) {
                                 text = ask
                                 send()
@@ -131,43 +133,50 @@ struct AskBox: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
-                OwnWordsField(text: $text, focused: $focused, label: prompt, onSend: { if ready { send() } }) { foreign in
-                    if let new = Quote(foreign) { quote = new }
-                }
-                .overlay(alignment: .leading) {
-                    if text.isEmpty {
-                        Text(quote == nil ? prompt : "Ask about it")
-                            .font(.body)
-                            .foregroundStyle(Theme.placeholder)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                if ready || alwaysShowsSend {
-                    Button(action: send) {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(ready ? Color.black : Theme.disabled)
-                            .frame(width: 36, height: 36)
-                            .background(ready ? AnyShapeStyle(accent) : AnyShapeStyle(Theme.field), in: Circle())
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressStyle())
-                    .disabled(!ready)
-                    .accessibilityLabel("Send")
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
+                field
+                trailing
+            }
+        }
+    }
+
+    private var field: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            OwnWordsField(text: $text, focused: $focused, label: prompt, onSend: { if ready { send() } }) { foreign in
+                if let new = Quote(foreign) { quote = new }
+            }
+            .overlay(alignment: .leading) {
+                if text.isEmpty {
+                    Text(quote == nil ? prompt : "Ask about it")
+                        .font(.body)
+                        .foregroundStyle(Theme.placeholder)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
-            .padding(.leading, 20)
-            .padding(.trailing, ready || alwaysShowsSend ? 6 : 16)
-            .padding(.vertical, 6)
-            .frame(minHeight: 56)
-            .background(Theme.field, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-            .animation(.snappy(duration: 0.18), value: ready)
+            if ready || alwaysShowsSend {
+                Button(action: send) {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(ready ? Color.black : Theme.disabled)
+                        .frame(width: 36, height: 36)
+                        .background(ready ? AnyShapeStyle(accent) : AnyShapeStyle(Theme.field), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressStyle())
+                .disabled(!ready)
+                .accessibilityLabel("Send")
+                .transition(.scale(scale: 0.6).combined(with: .opacity))
+            }
         }
+        .padding(.leading, 20)
+        .padding(.trailing, ready || alwaysShowsSend ? 6 : 16)
+        .padding(.vertical, 6)
+        .frame(minHeight: 56)
+        .background(Theme.field, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .animation(.snappy(duration: 0.18), value: ready)
     }
 }
 
@@ -198,6 +207,8 @@ struct QuoteCard: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
+            // Otherwise the grey turns into a dimmed accent.
+            .buttonStyle(.plain)
             .accessibilityLabel("Remove the shared text")
             .padding(-8)
         }

@@ -57,6 +57,7 @@ private struct ScanView: View {
             .padding(Theme.margin)
         }
         .scrollDismissesKeyboard(.interactively)
+        .fadedEdges(bottom: false)
         .onAppear(perform: check)
         // Back from Settings, where the camera may have been allowed.
         .onChange(of: scenePhase) { _, phase in if phase == .active { check() } }
@@ -202,6 +203,7 @@ struct ConfirmPairView: View {
                     return seen.maxY >= proxy.size.height - 40
                 } action: { if $0 { readToEnd = true } }
             }
+            .fadedEdges(bottom: false)
             VStack(spacing: 8) {
                 if let error = model.pairError {
                     Text(error).font(.subheadline).foregroundStyle(Theme.attention).multilineTextAlignment(.center)

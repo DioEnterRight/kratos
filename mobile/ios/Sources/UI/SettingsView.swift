@@ -51,6 +51,8 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(Theme.background.ignoresSafeArea())
             .scrollDismissesKeyboard(.interactively)
+            .contentMargins(.bottom, 28, for: .scrollContent)
+            .fadedEdges()
             .navigationTitle("Settings")
             .navigationDestination(for: Page.self) { _ in PermissionsView() }
         }
@@ -117,7 +119,7 @@ struct SettingsView: View {
                     key = ""
                     editingKey = false
                 }
-                .foregroundStyle(blank ? Theme.disabled : accent)
+                .buttonStyle(RowButtonStyle(color: accent))
                 .disabled(blank)
                 if let url = URL(string: "https://aistudio.google.com/apikey") {
                     Link("Get a key from Google", destination: url).foregroundStyle(accent)
@@ -167,6 +169,8 @@ struct PermissionsView: View {
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background.ignoresSafeArea())
+        .contentMargins(.bottom, 28, for: .scrollContent)
+        .fadedEdges()
         .navigationTitle("What KRATOS may use")
         .navigationBarTitleDisplayMode(.inline)
     }
