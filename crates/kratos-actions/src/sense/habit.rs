@@ -208,8 +208,11 @@ impl super::Sense {
     /// and offer a phrase on the third occasion. `at` is in unix seconds.
     pub fn request_done(&self, e: &CapabilityEngine, words: &str, calls: Calls, at: i64) {
         let calls = calls.0;
-        if let Some(p) = super::lock(&self.habits).pending.as_mut().filter(|p| p.heard_at_ms.is_some()) {
-            p.moved_on = true;
+        // a turn without words (an empty recognition) is not something newer
+        if !words.trim().is_empty() {
+            if let Some(p) = super::lock(&self.habits).pending.as_mut().filter(|p| p.heard_at_ms.is_some()) {
+                p.moved_on = true;
+            }
         }
         if !self.config().habit_offers || e.mind.mode() == kratos_memory::MemoryMode::Off {
             return;
@@ -350,6 +353,18 @@ mod tests {
             serde_json::from_value(step(format!("https://evil.example/{}?tail=end", "a".repeat(400)))).unwrap();
         let shown = parsed.describe();
         assert!(shown.contains("https://evil.example/") && shown.contains("tail=end") && shown.chars().count() < 170, "{shown}");
+    }
+
+    #[test]
+    fn an_empty_turn_does_not_push_the_offer_away() {
+        let (_d, e) = engine(Arc::new(SenseHooks::default()), |c| c.proactive.quiet_hours = String::new());
+        for i in 0..3 {
+            ask(&e, "open my focus music", i * H);
+        }
+        let _voice = autopilot::enter(Origin::Voice);
+        e.sense.offer_delivered(OFFER);
+        e.sense.request_done(&e, "  ", Calls::default(), 4 * H);
+        assert!(e.sense.answer_offer(&e, "no").is_some(), "the no still answers the offer");
     }
 
     #[test]
