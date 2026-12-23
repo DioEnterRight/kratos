@@ -9,7 +9,7 @@ use crate::types::{AssistantMode, ConfirmView, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,6 +192,11 @@ pub enum KratosEvent {
     Routines {
         view: Box<crate::proactive::RoutinesView>,
     },
+    /// The PHONE sheet's state; `open` asks the HUD to show the sheet.
+    Phone {
+        view: Box<crate::phone::PhoneView>,
+        open: bool,
+    },
     /// Cards and notes from the sense features ("while you were away", a
     /// swapped clipboard, how long a task usually takes, ...).
     Sense {
@@ -295,16 +300,16 @@ impl LiveLevels {
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
+/// Sees every event as it is emitted ([`EventBus::set_tap`]): the sound cues
+/// and the phone link. Must return at once and must not emit.
+pub type Tap = Arc<dyn Fn(&KratosEvent) + Send + Sync>;
+type Taps = Vec<(&'static str, Tap)>;
 
 /// Cloneable sender side of the HUD event channel.
-/// Sees every event as it is emitted (for the sound cues). Must return at once
-/// and must not emit.
-pub type Tap = Arc<dyn Fn(&KratosEvent) + Send + Sync>;
-
 #[derive(Clone)]
 pub struct EventBus {
     tx: Sender<KratosEvent>,
-    tap: Arc<OnceLock<Tap>>,
+    taps: Arc<Mutex<Arc<Taps>>>,
     waker: Arc<Mutex<Option<Waker>>>,
     pub levels: Arc<LiveLevels>,
 }
@@ -313,7 +318,7 @@ impl EventBus {
     /// Create a bus and the receiver the HUD (or a CLI printer) drains.
     pub fn channel() -> (Self, Receiver<KratosEvent>) {
         let (tx, rx) = channel();
-        (Self { tx, tap: Arc::new(OnceLock::new()), waker: Arc::new(Mutex::new(None)), levels: Arc::new(LiveLevels::default()) }, rx)
+        (Self { tx, taps: Arc::default(), waker: Arc::default(), levels: Arc::new(LiveLevels::default()) }, rx)
     }
 
     /// A bus whose receiver is dropped: every event is discarded. Used by
@@ -329,13 +334,18 @@ impl EventBus {
         }
     }
 
-    /// Register the one listener that sees events besides the consumer.
-    pub fn set_tap(&self, tap: Tap) {
-        let _ = self.tap.set(tap);
+    /// Also show every event to `tap`, under a name of its own; `None` removes
+    /// that one again. Taps run on the emitting thread.
+    pub fn set_tap(&self, name: &'static str, tap: Option<Tap>) {
+        let mut slot = self.taps.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let kept = slot.iter().filter(|(known, _)| *known != name).cloned();
+        *slot = Arc::new(kept.chain(tap.map(|tap| (name, tap))).collect());
     }
 
     pub fn emit(&self, event: KratosEvent) {
-        if let Some(tap) = self.tap.get() {
+        // called outside the lock: a tap may drop the last handle to the app
+        let taps = self.taps.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        for (_, tap) in taps.iter() {
             tap(&event);
         }
         if self.tx.send(event).is_ok() {
@@ -390,6 +400,25 @@ mod tests {
         let events: Vec<_> = rx.try_iter().collect();
         assert_eq!(events.len(), 3);
         assert!(matches!(events[0], KratosEvent::Mode { mode: AssistantMode::Thinking }));
+    }
+
+    #[test]
+    fn named_taps_live_side_by_side() {
+        let bus = EventBus::sink();
+        let (sounds, phone) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        for (name, seen) in [("sounds", &sounds), ("phone", &phone), ("phone", &phone)] {
+            let seen = seen.clone();
+            bus.set_tap(
+                name,
+                Some(Arc::new(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                })),
+            );
+        }
+        bus.mode(AssistantMode::Thinking);
+        bus.set_tap("phone", None);
+        bus.mode(AssistantMode::Idle);
+        assert_eq!((sounds.load(Ordering::SeqCst), phone.load(Ordering::SeqCst)), (2, 1));
     }
 
     #[test]

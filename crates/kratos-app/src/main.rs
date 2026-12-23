@@ -36,6 +36,7 @@ mod live;
 mod liveprobe;
 mod logging;
 mod memory;
+mod phone;
 mod platform;
 mod proactive;
 mod runtime;

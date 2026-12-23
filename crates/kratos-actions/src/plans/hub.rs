@@ -7,7 +7,7 @@
 //! are due), so a long plan never monopolises the worker and a Stop is seen
 //! between any two steps.
 //!
-//! Capability surface (no new registry ids, so the 52-capability contract
+//! Capability surface (no new registry ids, so the 53-capability contract
 //! holds): `plan_create {goal, steps, max_minutes?|max_hours?,
 //! max_iterations?}` (files a hold-to-confirm card showing the exact plan;
 //! nothing runs before the local confirmation), `plans`, `plan_status {id}`,
