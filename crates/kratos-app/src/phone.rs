@@ -167,30 +167,33 @@ impl PhoneLink {
         }
         *lock(&self.poke) = Some(tx.clone());
         let mode = self.mode.clone();
-        rt.bus.set_tap(Some(Box::new(move |event| {
-            let poke = match event {
-                KratosEvent::Mode { mode: now } => {
-                    *lock(&mode) = *now;
-                    Poke::State
-                }
-                KratosEvent::Confirm { pending: Some(view) } => {
-                    Poke::Event(EventKind::Confirm, "KRATOS needs your OK", format!("{}. Approve it on your PC.", view.summary))
-                }
-                KratosEvent::Halted { .. } => {
-                    Poke::Event(EventKind::Alert, "KRATOS stopped", "The hard stop is on. Release it on your PC.".into())
-                }
-                KratosEvent::Feed { entry } if entry.kind == FeedKind::Proactive && REMINDERS.contains(&entry.title.as_str()) => {
-                    Poke::Event(EventKind::Info, "Reminder from your PC", entry.detail.clone())
-                }
-                KratosEvent::Confirm { pending: None }
-                | KratosEvent::Resumed
-                | KratosEvent::Brain { .. }
-                | KratosEvent::Telemetry { .. } => Poke::State,
-                _ => return,
-            };
-            // a full queue drops an update; the next event carries the newest state
-            let _ = tx.try_send(poke);
-        })));
+        rt.bus.set_tap(
+            "phone",
+            Some(Arc::new(move |event| {
+                let poke = match event {
+                    KratosEvent::Mode { mode: now } => {
+                        *lock(&mode) = *now;
+                        Poke::State
+                    }
+                    KratosEvent::Confirm { pending: Some(view) } => {
+                        Poke::Event(EventKind::Confirm, "KRATOS needs your OK", format!("{}. Approve it on your PC.", view.summary))
+                    }
+                    KratosEvent::Halted { .. } => {
+                        Poke::Event(EventKind::Alert, "KRATOS stopped", "The hard stop is on. Release it on your PC.".into())
+                    }
+                    KratosEvent::Feed { entry } if entry.kind == FeedKind::Proactive && REMINDERS.contains(&entry.title.as_str()) => {
+                        Poke::Event(EventKind::Info, "Reminder from your PC", entry.detail.clone())
+                    }
+                    KratosEvent::Confirm { pending: None }
+                    | KratosEvent::Resumed
+                    | KratosEvent::Brain { .. }
+                    | KratosEvent::Telemetry { .. } => Poke::State,
+                    _ => return,
+                };
+                // a full queue drops an update; the next event carries the newest state
+                let _ = tx.try_send(poke);
+            })),
+        );
         rt.bus.feed(FeedKind::Info, "Phone link on", format!("Paired phones can connect on port {port}."), Some(true), None);
     }
 
@@ -201,7 +204,7 @@ impl PhoneLink {
             return;
         };
         if let Some(rt) = self.rt() {
-            rt.bus.set_tap(None);
+            rt.bus.set_tap("phone", None);
             rt.bus.feed(FeedKind::Info, "Phone link off", "Phones can no longer connect.", Some(true), None);
         }
         *lock(&self.poke) = None;

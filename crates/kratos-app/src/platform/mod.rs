@@ -61,6 +61,22 @@ pub fn start_triggers(_tx: std::sync::mpsc::Sender<kratos_actions::routines::Sys
     Err(KratosError::NotConfigured(format!("system event triggers need Windows (this is {})", std::env::consts::OS)))
 }
 
+/// Report every clipboard change while `wanted` says so: the text, the time
+/// since the last input, and whether KRATOS wrote it. Windows only.
+#[cfg(target_os = "windows")]
+pub use windows::{watch_clipboard, ClipboardWatch};
+
+#[cfg(not(target_os = "windows"))]
+pub struct ClipboardWatch;
+
+#[cfg(not(target_os = "windows"))]
+pub fn watch_clipboard(
+    _wanted: impl Fn() -> bool + Send + 'static,
+    _on_copy: impl Fn(String, u64, bool) + Send + 'static,
+) -> Result<ClipboardWatch> {
+    Ok(ClipboardWatch)
+}
+
 /// Watch exactly these folders for `file_changed` routines. Windows only.
 #[cfg(target_os = "windows")]
 pub fn watch_folders(folders: &[String], tx: std::sync::mpsc::Sender<kratos_actions::routines::SystemEvent>) {

@@ -568,6 +568,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     ) {
         return Intent::Resume;
     }
+    // ---- sounds, throwing a window, "what did I miss" ----
+    if let Some(intent) = crate::sense::phrase(&t) {
+        return intent;
+    }
     // ---- screen drawing: "circle the send button in red", "clear the screen" ----
     if let Some(intent) = draw_intent(&t) {
         return intent;
