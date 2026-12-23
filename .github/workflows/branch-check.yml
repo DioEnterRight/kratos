@@ -68,11 +68,16 @@ jobs:
           # jobs share the one the app tests save, because those need nearly every dependency.
           # Pull requests only restore. cache-prune.yml removes what is left behind.
           shared-key: ${{ matrix.cache }}
-          cache-on-failure: true
           save-if: ${{ matrix.save == true && github.event_name != 'pull_request' }}
       - name: ${{ matrix.name }}
         shell: bash
-        run: ${{ matrix.run }}
+        # A failed test may save the cache (1 and 101 are cargo's own exit codes). A cancelled run
+        # must not: a half-built cache is never replaced until Cargo.lock changes.
+        run: |
+          code=0
+          { ${{ matrix.run }}; } || code=$?
+          if [[ $code == 1 || $code == 101 ]]; then echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"; fi
+          exit $code
 
   supply-chain:
     name: supply chain
