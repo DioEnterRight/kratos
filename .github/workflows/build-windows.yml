@@ -95,6 +95,7 @@ jobs:
         with:
           shared-key: release
           cache-on-failure: true
+          save-if: ${{ github.event_name != 'pull_request' }} # see branch-check.yml
 
       # build.rs (icon / version / manifest writers, shared by both binaries) carries its own
       # unit tests; cargo never compiles build scripts in test mode.
@@ -464,6 +465,14 @@ jobs:
           path: setup/kratos-setup.exe
           if-no-files-found: error
           retention-days: 90
+
+      # The lead runs this script on every published release: prove that it passes and fails rightly.
+      - name: check-release.ps1 against this build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          Copy-Item setup/kratos-setup.exe dist/
+          ./scripts/test-check-release.ps1 -Assets dist -Version $env:VERSION
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
