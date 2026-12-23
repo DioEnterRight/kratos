@@ -2,7 +2,9 @@
 //! talk key on the Windows route, interruptions, lost devices, a local server
 //! that is down and settings changed in the middle of a sentence.
 
-use super::tests::{gate, link_messages, noise, offline_settings, voice, worker_with_link, MockHost};
+use super::tests::{
+    call_frame, events_until, gate, link_messages, live_plan, noise, offline_settings, scripted_server, voice, worker_with_link, MockHost,
+};
 use super::*;
 
 fn worker(route: VoiceRoute, host: Arc<MockHost>) -> (Worker, Receiver<Msg>, Receiver<KratosEvent>) {
@@ -85,6 +87,30 @@ fn freezing_a_row_does_not_latch_the_hard_stop() {
     }
     w.check_stop_hold(Instant::now() + Duration::from_secs(1));
     assert!(host.stops.lock().unwrap().is_empty() && w.live.is_some());
+}
+
+#[test]
+fn a_tool_call_waits_until_a_possible_stop_word_is_settled() {
+    for (second, runs) in [(" the music", 1), (" now", 0)] {
+        let said = |text: &str| json!({ "serverContent": { "inputTranscription": { "text": text } } });
+        let (endpoint, server) = scripted_server(1, move |_, msg| {
+            if msg.get("setup").is_some() {
+                vec![json!({ "setupComplete": {} }), said("Stop"), call_frame("call-1"), said(second)]
+            } else if msg.get("toolResponse").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost::default());
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host.clone(), tx, Arc::default()).expect("link thread");
+        let events = events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        assert!(matches!(events.last(), Some(LiveOut::TurnComplete)), "the call was answered: {events:?}");
+        link.tx.send(LinkIn::Close).unwrap();
+        server.join().unwrap();
+        assert_eq!(host.tools.lock().unwrap().len(), runs, "Stop{second}");
+    }
 }
 
 // ----- the fast path ---------------------------------------------------------
@@ -245,6 +271,31 @@ fn hands_free_shows_thinking_and_forgets_noise() {
     assert!(w.turn.awaiting_reply);
     w.check_live(Instant::now() + SPOKEN_REPLY_WAIT);
     assert!(!w.turn.awaiting_reply && w.status.last_error().contains("No reply"));
+}
+
+#[test]
+fn the_wake_word_is_heard_while_kratos_works_and_speaks() {
+    use crate::wake::tests::trained;
+    for barge_in in [true, false] {
+        let (bus, _events) = EventBus::channel();
+        let (tx, _msgs) = mpsc::channel();
+        let mut s = offline_settings();
+        s.input_device = Some(TEST_MIC.into());
+        s.route = system();
+        s.barge_in = barge_in;
+        s.wake = Some(WakeConfig { model: trained(), sensitivity: crate::wake::WakeSensitivity::Normal });
+        let mut w = Worker::new(s, system(), Arc::new(MockHost::default()), bus, gate(), Arc::default(), tx);
+        w.pump();
+        assert!(w.wake_listening());
+        w.turn.tools_running = 1;
+        w.speech_started = true;
+        w.tts_inflight = 1;
+        w.pump();
+        assert_eq!(w.wake_listening(), barge_in, "\"KRATOS, stop\" needs a listener");
+        w.gate.hard_stop();
+        w.pump();
+        assert!(!w.wake_listening(), "a hard stop closes the microphone in every mode");
+    }
 }
 
 // ----- devices -------------------------------------------------------------------

@@ -446,17 +446,8 @@ const STOP_ASKS: &[&str] = &[
 ];
 
 /// Fixed phrases that latch the hard stop.
-const HARD_PHRASES: &[&str] = &[
-    "halt",
-    "abort",
-    "freeze",
-    "kill switch",
-    "emergency stop",
-    "stop everything",
-    "stand down",
-    "cancel everything",
-    "abort mission",
-];
+const HARD_PHRASES: &[&str] =
+    &["halt", "abort", "freeze", "kill switch", "emergency stop", "stop everything", "stand down", "cancel everything", "abort mission"];
 
 /// Classify a safety word (English and Hindi/Hinglish), case-insensitive and
 /// whole-word: the utterance starts with one, or a few small words lead up to
@@ -982,7 +973,9 @@ mod tests {
 
     #[test]
     fn a_stop_word_may_follow_small_words_but_a_command_stays_a_command() {
-        for soft in ["wait, stop", "just stop", "Oh no, wait, stop!", "can you stop", "I said stop it", "okay, ruko", "actually cancel that"] {
+        for soft in
+            ["wait, stop", "just stop", "Oh no, wait, stop!", "can you stop", "I said stop it", "okay, ruko", "actually cancel that"]
+        {
             assert_eq!(stop_command(soft), Some(StopWord::Soft), "{soft}");
         }
         for hard in ["freeze", "wait, freeze", "abort now", "halt it please", "freeze everything"] {

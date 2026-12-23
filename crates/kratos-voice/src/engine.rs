@@ -107,8 +107,7 @@ const SPOKEN_REPLY_WAIT: Duration = Duration::from_secs(15);
 /// Hands-free: an utterance with no transcript after this long was noise.
 const UNHEARD_WAIT: Duration = Duration::from_secs(4);
 /// Pauses between attempts to get a lost microphone back.
-const MIC_RETRY: [Duration; 4] =
-    [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5)];
+const MIC_RETRY: [Duration; 4] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(5)];
 /// Audio flowing this long means the microphone is healthy again.
 const MIC_HEALTHY: Duration = Duration::from_secs(5);
 /// How long a new engine lets the old one finish its turn.
@@ -1180,11 +1179,8 @@ impl EchoGuard {
             return EchoDecision::Mute;
         }
         let strict = Self::BARGE_FLOOR.max(output * 0.9 + 0.08);
-        let bar = if self.measured >= Self::MEASURE_FRAMES {
-            strict.min(Self::QUIET_FLOOR.max(self.leak + Self::LEAK_MARGIN))
-        } else {
-            strict
-        };
+        let bar =
+            if self.measured >= Self::MEASURE_FRAMES { strict.min(Self::QUIET_FLOOR.max(self.leak + Self::LEAK_MARGIN)) } else { strict };
         if mic >= bar {
             self.loud_run += 1;
             let needed = if mic >= strict { Self::ONSET_FRAMES } else { Self::MEASURED_ONSET };
@@ -1564,9 +1560,16 @@ struct TtsJob {
 }
 
 enum SpeechOut {
-    Chunk { gen: u64, samples: Vec<f32>, rate: u32 },
+    Chunk {
+        gen: u64,
+        samples: Vec<f32>,
+        rate: u32,
+    },
     /// `worker` is the synthesis thread that finished a job.
-    Done { worker: u64, error: Option<String> },
+    Done {
+        worker: u64,
+        error: Option<String>,
+    },
 }
 
 enum LinkIn {
@@ -1658,7 +1661,14 @@ struct LiveLink {
     cancelled: Arc<AtomicBool>,
 }
 
-fn tts_worker(worker: u64, rx: Receiver<TtsJob>, out: Sender<Msg>, host: Arc<dyn VoiceHost>, settings: VoiceSettings, current: Arc<AtomicU64>) {
+fn tts_worker(
+    worker: u64,
+    rx: Receiver<TtsJob>,
+    out: Sender<Msg>,
+    host: Arc<dyn VoiceHost>,
+    settings: VoiceSettings,
+    current: Arc<AtomicU64>,
+) {
     let mut chain =
         TtsChain::new(tts_order(&settings.tts_provider, settings.gemini_key.is_some(), settings.openai_key.is_some()), TTS_COOLDOWN);
     while let Ok(job) = rx.recv() {
@@ -3857,7 +3867,8 @@ impl Worker {
                 self.report_error("Whisper server is down", detail);
             }
             _ => {
-                let detail = format!("nothing answers at {}. Speech stays on this PC and works as soon as the server runs", self.s.whisper_url);
+                let detail =
+                    format!("nothing answers at {}. Speech stays on this PC and works as soon as the server runs", self.s.whisper_url);
                 self.bus.toast(ToastLevel::Warning, format!("{WHISPER_WAITING}."));
                 self.report_error(WHISPER_WAITING, detail);
             }
@@ -6170,7 +6181,10 @@ mod tests {
         // a key wins over everything but an explicit, reachable whisper choice
         assert!(matches!(pick("gemini_live", Some("k"), &up), VoiceRoute::GeminiLive { .. }));
         assert!(matches!(pick("whisper", Some("k"), &up), VoiceRoute::LocalStt { .. }));
-        assert!(matches!(pick("whisper", Some("k"), &sys), VoiceRoute::LocalStt { .. }), "a chosen local server never gives way to the cloud");
+        assert!(
+            matches!(pick("whisper", Some("k"), &sys), VoiceRoute::LocalStt { .. }),
+            "a chosen local server never gives way to the cloud"
+        );
         assert!(matches!(pick("openai_stt", Some("k"), &sys), VoiceRoute::GeminiLive { .. }));
         // a reachable server beats the platform recognizer
         assert!(matches!(pick("auto", None, &up), VoiceRoute::LocalStt { .. }));
@@ -6264,7 +6278,7 @@ mod tests {
 
     /// A Live server driven by `script(connection, message)`; returns everything
     /// it was sent once `connections` sessions ended.
-    fn scripted_server(
+    pub(super) fn scripted_server(
         connections: usize,
         script: impl Fn(usize, &Value) -> Vec<Value> + Send + 'static,
     ) -> (String, std::thread::JoinHandle<Vec<(usize, Value)>>) {
@@ -6306,11 +6320,11 @@ mod tests {
         (format!("ws://{addr}/ws"), handle)
     }
 
-    fn call_frame(id: &str) -> Value {
+    pub(super) fn call_frame(id: &str) -> Value {
         json!({ "toolCall": { "functionCalls": [{ "id": id, "name": "capability", "args": { "id": "system_monitor" } }] } })
     }
 
-    fn live_plan(endpoint: String) -> LinkPlan {
+    pub(super) fn live_plan(endpoint: String) -> LinkPlan {
         LinkPlan {
             key: "test-key".into(),
             configured_model: "test-live-model".into(),
@@ -6325,7 +6339,7 @@ mod tests {
     }
 
     /// Read the link thread's events until `done` says so.
-    fn events_until(rx: &Receiver<Msg>, done: impl Fn(&LiveOut) -> bool) -> Vec<LiveOut> {
+    pub(super) fn events_until(rx: &Receiver<Msg>, done: impl Fn(&LiveOut) -> bool) -> Vec<LiveOut> {
         let mut events = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
