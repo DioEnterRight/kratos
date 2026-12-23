@@ -39,6 +39,7 @@ import app.kratos.mobile.brain.sensitiveClip
 import app.kratos.mobile.brain.clipTo
 import app.kratos.mobile.link.LinkException
 import app.kratos.mobile.link.LinkStatus
+import app.kratos.mobile.link.NO_PICTURE
 import app.kratos.mobile.link.MAX_CLIP
 import app.kratos.mobile.svc.LinkService
 import kotlinx.coroutines.Dispatchers
@@ -59,6 +60,23 @@ private fun light(paired: Boolean, status: LinkStatus): PcLight = when {
     status is LinkStatus.Online -> PcLight.Linked
     status == LinkStatus.Connecting -> PcLight.Linking
     else -> PcLight.Away
+}
+
+/** How many times smaller a picture has to be opened to stay within a 4K screen; null when it is no picture. */
+fun shrinkFor(width: Int, height: Int): Int? {
+    if (width <= 0 || height <= 0) return null
+    var by = 1
+    while ((width / by).toLong() * (height / by) > 3840L * 2160) by *= 2
+    return by
+}
+
+/** A few bytes can claim to be an enormous picture, so the size is read before anything is opened. */
+private fun picture(bytes: ByteArray): Bitmap? {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+    o.inSampleSize = shrinkFor(o.outWidth, o.outHeight) ?: return null
+    o.inJustDecodeBounds = false
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
 }
 
 /** Asks once for notifications where Android wants to be asked. */
@@ -124,7 +142,7 @@ fun HomeRoute(app: KratosApp, hardStop: (() -> Unit)?, openPc: () -> Unit) {
             level = if (listening) level else if (speaking) beat else 0f,
             partial = partial, messages = messages, pc = light(paired != null, status), toPc = toPc,
             busy = thinking || speaking || (toPc && online && pc?.busy == true),
-            quote = quote, ringing = ringing, problem = problem, micOff = micOff,
+            quote = quote, ringing = ringing, problem = problem, micOff = micOff, halted = toPc && pc?.halted == true,
         ),
         HomeActions(
             mic = { mic() }, send = { a.submit(it, toPc) }, stop = { a.stop() }, hardStop = hardStop,
@@ -175,8 +193,8 @@ fun PcRoute(app: KratosApp, stop: StopControl?, onLink: (String) -> Unit) {
         loading = true
         try {
             val bytes = app.link.screen()
-            val bmp = withContext(Dispatchers.Default) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }
-            if (bmp != null) { shot = bmp; shotError = "" } else shotError = "The picture from the PC did not open. Try again."
+            val bmp = withContext(Dispatchers.Default) { picture(bytes) }
+            if (bmp != null) { shot = bmp; shotError = "" } else shotError = NO_PICTURE
         } catch (e: LinkException) {
             shotError = if (e.code == "screen_off") "Screen viewing is off. Allow it on the PC, in Settings, Phone." else e.message.orEmpty()
         } finally {

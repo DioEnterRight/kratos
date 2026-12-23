@@ -10,6 +10,8 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -131,7 +133,7 @@ private class OrbPainter {
     /** How far the shell is pushed out at this angle, -1..1. */
     private fun wave(angle: Float, t: Float) = 0.5f * sin(5 * angle + t * 2.3f) + 0.32f * sin(8 * angle - t * 3.1f + 1) + 0.18f * sin(13 * angle + t * 4.3f + 2)
 
-    fun draw(c: NativeCanvas, w: Float, h: Float, hair: Float, color: Color, p: FloatArray, veils: Array<android.graphics.Bitmap>?, level: Float, t: Float, turn: Float, fine: Boolean) {
+    fun draw(c: NativeCanvas, w: Float, h: Float, hair: Float, color: Color, p: FloatArray, veils: Array<android.graphics.Bitmap>?, veiled: Float, level: Float, t: Float, turn: Float, fine: Boolean) {
         val unit = minOf(w, h) / 2f
         if (unit <= 1f) return
         retint(color)
@@ -143,8 +145,8 @@ private class OrbPainter {
         disc(c, halo, cx, cy, r * 1.55f, 0.15f * (0.25f + 0.75f * p[BODY].coerceAtMost(1f)) * p[SCALE])
         disc(c, body, cx, cy, r, 0.30f * p[BODY])
         if (veils != null && p[BODY] > 0.01f) {
-            veil(c, veils[0], cx, cy, r, turn * 12.6f, accent, p[BODY])
-            veil(c, veils[1], cx, cy, r * 0.97f, 46f - turn * 8.6f, bright, 0.60f * p[BODY])
+            veil(c, veils[0], cx, cy, r, turn * 12.6f, accent, p[BODY] * veiled)
+            veil(c, veils[1], cx, cy, r * 0.97f, 46f - turn * 8.6f, bright, 0.60f * p[BODY] * veiled)
         }
 
         val step = if (fine) 1 else if (unit > 90f) 2 else 4
@@ -302,7 +304,9 @@ fun Orb(state: OrbState, accent: Color, modifier: Modifier = Modifier, level: Fl
     }
     val life by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val running = !reduced && life.isAtLeast(Lifecycle.State.RESUMED)
-    val veils by produceState<Array<android.graphics.Bitmap>?>(null) { value = withContext(Dispatchers.Default) { OrbField.veils } }
+    val veils by produceState(OrbField.veilsNow) { value = withContext(Dispatchers.Default) { OrbField.veils } }
+    // when they come late they grow in, they do not pop
+    val veiled by animateFloatAsState(if (veils == null) 0f else 1f, tween(600), label = "veils")
     val wanted by rememberUpdatedState(state)
     val voice by rememberUpdatedState(level.coerceIn(0f, 1f))
     val painter = remember { OrbPainter() }
@@ -344,7 +348,7 @@ fun Orb(state: OrbState, accent: Color, modifier: Modifier = Modifier, level: Fl
         if (still) POSES[state.ordinal].copyInto(now)
         drawIntoCanvas { c ->
             painter.draw(
-                c.nativeCanvas, size.width, size.height, 1.dp.toPx(), accent, now, veils,
+                c.nativeCanvas, size.width, size.height, 1.dp.toPx(), accent, now, veils, veiled,
                 if (still) STILL_LEVEL else heard, time, turn, fine = size.minDimension > 150.dp.toPx(),
             )
         }

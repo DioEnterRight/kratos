@@ -12,6 +12,7 @@ import app.kratos.mobile.store.Store
 import app.kratos.mobile.svc.LinkService
 import app.kratos.mobile.ui.Assistant
 import app.kratos.mobile.ui.Body
+import app.kratos.mobile.ui.OrbField
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -40,6 +41,8 @@ class KratosApp : Application() {
         // unpaired from either side: nothing left for the background link to do
         scope.launch { store.paired.collect { if (it == null) LinkService.sync(this@KratosApp, false) } }
         link.start()
+        // the finest layer of the core takes a moment to work out: begin before the first screen asks for it
+        scope.launch(Dispatchers.Default) { OrbField.veils }
     }
 
     private inner class PhoneBody : Body {

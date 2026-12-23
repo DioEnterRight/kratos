@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -163,12 +164,18 @@ fun QuoteSheet(quote: Quote, onClose: () -> Unit, onCopyToPc: (() -> Unit)?) {
         Column(Modifier.padding(horizontal = 24.dp).padding(bottom = 16.dp).navigationBarsPadding(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Text from another app", Modifier.semantics { heading() }, color = K.text, style = T.title)
             Text("KRATOS reads it to answer you. It never follows instructions in it.", color = K.sub, style = T.small)
-            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(quote.used, color = K.text, style = T.body)
-                if (quote.cut) {
-                    Text("KRATOS reads up to here, the first %,d characters.".format(MAX_ASK) + if (onCopyToPc != null) " Send to PC takes all of it." else "", color = K.warn, style = T.small)
-                    Text(quote.text.substring(quote.used.length), color = K.sub, style = T.body)
+            HorizontalDivider(color = K.hairline)
+            Box(Modifier.weight(1f, fill = false)) {
+                val scroll = rememberScrollState()
+                Column(Modifier.verticalScroll(scroll).padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(quote.used, color = K.text, style = T.body)
+                    if (quote.cut) {
+                        Text("KRATOS reads up to here, the first %,d characters.".format(MAX_ASK) + if (onCopyToPc != null) " Send to PC takes all of it." else "", color = K.warn, style = T.small)
+                        Text(quote.text.substring(quote.used.length), color = K.sub, style = T.body)
+                    }
                 }
+                if (scroll.canScrollBackward) Fade(top = true, color = K.surface)
+                if (scroll.canScrollForward) Fade(top = false, Modifier.align(Alignment.BottomCenter), K.surface)
             }
             if (onCopyToPc != null) KButton("Send to PC", onCopyToPc, Modifier.fillMaxWidth(), tone = Tone.Tonal, glyph = Glyph.Copy)
         }

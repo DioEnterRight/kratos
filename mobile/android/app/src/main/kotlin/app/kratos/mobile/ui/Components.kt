@@ -323,8 +323,8 @@ fun Page(title: String, scroll: ScrollState = rememberScrollState(), sub: (@Comp
         }
         AnimatedVisibility(folded, enter = fadeIn(tween(160)), exit = fadeOut(tween(120))) {
             Column {
-                TopAppBar(title = { Text(title, style = T.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, colors = TopAppBarDefaults.topAppBarColors(containerColor = K.bg, titleContentColor = K.text))
-                HorizontalDivider(color = K.hairline)
+                TopAppBar(title = { Text(title, Modifier.padding(start = 4.dp), style = T.title, maxLines = 1, overflow = TextOverflow.Ellipsis) }, colors = TopAppBarDefaults.topAppBarColors(containerColor = K.bg, titleContentColor = K.text))
+                Fade(top = true)
             }
         }
         Fade(top = false, Modifier.align(Alignment.BottomCenter))

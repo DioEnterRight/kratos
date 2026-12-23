@@ -8,19 +8,23 @@ fail=0
 adb uninstall $PKG >/dev/null 2>&1 || true
 adb install -r "$APK" || { echo "install failed"; exit 1; }
 adb shell settings put global hide_error_dialogs 1
-# a clean status bar: fixed time, full signal and battery, no notifications
-adb shell settings put global sysui_demo_allowed 1
-demo() { adb shell am broadcast -a com.android.systemui.demo "$@" >/dev/null; }
-demo -e command enter; demo -e command clock -e hhmm 0941; demo -e command notifications -e visible false
-demo -e command battery -e level 100 -e plugged false; demo -e command network -e wifi show -e level 4 -e mobile hide
+# A quiet status bar: the same time in every picture, a full battery, no icons of other apps. The demo
+# mode of the system bar is not used: it is lost whenever the text or screen size changes.
+adb root >/dev/null 2>&1; adb wait-for-device
+adb shell settings put global auto_time 0
+adb shell cmd statusbar send-disable-flag notification-icons
+adb shell dumpsys battery unplug; adb shell dumpsys battery set level 100
+clock() { adb shell date 010509412027.00 >/dev/null 2>&1 || true; }
+clock
 adb logcat -c
 
 MAIN="idle listening thinking speaking working stopped offline link-lost approval long-name long-reply hindi violet permissions unpair viewer"
-MORE="speaking-core approval-home problem quote quote-answer quote-sheet typing pc pc-screen pc-working pc-end pc-halted unpaired settings settings-unpaired appearance settings-end pair pair-again pair-replace"
+MORE="speaking-core halted-home approval-home problem quote quote-answer quote-sheet typing pc pc-screen pc-working pc-end pc-halted unpaired settings settings-unpaired appearance settings-end pair pair-again pair-replace"
 
 shoot() { # suffix, states
   local suffix="$1"; shift
   for s in "$@"; do
+    clock
     adb shell am start -W -S -n $PKG/.Showcase --es state "$s" >/dev/null
     sleep 1.4
     adb exec-out screencap -p > "$OUT/$s-$suffix.png"
@@ -36,9 +40,8 @@ shoot small-150 $MAIN $MORE
 adb shell settings put system font_scale 1.0
 shoot small-100 $MAIN
 adb shell wm size 1920x1080
-shoot landscape-100 idle long-reply pc
+shoot landscape-100 idle listening long-reply approval-home pc-working settings
 adb shell wm size reset; adb shell wm density reset
-demo -e command exit
 
 adb logcat -d > "$OUT/logcat.txt"
 if grep -A1 "FATAL EXCEPTION" "$OUT/logcat.txt" | grep -q "Process: $PKG,"; then echo "the app crashed"; grep -A20 "FATAL EXCEPTION" "$OUT/logcat.txt" | head -60; fail=1; fi

@@ -28,6 +28,7 @@ import app.kratos.mobile.ui.HomeActions
 import app.kratos.mobile.ui.HomeScreen
 import app.kratos.mobile.ui.HomeUi
 import app.kratos.mobile.ui.KratosTheme
+import app.kratos.mobile.ui.OrbField
 import app.kratos.mobile.ui.OrbState
 import app.kratos.mobile.ui.PairSheet
 import app.kratos.mobile.ui.PcActions
@@ -84,6 +85,7 @@ class Showcase : ComponentActivity() {
         enableEdgeToEdge(bars, bars)
         val state = intent.getStringExtra("state") ?: "idle"
         val accent = Accents.names.indexOfFirst { it.equals(intent.getStringExtra("accent") ?: if (state.startsWith("violet")) "Violet" else "Cyan", true) }.coerceAtLeast(0)
+        OrbField.veils // the whole core from the first picture on
         setContent { KratosTheme(Color(Accents.colors[accent])) { Show(state, accent) } }
     }
 }
@@ -121,9 +123,10 @@ private fun Show(state: String, accent: Int) {
         "working" -> Home(pcHome.copy(orb = OrbState.Working, busy = true))
         "stopped" -> Home(pcHome.copy(orb = OrbState.Stopped))
         "offline" -> Home(pcHome.copy(orb = OrbState.Offline, pc = PcLight.Away))
+        "halted-home" -> Home(pcHome.copy(orb = OrbState.Stopped, halted = true))
         "approval-home" -> Home(pcHome.copy(orb = OrbState.Working, busy = true, needsOk = "Delete 3 files from Downloads, including report-final.docx"))
         "long-reply" -> Home(pcHome.copy(messages = said(true to "Open the report", false to "It is open.", true to "What should I know from it?", false to LONG_REPLY)))
-        "hindi" -> Home(HomeUi(messages = said(true to "आज मौसम कैसा रहेगा?", false to "आज दिन भर धूप रहेगी और तापमान छब्बीस डिग्री तक जाएगा। शाम को हल्की हवा चलेगी, इसलिए बाहर जाते समय एक जैकेट साथ रखें।", true to "ठीक है, पाँच मिनट का टाइमर लगाओ", false to "Timer set: 5 min.")))
+        "hindi" -> Home(HomeUi(messages = said(true to "ठीक है, पाँच मिनट का टाइमर लगाओ", false to "Timer set: 5 min.", true to "आज मौसम कैसा रहेगा?", false to "आज दिन भर धूप रहेगी और तापमान छब्बीस डिग्री तक जाएगा। शाम को हल्की हवा चलेगी, इसलिए बाहर जाते समय एक जैकेट साथ रखें।")))
         "problem" -> Home(HomeUi(pc = PcLight.Away, messages = said(true to "Summarise my mail", false to "Your PC is not reachable right now. Offline I can handle apps, calls, timers, alarms, the torch, volume, maths, maps and the time.").let { it.dropLast(1) + it.last().copy(error = true) }, micOff = true))
         "quote" -> Home(pcHome.copy(quote = foreign))
         "quote-answer" -> Home(pcHome.copy(messages = listOf(ChatMsg(1, true, Quote.QUESTION, quote = foreign.text), ChatMsg(2, false, "It claims a parcel is waiting and asks for card details behind a link. That is a common way to steal cards. I would not open it.", note = "Answered on this phone"))))

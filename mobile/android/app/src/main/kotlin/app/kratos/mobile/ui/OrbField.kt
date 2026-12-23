@@ -101,5 +101,8 @@ internal object OrbField {
     }
 
     /** Slow the first time (tens of milliseconds): call off the main thread. */
-    val veils: Array<Bitmap> by lazy { arrayOf(veil(3.1f, 31), veil(17.4f, 174)) }
+    val veils: Array<Bitmap> get() = baked.value
+    private val baked = lazy { arrayOf(veil(3.1f, 31), veil(17.4f, 174)) }
+    /** The same, only if they are ready. */
+    val veilsNow: Array<Bitmap>? get() = if (baked.isInitialized()) baked.value else null
 }

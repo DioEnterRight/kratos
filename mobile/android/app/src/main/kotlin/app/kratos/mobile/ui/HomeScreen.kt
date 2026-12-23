@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -39,14 +40,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -74,6 +78,8 @@ data class HomeUi(
     val ringing: Boolean = false,
     val problem: String? = null,
     val micOff: Boolean = false,
+    /** The PC is held by a hard stop, which only someone there can release. */
+    val halted: Boolean = false,
 )
 
 class HomeActions(
@@ -99,6 +105,7 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
         ui.needsOk != null -> "${ui.needsOk}\nApprove on your PC"
         ui.orb == OrbState.Listening -> ui.partial.ifBlank { "Go ahead" }
         ui.orb == OrbState.Offline -> "Your PC is not reachable"
+        ui.orb == OrbState.Stopped && ui.halted -> "Hard stop is on. Only someone at the PC can release it."
         ui.orb == OrbState.Thinking && ui.toPc -> "Asking your PC"
         ui.orb == OrbState.Ready -> "Tap the core to talk"
         else -> ""
@@ -108,7 +115,13 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
     BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding()) {
         val chatting = ui.messages.isNotEmpty()
         // in a conversation, or with no room (keyboard, landscape), the core moves up into the header
-        val folded = chatting || maxHeight < 440.dp
+        val low = maxHeight < 440.dp
+        val folded = chatting || low
+        // on its side the phone has no height to spare, so the choice of who answers moves into the header
+        val beside = low && maxWidth > 520.dp && ui.pc != PcLight.None
+        val short = beside || (folded && (maxWidth < 380.dp || LocalDensity.current.fontScale > 1.15f))
+        val ideas = if (ui.toPc) listOf("What is on my screen?", "Open Chrome", "Mute the volume") else listOf("Battery", "5 minute timer", "Torch on", "What can you do")
+        val who: @Composable (Modifier) -> Unit = { Segmented(listOf("This phone", "PC"), if (ui.toPc) 1 else 0, { act.target(Target.entries[it]) }, it) }
         val seats = remember { CoreSeats() }
 
         Column(Modifier.fillMaxSize().onGloballyPositioned { seats.frame = it; seats.measure() }) {
@@ -124,7 +137,8 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
                 } else {
                     Text("KRATOS", color = K.text, style = T.wordmark, modifier = Modifier.weight(1f), maxLines = 1)
                 }
-                Status(ui, short = folded, act.openPc)
+                if (beside) who(Modifier.width(260.dp))
+                Status(ui, short, act.openPc)
                 if (chatting) Box(
                     Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { haptic(); act.newChat() }.semantics { contentDescription = "New chat" },
                     contentAlignment = Alignment.Center,
@@ -138,18 +152,21 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
                     Modifier.fillMaxWidth().heightIn(max = this@BoxWithConstraints.maxHeight * 0.55f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    if (!folded) {
-                        Text(word, color = K.text, style = T.state, textAlign = TextAlign.Center, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        // the line keeps its place when it is empty, so the word does not jump
-                        Text(hint, color = K.sub, style = T.body, textAlign = TextAlign.Center, minLines = 1, maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+                    val lower: @Composable () -> Unit = {
+                        val waiting = !ui.busy && ui.orb != OrbState.Listening && ui.orb != OrbState.Stopped && ui.quote == null && ui.needsOk == null
+                        if (ui.orb == OrbState.Offline) KButton("Try again", act.retry, Modifier.padding(vertical = 16.dp), tone = Tone.Tonal, glyph = Glyph.Refresh)
+                        else if (waiting) Chips(ideas, { act.send(it) }, Modifier.padding(top = 20.dp, bottom = 12.dp), centred = true)
+                        else Box(Modifier.size(20.dp))
                     }
-                    if (ui.orb == OrbState.Offline) KButton("Try again", act.retry, Modifier.padding(vertical = 16.dp), tone = Tone.Tonal, glyph = Glyph.Refresh)
-                    else if (!ui.busy && ui.orb != OrbState.Listening && ui.quote == null && ui.needsOk == null) {
-                        Chips(
-                            if (ui.toPc) listOf("What is on my screen?", "Open Chrome", "Mute the volume") else listOf("Battery", "5 minute timer", "Torch on", "What can you do"),
-                            { act.send(it) }, Modifier.padding(top = 20.dp, bottom = 12.dp), centred = true,
-                        )
-                    } else Box(Modifier.size(20.dp))
+                    if (folded) lower()
+                    else Box {
+                        // the resting page keeps its room in every state, so the core and its word stand still
+                        // while everything else changes; the quote above the field already takes that room
+                        if (ui.quote == null) Box(Modifier.alpha(0f).clearAndSetSemantics {}) {
+                            Words(OrbState.Ready.word, " ") { Chips(ideas, {}, Modifier.padding(top = 20.dp, bottom = 12.dp), enabled = false, centred = true) }
+                        }
+                        Words(word, hint, lower)
+                    }
                 }
             }
 
@@ -158,11 +175,9 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
                 if (ui.micOff) Notice("The microphone is off", K.warn, detail = "Typing still works. You can allow it in the app settings.") {
                     KButton("Open app settings", act.appSettings, tone = Tone.Tonal, glyph = Glyph.External)
                 } else ui.problem?.let { Notice(it, K.warn) }
-                if (ui.pc != PcLight.None) {
-                    Segmented(listOf("This phone", "PC"), if (ui.toPc) 1 else 0, { act.target(Target.entries[it]) }, Modifier.fillMaxWidth())
-                }
+                if (ui.pc != PcLight.None && !beside) who(Modifier.fillMaxWidth())
                 Composer(
-                    field, if (ui.toPc) "Ask your PC anything" else "Ask anything", ui.quote, act.quote,
+                    field, "Ask anything", ui.quote, act.quote,
                     { if (!ui.busy && (field.text.isNotBlank() || ui.quote != null)) send(field.text.toString()) },
                     Modifier.padding(bottom = 8.dp), act.copyQuoteToPc,
                 ) {
@@ -198,6 +213,17 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
     }
 }
 
+/** Under the large core: the state, one line about it, and what can be done now. */
+@Composable
+private fun Words(word: String, hint: String, lower: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(word, color = K.text, style = T.state, textAlign = TextAlign.Center, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        // the line keeps its place when it is empty, so the word does not jump
+        Text(hint, color = K.sub, style = T.body, textAlign = TextAlign.Center, minLines = 1, maxLines = 4, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
+        lower()
+    }
+}
+
 /** The two places of the core, large and in the header, measured in the page that holds them. */
 private class CoreSeats {
     var frame: LayoutCoordinates? = null
@@ -224,14 +250,25 @@ private fun Status(ui: HomeUi, short: Boolean, onOpen: () -> Unit) {
         PcLight.Linking -> K.warn to "Linking"
         PcLight.Away -> K.faint to "PC offline"
     }
+    if (short) {
+        // no room for the words: the sign of a PC with its light, and nothing when there is no PC to speak of
+        if (ui.pc != PcLight.None) Box(
+            Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClickLabel = "Open the PC screen", onClick = onOpen).semantics { contentDescription = text },
+            contentAlignment = Alignment.Center,
+        ) {
+            GlyphIcon(Glyph.Pc, if (ui.pc == PcLight.Linked) K.text else K.sub, 24.dp)
+            Box(Modifier.align(Alignment.TopEnd).padding(9.dp)) { Dot(dot) }
+        }
+        return
+    }
     Row(
         Modifier.heightIn(min = 48.dp).clip(CircleShape).clickable(role = Role.Button, onClickLabel = "Open the PC screen", onClick = onOpen)
-            .semantics(mergeDescendants = true) { if (short) contentDescription = text }.padding(horizontal = if (short) 20.dp else 12.dp),
+            .semantics(mergeDescendants = true) {}.padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Dot(dot)
-        if (!short) Text(text, color = K.sub, style = T.small, maxLines = 1)
+        Text(text, color = K.sub, style = T.small, maxLines = 1)
     }
 }
 
