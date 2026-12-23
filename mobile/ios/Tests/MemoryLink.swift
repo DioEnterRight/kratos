@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import UIKit
 import XCTest
 @testable import Kratos
 
@@ -51,7 +52,12 @@ final class FakePC: @unchecked Sendable {
     var hiCaps: [String] = []
     var asked: [String] = []
     var cancels = 0
-    var sendTamperedAfterHi = false
+    var quotes: [String] = []
+    /// Optional abilities announced in `state`.
+    var can: [String]?
+    /// Answers every `hi` with an error instead of a state.
+    var turnsAway = false
+    var hellos = 0
 
     func accept(_ t: LinkTransport) { Task { try? await self.serve(t) } }
 
@@ -96,15 +102,26 @@ final class FakePC: @unchecked Sendable {
             switch m["t"] as? String {
             case "hi":
                 hiCaps = m["can"] as? [String] ?? []
-                try c.send(["t": "state", "name": "TEST-PC", "mode": "idle", "brain": "test", "cpu": 3, "ram": 40,
-                            "battery": NSNull(), "halted": false, "pending": NSNull(), "screen": true])
+                hellos += 1
+                if turnsAway {
+                    try c.send(["t": "error", "code": "busy", "text": "later"])
+                    continue
+                }
+                var state: [String: Any] = ["t": "state", "name": "TEST-PC", "mode": "idle", "brain": "test", "cpu": 3, "ram": 40,
+                                            "battery": NSNull(), "halted": false, "pending": NSNull(), "screen": true]
+                if let can { state["can"] = can }
+                try c.send(state)
                 try c.send(["t": "do", "id": 7, "op": "battery", "args": [String: Any]()])
             case "ask":
                 let text = m["text"] as? String ?? ""
                 asked.append(text)
+                if let quote = m["quote"] as? String { quotes.append(quote) }
                 // "slow" is never answered, for Stop.
                 if text != "slow" { try c.send(["t": "reply", "id": m["id"] ?? 0, "text": "echo: \(text)", "ok": text != "fail"]) }
             case "cancel": cancels += 1
+            case "screen":
+                let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 2)).image { $0.fill(CGRect(x: 0, y: 0, width: 4, height: 2)) }
+                try c.send(["t": "screen", "id": m["id"] ?? 0, "w": 4, "h": 2, "jpeg": image.jpegData(compressionQuality: 0.5)!.base64EncodedString()])
             case "did": didReceived.append(m)
             case "ping": try c.send(["t": "pong"])
             default: break

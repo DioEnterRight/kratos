@@ -19,7 +19,10 @@ final class AppModel {
 
     var tab: AppTab = .home
     var showPair = false
+    private(set) var pairBusy = false
+    private(set) var pairError: String?
 
+    @ObservationIgnored private var pairTask: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
     @ObservationIgnored private var sawPath = false
     @ObservationIgnored private var lastPath: String?
@@ -28,8 +31,13 @@ final class AppModel {
     @ObservationIgnored private var background = UIBackgroundTaskIdentifier.invalid
 
     init(arguments: [String] = ProcessInfo.processInfo.arguments) {
+        #if DEBUG
         demo = arguments.contains("-demo")
         frozenOrb = arguments.contains("-frozenOrb")
+        #else
+        demo = false
+        frozenOrb = false
+        #endif
         let store: SecretStore = demo ? MemoryStore() : KeychainStore()
         let defaults = demo ? (UserDefaults(suiteName: "kratos.demo") ?? .standard) : .standard
         let s = Settings(defaults: defaults, store: store)
@@ -54,14 +62,10 @@ final class AppModel {
             self.voice.speak(t, language: self.settings.language)
         }
         assistant.speak = actions.speak
-        // Screenshot mode: -demo (linked PC with a transcript), plus -unlinked or -pairDemo.
-        if demo, !arguments.contains("-unlinked") { seedDemo() }
-        if demo, arguments.contains("-pairDemo") {
-            link.pendingPairing = PairingLink(id: "p-demo", key: Data(count: 32), port: 47815,
-                                              hosts: ["192.168.1.20", "desktop.local"], name: "DESKTOP-KRATOS")
-            showPair = true
-        }
-        if demo, arguments.contains("-scanDemo") { showPair = true }
+        assistant.hush = { [weak self] in self?.voice.stopSpeaking() }
+        #if DEBUG
+        if demo { seed(arguments) }
+        #endif
     }
 
     func start() {
@@ -97,6 +101,8 @@ final class AppModel {
             if started { link.nudge() }
         case .background:
             voice.abort()
+            // Nothing from the PC's screen is kept once KRATOS leaves this one.
+            if !demo { link.forgetPicture() }
             actions.stopRinging()
             endBackground()
             background = UIApplication.shared.beginBackgroundTask(withName: "kratos.link") { [weak self] in
@@ -122,37 +128,83 @@ final class AppModel {
         background = .invalid
     }
 
+    // MARK: pairing
+
     func handle(url: URL) {
-        if let p = PairingLink.parse(url.absoluteString) {
-            link.pendingPairing = p
-            showPair = true
-        }
+        if handle(pasted: url.absoluteString) { showPair = true }
     }
 
+    /// Only offers the pairing. Nothing happens until the user confirms it.
     func handle(pasted: String) -> Bool {
         guard let p = PairingLink.parse(pasted) else { return false }
+        endPairing()
         link.pendingPairing = p
         return true
     }
 
-    private func seedDemo() {
-        settings.accent = .cyan
-        var st = PCState()
-        st.name = "DESKTOP-KRATOS"
-        st.mode = "thinking"
-        st.brain = "gemini-flash"
-        st.cpu = 23
-        st.ram = 51
-        st.pending = "Delete 3 files from Downloads"
-        st.screen = true
-        link.seedDemo(PairedPC(deviceId: "d-demo", key: "", hosts: ["192.168.1.20"], port: 47815, name: "DESKTOP-KRATOS"), state: st)
-        link.events = [PCEvent(kind: "info", title: "Download finished", text: "The installer is in Downloads.")]
-        assistant.messages = [
-            ChatMessage(role: .user, text: "timer 10 minutes"),
-            ChatMessage(role: .assistant, text: "Timer set for 10 min. You will get a notification, not a Clock timer."),
-            ChatMessage(role: .user, text: "battery kitni hai"),
-            ChatMessage(role: .assistant, text: "Battery 82%, charging."),
-        ]
-        assistant.pcReply = ChatMessage(role: .assistant, text: "Opened Chrome and searched “gold price today”.", target: .pc)
+    func pair(_ l: PairingLink) {
+        endPairing()
+        pairBusy = true
+        pairTask = Task { [weak self] in
+            guard let self else { return }
+            let haptic = UINotificationFeedbackGenerator()
+            var failure: String?
+            do {
+                try await link.pair(l)
+            } catch let e as LinkError where e != .timeout && e != .closed {
+                failure = e.errorDescription
+            } catch {
+                failure = "Could not reach the PC. Check both are on the same Wi-Fi, KRATOS may use the local network, and the code is still showing."
+            }
+            guard !Task.isCancelled else { return }
+            pairBusy = false
+            pairError = failure
+            haptic.notificationOccurred(failure == nil ? .success : .error)
+            if failure == nil {
+                showPair = false
+                tab = .pc
+            }
+        }
+    }
+
+    /// Cancel takes effect at once, not when the sheet has finished closing.
+    func cancelPairing() {
+        endPairing()
+        showPair = false
+    }
+
+    /// The sheet is gone, however it was closed.
+    func pairingClosed() {
+        endPairing()
+        link.pendingPairing = nil
+    }
+
+    private func endPairing() {
+        pairTask?.cancel()
+        pairTask = nil
+        pairBusy = false
+        pairError = nil
+    }
+
+    // MARK: state
+
+    /// What the core on Home shows: this iPhone, or the PC while questions go there.
+    var phase: OrbPhase {
+        if voice.listening { return .listening }
+        let pc = link.status == .connected ? link.state : nil
+        if assistant.busy { return assistant.waitsForPC && pc?.mode == "executing" ? .working : .thinking }
+        if voice.speaking { return .speaking }
+        if link.pc != nil, assistant.target == .pc {
+            guard let pc else { return .offline }
+            if pc.halted { return .stopped }
+            switch pc.mode {
+            case "thinking": return .thinking
+            case "executing": return .working
+            case "speaking": return .speaking
+            case "halted": return .stopped
+            default: break
+            }
+        }
+        return assistant.stopped ? .stopped : .idle
     }
 }

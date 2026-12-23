@@ -12,6 +12,7 @@ enum LinkError: Error, Equatable, LocalizedError {
     case proto(String)
     case unpaired
     case storage
+    case noQuote
 
     /// An error frame before the handshake is unauthenticated: keep only codes the protocol names.
     static func handshake(code: Any?) -> LinkError {
@@ -30,7 +31,7 @@ enum LinkError: Error, Equatable, LocalizedError {
             case "auth": return "The PC did not accept this phone. Pair again."
             case "version": return "The PC and phone apps are different versions. Update both."
             case "busy": return "The PC is busy. Try again in a moment."
-            case "screen_off": return "The PC screen is off or locked."
+            case "screen_off": return "Allow screen viewing on the PC, under Phone in its settings."
             default: return "The PC could not do that."
             }
         case .badMac: return "That PC could not prove who it is. Pair again."
@@ -40,6 +41,7 @@ enum LinkError: Error, Equatable, LocalizedError {
         case .tooLarge: return "That is too large to send."
         case .refused(let why): return why
         case .unpaired: return "The PC removed this phone."
+        case .noQuote: return "Your PC cannot read shared text yet. Update KRATOS on the PC."
         case .storage: return "This iPhone could not save the pairing. Unlock it, show a new code and try again."
         }
     }

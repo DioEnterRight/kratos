@@ -3,18 +3,24 @@ import Observation
 import SwiftUI
 
 enum Accent: String, CaseIterable, Identifiable {
-    case cyan, mint, amber, violet, rose, white
+    // Red, green and amber are left out: they mean danger, success and attention.
+    case cyan, violet, blue, rose, white
     var id: String { rawValue }
     var title: String { rawValue.capitalized }
     var color: Color {
         switch self {
-        case .cyan: return Color(red: 0.22, green: 0.85, blue: 1.0)
-        case .mint: return Color(red: 0.30, green: 0.95, blue: 0.62)
-        case .amber: return Color(red: 1.0, green: 0.72, blue: 0.22)
-        case .violet: return Color(red: 0.62, green: 0.50, blue: 1.0)
-        case .rose: return Color(red: 1.0, green: 0.36, blue: 0.52)
-        case .white: return Color(white: 0.92)
+        case .cyan: return Color(hex: 0x00E5FF)
+        case .violet: return Color(hex: 0xA66BFF)
+        case .blue: return Color(hex: 0x4D8DFF)
+        case .rose: return Color(hex: 0xFF5C8A)
+        case .white: return Color(hex: 0xE8EEF5)
         }
+    }
+}
+
+extension Color {
+    init(hex: UInt32) {
+        self.init(red: Double(hex >> 16 & 0xFF) / 255, green: Double(hex >> 8 & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }
 }
 

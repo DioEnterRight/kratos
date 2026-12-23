@@ -18,6 +18,7 @@ final class LinkManager {
 
     static let account = "pc"
     static let maxAsk = 4000
+    static let maxQuote = 4000
 
     private(set) var status: Status = .unpaired
     private(set) var pc: PairedPC?
@@ -25,6 +26,8 @@ final class LinkManager {
     private(set) var lastError: String?
     var pendingPairing: PairingLink?
     var events: [PCEvent] = []
+    /// Last picture of the PC screen. Kept in memory only, and never past the pairing it came from.
+    private(set) var picture: UIImage?
 
     /// Executes a `do` op from the PC. Set by the app model.
     @ObservationIgnored var onDo: ((_ op: String, _ args: [String: Any]) async -> ActionResult)?
@@ -41,25 +44,36 @@ final class LinkManager {
     @ObservationIgnored private var nextID = 1
     @ObservationIgnored private var lastRx = Date()
     @ObservationIgnored private var demo = false
+    @ObservationIgnored private let firstRetry: Double
+    /// Seconds until the next attempt. Only a session that really started brings it back down.
+    @ObservationIgnored private(set) var retryDelay: Double
 
-    init(store: SecretStore, deviceName: String = UIDevice.current.name, appVersion: String = "0.1.0",
+    init(store: SecretStore, deviceName: String = UIDevice.current.name, appVersion: String = "0.1.0", firstRetry: Double = 1,
          factory: @escaping (URL) -> LinkTransport = { WebSocketTransport(url: $0) }) {
         self.store = store
         self.deviceName = deviceName
         self.appVersion = appVersion
         self.factory = factory
+        self.firstRetry = firstRetry
+        retryDelay = firstRetry
         if let d = store.get(Self.account), let p = try? JSONDecoder().decode(PairedPC.self, from: d) {
             pc = p
         }
     }
 
-    /// Screenshot / preview mode: a linked PC with fixed state, no networking.
-    func seedDemo(_ p: PairedPC, state s: PCState) {
+    /// Whether the PC reads shared text as untrusted data next to a question.
+    var canQuote: Bool { status == .connected && state?.can.contains("quote") == true }
+
+    #if DEBUG
+    /// Screenshot runs: a PC with fixed state, no networking.
+    func seedDemo(_ p: PairedPC, state s: PCState, status st: Status = .connected, picture image: UIImage? = nil) {
         demo = true
         pc = p
         state = s
-        status = .connected
+        status = st
+        picture = image
     }
+    #endif
 
     // MARK: lifecycle
 
@@ -105,10 +119,19 @@ final class LinkManager {
         teardown()
         store.delete(Self.account)
         pc = nil
-        state = nil
+        forgetSession()
         status = .unpaired
         lastError = nil
     }
+
+    /// What was shown belongs to one PC: none of it may appear under the next.
+    private func forgetSession() {
+        state = nil
+        picture = nil
+        events = []
+    }
+
+    func forgetPicture() { picture = nil }
 
     // MARK: pairing
 
@@ -143,8 +166,7 @@ final class LinkManager {
                 runTask = nil
                 teardown()
                 pc = p
-                pendingPairing = nil
-                state = nil
+                forgetSession()
                 lastError = nil
                 start()
                 return
@@ -171,7 +193,7 @@ final class LinkManager {
     // MARK: connection loop
 
     private func loop() async {
-        var backoff = 1.0
+        retryDelay = firstRetry
         while !Task.isCancelled, let p = pc {
             status = .connecting
             var why = "Can't reach the PC. Check it is on and on the same Wi-Fi."
@@ -185,7 +207,7 @@ final class LinkManager {
                 } catch LinkError.unpaired {
                     store.delete(Self.account)
                     pc = nil
-                    state = nil
+                    forgetSession()
                     status = .unpaired
                     lastError = LinkError.unpaired.errorDescription
                     return
@@ -197,9 +219,9 @@ final class LinkManager {
             if Task.isCancelled { return }
             lastError = why
             status = .offline(why)
-            if connectedOnce { backoff = 1 }
-            try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))
-            backoff = min(backoff * 2, 30)
+            if connectedOnce { retryDelay = firstRetry }
+            try? await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
+            retryDelay = min(retryDelay * 2, 30)
         }
     }
 
@@ -246,6 +268,8 @@ final class LinkManager {
             try Task.checkCancellation()
             lastRx = Date()
             if first {
+                // The PC turned this phone away: that is not a link, so the next attempt waits longer.
+                if m["t"] as? String == "error" { throw LinkError.server(m["code"] as? String ?? "error") }
                 first = false
                 status = .connected
                 lastError = nil
@@ -330,10 +354,17 @@ final class LinkManager {
         }
     }
 
-    /// `ok` is false when the PC refused or needs approval at the PC.
-    func ask(_ text: String) async throws -> (text: String, ok: Bool) {
-        guard text.count <= Self.maxAsk else { throw LinkError.tooLarge }
-        let m = try await request("ask", ["text": text], timeout: 120)
+    /// `text` is the user's own words. `quote` is text from another app: untrusted, and only for a PC that keeps
+    /// the two apart. `ok` is false when the PC refused or needs approval at the PC.
+    func ask(_ text: String, quote: String? = nil) async throws -> (text: String, ok: Bool) {
+        guard text.unicodeScalars.count <= Self.maxAsk else { throw LinkError.tooLarge }
+        var fields: [String: Any] = ["text": text]
+        if let quote {
+            guard canQuote else { throw LinkError.noQuote }
+            guard quote.unicodeScalars.count <= Self.maxQuote else { throw LinkError.tooLarge }
+            fields["quote"] = quote
+        }
+        let m = try await request("ask", fields, timeout: 120)
         return (m["text"] as? String ?? "", m["ok"] as? Bool ?? true)
     }
 
@@ -346,10 +377,12 @@ final class LinkManager {
         return true
     }
 
-    func screen() async throws -> UIImage {
+    func refreshPicture() async throws {
+        let from = pc?.deviceId
         let m = try await request("screen")
         guard let s = m["jpeg"] as? String, let d = B64.std(s), let img = UIImage(data: d) else { throw LinkError.proto("screen") }
-        return img
+        guard pc?.deviceId == from else { return }
+        picture = img
     }
 
     func clipGet() async throws -> String {

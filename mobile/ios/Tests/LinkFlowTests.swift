@@ -86,6 +86,48 @@ final class LinkFlowTests: XCTestCase {
         mgr.stop()
     }
 
+    func testAPCThatTurnsUsAwayIsNotALink() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", firstRetry: 0.02, factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        pc.turnsAway = true
+        try await mgr.pair(PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a"], name: "Fake"))
+        try await waitFor(5, "three attempts") {
+            XCTAssertNotEqual(mgr.status, .connected)
+            return pc.hellos >= 3
+        }
+        // Every refusal doubles the wait; a reset would keep it at the first value.
+        XCTAssertGreaterThanOrEqual(mgr.retryDelay, 0.08 - 0.001)
+        pc.turnsAway = false
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        mgr.stop()
+    }
+
+    func testNothingOfOnePCSurvivesUnpairing() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        try await mgr.pair(PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a"], name: "Fake"))
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        try await mgr.refreshPicture()
+        XCTAssertNotNil(mgr.picture)
+        mgr.events = [PCEvent(kind: "info", title: "t", text: "x")]
+        mgr.unpair()
+        XCTAssertNil(mgr.picture)
+        XCTAssertTrue(mgr.events.isEmpty)
+        XCTAssertNil(mgr.state)
+    }
+
+    func testScreenOffSaysWhatToAllow() {
+        XCTAssertEqual(LinkError.server("screen_off").errorDescription, "Allow screen viewing on the PC, under Phone in its settings.")
+    }
+
     func testCancelledPairingKeepsNothing() async throws {
         let pc = FakePC()
         let store = MemoryStore()

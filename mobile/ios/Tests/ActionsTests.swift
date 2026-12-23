@@ -41,6 +41,18 @@ final class ActionsTests: XCTestCase {
         XCTAssertEqual(DeviceActions.pretty(90), "1 min 30 s")
     }
 
+    func testEveryAbilityHasASwitch() {
+        XCTAssertEqual(PermissionsView.listed.sorted(), DeviceActions.supportedOps.sorted())
+    }
+
+    func testAccentsAvoidMeaningfulColours() {
+        XCTAssertEqual(Accent.allCases.map(\.title), ["Cyan", "Violet", "Blue", "Rose", "White"])
+        // A colour an older version offered falls back to the default.
+        let d = UserDefaults(suiteName: "kratos.test.\(UUID().uuidString)")!
+        d.set("amber", forKey: "accent")
+        XCTAssertEqual(Settings(defaults: d, store: MemoryStore()).accent, .cyan)
+    }
+
     func testSettingsPersistAndKey() {
         let d = UserDefaults(suiteName: "kratos.test.\(UUID().uuidString)")!
         let store = MemoryStore()

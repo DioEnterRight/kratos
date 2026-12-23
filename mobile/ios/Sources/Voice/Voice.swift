@@ -10,7 +10,8 @@ final class AudioMeter: Sendable {
 
     var level: Float { store.withLock { $0 } }
 
-    func reset() { store.withLock { $0 = 0 } }
+    func reset() { set(0) }
+    func set(_ level: Float) { store.withLock { $0 = level } }
 
     func push(_ buffer: AVAudioPCMBuffer) {
         guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
@@ -86,7 +87,10 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
     var failure: String?
 
     @ObservationIgnored private let core = SpeechCore()
-    var meter: AudioMeter { core.meter }
+    /// The microphone while listening, otherwise the beat of the spoken words.
+    var meter: AudioMeter { listening ? core.meter : beat }
+    @ObservationIgnored private let beat = AudioMeter()
+    @ObservationIgnored private var beatEnd: Task<Void, Never>?
     @ObservationIgnored private let synth = AVSpeechSynthesizer()
     @ObservationIgnored private var onFinalText: ((String) -> Void)?
     @ObservationIgnored private var delivered = true
@@ -233,9 +237,38 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
 
     func stopSpeaking() { synth.stopSpeaking(at: .immediate) }
 
+    /// Each spoken word lifts the beat for a moment, so the core pulses with the voice.
+    private func word() {
+        beat.set(0.9)
+        beatEnd?.cancel()
+        beatEnd = Task { [beat] in
+            try? await Task.sleep(nanoseconds: 110_000_000)
+            if !Task.isCancelled { beat.set(0.2) }
+        }
+    }
+
+    #if DEBUG
+    /// Screenshot runs: a fixed state without the microphone or a voice.
+    func seedDemo(listening on: Bool = false, partial text: String = "", speaking talks: Bool = false) {
+        listening = on
+        partial = text
+        speaking = talks
+        core.meter.set(on ? 0.7 : 0)
+        beat.set(talks ? 0.7 : 0)
+    }
+    #endif
+
     private func settle() {
         speaking = synth.isSpeaking
+        if !speaking {
+            beatEnd?.cancel()
+            beat.reset()
+        }
         release()
+    }
+
+    nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, willSpeakRangeOfSpeechString r: NSRange, utterance u: AVSpeechUtterance) {
+        Task { @MainActor [weak self] in self?.word() }
     }
 
     nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {

@@ -84,8 +84,28 @@ struct PCState: Equatable {
     var halted = false
     var pending: String?
     var screen = false
+    /// Optional abilities of this PC, such as "quote".
+    var can: Set<String> = []
 
     init() {}
+
+    /// Something runs on the PC that Stop would end.
+    var running: Bool { !halted && ["thinking", "executing", "speaking"].contains(mode) }
+
+    /// One word for the state. Waiting for approval matters more than what the PC does meanwhile.
+    var word: String {
+        if halted { return "Stopped" }
+        if pending != nil { return "Needs your OK" }
+        switch mode {
+        case "listening": return "Listening"
+        case "thinking": return "Thinking"
+        case "executing": return "Working"
+        case "speaking": return "Speaking"
+        case "halted": return "Stopped"
+        default: return "Ready"
+        }
+    }
+
     init(_ o: [String: Any]) {
         name = o["name"] as? String ?? "PC"
         mode = o["mode"] as? String ?? "idle"
@@ -96,5 +116,6 @@ struct PCState: Equatable {
         halted = o["halted"] as? Bool ?? false
         pending = o["pending"] as? String
         screen = o["screen"] as? Bool ?? false
+        can = Set(o["can"] as? [String] ?? [])
     }
 }
