@@ -13,6 +13,88 @@
 
 use bytemuck::{Pod, Zeroable};
 
+/// A shader's source: embedded in the product. A test build run with
+/// `KRATOS_LIVE_SHADERS` set re-reads the files, so a gallery shows a WGSL edit
+/// without a rebuild (run the test binary directly).
+pub fn wgsl(files: &[&str], embedded: &'static str) -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    if std::env::var_os("KRATOS_LIVE_SHADERS").is_some() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hud/shaders");
+        let read = |f: &&str| std::fs::read_to_string(dir.join(f)).expect("shader file");
+        return files.iter().map(read).collect::<String>().into();
+    }
+    #[cfg(not(test))]
+    let _ = files;
+    embedded.into()
+}
+
+/// Most tasks the core can show in orbit at once; extra ones are not drawn.
+#[allow(dead_code)] // contract: the wings layer fills these in
+pub const MAX_TASKS: usize = 8;
+
+/// Where a task stands. It drives the satellite's motion and colour.
+#[allow(dead_code)] // contract: the wings layer fills these in
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskPhase {
+    /// Working: orbits, its arc fills with progress.
+    #[default]
+    Running,
+    /// Waiting for the owner (approval, question): drifts out and turns amber.
+    NeedsYou,
+    /// Finished: glides back into the core and fades.
+    Done,
+    /// Stopped with an error: drifts out and turns red.
+    Failed,
+}
+
+/// One running task, drawn as a satellite around the core and the desktop orb.
+/// Only real tasks go here: an empty list draws nothing.
+#[allow(dead_code)] // contract: the wings layer fills these in
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OrbitTask {
+    /// Stable for the life of the task (it keeps its orbit between frames).
+    pub id: u64,
+    /// 0..1, or `None` when the task cannot say how far it is.
+    pub progress: Option<f32>,
+    /// 0..1 recent activity (tool calls, streamed output): brightness and pulse.
+    pub activity: f32,
+    pub phase: TaskPhase,
+}
+
+/// The tasks in orbit, oldest first. `Copy`, so a frame allocates nothing.
+#[allow(dead_code)] // contract: the wings layer fills these in
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OrbitTasks {
+    items: [OrbitTask; MAX_TASKS],
+    len: usize,
+}
+
+#[allow(dead_code)] // contract: the wings layer fills these in
+impl OrbitTasks {
+    /// No tasks.
+    #[allow(dead_code)]
+    pub const EMPTY: OrbitTasks =
+        OrbitTasks { items: [OrbitTask { id: 0, progress: None, activity: 0.0, phase: TaskPhase::Running }; MAX_TASKS], len: 0 };
+
+    /// Adds a task; returns `false` (and drops it) when all orbits are taken.
+    pub fn push(&mut self, task: OrbitTask) -> bool {
+        let free = self.len < MAX_TASKS;
+        if free {
+            self.items[self.len] = task;
+            self.len += 1;
+        }
+        free
+    }
+
+    pub fn as_slice(&self) -> &[OrbitTask] {
+        &self.items[..self.len]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Format of the offscreen scene the arc core renders into (premultiplied, HDR headroom for bloom).
 pub const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Format of the two holographic wing render targets (premultiplied).
@@ -122,6 +204,8 @@ pub struct WingFx {
     /// Projected corners TL.x, TL.y, TR.x, TR.y and BR.x, BR.y, BL.x, BL.y (px).
     pub corners: [[f32; 4]; 2],
     /// Opacity 0..1, flicker 0..1, scanline density (lines per 100 px), chromatic split (px).
+    /// The compositor keeps wing text steady and crisp: only the opacity shapes it
+    /// (glitch, scanlines and split are being removed there; send 0).
     pub look: [f32; 4],
     /// Hologram tint rgb + alpha of the faint glass slab behind the wing content.
     pub tint: [f32; 4],

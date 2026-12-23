@@ -666,6 +666,7 @@ impl KratosRuntime {
     fn halted_events(&self, reason: &str) {
         self.bus.mode(AssistantMode::Halted);
         self.bus.emit(KratosEvent::Halted { reason: reason.to_string() });
+        self.engine.stop_pending_power();
         self.bus.confirm(None);
         self.bus.feed(
             FeedKind::Safety,
@@ -1514,6 +1515,7 @@ pub fn execute_action(engine: &CapabilityEngine, action: &Action) -> CapabilityO
     let result = match action {
         Action::OpenApp { app, args } => hooks.open_target(app, args),
         Action::Shell { command, cwd } => {
+            let _stop = kratos_actions::host::stop_scope(engine.stop_signal());
             return match hooks.run_shell_timeout(command, cwd.as_deref(), Duration::from_secs(120)) {
                 Ok(out) => CapabilityOutcome::with_data(
                     if out.trim().is_empty() {

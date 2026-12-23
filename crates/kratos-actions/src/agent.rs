@@ -591,6 +591,8 @@ impl Agent {
         // A soft Stop lets go of anything KRATOS still holds down (an earlier
         // "button down", a modifier mid-chord).
         let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
+        let kept_on = self.engine.stop_pending_power();
+        let said = if kept_on { "Stopped. The PC stays on." } else { "Stopped." };
         bus.confirm(None);
         // Stop also takes down show-then-do marks and the step they wait for
         self.engine.uia.clear_shown();
@@ -599,13 +601,13 @@ impl Agent {
             bus.caption(Speaker::User, text.trim(), false);
         }
         bus.feed(FeedKind::Safety, "STOP", format!("{source:?}: turn and pending actions cancelled."), Some(true), None);
-        bus.toast(ToastLevel::Info, "Stopped.");
+        bus.toast(ToastLevel::Info, said);
         // a removed phone stops without having said anything
         if let Some(mut h) = self.history.lock().ok().filter(|_| !text.trim().is_empty()) {
             h.push(ChatMessage::user(text.trim()));
-            h.push(ChatMessage::assistant("Stopped."));
+            h.push(ChatMessage::assistant(said));
         }
-        self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started)
+        self.finish(said.to_string(), "local".into(), Vec::new(), None, false, started)
     }
 
     /// "No, use Edge instead": a correction over a running turn ends it (what

@@ -1,13 +1,13 @@
 //! Holographic compositor (HUD Mark II). Per frame, into the output view:
 //!
-//! 1. bloom: Karis-weighted, soft-knee threshold of the HDR scene (+ the
-//!    wings' light) at ¼ resolution, three 13-tap downsamples to 1/32 and tent
+//! 1. bloom: Karis-weighted, soft-knee threshold of the HDR scene (never the
+//!    wings' text) at ¼ resolution, three 13-tap downsamples to 1/32 and tent
 //!    upsamples back (`fx_chain.wgsl`, `fx_composite.wgsl::fs_prefilter`);
 //! 2. lens: the hottest light squeezed into a ¼ × ⅛ target and smeared by four
-//!    widening horizontal Gaussians into an anamorphic streak, then chromatic
-//!    ghosts + halo mirrored through the centre (`fs_streak`, `fs_flare`);
-//! 3. composite: scene (heat haze near hot light, radial aberration) + bloom +
-//!    flare + the two perspective-projected holographic wings (`fs_base`);
+//!    widening horizontal Gaussians into an anamorphic streak (`fs_streak`,
+//!    `fs_flare`);
+//! 3. composite: scene + bloom + flare, both dimmed behind the wings, + the two
+//!    perspective-projected wings, supersampled and steady (`fs_base`);
 //! 4. Liquid Glass shapes refracting that composite with a ¼-res frosted copy
 //!    (`fx_glass.wgsl`), then vignette, tone map, grain, transfer curve and the
 //!    premultiplied alpha the transparent window hands to DWM. Without glass
@@ -38,8 +38,8 @@ const STREAK_THRESHOLD: f32 = 0.8;
 const STREAK_GAIN: f32 = 3.0;
 /// Share of each streak pass that is blurred (the rest keeps the sharp core).
 const STREAK_MIX: f32 = 0.7;
-/// Flare mix: streak gain, ghost + halo gain.
-const FLARE_MIX: [f32; 2] = [0.5, 0.06];
+/// Flare mix: streak gain, unused.
+const FLARE_MIX: [f32; 2] = [0.5, 0.0];
 /// Weight of each coarser bloom level when it is added back (keeps the wide glow from fogging the frame).
 const BLOOM_FALLOFF: f32 = 0.45;
 /// Decay of the glass rim flash after a mode (accent) change, 1/s.
@@ -87,12 +87,15 @@ struct ChainPass {
     stage: Stage,
     group: wgpu::BindGroup,
     target: wgpu::TextureView,
-    _uniform: wgpu::Buffer,
+    buffer: wgpu::Buffer,
+    uniform: ChainUniform,
 }
 
 /// Size-dependent targets and the bind groups that only reference them.
 struct Targets {
     size: (u32, u32),
+    /// The passes' uniforms have been written.
+    written: bool,
     bloom0: wgpu::TextureView,
     up0: wgpu::TextureView,
     flare: wgpu::TextureView,
@@ -266,14 +269,13 @@ struct ChainInput<'a> {
 
 fn chain_pass(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, input: ChainInput<'_>) -> ChainPass {
     let uniform = ChainUniform { texel: [1.0 / input.src_size.0.max(1) as f32, 1.0 / input.src_size.1.max(1) as f32], dir: input.dir };
-    let buffer = wgpu::util::DeviceExt::create_buffer_init(
-        device,
-        &wgpu::util::BufferInitDescriptor {
-            label: Some("kratos-fx-chain"),
-            contents: bytemuck::bytes_of(&uniform),
-            usage: wgpu::BufferUsages::UNIFORM,
-        },
-    );
+    // written at every render: mapping at creation panics on a lost device
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kratos-fx-chain"),
+        size: std::mem::size_of::<ChainUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("kratos-fx-chain"),
         layout,
@@ -284,7 +286,7 @@ fn chain_pass(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &w
             wgpu::BindGroupEntry { binding: 3, resource: buffer.as_entire_binding() },
         ],
     });
-    ChainPass { stage: input.stage, group, target: input.target.clone(), _uniform: buffer }
+    ChainPass { stage: input.stage, group, target: input.target.clone(), buffer, uniform }
 }
 
 impl FxRenderer {
@@ -331,9 +333,10 @@ impl FxRenderer {
             device
                 .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
         };
-        let chain_module = module("kratos-fx-chain", FX_CHAIN_WGSL);
-        let composite_module = module("kratos-fx-composite", FX_COMPOSITE_WGSL);
-        let glass_module = module("kratos-fx-glass", FX_GLASS_WGSL);
+        use crate::hud::frame::wgsl;
+        let chain_module = module("kratos-fx-chain", &wgsl(&["fx_chain.wgsl"], FX_CHAIN_WGSL));
+        let composite_module = module("kratos-fx-composite", &wgsl(&["fx_common.wgsl", "fx_composite.wgsl"], FX_COMPOSITE_WGSL));
+        let glass_module = module("kratos-fx-glass", &wgsl(&["fx_common.wgsl", "fx_glass.wgsl"], FX_GLASS_WGSL));
         let pipeline_layout = |label, layout: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -477,7 +480,7 @@ impl FxRenderer {
         });
         let [bloom0, ..] = down;
         let [up0, ..] = up;
-        Targets { size, bloom0, up0, flare, base, lens_passes, frost_passes, glass_group }
+        Targets { size, written: false, bloom0, up0, flare, base, lens_passes, frost_passes, glass_group }
     }
 
     /// Rebuilds the internal targets for a new output size (no-op when unchanged).
@@ -550,6 +553,11 @@ impl FxRenderer {
         let t = &self.targets;
         let p = &self.pipelines;
         draw(encoder, "kratos-fx-prefilter", &t.bloom0, &p.prefilter, &bound.group);
+        if !t.written {
+            for pass in t.lens_passes.iter().chain(&t.frost_passes) {
+                queue.write_buffer(&pass.buffer, 0, bytemuck::bytes_of(&pass.uniform));
+            }
+        }
         for pass in &t.lens_passes {
             draw(encoder, "kratos-fx-lens", &pass.target, p.chain(pass.stage), &pass.group);
         }
@@ -1096,7 +1104,8 @@ mod gallery {
                 core.reseed();
                 let started = std::time::Instant::now();
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gallery-core") });
-                core.render(&queue, &mut enc, &scene, &cp);
+                core.render(&queue, &mut enc, &scene, &cp, &Default::default());
+                core.render_front(&mut enc, &scene);
                 queue.submit(Some(enc.finish()));
                 device.poll(wgpu::PollType::wait_indefinitely()).expect("core pass");
                 let core_ms = started.elapsed().as_secs_f64() * 1e3;

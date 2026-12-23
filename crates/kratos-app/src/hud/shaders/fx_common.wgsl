@@ -6,7 +6,7 @@
 struct WingFx {
   inv_h: array<vec4<f32>, 3>,    // screen px (x, y, 1) → wing (u, v, w) rows; all zero = hidden
   corners: array<vec4<f32>, 2>,  // projected TL, TR, BR, BL (px)
-  look: vec4<f32>,               // opacity, flicker, scanlines per 100 px, chromatic split (px)
+  look: vec4<f32>,               // opacity; the other three are not applied
   tint: vec4<f32>,               // hologram tint rgb, glass slab alpha
 };
 
@@ -20,7 +20,7 @@ struct GlassShape {
 struct FxParams {
   res: vec4<f32>,     // width, height, 1/width, 1/height
   time: vec4<f32>,    // seconds, dt, frame, transparent window (0/1)
-  look: vec4<f32>,    // bloom strength, vignette, film grain, chromatic aberration (px)
+  look: vec4<f32>,    // bloom strength, vignette, film grain, unused
   accent: vec4<f32>,  // accent rgb (rim light colour), intensity
   counts: vec4<f32>,  // glass shapes, wings, reduced motion, alert pulse
   wings: array<WingFx, 2>,
@@ -121,7 +121,7 @@ fn finalize(c: vec4<f32>, p: vec2<f32>) -> vec4<f32> {
   let grain = h01((bitcast<u32>(i32(p.x)) * 73856093u) ^ (bitcast<u32>(i32(p.y)) * 19349663u) ^ (frame * 83492791u)) - 0.5;
   let ign = fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715)))) - 0.5;
   let cover = select(a, 1.0, opaque);
-  enc = clamp(enc + vec3<f32>(grain * clamp(fx.look.z, 0.0, 1.0) * 0.05 + ign / 255.0) * cover, vec3<f32>(0.0), vec3<f32>(1.0));
+  enc = clamp(enc + vec3<f32>(grain * clamp(fx.look.z, 0.0, 1.0) * 0.018 + ign / 255.0) * cover, vec3<f32>(0.0), vec3<f32>(1.0));
   if (MANUAL_SRGB > 0.5) {
     return vec4<f32>(enc, a);
   }

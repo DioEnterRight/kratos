@@ -546,6 +546,24 @@ fn connector_intent(t: &str) -> Option<Value> {
     None
 }
 
+/// "Cancel the shutdown", "don't restart the PC", "shutdown mat karo": the
+/// whole sentence calls off a shutdown or restart and says nothing else.
+fn calls_off_power(t: &str) -> bool {
+    let t = t.replace("shutting down", "shutdown").replace("shut down", "shutdown").replace("do not", "dont").replace("don't", "dont");
+    let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let power = |w: &str| matches!(w, "shutdown" | "restart" | "restarting" | "reboot" | "rebooting");
+    let off = |w: &str| matches!(w, "cancel" | "stop" | "abort" | "dont" | "halt");
+    let off_after = |w: &str| matches!(w, "cancel" | "mat" | "nahi" | "nahin" | "roko" | "ruko" | "rok" | "stop" | "abort");
+    let filler = |w: &str| {
+        let object = matches!(w, "the" | "my" | "this" | "that" | "a" | "it" | "pc" | "computer" | "system" | "laptop" | "windows");
+        object || matches!(w, "pending" | "scheduled" | "kratos" | "please" | "now" | "karo" | "kar" | "kro" | "do" | "ko" | "no" | "wait")
+    };
+    let Some(at) = words.iter().position(|w| power(w)) else { return false };
+    // "stop and restart the PC" asks for a restart: "and" is no filler
+    let called_off = words[..at].iter().any(|w| off(w)) || words[at + 1..].iter().any(|w| off_after(w));
+    called_off && words.iter().all(|w| power(w) || off(w) || off_after(w) || filler(w))
+}
+
 pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     let t = clean(text);
     if t.is_empty() {
@@ -554,6 +572,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     let a = &ctx.address;
 
     // ---- safety --------------------------------------------------------------
+    // before the stop words: "cancel the PC shutdown" must reach the shutdown
+    if calls_off_power(&t) {
+        return Intent::Capability { id: "power_controls", args: json!({ "op": "cancel_shutdown" }) };
+    }
     match kratos_core::stop_command(text) {
         Some(kratos_core::StopWord::Hard) => return Intent::Halt,
         Some(kratos_core::StopWord::Soft) => return Intent::Stop,
@@ -1496,6 +1518,33 @@ mod tests {
             "what's on my screen",
         ] {
             assert!(!ends_guide(held), "{held}");
+        }
+    }
+
+    #[test]
+    fn calling_off_a_shutdown_is_local_and_never_starts_one() {
+        for said in [
+            "cancel shutdown",
+            "cancel the PC shutdown",
+            "stop the restart",
+            "don't shut down",
+            "abort the shutdown",
+            "shutdown mat karo",
+            "please do not restart the computer now",
+            "restart cancel karo",
+        ] {
+            assert!(calls_off_power(&clean(said)), "{said}");
+        }
+        for said in [
+            "shut down the pc",
+            "restart",
+            "stop and restart the computer",
+            "stop the music",
+            "cancel",
+            "don't restart the server when the build is done",
+            "how do I cancel a shutdown",
+        ] {
+            assert!(!calls_off_power(&clean(said)), "{said}");
         }
     }
 
