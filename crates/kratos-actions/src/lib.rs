@@ -22,6 +22,8 @@ pub mod plans;
 pub mod prewarm;
 pub mod prometheus;
 pub mod registry;
+pub mod repeat;
+pub mod results;
 pub mod routines;
 pub mod selfknow;
 pub mod selflearn;

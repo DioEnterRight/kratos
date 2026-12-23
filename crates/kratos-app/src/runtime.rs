@@ -2662,6 +2662,7 @@ mod tests {
                 "kratos_help",
                 "ask_user",
                 "self_learn",
+                "read_more",
                 "kratos_settings",
                 "draw",
                 "memory_recall",

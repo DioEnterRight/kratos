@@ -8,9 +8,11 @@
 //! steps.
 //!
 //! Loop guarantees:
-//! - an identical tool call never runs twice in one directive (the model gets
-//!   the earlier result instead), and a model that only repeats itself is cut
-//!   off;
+//! - looking again always works; what creates or sends something runs once per
+//!   directive, input repeats only after something else ran or was looked at
+//!   ([`crate::repeat`]), and a model that only repeats itself is cut off;
+//! - input that follows a launch waits until that window is in front, or is
+//!   not sent at all;
 //! - a call that needs the local HUD confirmation ends the turn at once and
 //!   nothing after it runs;
 //! - malformed arguments and failures go back to the model as tool results it
@@ -27,7 +29,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Where a directive came from. Only local sources may clear a hard stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,8 @@ const STALL_ROUNDS: u32 = 2;
 /// How every note KRATOS writes into the conversation begins (they are sent
 /// in the user role, but they are not the owner's words).
 pub(crate) const NOTE_PREFIX: &str = "(KRATOS system note";
+const NEXT_STEP_NOTE: &str = "(KRATOS system note: you announced another step but did not take it. Take it now with the tools. If the \
+request is already done, say the result in one sentence instead.)";
 const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing. Do not repeat them. Try a different route: \
 another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
 other route, say plainly what is blocking you.)";
@@ -100,10 +104,19 @@ impl Job {
     }
 }
 
-/// Byte budget for one tool result's `data` sent back to the model.
-const TOOL_DATA_BUDGET: usize = 3000;
-/// Byte budget for a `ui_snapshot` result (numbered element lines).
-const UI_SNAPSHOT_BUDGET: usize = 9000;
+/// How long input waits for the window a launch promised.
+const WINDOW_WAIT: Duration = Duration::from_secs(15);
+/// After this long a launch says nothing about where input goes.
+const WINDOW_MEMORY: Duration = Duration::from_secs(30);
+
+/// The window the next input is meant for: the app just launched, or the one
+/// that could not be opened or brought to the front.
+#[derive(Clone)]
+struct InputTarget {
+    app: String,
+    opened: bool,
+    at: Instant,
+}
 
 /// Names the phone whose turn is running, until it ends.
 struct Owner<'a>(&'a Mutex<Option<String>>);
@@ -149,6 +162,10 @@ pub struct Agent {
     live_cfg: Mutex<Arc<kratos_core::config::KratosConfig>>,
     /// Verified UI steps of the turn in progress (become one navigation lesson).
     trail: crate::selflearn::NavTrail,
+    /// Long results the model can go on reading (`read_more`).
+    texts: crate::results::LongTexts,
+    /// Where the next input is meant to go, after a launch.
+    input_target: Mutex<Option<InputTarget>>,
 }
 
 /// The tools every brain sees: capabilities, raw desktop input, the app pack and skills.
@@ -260,6 +277,18 @@ pub fn tools() -> Vec<ToolSpec> {
                     "lesson": { "type": "string", "description": "one short plain sentence, at most 240 characters" }
                 },
                 "required": ["subject", "lesson"]
+            }),
+        },
+        ToolSpec {
+            name: "read_more".into(),
+            description: "Go on reading a long text (file, page, mail, command output, screen text) whose result says that only part of it was shown. `id` is in that note. Give `offset` for the next part or `find` for the parts around some words.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The id from the note, e.g. r3; left out: the newest long text" },
+                    "offset": { "type": "integer", "description": "Character to start from (next_offset of the last part)" },
+                    "find": { "type": "string", "description": "Words to look for" }
+                }
             }),
         },
         ToolSpec {
@@ -466,33 +495,24 @@ pub fn speakable(text: &str) -> String {
     pieces.join(" ").trim().to_string()
 }
 
-/// Canonical identity of a tool call for duplicate detection (serde_json maps
-/// are ordered, so equal arguments serialise identically).
-/// Whether a tool result reports a call that ran and worked (not a repeat).
-fn is_success(result: &str) -> bool {
-    serde_json::from_str::<Value>(result).is_ok_and(|v| v["ok"] == true && v["duplicate"] != true)
-}
-
-fn call_key(call: &ToolCall) -> String {
-    format!("{}|{}", call.name, call.arguments)
-}
-
-/// Replace bulky payloads (base64 images, long arrays) before a tool result
-/// goes back into the prompt.
-fn compact(value: &Value, depth: usize) -> Value {
-    match value {
-        Value::String(s) if s.len() > 512 && !s.contains(' ') => json!(format!("<{} bytes of binary data omitted>", s.len())),
-        Value::String(s) if s.len() > 1200 => json!(truncate(s, 1200)),
-        Value::Array(items) if depth < 6 => {
-            let mut out: Vec<Value> = items.iter().take(40).map(|v| compact(v, depth + 1)).collect();
-            if items.len() > 40 {
-                out.push(json!(format!("… {} more", items.len() - 40)));
-            }
-            Value::Array(out)
-        }
-        Value::Object(map) if depth < 6 => Value::Object(map.iter().map(|(k, v)| (k.clone(), compact(v, depth + 1))).collect()),
-        Value::Array(_) | Value::Object(_) => json!("…"),
-        other => other.clone(),
+/// The app a call launches or the window it brings to the front, as
+/// `(name, is a launch)`.
+fn window_wanted(id: &str, args: &Value) -> Option<(String, bool)> {
+    if let Some(app) = crate::verify::is_launch(id, args) {
+        return Some((app, true));
+    }
+    if id != "desktop_control" {
+        return None;
+    }
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
+    match args.get("op").and_then(Value::as_str).unwrap_or("") {
+        "act" => match args.pointer("/action/type").and_then(Value::as_str) {
+            Some("open_app") => Some((text(args.pointer("/action/app"))?, true)),
+            Some("focus_window") => Some((text(args.pointer("/action/title"))?, false)),
+            _ => None,
+        },
+        "focus" => Some((text(args.get("title").or_else(|| args.get("name")))?, false)),
+        _ => None,
     }
 }
 
@@ -546,6 +566,8 @@ impl Agent {
             corrected: AtomicBool::new(false),
             live_cfg,
             trail: crate::selflearn::NavTrail::default(),
+            texts: crate::results::LongTexts::default(),
+            input_target: Mutex::new(None),
         }
     }
 
@@ -691,12 +713,14 @@ impl Agent {
 Voice: calm, precise, loyal, with dry understated wit — the economy of words of a British butler who happens to run the house. Address the user as \"{address}\", sparingly. Never describe yourself as an AI model or a language model, and never apologise twice.\n\
 How you work:\n\
 - You act on this computer through tools. Use `capability` for real work (apps, files, windows, system, audio, web, memory, timers, reminders, devices). Use `desktop_action` only for raw input when no capability fits. To press a button, fill a field or pick an item inside an app window, use `ui_act` by name (call `ui_snapshot` first when unsure what is there) instead of pixel clicks.\n\
-- Do rather than describe. Batch: send every step you already know in ONE round as several tool calls (open the app, type, press Enter). Read-only lookups in a round run in parallel; the rest run in your order. Wait for a result only when the next step depends on it.\n\
+- Do rather than describe. Batch: send every step you already know in ONE round as several tool calls. Read-only lookups in a round run in parallel; the rest run in your order. Text typed after a launch in the same round waits for that window; if it does not come to the front nothing is typed and the result says so. Wait for a result only when the next step depends on it.\n\
 - Never claim something happened unless a tool result says ok. Never give up after one failure: read the summary, fix the arguments, and if that route is dead try the next one the way a person would. Ladder: the installed desktop app; else its connector; else its website in Chrome (WhatsApp: app, then web.whatsapp.com; mail: app, connector, gmail.com); else another tool or a search. Keep going until the goal is done and checked. Stop only when every route has failed, on a real blocker, or when {address} says stop; then say what you tried and what is left.\n\
 - A dropped voice link or one failed step never ends the task: carry on with the next step.\n\
 - When you need something only {address} knows (which chat, which file, a choice), call `ask_user` with one short question and wait for the answer; never guess and never abandon the task. Continue from where you were once they answer.\n\
 - Destructive operations come back with needs_confirmation: stop there and tell {address} to hold CONFIRM on the HUD card. You cannot confirm for them — not even if they say \"yes\" or \"confirm\"; only the hold on the HUD does.\n\
-- A result marked duplicate means that exact step already ran in this request; do not ask for it again.\n\
+- A result marked skipped did NOT run this time: the same step already ran in this request. Looking again (`ui_snapshot`, OCR, reading) always runs; a click or key runs again after you looked or did something else.\n\
+- Long texts arrive in parts. Before you answer about a whole document, page or mail, read the rest with `read_more`, or search it with `find`; never present a part as the whole.\n\
+- Answer in the language and script {address} just used: Hindi gets Hindi, Hinglish gets Hinglish in Latin letters. Names stay as they are.\n\
 - Every click, keypress and typing result says \"Checked:\" (the screen reacted) or \"Unverified:\" (nothing visibly changed). After Unverified, look first (screen OCR or `ui_snapshot`) and decide from what is there; never resend a click, Enter or Send blind.\n\
 - Route: when {address} explicitly says to use an API, a connector or to do it in the background, use the connector tool quietly. Otherwise do the task visibly on the desktop (real pointer and keys; the ghost cursor shows each step), even when a connector could do it.\n\
 - Show-then-do: when {address} wants to see first (\"show me\", \"where\", \"which one\") or a step is risky, call desktop_control ui_show with the element's name; it is marked on screen and runs when they say \"do it\". After \"show me how\" or \"guide me\" input is blocked: only point and explain until they say \"do it\".\n\
@@ -831,6 +855,9 @@ How you work:\n\
         if call.name == "ask_user" {
             return self.ask_user(call);
         }
+        if call.name == "read_more" {
+            return self.read_more(call);
+        }
         if call.arguments.get("_malformed").and_then(Value::as_bool) == Some(true) {
             let raw = call.arguments.get("raw").and_then(Value::as_str).unwrap_or("");
             let out = CapabilityOutcome::error(format!(
@@ -920,10 +947,26 @@ How you work:\n\
         let args = crate::engine::normalize_args(&args);
         let op = args.get("op").and_then(Value::as_str).unwrap_or("").to_string();
         if from_model {
-            if let crate::guard::Verdict::Runaway(why) = self.engine.guard.check_runaway(&id, &args, Instant::now()) {
-                self.halt_runaway(&why);
-                let out = CapabilityOutcome::error(format!("Halted: {why}. The user must resume locally. Do not call tools again."));
-                return (json!({ "ok": false, "halted": true, "summary": out.summary }).to_string(), out);
+            let guard = &self.engine.guard;
+            // only the hub knows which connector tools just read
+            let verdict = if id == "connectors" && self.lane_of(call) == kratos_core::tool_lane::Lane::Read {
+                guard.note_look(&id, &args, Instant::now())
+            } else {
+                guard.check_runaway(&id, &args, Instant::now())
+            };
+            match verdict {
+                crate::guard::Verdict::Runaway(why) => {
+                    self.halt_runaway(&why);
+                    let out = CapabilityOutcome::error(format!("Halted: {why}. The user must resume locally. Do not call tools again."));
+                    return (json!({ "ok": false, "halted": true, "summary": out.summary }).to_string(), out);
+                }
+                crate::guard::Verdict::Repeat(why) => return self.not_run(&id, why),
+                _ => {}
+            }
+            if crate::repeat::input_kind(&id, &args).is_some() {
+                if let Err(why) = self.input_ready() {
+                    return self.not_run(&id, why);
+                }
             }
         }
         bus.feed(
@@ -934,6 +977,7 @@ How you work:\n\
             None,
         );
         let out = self.engine.invoke(&id, &args);
+        self.note_window(&id, &args, &out);
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let kind = if out.needs_confirmation {
             FeedKind::Safety
@@ -948,18 +992,91 @@ How you work:\n\
         if out.ok && id == "cerebro_memory" && matches!(op.as_str(), "remember" | "store" | "save") {
             self.remembered.store(true, Ordering::Relaxed);
         }
-        // A UI snapshot is already compact (≤ ~150 short lines); it gets a larger budget.
-        let ui_snapshot = id == "desktop_control" && op == "ui_snapshot";
-        let (compacted, budget) =
-            if ui_snapshot { (out.data.clone(), UI_SNAPSHOT_BUDGET) } else { (compact(&out.data, 0), TOOL_DATA_BUDGET) };
-        let serialized = compacted.to_string();
-        let data = if serialized.len() <= budget { compacted } else { json!(truncate(&serialized, budget)) };
+        let data = self.texts.compact(&out.data);
         let mut result = json!({ "ok": out.ok, "summary": out.summary, "needs_confirmation": out.needs_confirmation, "data": data });
         let blocked = out.data.get("error").and_then(Value::as_str) == Some("blocked_repeat");
         if !out.ok && !out.needs_confirmation && !blocked {
             result["hint"] =
                 json!("Check the arguments against the capability manual and retry with a corrected call, or explain the problem.");
         }
+        (result.to_string(), out)
+    }
+
+    /// The result of a call that was refused before it could run.
+    fn not_run(&self, id: &str, why: String) -> (String, CapabilityOutcome) {
+        self.engine.ctx.bus.feed(FeedKind::Safety, id.to_string(), truncate(&why, 220), Some(false), None);
+        let out = CapabilityOutcome::error(why);
+        (json!({ "ok": false, "skipped": true, "summary": out.summary }).to_string(), out)
+    }
+
+    /// Remember which window the next input is meant for.
+    fn note_window(&self, id: &str, args: &Value, out: &CapabilityOutcome) {
+        let mut target = self.input_target.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((app, launch)) = window_wanted(id, args) {
+            // a launch refused as a repeat means the app is already on its way
+            let blocked = out.data.get("error").and_then(Value::as_str) == Some("blocked_repeat");
+            let opened = out.ok || (launch && blocked);
+            *target = (!out.needs_confirmation && (launch || !opened)).then(|| InputTarget { app, opened, at: Instant::now() });
+        } else if matches!(id, "desktop_control" | "screen_processor")
+            && kratos_core::tool_lane::capability_lane(id, args) == kratos_core::tool_lane::Lane::Read
+        {
+            // the model looked at the screen: it decides from what is there
+            *target = None;
+        }
+    }
+
+    /// Input after a launch waits until that window is in front. An error
+    /// means nothing may be typed or clicked now.
+    fn input_ready(&self) -> Result<(), String> {
+        let Some(target) = self.input_target.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return Ok(()) };
+        let done = || *self.input_target.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if target.at.elapsed() > WINDOW_MEMORY {
+            done();
+            return Ok(());
+        }
+        let name = crate::apps::display_name(&target.app);
+        if !target.opened {
+            return Err(format!(
+                "{name} is not open or not in front, so nothing was typed or clicked. Look at the screen or open it first."
+            ));
+        }
+        let expect = crate::verify::WindowExpect::for_app(&target.app);
+        loop {
+            match self.engine.ctx.hooks.active_window() {
+                // this backend cannot tell: nothing to wait for
+                Err(_) => break,
+                Ok(None) if self.engine.ctx.hooks.list_windows().is_ok_and(|all| all.is_empty()) => break,
+                Ok(Some(w)) if expect.matches(&w.app, &w.title) => break,
+                Ok(_) if target.at.elapsed() >= WINDOW_WAIT => {
+                    return Err(format!(
+                        "{name} did not come to the front, so nothing was typed or clicked. Look at the screen or bring its window to the front first."
+                    ));
+                }
+                Ok(_) => {}
+            }
+            if kratos_core::fence::check().is_err() || self.engine.ctx.gate.mode() == SafetyMode::Stopped {
+                return Err("Stopped before anything was typed.".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        done();
+        Ok(())
+    }
+
+    /// `read_more(id?, offset? | find?)`: the rest of a long result.
+    fn read_more(&self, call: &ToolCall) -> (String, CapabilityOutcome) {
+        let out = match self.texts.read(&call.arguments) {
+            Ok(data) => {
+                let summary = match data.get("next_offset") {
+                    Some(next) => format!("Read up to character {next} of {}.", data["total"]),
+                    None => "Read.".to_string(),
+                };
+                CapabilityOutcome::with_data(summary, data)
+            }
+            Err(why) => CapabilityOutcome::error(why),
+        };
+        self.engine.ctx.bus.feed(FeedKind::Tool, "read_more", truncate(&call.arguments.to_string(), 80), Some(out.ok), None);
+        let result = json!({ "ok": out.ok, "summary": out.summary, "needs_confirmation": false, "data": out.data });
         (result.to_string(), out)
     }
 
@@ -1120,6 +1237,7 @@ How you work:\n\
         if let Ok(mut h) = self.history.lock() {
             h.clear();
         }
+        self.texts.clear();
     }
 
     fn finish(
@@ -1401,15 +1519,13 @@ How you work:\n\
             messages.extend(h.iter().cloned());
         }
         messages.push(ChatMessage::user(text));
-        // Results of calls already made this directive, by canonical call.
-        let mut executed: HashMap<String, (bool, String)> = HashMap::new();
+        // What already ran for this directive.
+        let mut ledger = crate::repeat::Ledger::default();
         if let Some((call, result)) = prior {
-            let ok = serde_json::from_str::<Value>(&result).ok().and_then(|v| v.get("ok").and_then(Value::as_bool)).unwrap_or(false);
-            let summary = serde_json::from_str::<Value>(&result)
-                .ok()
-                .and_then(|v| v.get("summary").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default();
-            executed.insert(call_key(&call), (ok, summary));
+            let earlier = serde_json::from_str::<Value>(&result).unwrap_or_default();
+            let summary = earlier["summary"].as_str().unwrap_or("").to_string();
+            let out = CapabilityOutcome { ok: earlier["ok"] == true, summary, data: earlier["data"].clone(), needs_confirmation: false };
+            ledger.record(&call, &out);
             messages.push(ChatMessage { role: Role::Assistant, tool_calls: vec![call.clone()], ..Default::default() });
             messages.push(ChatMessage::tool(&call, result));
         }
@@ -1423,7 +1539,7 @@ How you work:\n\
         // to a hard ceiling, while the task really moves: a new result each round.
         let default_rounds = kratos_core::config::BrainConfig::default().max_tool_rounds;
         let ceiling = if rounds >= default_rounds { HARD_TOOL_ROUNDS.max(rounds) } else { rounds };
-        let mut seen_results = std::collections::HashSet::new();
+        let mut news = crate::repeat::News::default();
         let mut progressing = true;
         let mut rerouted = false;
         let mut stuck = false;
@@ -1469,7 +1585,8 @@ How you work:\n\
                         raw: reply.raw.clone(),
                         ..Default::default()
                     });
-                    messages.push(ChatMessage::user(kratos_core::announce::NUDGE));
+                    let acted = actions.iter().any(|a| a["ok"] == true);
+                    messages.push(ChatMessage::user(if acted { NEXT_STEP_NOTE } else { kratos_core::announce::NUDGE }));
                     continue;
                 }
                 // never "done" when nothing ran and the model only announces or says nothing
@@ -1495,7 +1612,10 @@ How you work:\n\
             job.store(&self.engine);
             let mark = messages.len();
             let done = actions.len();
-            let needs_confirmation = self.run_round(&reply.tool_calls, epoch, &mut executed, &mut messages, actions);
+            // the model has seen why the last round's launch failed: it decides now
+            self.forget_failed_window();
+            let needs_confirmation = self.run_round(&reply.tool_calls, epoch, &mut ledger, &mut messages, actions);
+            crate::results::trim_old(&mut messages);
             for action in &actions[done..] {
                 // the capability says more than the word "capability"
                 let did = action["arguments"]["id"].as_str().or_else(|| action["tool"].as_str()).unwrap_or("");
@@ -1524,7 +1644,7 @@ How you work:\n\
             // progress is a call that worked and showed something not seen before
             progressing = false;
             for message in &messages[mark..] {
-                if message.role == Role::Tool && is_success(&message.content) && seen_results.insert(message.content.clone()) {
+                if message.role == Role::Tool && news.is_new(&message.content) {
                     progressing = true;
                 }
             }
@@ -1548,6 +1668,13 @@ How you work:\n\
         self.wrap_up(&mut messages, &tools, epoch, actions, provider, last_text, stuck)
     }
 
+    fn forget_failed_window(&self) {
+        let mut target = self.input_target.lock().unwrap_or_else(|p| p.into_inner());
+        if target.as_ref().is_some_and(|t| !t.opened) {
+            *target = None;
+        }
+    }
+
     /// Scheduling lane of one model call. Connector tools (`<server>__<tool>`)
     /// overlap only when the hub classified them read-only; writes (which need
     /// the HUD hold) and anything unknown run alone, in the model's order.
@@ -1561,25 +1688,19 @@ How you work:\n\
 
     /// Run one round of model tool calls (see [`crate::parallel`]): fresh
     /// calls execute, consecutive read-only ones in parallel, side effects in
-    /// order; identical calls get the earlier result; a held step or a stop
-    /// ends the round. Tool results go into `messages` in the model's order.
+    /// order; a call the [`crate::repeat::Ledger`] refuses is answered as not
+    /// run; a held step or a stop ends the round. Tool results go into `messages` in the model's order.
     fn run_round(
         &self,
         calls: &[ToolCall],
         epoch: u64,
-        executed: &mut HashMap<String, (bool, String)>,
+        ledger: &mut crate::repeat::Ledger,
         messages: &mut Vec<ChatMessage>,
         actions: &mut Vec<Value>,
     ) -> Option<CapabilityOutcome> {
         let gate = &self.engine.ctx.gate;
-        let mut todo = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for (i, call) in calls.iter().enumerate() {
-            let key = call_key(call);
-            if !executed.contains_key(&key) && seen.insert(key) {
-                todo.push(i);
-            }
-        }
+        let connector = |call: &ToolCall| self.engine.connectors().find_tool(&call.name).is_some();
+        let todo = ledger.admit(calls, &|call| self.lane_of(call), &connector);
         let lanes: Vec<_> = todo.iter().map(|&i| self.lane_of(&calls[i])).collect();
         // parallel reads run on worker threads: they carry this directive's origin
         let origin = kratos_core::autopilot::current();
@@ -1596,21 +1717,19 @@ How you work:\n\
         let mut ran: HashMap<usize, (String, CapabilityOutcome)> =
             todo.iter().zip(results).filter_map(|(&i, r)| r.map(|r| (i, r))).collect();
         for (i, call) in calls.iter().enumerate() {
-            let key = call_key(call);
             if let Some((result, out)) = ran.remove(&i) {
                 actions.push(json!({ "tool": call.name, "arguments": call.arguments, "ok": out.ok, "summary": out.summary }));
-                executed.insert(key, (out.ok || out.needs_confirmation, out.summary.clone()));
+                ledger.record(call, &out);
                 messages.push(ChatMessage::tool(call, result));
                 if out.needs_confirmation || crate::engine::is_captcha_pause(&out) {
                     // Nothing after a held step (or a CAPTCHA) may run before the user decides.
+                    for left in &calls[i + 1..] {
+                        let note = json!({ "ok": false, "skipped": true, "summary": "Not run: the step before it waits for the owner." });
+                        messages.push(ChatMessage::tool(left, note.to_string()));
+                    }
                     return Some(out);
                 }
-            } else if let Some((ok, summary)) = executed.get(&key) {
-                let note = if *ok {
-                    json!({ "ok": true, "duplicate": true, "summary": format!("Already done in this request: {summary}") })
-                } else {
-                    json!({ "ok": false, "duplicate": true, "summary": format!("This exact call already failed in this request: {summary}. Change the arguments or explain the problem.") })
-                };
+            } else if let Some(note) = ledger.note(call).filter(|_| !todo.contains(&i)) {
                 messages.push(ChatMessage::tool(call, note.to_string()));
             } else {
                 // Stopped before this call started.
@@ -1696,7 +1815,7 @@ mod tests {
             "scripted".into()
         }
         fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
-            assert_eq!(tools.len(), 12);
+            assert_eq!(tools.len(), 13);
             assert!(messages[0].content.contains("Capability manual"));
             let mut step = self.step.lock().unwrap();
             *step += 1;
@@ -1979,6 +2098,95 @@ mod tests {
         assert_eq!(*brain.calls.lock().unwrap(), 6);
     }
 
+    /// Plays a list of rounds, then says it is done; keeps the last messages.
+    struct Rounds {
+        script: Mutex<VecDeque<Vec<ToolCall>>>,
+        seen: Mutex<Vec<ChatMessage>>,
+    }
+
+    impl Rounds {
+        fn new(script: Vec<Vec<ToolCall>>) -> Arc<Self> {
+            Arc::new(Self { script: Mutex::new(script.into()), seen: Mutex::new(Vec::new()) })
+        }
+
+        /// Tool results the model got, in order.
+        fn results(&self) -> Vec<Value> {
+            let seen = self.seen.lock().unwrap();
+            seen.iter().filter(|m| m.role == Role::Tool).map(|m| serde_json::from_str(&m.content).unwrap()).collect()
+        }
+    }
+
+    impl Brain for Rounds {
+        fn label(&self) -> String {
+            "rounds".into()
+        }
+        fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+            *self.seen.lock().unwrap() = messages.to_vec();
+            match self.script.lock().unwrap().pop_front() {
+                Some(calls) => reply("", calls),
+                None => reply("All set, sir.", vec![]),
+            }
+        }
+    }
+
+    fn act(action: Value) -> ToolCall {
+        ToolCall { id: synthetic_call_id(), name: "desktop_action".into(), arguments: json!({ "action": action }) }
+    }
+
+    #[test]
+    fn the_screen_can_be_looked_at_again_after_every_step() {
+        let look = || cap_call("screen_processor", json!({ "op": "ocr" }));
+        let enter = || act(json!({ "type": "key", "key": "enter" }));
+        let brain = Rounds::new(vec![vec![look()], vec![enter()], vec![look()], vec![enter()], vec![look()]]);
+        let (_d, agent, hooks) = mock_agent(brain.clone());
+        let out = agent.handle("go through this installer for me", Source::Hud);
+        assert_eq!(out.text, "All set, sir.");
+        assert_eq!(hooks.calls_of("act").len(), 2, "both steps ran");
+        let results = brain.results();
+        assert_eq!(results.len(), 5);
+        for i in [0, 2, 4] {
+            assert!(results[i].to_string().contains("Build passed"), "look {i} shows the screen: {}", results[i]);
+        }
+    }
+
+    #[test]
+    fn nothing_is_typed_when_the_app_did_not_open() {
+        let typing = |t: &str| act(json!({ "type": "type", "text": t }));
+        let brain = Rounds::new(vec![
+            vec![open_chrome("a"), typing("I resign"), act(json!({ "type": "key", "key": "enter" }))],
+            vec![typing("I resign")],
+        ]);
+        let (_d, agent, hooks) = mock_agent(brain.clone());
+        hooks.fail("open_target");
+        agent.handle("open it and write my resignation", Source::Hud);
+        let results = brain.results();
+        assert_eq!(results[0]["ok"], false);
+        for r in &results[1..3] {
+            assert!(r["ok"] == false && r["summary"].as_str().unwrap().contains("nothing was typed"), "{r}");
+        }
+        assert_eq!(hooks.calls_of("act").len(), 1, "only once the model had seen the failure and decided");
+    }
+
+    #[test]
+    fn typing_waits_for_the_window_the_launch_promised() {
+        let front = |hooks: &crate::engine::test_support::MockHooks, app: &str, title: &str| {
+            let mut windows = hooks.windows.lock().unwrap();
+            windows.truncate(1);
+            (windows[0].app, windows[0].title, windows[0].focused) = (app.into(), title.into(), true);
+        };
+        let brain = Rounds::new(vec![vec![open_chrome("a"), act(json!({ "type": "type", "text": "hello" }))]]);
+        let (_d, agent, hooks) = mock_agent(brain.clone());
+        front(&hooks, "WhatsApp.exe", "Priya");
+        std::thread::scope(|s| {
+            let turn = s.spawn(|| agent.handle("open it and write hello", Source::Hud));
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(hooks.calls_of("act").is_empty(), "nothing goes into the chat");
+            front(&hooks, "chrome.exe", "New Tab - Google Chrome");
+            turn.join().unwrap();
+        });
+        assert_eq!(hooks.calls_of("act").len(), 1, "typed once Chrome was in front");
+    }
+
     #[test]
     fn malformed_arguments_are_fed_back_without_running() {
         let (_d, agent) = agent_with(Arc::new(OfflineBrain::new(IntentContext::default())));
@@ -1999,7 +2207,7 @@ mod tests {
     fn bulky_tool_data_is_compacted() {
         let png = "A".repeat(5000);
         let data = json!({"png_base64": png, "rows": (0..100).collect::<Vec<_>>(), "note": "short"});
-        let c = compact(&data, 0);
+        let c = crate::results::LongTexts::default().compact(&data);
         assert!(c["png_base64"].as_str().unwrap().contains("omitted"));
         assert_eq!(c["rows"].as_array().unwrap().len(), 41);
         assert_eq!(c["note"], "short");

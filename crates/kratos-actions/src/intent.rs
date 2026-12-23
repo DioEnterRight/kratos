@@ -1385,8 +1385,8 @@ pub fn ends_guide(text: &str) -> bool {
         "download", "call", "add", "remove", "rename", "remind", "lock", "shut", "restart", "book", "order",
     ];
     const ABOUT_THE_GUIDE: &[&str] = &[
-        "what", "what's", "where", "where's", "which", "how", "why", "who", "when", "is", "are", "am", "does", "did", "should", "will", "i",
-        "i'm", "it", "that", "this", "ok", "okay", "yes", "no", "next", "done", "wait", "don't",
+        "what", "what's", "where", "where's", "which", "how", "why", "who", "when", "is", "are", "am", "does", "did", "should", "will",
+        "i", "i'm", "it", "that", "this", "ok", "okay", "yes", "no", "next", "done", "wait", "don't",
     ];
     let t = clean(text);
     if matches!(t.as_str(), "do it" | "do it for me" | "do it now" | "you do it" | "do it yourself" | "tum kar do" | "kar do") {
