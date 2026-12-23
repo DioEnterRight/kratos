@@ -40,6 +40,7 @@ use crate::speaker::Verdict;
 use crate::spectrum::{SpectrumAnalyzer, FFT_SIZE};
 use crate::speech;
 use crate::uplink_lock::{UplinkLock, VoiceLockConfig};
+use kratos_core::task::{ActiveTask, TaskStatus};
 use kratos_core::{
     AssistantMode, EventBus, FeedKind, KratosConfig, KratosEvent, SafetyGate, SafetyMode, Secrets, Speaker, ToastLevel, SPECTRUM_BINS,
 };
@@ -78,6 +79,19 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the engine waits for a reply after the microphone closed.
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 /// Microphone audio buffered while a Live session is still being set up.
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(15);
+/// A task with nothing happening this long is nudged, this many times at most.
+const WATCHDOG_IDLE: Duration = Duration::from_secs(20);
+const MAX_WATCHDOG_NUDGES: u8 = 3;
+/// Recaps sent for one task since its last step that worked.
+const MAX_RECAPS: u8 = 5;
+/// How long the service keeps a session resumable.
+const HANDLE_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const WATCHDOG_NOTE: &str = "(KRATOS system note: the task below is not finished and nothing is happening. Carry on now with the next \
+tool call. If it is finished, say what was done in one sentence; if you need something from the user, ask.)";
+const GAVE_UP: &str = "I could not finish that. Say carry on and I will try again.";
+/// A close this soon after setup counts against the model, twice and it goes last.
+const MODEL_STRIKE_WINDOW: Duration = Duration::from_secs(120);
 const PREBUFFER_BYTES: usize = STREAM_RATE as usize * 2 * 4;
 const TTS_COOLDOWN: Duration = Duration::from_secs(90);
 const TTS_STUCK: Duration = Duration::from_secs(120);
@@ -119,6 +133,15 @@ pub trait VoiceHost: Send + Sync + 'static {
     /// transcripts, so the host can log the turn (the Live route answers
     /// without going through `handle_utterance`).
     fn on_live_turn(&self, _user: &str, _reply: &str) {}
+    /// The task the Live route is working on changed (`None`: finished or
+    /// stopped). The host keeps it so a restart can tell the user about it.
+    fn task_changed(&self, _task: Option<&ActiveTask>) {}
+    /// The unfinished task the user can ask to carry on.
+    fn stored_task(&self) -> Option<ActiveTask> {
+        None
+    }
+    /// The user said to forget the unfinished task.
+    fn drop_task(&self) {}
     /// Answer a typed directive that was sent to the voice link when no Live
     /// session could take it (the session closed first, or never opened).
     /// The reply is spoken. Hosts should treat the text as typed input.
@@ -211,6 +234,11 @@ pub fn claim_covers(claim: &FastClaim, name: &str, args: &Value) -> bool {
 /// Reply to a Live function call the user cancelled.
 fn cancelled_payload() -> Value {
     json!({ "ok": false, "cancelled": true, "summary": "The user said stop. Nothing was run. Do not retry; wait for a new request." })
+}
+
+/// Reply to a call an earlier session received but never got an answer for.
+fn interrupted_payload() -> Value {
+    json!({ "ok": false, "summary": "The voice link dropped while this step ran. Check whether it happened before doing it again." })
 }
 
 /// State the voice thread shares with its Live sessions.
@@ -1147,9 +1175,14 @@ impl CaptionAssembler {
             TranscriptSource::User => &mut self.user,
             TranscriptSource::Model => &mut self.model,
         };
-        let before = tidy_caption(buf);
+        // reasoning that slips into the transcript is held back as it streams
+        let shown = |raw: &str| match who {
+            TranscriptSource::User => tidy_caption(raw),
+            TranscriptSource::Model => tidy_caption(&kratos_core::reasoning::visible_partial(raw)),
+        };
+        let before = shown(buf);
         buf.push_str(fragment);
-        let after = tidy_caption(buf);
+        let after = shown(buf);
         (after != before && !after.is_empty()).then_some(after)
     }
 
@@ -1157,8 +1190,9 @@ impl CaptionAssembler {
         tidy_caption(&self.user)
     }
 
+    /// What KRATOS said (never its reasoning).
     pub fn model_text(&self) -> String {
-        tidy_caption(&self.model)
+        tidy_caption(&kratos_core::reasoning::clean(&self.model))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1294,6 +1328,12 @@ fn is_test_mic(_name: Option<&str>) -> bool {
 }
 
 enum Msg {
+    /// A tool call that finished after its session was gone.
+    LateStep {
+        name: String,
+        /// What it did; `None` when it never ran.
+        outcome: Option<(String, bool)>,
+    },
     Cmd(VoiceCommand),
     Speech(SpeechOut),
     Live {
@@ -1337,6 +1377,10 @@ enum LinkIn {
     Audio(Vec<u8>),
     /// A typed client turn (`clientContent` with `turnComplete`).
     Text(String),
+    /// A turn KRATOS itself writes (a nudge, a recap). Held back while a tool
+    /// call is pending: any text sent then cancels the call, and the model
+    /// asks for it again.
+    Note(String),
     StreamEnd,
     /// Answer every running function call as cancelled (the user said stop).
     CancelTools,
@@ -1345,16 +1389,52 @@ enum LinkIn {
 
 #[derive(Debug)]
 enum LiveOut {
-    Ready { model: String },
-    Fallback { model: String, error: String },
-    Audio { samples: Vec<f32>, rate: u32 },
-    Transcript { who: TranscriptSource, text: String },
+    Ready {
+        model: String,
+        resumed: bool,
+    },
+    /// A newer handle to resume this session with.
+    Resumption {
+        handle: String,
+    },
+    /// The server would not resume; a fresh session is being opened.
+    ResumeRefused,
+    /// A tool call started running.
+    Run {
+        name: String,
+    },
+    /// A tool call finished (whether or not the session still wanted it).
+    Step {
+        name: String,
+        what: String,
+        ok: bool,
+        waiting: bool,
+    },
+    Fallback {
+        model: String,
+        error: String,
+    },
+    Audio {
+        samples: Vec<f32>,
+        rate: u32,
+    },
+    Transcript {
+        who: TranscriptSource,
+        text: String,
+    },
     TurnComplete,
     Interrupted,
-    ToolStarted { name: String },
-    ToolFinished { name: String, ok: bool },
+    ToolStarted {
+        name: String,
+    },
+    ToolFinished {
+        name: String,
+        ok: bool,
+    },
     GoAway,
-    Closed { error: Option<String> },
+    Closed {
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -1362,11 +1442,15 @@ struct LinkPlan {
     key: String,
     configured_model: String,
     preferred_model: Option<String>,
+    /// Models the server kept closing mid-task: tried last.
+    demoted: Vec<String>,
     voice: String,
     language: String,
     endpoint: String,
     /// Gemini Live end-of-speech silence (the patience).
     silence_ms: u32,
+    /// The session to carry on: its model and resumption handle.
+    resume: Option<(String, String)>,
 }
 
 struct LiveLink {
@@ -1427,7 +1511,7 @@ fn buffer_input(pending: &mut VecDeque<LinkIn>, bytes: &mut usize, msg: LinkIn) 
 async fn forward(sink: &mut LiveSink, msg: LinkIn) -> Result<(), String> {
     match msg {
         LinkIn::Audio(pcm) => sink.send_audio(&pcm, STREAM_RATE).await,
-        LinkIn::Text(text) => sink.send_text(&text).await,
+        LinkIn::Text(text) | LinkIn::Note(text) => sink.send_text(&text).await,
         LinkIn::StreamEnd => sink.end_audio_stream().await,
         LinkIn::CancelTools | LinkIn::Close => Ok(()),
     }
@@ -1492,13 +1576,26 @@ async fn live_link_main(
     let mut pending_bytes = 0usize;
     let mut last_error = String::from("no live model answered");
     let mut session = None;
-    for model in realtime::live_model_candidates(plan.preferred_model.as_deref(), &plan.configured_model) {
+    let mut candidates = realtime::live_model_candidates(plan.preferred_model.as_deref(), &plan.configured_model);
+    candidates.sort_by_key(|m| plan.demoted.contains(m));
+    // the model that holds the session is first tried with its handle, then fresh
+    let mut attempts: Vec<(String, Option<String>)> = Vec::new();
+    for model in candidates {
+        if let Some((_, handle)) = plan.resume.as_ref().filter(|(held, _)| *held == model) {
+            attempts.push((model.clone(), Some(handle.clone())));
+        }
+        attempts.push((model, None));
+    }
+    let mut resumed = false;
+    for (model, handle) in attempts {
+        let resuming = handle.is_some();
         let mut cfg = LiveConfig::new(plan.key.clone(), model.clone(), plan.voice.clone());
         cfg.system_prompt = system_prompt.clone();
         cfg.tools = tools.clone();
         cfg.language = plan.language.clone();
         cfg.endpoint_base = plan.endpoint.clone();
         cfg.silence_ms = plan.silence_ms;
+        cfg.resume = handle;
 
         let connect = tokio::time::timeout(CONNECT_TIMEOUT, realtime::connect_split(&cfg));
         tokio::pin!(connect);
@@ -1550,12 +1647,17 @@ async fn live_link_main(
         };
         match setup {
             Ok(()) => {
+                resumed = resuming;
                 session = Some((sink, stream, model));
                 break;
             }
             Err(e) => {
                 sink.close().await;
                 last_error = realtime::redact_key(&e, &plan.key);
+                if resuming && realtime::setup_error_is_model_specific(&last_error) {
+                    send(LiveOut::ResumeRefused);
+                    continue;
+                }
                 if realtime::setup_error_is_model_specific(&last_error) {
                     send(LiveOut::Fallback { model, error: last_error.clone() });
                     continue;
@@ -1567,46 +1669,75 @@ async fn live_link_main(
     let Some((mut sink, mut stream, model)) = session else {
         return Err(last_error);
     };
-    send(LiveOut::Ready { model });
+    send(LiveOut::Ready { model, resumed });
     while let Some(msg) = pending.pop_front() {
         forward(&mut sink, msg).await?;
     }
 
-    let (tool_tx, mut tool_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String, Value)>();
+    let (tool_tx, mut tool_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
     // Reads overlap, side effects run one by one in arrival order.
     let lanes = Arc::new(crate::lanes::ToolLanes::new());
-    let mut running: HashMap<String, String> = HashMap::new();
+    let mut calls = SessionCalls::default();
+    // Notes waiting for the pending calls to be answered.
+    let mut held: VecDeque<String> = VecDeque::new();
     // The user's words in the current turn (input transcription).
     let mut turn_user = String::new();
+    let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive.tick().await;
     loop {
         tokio::select! {
+            _ = keepalive.tick() => sink.ping().await?,
             msg = rx.recv() => match msg {
                 None | Some(LinkIn::Close) => {
                     sink.close().await;
+                    // results already in the channel: the next session must know
+                    while let Ok((started_as, response)) = tool_rx.try_recv() {
+                        if let Some(call) = calls.running.remove(&started_as) {
+                            let outcome = Some((step_line(&call.name, &response), succeeded(&response)));
+                            let _ = out.send(Msg::LateStep { name: call.name, outcome });
+                        }
+                    }
                     return Ok(());
                 }
                 Some(LinkIn::CancelTools) => {
                     cancelled.store(true, Ordering::SeqCst);
-                    let ids: Vec<(String, String)> = running.drain().collect();
-                    for (call_id, name) in ids {
+                    held.clear();
+                    calls.finished.clear();
+                    for (_, call) in calls.running.drain() {
+                        let Some(call_id) = call.reply_to else { continue };
                         let response = cancelled_payload();
                         if let Ok(mut s) = shared.lock() {
                             s.answered(&call_id, &response);
                         }
-                        sink.send_tool_responses(&[(call_id, name.clone(), response)]).await?;
-                        send(LiveOut::ToolFinished { name, ok: false });
+                        sink.send_tool_responses(&[(call_id, call.name.clone(), response)]).await?;
+                        send(LiveOut::ToolFinished { name: call.name, ok: false });
                     }
                 }
+                Some(LinkIn::Note(text)) if calls.pending() => held.push_back(text),
                 Some(m) => forward(&mut sink, m).await?,
             },
-            Some((call_id, name, response)) = tool_rx.recv() => {
-                if running.remove(&call_id).is_some() {
-                    let ok = response.get("error").is_none_or(Value::is_null) && response.get("ok").and_then(Value::as_bool) != Some(false);
-                    if let Ok(mut s) = shared.lock() {
-                        s.answered(&call_id, &response);
+            Some((started_as, response)) = tool_rx.recv() => {
+                if let Some(call) = calls.running.remove(&started_as) {
+                    let ok = succeeded(&response);
+                    let waiting = call.name == "ask_user" || response.get("needs_confirmation").and_then(Value::as_bool) == Some(true);
+                    send(LiveOut::Step { name: call.name.clone(), what: step_line(&call.name, &response), ok, waiting });
+                    match call.reply_to {
+                        Some(call_id) => {
+                            if let Ok(mut s) = shared.lock() {
+                                s.answered(&call_id, &response);
+                            }
+                            sink.send_tool_responses(&[(call_id, call.name.clone(), response)]).await?;
+                            send(LiveOut::ToolFinished { name: call.name, ok });
+                            if !calls.pending() {
+                                while let Some(text) = held.pop_front() {
+                                    sink.send_text(&text).await?;
+                                }
+                            }
+                        }
+                        // the server cancelled it, but it ran: keep the answer for when it asks again
+                        None => calls.finished.push((call.key, response, Instant::now())),
                     }
-                    sink.send_tool_responses(&[(call_id, name.clone(), response)]).await?;
-                    send(LiveOut::ToolFinished { name, ok });
                 }
             },
             events = stream.next_events() => {
@@ -1617,8 +1748,14 @@ async fn live_link_main(
                             // Idempotency: a call id runs at most once; a repeat gets the same answer.
                             let fresh = shared.lock().map(|mut s| s.admit(&call_id)).unwrap_or(true);
                             if !fresh {
-                                if let Some(Some(cached)) = shared.lock().ok().and_then(|s| s.cached(&call_id)) {
-                                    sink.send_tool_responses(&[(call_id, name, cached)]).await?;
+                                match shared.lock().ok().and_then(|s| s.cached(&call_id)) {
+                                    Some(Some(cached)) => sink.send_tool_responses(&[(call_id, name, cached)]).await?,
+                                    // seen by an earlier session and never answered: the model
+                                    // would wait for this one forever
+                                    _ if !calls.expects(&call_id) => {
+                                        sink.send_tool_responses(&[(call_id, name, interrupted_payload())]).await?;
+                                    }
+                                    _ => {}
                                 }
                                 continue;
                             }
@@ -1632,31 +1769,51 @@ async fn live_link_main(
                                     .and_then(|s| s.fast_answer(&name, &args, Instant::now()))
                                     .or_else(|| host.tool_policy(&turn_user, &name, &args))
                             };
-                            if let Some(response) = answer {
+                            let key = format!("{name} {args}");
+                            if let Some(response) = answer.or_else(|| calls.take_finished(&key)) {
                                 if let Ok(mut s) = shared.lock() {
                                     s.answered(&call_id, &response);
                                 }
                                 sink.send_tool_responses(&[(call_id, name, response)]).await?;
                                 continue;
                             }
-                            running.insert(call_id.clone(), name.clone());
                             send(LiveOut::ToolStarted { name: name.clone() });
+                            // asked again after the server cancelled it: the run in progress answers it
+                            if calls.adopt(&key, &call_id) {
+                                continue;
+                            }
+                            calls.running.insert(call_id.clone(), PendingCall { name: name.clone(), key, reply_to: Some(call_id.clone()) });
                             let host = host.clone();
                             let tx = tool_tx.clone();
                             let gone = cancelled.clone();
                             let lanes = lanes.clone();
+                            let late = out.clone();
                             let slot = lanes.admit(kratos_core::tool_lane::lane(&name, &args));
+                            send(LiveOut::Run { name: name.clone() });
                             tokio::task::spawn_blocking(move || {
                                 let _turn = lanes.enter(slot, &|| gone.load(Ordering::SeqCst));
                                 // A session dropped before the call started never runs it.
-                                let result = if gone.load(Ordering::SeqCst) { cancelled_payload() } else { host.tool_call(&name, &args) };
-                                let _ = tx.send((call_id, name, tool_response_payload(result)));
+                                let ran = !gone.load(Ordering::SeqCst);
+                                let result = if ran { host.tool_call(&name, &args) } else { cancelled_payload() };
+                                let response = tool_response_payload(result);
+                                // the session is gone but the action happened: the next one must know
+                                if let Err(lost) = tx.send((call_id, response)) {
+                                    let outcome = ran.then(|| (step_line(&name, &lost.0 .1), succeeded(&lost.0 .1)));
+                                    let _ = late.send(Msg::LateStep { name, outcome });
+                                }
                             });
                         }
                         LiveEvent::ToolCancel { ids } => {
-                            for call_id in ids {
-                                if let Some(name) = running.remove(&call_id) {
-                                    send(LiveOut::ToolFinished { name: format!("{name} (cancelled)"), ok: false });
+                            for call in calls.running.values_mut() {
+                                if call.reply_to.as_ref().is_some_and(|id| ids.contains(id)) {
+                                    call.reply_to = None;
+                                    send(LiveOut::ToolFinished { name: format!("{} (cancelled)", call.name), ok: false });
+                                }
+                            }
+                            // nothing is waited for any more: the held notes can go
+                            if !calls.pending() {
+                                while let Some(text) = held.pop_front() {
+                                    sink.send_text(&text).await?;
                                 }
                             }
                         }
@@ -1677,6 +1834,7 @@ async fn live_link_main(
                         }
                         LiveEvent::Interrupted => send(LiveOut::Interrupted),
                         LiveEvent::GoAway => send(LiveOut::GoAway),
+                        LiveEvent::Resumption { handle } => send(LiveOut::Resumption { handle }),
                         LiveEvent::Closed => return Ok(()),
                         LiveEvent::SetupComplete => {}
                     }
@@ -1686,9 +1844,123 @@ async fn live_link_main(
     }
 }
 
+fn succeeded(response: &Value) -> bool {
+    response.get("error").is_none_or(Value::is_null) && response.get("ok").and_then(Value::as_bool) != Some(false)
+}
+
+/// One line about a finished call, for the task recap.
+fn step_line(name: &str, response: &Value) -> String {
+    match response.get("summary").and_then(Value::as_str) {
+        Some(summary) if !summary.trim().is_empty() => format!("{name}: {}", summary.trim()),
+        _ => name.to_string(),
+    }
+}
+
+/// How long the result of a cancelled call still answers the same request.
+const REISSUE_WINDOW: Duration = Duration::from_secs(60);
+
+/// A tool call running for one session.
+struct PendingCall {
+    name: String,
+    /// The call itself (name and arguments), to recognise it when asked again.
+    key: String,
+    /// The id the answer goes to; `None` once the server cancelled it.
+    reply_to: Option<String>,
+}
+
+/// The tool calls one session issued. A reply only ever goes back to the
+/// session that asked (each session has its own channel).
+#[derive(Default)]
+struct SessionCalls {
+    /// Running, by the id each was started under.
+    running: HashMap<String, PendingCall>,
+    /// Finished after being cancelled: key, answer, when.
+    finished: Vec<(String, Value, Instant)>,
+}
+
+impl SessionCalls {
+    /// Whether the model is waiting for an answer.
+    fn pending(&self) -> bool {
+        self.running.values().any(|c| c.reply_to.is_some())
+    }
+
+    fn expects(&self, id: &str) -> bool {
+        self.running.values().any(|c| c.reply_to.as_deref() == Some(id))
+    }
+
+    /// Give a cancelled call that is still running its new id.
+    fn adopt(&mut self, key: &str, id: &str) -> bool {
+        match self.running.values_mut().find(|c| c.reply_to.is_none() && c.key == key) {
+            Some(call) => {
+                call.reply_to = Some(id.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn take_finished(&mut self, key: &str) -> Option<Value> {
+        self.finished.retain(|(_, _, at)| at.elapsed() < REISSUE_WINDOW);
+        let at = self.finished.iter().position(|(k, _, _)| k == key)?;
+        Some(self.finished.remove(at).1)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The voice thread
 // ---------------------------------------------------------------------------
+
+/// How long a tool call that outlived its session still holds the task's recap.
+const LATE_TOOL_WAIT: Duration = Duration::from_secs(120);
+
+/// The request the Live route is working on, across sessions.
+struct LiveTask {
+    task: ActiveTask,
+    /// Watchdog nudges since the last step that worked.
+    nudges: u8,
+    /// Recaps since the last step that worked.
+    recaps: u8,
+    /// The model asked the user something in the current turn.
+    asked: bool,
+    /// The session that worked on it is gone: the next one needs a recap.
+    lost: bool,
+    /// The user started talking about something else: leave it alone.
+    parked: bool,
+    /// Tool calls still running for it.
+    in_flight: Vec<String>,
+    /// The last sign of life from the model or a tool.
+    seen: Instant,
+}
+
+impl LiveTask {
+    fn new(request: &str) -> Self {
+        Self::resumed(ActiveTask::new(request))
+    }
+
+    fn resumed(mut task: ActiveTask) -> Self {
+        task.status = TaskStatus::Running;
+        Self { task, nudges: 0, recaps: 0, asked: false, lost: false, parked: false, in_flight: Vec::new(), seen: Instant::now() }
+    }
+
+    fn running(&self) -> bool {
+        self.task.status == TaskStatus::Running && !self.parked
+    }
+
+    /// The same utterance, possibly still growing.
+    fn is_about(&self, request: &str) -> bool {
+        let asked = ActiveTask::new(request).request;
+        asked.starts_with(&self.task.request) || self.task.request.starts_with(&asked)
+    }
+
+    /// The request, what already ran and what may have.
+    fn recap(&self) -> String {
+        let mut text = self.task.recap();
+        if !self.in_flight.is_empty() {
+            text.push_str(&format!("\nStill running or possibly done (check before repeating): {}", self.in_flight.join(", ")));
+        }
+        text
+    }
+}
 
 struct ListenState {
     started: Instant,
@@ -1859,6 +2131,10 @@ struct Worker {
     live: Option<LiveLink>,
     next_session: u64,
     preferred_model: Option<String>,
+    /// The model of the open session and when it became ready.
+    ready_model: Option<(String, Instant)>,
+    /// Server closes per model that struck during tool work.
+    strikes: HashMap<String, u8>,
     turn: LiveTurn,
     warm_until: Option<Instant>,
     /// When the current Live session opened (recycled before the server's
@@ -1870,11 +2146,14 @@ struct Worker {
     pending_typed: VecDeque<String>,
     /// Announce-only Live replies in a row ("on it" with no tool call) that were pushed to act.
     live_nudges: u8,
-    /// The request a dropped session was working on: the next session picks it up.
-    live_resume: Option<(String, Instant)>,
-    /// Resumes sent since the last turn that finished normally (a link that keeps
-    /// dropping on the same request is not fed it forever).
-    live_resumes: u8,
+    /// The task being worked on.
+    task: Option<LiveTask>,
+    /// The latest thing the user asked, spoken or typed.
+    request: String,
+    /// How to resume the last session: its model, the handle, when it came.
+    resume: Option<(String, String, Instant)>,
+    /// The open session carried on an earlier one.
+    resumed_session: bool,
     /// When the last Live tool call finished (a reply right after one is a result, not a promise).
     last_tool_at: Option<Instant>,
     /// Typed directives the host is answering (no session could take them).
@@ -1942,6 +2221,8 @@ impl Worker {
             live: None,
             next_session: 0,
             preferred_model: None,
+            ready_model: None,
+            strikes: HashMap::new(),
             turn: LiveTurn::default(),
             warm_until: None,
             live_opened: None,
@@ -1949,8 +2230,10 @@ impl Worker {
             reconnect_at: None,
             pending_typed: VecDeque::new(),
             live_nudges: 0,
-            live_resume: None,
-            live_resumes: 0,
+            task: None,
+            request: String::new(),
+            resume: None,
+            resumed_session: false,
             last_tool_at: None,
             typed_inflight: 0,
             spectra: Spectra::new(now),
@@ -2008,6 +2291,10 @@ impl Worker {
     fn handle(&mut self, msg: Msg) {
         match msg {
             Msg::Cmd(cmd) => self.command(cmd),
+            Msg::LateStep { name, outcome } => {
+                let done = outcome.as_ref().map(|(what, ok)| (what.as_str(), *ok));
+                self.step_done(&name, done, false);
+            }
             Msg::Speech(out) => self.on_speech(out),
             Msg::Live { session, event } => {
                 if self.live.as_ref().is_some_and(|l| l.id == session) {
@@ -2167,6 +2454,9 @@ impl Worker {
             return;
         }
         self.halt_latched = true;
+        self.end_task();
+        self.resume = None;
+        self.request.clear();
         let active =
             self.listen.is_some() || self.live.is_some() || self.audio_active() || self.tts_inflight > 0 || self.utterance.is_some();
         self.stop_capture();
@@ -2205,6 +2495,9 @@ impl Worker {
         self.close_live();
         self.turn = LiveTurn::default();
         self.pending_typed.clear();
+        self.end_task();
+        self.resume = None;
+        self.request.clear();
         self.utterance = None;
         self.utterance_queue.clear();
         self.transcript_queue.clear();
@@ -2331,7 +2624,9 @@ impl Worker {
 
     fn check_live(&mut self, now: Instant) {
         let live_route = matches!(self.route, VoiceRoute::GeminiLive { .. });
-        if live_route && self.listen.is_some() && self.live.is_none() && self.reconnect_at.is_none_or(|at| now >= at) {
+        let stopped = self.gate.mode() == SafetyMode::Stopped;
+        let wanted = self.listen.is_some() || (!stopped && self.task_running() && self.reconnect_at.is_some());
+        if live_route && wanted && self.live.is_none() && self.reconnect_at.is_none_or(|at| now >= at) {
             self.reconnect_at = None;
             self.open_live();
         }
@@ -2347,8 +2642,10 @@ impl Worker {
             tracing::info!("voice link: recycling the idle Live session before its connection limit");
             self.recycle_live();
         }
+        self.watch_task(now);
         if self.listen.is_none()
             && self.live.is_some()
+            && !self.task_running()
             && !self.turn.in_progress()
             && !self.audio_active()
             && self.warm_until.is_none_or(|t| now >= t)
@@ -2359,7 +2656,8 @@ impl Worker {
         if self.turn.awaiting_reply && self.turn.reply_deadline.is_some_and(|d| now >= d) {
             self.turn.awaiting_reply = false;
             self.turn.reply_deadline = None;
-            if self.turn.tools_running == 0 && !self.turn.responding {
+            // with a task open the watchdog asks again instead
+            if self.turn.tools_running == 0 && !self.turn.responding && !self.task_running() {
                 self.report_error("No reply", "the voice model did not answer in time");
             }
         }
@@ -2431,6 +2729,10 @@ impl Worker {
             self.pending_typed.push_back(text.clone());
         } else {
             self.begin_typed_turn(text.clone());
+            // "carry on": the model needs what the task was, not those two words
+            if self.resume_stored_task() {
+                return;
+            }
         }
         self.live_send(LinkIn::Text(text));
     }
@@ -2441,6 +2743,7 @@ impl Worker {
         self.turn.captions.push(TranscriptSource::User, &format!(" {text}"));
         self.bus.caption(Speaker::User, text.clone(), false);
         self.bus.feed(FeedKind::Command, "LIVE", truncate(&text, 200), None, None);
+        self.heard(text.clone());
         self.turn.typed = Some(text);
         self.turn.awaiting_reply = true;
         self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
@@ -3124,10 +3427,12 @@ impl Worker {
             key,
             configured_model: model,
             preferred_model: self.preferred_model.clone(),
+            demoted: self.strikes.iter().filter(|(_, n)| **n >= 2).map(|(m, _)| m.clone()).collect(),
             voice,
             language: self.s.language.clone(),
             endpoint: self.s.live_endpoint.clone(),
             silence_ms: self.s.patience_ms,
+            resume: self.resume.as_ref().filter(|(_, _, at)| at.elapsed() < HANDLE_TTL).map(|(m, h, _)| (m.clone(), h.clone())),
         };
         match spawn_live_link(id, plan, self.host.clone(), self.tx.clone(), self.shared.clone()) {
             Ok(link) => {
@@ -3158,26 +3463,31 @@ impl Worker {
 
     fn on_live(&mut self, event: LiveOut) {
         match event {
-            LiveOut::Ready { model } => {
+            LiveOut::Ready { model, resumed } => {
                 if let Some(link) = self.live.as_mut() {
                     link.ready = true;
                 }
                 self.reconnect.reset();
                 self.reconnect_at = None;
-                if let Some((asked, at)) = self.live_resume.take() {
-                    if at.elapsed() < Duration::from_secs(120) && self.live_resumes < 2 {
-                        self.live_resumes += 1;
-                        tracing::info!("voice link back: resuming the interrupted request");
-                        self.live_send(LinkIn::Text(format!(
-                            "The voice link dropped while you were doing this request. Carry on from where you were and finish it now, without asking again: {asked}"
-                        )));
-                        self.turn.awaiting_reply = true;
-                        self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
-                    }
-                }
                 self.voice_event(format!("live · {}", short_model(&model)));
+                tracing::info!("voice link ready on {model}");
+                self.ready_model = Some((model.clone(), Instant::now()));
                 self.preferred_model = Some(model);
+                self.resumed_session = resumed;
+                self.recap_lost_task(resumed);
             }
+            LiveOut::Resumption { handle } => {
+                if let Some((model, _)) = &self.ready_model {
+                    self.resume = Some((model.clone(), handle, Instant::now()));
+                }
+            }
+            LiveOut::ResumeRefused => self.resume = None,
+            LiveOut::Run { name } => {
+                if let Some(t) = self.task.as_mut() {
+                    t.in_flight.push(name);
+                }
+            }
+            LiveOut::Step { name, what, ok, waiting } => self.step_done(&name, Some((&what, ok)), waiting),
             LiveOut::Fallback { model, error } => {
                 self.bus.feed(
                     FeedKind::Voice,
@@ -3193,6 +3503,7 @@ impl Worker {
                 }
                 self.turn.responding = true;
                 self.turn.awaiting_reply = false;
+                self.touch_task();
                 if let (Some(end), false) = (self.turn.speech_end, self.turn.latency_logged) {
                     self.turn.latency_logged = true;
                     let ms = end.elapsed().as_millis() as u64;
@@ -3235,7 +3546,13 @@ impl Worker {
                         self.turn.awaiting_reply = false;
                     }
                 }
-                if let Some(partial) = self.turn.captions.push(who, &text) {
+                self.touch_task();
+                let partial = self.turn.captions.push(who, &text);
+                if who == TranscriptSource::User {
+                    let heard = self.turn.captions.user_text();
+                    self.heard(heard);
+                }
+                if let Some(partial) = partial {
                     let speaker = if who == TranscriptSource::User { Speaker::User } else { Speaker::Kratos };
                     self.bus.caption(speaker, partial, true);
                 }
@@ -3244,10 +3561,12 @@ impl Worker {
                 self.turn.tools_running += 1;
                 self.turn.tool_used = true;
                 self.turn.awaiting_reply = false;
+                self.ensure_task();
                 self.voice_event(format!("executing {name}"));
             }
             LiveOut::ToolFinished { name, ok } => {
                 self.turn.tools_running = self.turn.tools_running.saturating_sub(1);
+                self.touch_task();
                 self.last_tool_at = Some(Instant::now());
                 self.voice_event(if ok { format!("{name} done") } else { format!("{name} failed") });
                 if self.turn.tools_running == 0 && ok {
@@ -3275,11 +3594,189 @@ impl Worker {
         }
     }
 
+    fn task_running(&self) -> bool {
+        self.task.as_ref().is_some_and(LiveTask::running)
+    }
+
+    fn publish_task(&self) {
+        self.host.task_changed(self.task.as_ref().map(|t| &t.task));
+    }
+
+    /// The user said or typed `request` (it grows while they speak).
+    fn heard(&mut self, request: String) {
+        if let Some(t) = self.task.as_mut() {
+            if t.running() && !t.is_about(&request) {
+                t.parked = true;
+            }
+        }
+        self.request = request;
+    }
+
+    /// A tool is about to run (or an action was promised) for the latest request.
+    fn ensure_task(&mut self) {
+        if self.request.is_empty() || self.resume_stored_task() {
+            return;
+        }
+        match self.task.as_mut() {
+            // KRATOS asked something: this is the answer, the same task goes on
+            Some(t) if t.task.status == TaskStatus::Waiting => {
+                if !t.is_about(&self.request) {
+                    t.task.record(&format!("the user answered: {}", self.request), true);
+                }
+                t.task.status = TaskStatus::Running;
+                t.parked = false;
+                t.nudges = 0;
+                t.seen = Instant::now();
+            }
+            Some(t) if t.is_about(&self.request) => {
+                t.parked = false;
+                t.seen = Instant::now();
+                return;
+            }
+            _ => self.task = Some(LiveTask::new(&self.request)),
+        }
+        self.publish_task();
+    }
+
+    /// "Carry on": pick the unfinished task up and tell the model what it was.
+    fn resume_stored_task(&mut self) -> bool {
+        if !kratos_core::task::is_resume_request(&self.request) || self.task_running() {
+            return false;
+        }
+        let held = self.task.take().map(|t| t.task);
+        let Some(task) = held.or_else(|| self.host.stored_task()) else { return false };
+        let t = LiveTask::resumed(task);
+        let text = format!(
+            "(KRATOS system note: the user asks you to carry on this unfinished task. Do what is left now; do not repeat what is done.)\n{}",
+            t.recap()
+        );
+        self.request.clone_from(&t.task.request);
+        self.task = Some(t);
+        self.publish_task();
+        self.live_send(LinkIn::Note(text));
+        self.expect_reply();
+        true
+    }
+
+    fn touch_task(&mut self) {
+        if let Some(t) = self.task.as_mut() {
+            t.seen = Instant::now();
+        }
+    }
+
+    /// A call ended: `done` is what it did, `None` if it never ran.
+    fn step_done(&mut self, name: &str, done: Option<(&str, bool)>, waiting: bool) {
+        let Some(t) = self.task.as_mut() else { return };
+        t.seen = Instant::now();
+        if let Some(at) = t.in_flight.iter().position(|n| n == name) {
+            t.in_flight.remove(at);
+        }
+        if let Some((what, ok)) = done {
+            t.task.record(what, ok);
+            if ok {
+                t.nudges = 0;
+                t.recaps = 0;
+            }
+            if waiting {
+                t.task.status = TaskStatus::Waiting;
+                t.asked = true;
+            }
+            self.publish_task();
+        }
+        if self.live.as_ref().is_some_and(|l| l.ready) {
+            self.recap_lost_task(self.resumed_session);
+        }
+    }
+
+    /// The model finished a turn with `reply` and nothing is running.
+    fn settle_task(&mut self, reply: &str) {
+        let Some(t) = self.task.as_mut().filter(|t| !t.parked) else { return };
+        if std::mem::take(&mut t.asked) || reply.trim_end().ends_with('?') {
+            t.task.status = TaskStatus::Waiting;
+            self.publish_task();
+        } else if !kratos_core::announce::promises_action(reply) {
+            self.end_task();
+        }
+    }
+
+    fn end_task(&mut self) {
+        if self.task.take().is_some() {
+            self.publish_task();
+        }
+    }
+
+    /// Out of retries: say so instead of going quiet. The task stays stored,
+    /// so "carry on" picks it up.
+    fn give_up_task(&mut self) {
+        let Some(mut t) = self.task.take() else { return };
+        t.task.status = TaskStatus::Stuck;
+        self.host.task_changed(Some(&t.task));
+        self.reconnect_at = None;
+        self.bus.caption(Speaker::Kratos, GAVE_UP, false);
+        self.enqueue_speech(GAVE_UP.into());
+    }
+
+    /// Tell a new session about the task the previous one was working on.
+    fn recap_lost_task(&mut self, resumed: bool) {
+        // a call still running would be repeated: the recap follows its result
+        let Some(t) = self.task.as_mut().filter(|t| t.lost && t.running() && t.in_flight.is_empty()) else { return };
+        t.lost = false;
+        if t.recaps >= MAX_RECAPS {
+            self.give_up_task();
+            return;
+        }
+        t.recaps += 1;
+        t.seen = Instant::now();
+        let lead = if resumed {
+            "The voice link dropped for a moment. Carry on with the task in progress and finish it, without asking again."
+        } else {
+            "The voice link was reset and you remember nothing from before. Finish this task now without asking again, and do not repeat what is already done."
+        };
+        let text = format!("(KRATOS system note: {lead})\n{}", t.recap());
+        tracing::info!("voice link back: carrying on the task in progress");
+        self.live_send(LinkIn::Note(text));
+        self.expect_reply();
+    }
+
+    /// The task watchdog: a running task with nothing happening is nudged,
+    /// silently, a few times; then it ends with a sentence.
+    fn watch_task(&mut self, now: Instant) {
+        let speaking = self.turn.responding || self.tts_inflight > 0 || self.player.as_ref().is_some_and(|p| !p.is_idle());
+        let busy = speaking || self.turn.awaiting_reply || self.turn.tools_running > 0 || self.gate.mode() == SafetyMode::Stopped;
+        if busy || !self.live.as_ref().is_some_and(|l| l.ready) {
+            return;
+        }
+        let Some(t) = self.task.as_mut().filter(|t| t.running()) else { return };
+        let quiet = now.saturating_duration_since(t.seen);
+        if quiet < WATCHDOG_IDLE || (!t.in_flight.is_empty() && quiet < LATE_TOOL_WAIT) {
+            return;
+        }
+        if t.nudges >= MAX_WATCHDOG_NUDGES {
+            self.give_up_task();
+            return;
+        }
+        t.nudges += 1;
+        t.seen = now;
+        t.lost = false;
+        let text = format!("{WATCHDOG_NOTE}\n{}", t.recap());
+        tracing::info!("voice link: the task stalled, nudging the model");
+        self.live_send(LinkIn::Note(text));
+        self.expect_reply();
+    }
+
+    fn expect_reply(&mut self) {
+        self.turn.awaiting_reply = true;
+        self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
+    }
+
     /// Close a session the server is retiring and, while listening, open a
     /// fresh one right away.
     fn recycle_live(&mut self) {
         self.close_live();
-        if self.listen.is_some() {
+        if let Some(t) = self.task.as_mut() {
+            t.lost = true;
+        }
+        if self.listen.is_some() || self.task_running() {
             self.reconnect_at = Some(Instant::now());
         }
     }
@@ -3320,14 +3817,30 @@ impl Worker {
             && self.live_nudges < 2
             && kratos_core::announce::promises_action(&reply);
         self.live_nudges = if nudge { self.live_nudges + 1 } else { 0 };
-        if !cut {
-            self.live_resumes = 0;
+        if !cut && self.turn.tools_running == 0 && !reply.is_empty() {
+            self.settle_task(&reply);
         }
-        self.turn = LiveTurn::default();
+        let carry_on = !cut && !self.turn.tool_used && kratos_core::task::is_resume_request(&user);
+        if kratos_core::task::is_drop_request(&user) {
+            self.end_task();
+            self.host.drop_task();
+        }
+        if !cut && self.turn.tool_used {
+            if let Some((model, _)) = &self.ready_model {
+                self.strikes.remove(model);
+            }
+        }
+        // a turn can end while calls still run (cancelled and re-asked, or a model that does not wait)
+        let running = self.turn.tools_running;
+        self.turn = LiveTurn { tools_running: running, ..LiveTurn::default() };
         if nudge {
-            self.live_send(LinkIn::Text(kratos_core::announce::NUDGE.into()));
+            self.ensure_task();
+            self.live_send(LinkIn::Note(kratos_core::announce::NUDGE.into()));
             self.turn.awaiting_reply = true;
             self.turn.reply_deadline = Some(Instant::now() + REPLY_WAIT);
+            return;
+        }
+        if carry_on && self.resume_stored_task() {
             return;
         }
         // A directive typed over the answer that just ended is next.
@@ -3346,9 +3859,30 @@ impl Worker {
         }
     }
 
+    /// A protocol close (1008/1007) right after setup, twice, means this model
+    /// cannot carry the task: stop preferring it.
+    fn strike_model(&mut self, error: Option<&str>) {
+        let Some((model, ready)) = self.ready_model.take() else { return };
+        if !error.is_some_and(|e| e.contains("(1008)") || e.contains("(1007)")) || ready.elapsed() > MODEL_STRIKE_WINDOW {
+            return;
+        }
+        let strikes = self.strikes.entry(model.clone()).or_insert(0);
+        *strikes = strikes.saturating_add(1);
+        if *strikes >= 2 && self.preferred_model.as_deref() == Some(model.as_str()) {
+            tracing::warn!("voice link: {model} keeps closing the session; trying another model");
+            self.preferred_model = None;
+        }
+    }
+
     fn on_live_closed(&mut self, error: Option<String>) {
         let was_ready = self.live.as_ref().is_some_and(|l| l.ready);
         self.live = None;
+        // a handle that leads straight into a protocol close is not used again
+        let refused = error.as_deref().is_some_and(|e| e.contains("(1008)") || e.contains("(1007)"));
+        if refused && self.resumed_session && self.ready_model.as_ref().is_some_and(|(_, at)| at.elapsed() < MODEL_STRIKE_WINDOW) {
+            self.resume = None;
+        }
+        self.strike_model(error.as_deref());
         // Typed directives the link never got to answer go to the host.
         let mut unanswered = Vec::new();
         if !self.turn.responding {
@@ -3363,17 +3897,30 @@ impl Worker {
         let mid_turn = self.turn.in_progress();
         if mid_turn {
             // a dropped link never ends the task: the next session carries it on
-            let asked = self.turn.captions.user_text();
-            if error.is_some() && !asked.trim().is_empty() {
-                self.live_resume = Some((asked, Instant::now()));
+            if error.is_some() && !self.turn.captions.user_text().is_empty() {
+                self.ensure_task();
             }
+            self.turn.tools_running = 0;
             self.finish_live_turn(true);
         }
+        if let Some(t) = self.task.as_mut() {
+            t.lost = true;
+        }
+        // the dead session's calls are no longer this turn's business
+        self.turn.tools_running = 0;
         for text in unanswered {
             self.answer_typed(text);
         }
         let Some(l) = &self.listen else {
-            if let (Some(err), true) = (error, mid_turn) {
+            if self.task_running() {
+                // the microphone is closed but the work is not finished
+                if self.reconnect.failures() >= MAX_RECONNECTS {
+                    self.give_up_task();
+                } else {
+                    let delay = self.reconnect.next_delay().min(Duration::from_secs(10));
+                    self.reconnect_at = Some(Instant::now() + delay);
+                }
+            } else if let (Some(err), true) = (error, mid_turn) {
                 self.report_error("Voice link dropped", err);
             }
             return;
@@ -3451,6 +3998,10 @@ mod tests {
         utterances: Mutex<Vec<String>>,
         tools: Mutex<Vec<(String, Value)>>,
         live_turns: Mutex<Vec<(String, String)>>,
+        /// How long a tool call takes.
+        tool_delay_ms: u64,
+        /// An unfinished task from an earlier run.
+        stored: Option<ActiveTask>,
         /// Scripted platform recognizer: `None` = the platform has none.
         system_script: Option<Vec<SystemSttEvent>>,
         system_starts: AtomicUsize,
@@ -3464,6 +4015,7 @@ mod tests {
         }
         fn tool_call(&self, name: &str, args: &Value) -> Value {
             self.tools.lock().unwrap().push((name.to_string(), args.clone()));
+            std::thread::sleep(Duration::from_millis(self.tool_delay_ms));
             json!({ "ok": true, "summary": "CPU 12%, memory 41%" })
         }
         fn tool_declarations(&self) -> Vec<Value> {
@@ -3473,6 +4025,9 @@ mod tests {
         }
         fn system_prompt(&self) -> String {
             "You are KRATOS.".into()
+        }
+        fn stored_task(&self) -> Option<ActiveTask> {
+            self.stored.clone()
         }
         fn on_live_turn(&self, user: &str, reply: &str) {
             self.live_turns.lock().unwrap().push((user.to_string(), reply.to_string()));
@@ -4103,6 +4658,8 @@ mod tests {
             key: "test-key".into(),
             configured_model: "bad-model".into(),
             preferred_model: None,
+            demoted: Vec::new(),
+            resume: None,
             voice: "Charon".into(),
             language: "auto".into(),
             endpoint,
@@ -4134,7 +4691,10 @@ mod tests {
             matches!(&events[0], LiveOut::Fallback { model, error } if model == "models/bad-model" && error.contains("not found")),
             "{events:?}"
         );
-        assert!(events.iter().any(|e| matches!(e, LiveOut::Ready { model } if model == realtime::FALLBACK_LIVE_MODELS[0])), "{events:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, LiveOut::Ready { model, .. } if model == realtime::FALLBACK_LIVE_MODELS[0])),
+            "{events:?}"
+        );
         assert!(events.iter().any(|e| matches!(e, LiveOut::ToolStarted { name } if name == "capability")));
         assert!(events.iter().any(|e| matches!(e, LiveOut::ToolFinished { ok: true, .. })));
         assert!(events.iter().any(|e| matches!(e, LiveOut::Audio { samples, rate: 24_000 } if samples.len() == 4_800)));
@@ -4750,5 +5310,302 @@ mod tests {
             events.iter().any(|e| matches!(e, KratosEvent::Toast { text, .. } if text.contains("Privacy & security › Speech"))),
             "{events:?}"
         );
+    }
+
+    /// A Live server driven by `script(connection, message)`; returns everything
+    /// it was sent once `connections` sessions ended.
+    fn scripted_server(
+        connections: usize,
+        script: impl Fn(usize, &Value) -> Vec<Value> + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<(usize, Value)>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let mut seen = Vec::new();
+                for connection in 0..connections {
+                    let accepted = tokio::time::timeout(Duration::from_secs(15), listener.accept()).await;
+                    let Ok(Ok((tcp, _))) = accepted else { break };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else { continue };
+                    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+                        if msg.is_close() {
+                            break;
+                        }
+                        let Ok(text) = msg.to_text() else { continue };
+                        let Ok(value) = serde_json::from_str::<Value>(text) else { continue };
+                        seen.push((connection, value.clone()));
+                        for reply in script(connection, &value) {
+                            if let Some(reason) = reply.get("close").and_then(Value::as_str) {
+                                let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: 1008.into(),
+                                    reason: reason.to_string().into(),
+                                };
+                                let _ = ws.send(tokio_tungstenite::tungstenite::Message::Close(Some(frame))).await;
+                                break;
+                            }
+                            let _ = ws.send(tokio_tungstenite::tungstenite::Message::Text(reply.to_string().into())).await;
+                        }
+                    }
+                }
+                seen
+            })
+        });
+        (format!("ws://{addr}/ws"), handle)
+    }
+
+    fn call_frame(id: &str) -> Value {
+        json!({ "toolCall": { "functionCalls": [{ "id": id, "name": "capability", "args": { "id": "system_monitor" } }] } })
+    }
+
+    fn live_plan(endpoint: String) -> LinkPlan {
+        LinkPlan {
+            key: "test-key".into(),
+            configured_model: "test-live-model".into(),
+            preferred_model: None,
+            demoted: Vec::new(),
+            resume: None,
+            voice: "Charon".into(),
+            language: "auto".into(),
+            endpoint,
+            silence_ms: 1_000,
+        }
+    }
+
+    /// Read the link thread's events until `done` says so.
+    fn events_until(rx: &Receiver<Msg>, done: impl Fn(&LiveOut) -> bool) -> Vec<LiveOut> {
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Msg::Live { event, .. }) = rx.recv_timeout(Duration::from_millis(100)) {
+                let stop = done(&event);
+                events.push(event);
+                if stop {
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn a_note_waits_for_the_pending_call_to_be_answered() {
+        let (endpoint, server) = scripted_server(1, |_, msg| {
+            if msg.get("setup").is_some() {
+                vec![json!({ "setupComplete": {} }), call_frame("call-1")]
+            } else if msg.get("clientContent").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost { tool_delay_ms: 300, ..MockHost::default() });
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host, tx, Arc::default()).expect("link thread");
+        events_until(&rx, |e| matches!(e, LiveOut::ToolStarted { .. }));
+        link.tx.send(LinkIn::Note("carry on".into())).unwrap();
+        events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        let order: Vec<&str> =
+            seen.iter().filter_map(|(_, v)| ["toolResponse", "clientContent"].into_iter().find(|k| v.get(*k).is_some())).collect();
+        assert_eq!(order, ["toolResponse", "clientContent"], "text during a call cancels it: {seen:?}");
+    }
+
+    #[test]
+    fn a_cancelled_call_the_model_asks_for_again_runs_once() {
+        let (endpoint, server) = scripted_server(1, |_, msg| {
+            if msg.get("setup").is_some() {
+                // what the service does when text arrives during a call
+                vec![
+                    json!({ "setupComplete": {} }),
+                    call_frame("call-1"),
+                    json!({ "toolCallCancellation": { "ids": ["call-1"] } }),
+                    call_frame("call-2"),
+                ]
+            } else if msg.get("toolResponse").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost { tool_delay_ms: 300, ..MockHost::default() });
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host.clone(), tx, Arc::default()).expect("link thread");
+        events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(host.tools.lock().unwrap().len(), 1, "the action is not repeated");
+        let ids: Vec<&str> = seen.iter().filter_map(|(_, v)| v.pointer("/toolResponse/functionResponses/0/id")?.as_str()).collect();
+        assert_eq!(ids, ["call-2"], "only the live id is answered");
+    }
+
+    #[test]
+    fn an_id_from_an_earlier_session_is_never_left_unanswered() {
+        let shared = Arc::new(Mutex::new(LinkShared::default()));
+        shared.lock().unwrap().admit("call-1"); // an earlier session took it and dropped
+        let (endpoint, server) = scripted_server(1, |_, msg| {
+            if msg.get("setup").is_some() {
+                vec![json!({ "setupComplete": {} }), call_frame("call-1")]
+            } else if msg.get("toolResponse").is_some() {
+                vec![json!({ "serverContent": { "turnComplete": true } })]
+            } else {
+                Vec::new()
+            }
+        });
+        let host = Arc::new(MockHost::default());
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let link = spawn_live_link(1, live_plan(endpoint), host.clone(), tx, shared).expect("link thread");
+        events_until(&rx, |e| matches!(e, LiveOut::TurnComplete));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        assert!(host.tools.lock().unwrap().is_empty(), "not run a second time");
+        assert_eq!(seen[1].1.pointer("/toolResponse/functionResponses/0/response/ok"), Some(&json!(false)), "{seen:?}");
+    }
+
+    #[test]
+    fn a_thought_summary_in_the_transcription_is_neither_captioned_nor_logged() {
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, _link, events) = worker_with_link(host.clone());
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::User, text: "open whatsapp".into() });
+        for text in
+            ["Opening WhatsApp. ", "**Verifying app launch status** \\n\\nSince my last attempt ", "yielded a null trace, I will check."]
+        {
+            w.on_live(LiveOut::Transcript { who: TranscriptSource::Model, text: text.into() });
+        }
+        w.on_live(LiveOut::TurnComplete);
+        assert_eq!(host.live_turns.lock().unwrap().as_slice(), [("open whatsapp".to_string(), "Opening WhatsApp.".to_string())]);
+        for event in events.try_iter() {
+            if let KratosEvent::Caption { text, .. } = event {
+                assert!(!text.contains("Verifying") && !text.contains("null trace"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_model_the_server_keeps_closing_is_tried_last() {
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, _link, _events) = worker_with_link(host);
+        let closed = || Some("live session closed by server: Requested entity was not found. (1008)".to_string());
+        for _ in 0..2 {
+            w.on_live(LiveOut::Ready { model: "models/shaky".into(), resumed: false });
+            w.on_live_closed(closed());
+        }
+        assert_eq!(w.preferred_model, None);
+        assert_eq!(w.strikes.get("models/shaky"), Some(&2));
+    }
+
+    fn notes(sent: &[LinkIn]) -> Vec<String> {
+        sent.iter().filter_map(|m| if let LinkIn::Note(text) = m { Some(text.clone()) } else { None }).collect()
+    }
+
+    /// A worker that just started running a tool for `request`.
+    fn working_on(host: Arc<MockHost>, request: &str) -> LinkedWorker {
+        let (mut w, msgs, link, events) = worker_with_link(host);
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::User, text: request.into() });
+        w.on_live(LiveOut::ToolStarted { name: "capability".into() });
+        w.on_live(LiveOut::Run { name: "capability".into() });
+        (w, msgs, link, events)
+    }
+
+    fn reconnect(w: &mut Worker) -> tokio::sync::mpsc::UnboundedReceiver<LinkIn> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        w.live = Some(LiveLink { id: 2, tx, ready: false, going_away: false, cancelled: Arc::default() });
+        w.on_live(LiveOut::Ready { model: "m".into(), resumed: false });
+        rx
+    }
+
+    #[test]
+    fn a_dropped_link_recaps_the_task_after_the_running_call_finished() {
+        let (mut w, _m, _link, _e) = working_on(Arc::new(MockHost::default()), "open notepad and write a note");
+        w.on_live_closed(Some("socket reset".into()));
+        assert_eq!(w.turn.tools_running, 0, "the dead session's call no longer counts");
+        let mut link = reconnect(&mut w);
+        assert!(notes(&link_messages(&mut link)).is_empty(), "not while the call may still land");
+        w.step_done("capability", Some(("capability: Notepad is open", true)), false);
+        let sent = notes(&link_messages(&mut link));
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("open notepad and write a note") && sent[0].contains("Notepad is open"), "{}", sent[0]);
+    }
+
+    #[test]
+    fn a_stalled_task_is_nudged_three_times_then_says_so() {
+        let (mut w, _m, mut link, events) = working_on(Arc::new(MockHost::default()), "send the report");
+        w.on_live(LiveOut::ToolFinished { name: "capability".into(), ok: true });
+        w.step_done("capability", Some(("capability: draft ready", true)), false);
+        w.turn = LiveTurn::default();
+        link_messages(&mut link);
+        let mut now = Instant::now();
+        w.watch_task(now);
+        assert!(notes(&link_messages(&mut link)).is_empty(), "not before the idle time");
+        for nudge in 1..=MAX_WATCHDOG_NUDGES {
+            now += WATCHDOG_IDLE + Duration::from_secs(1);
+            w.watch_task(now);
+            assert_eq!(notes(&link_messages(&mut link)).len(), 1, "nudge {nudge}");
+            w.turn = LiveTurn::default();
+        }
+        now += WATCHDOG_IDLE + Duration::from_secs(1);
+        w.watch_task(now);
+        assert!(w.task.is_none());
+        assert!(events.try_iter().any(|e| matches!(e, KratosEvent::Caption { text, .. } if text == GAVE_UP)));
+    }
+
+    #[test]
+    fn a_question_or_new_talk_is_not_nudged_and_a_hard_stop_ends_the_task() {
+        let (mut w, _m, mut link, _e) = working_on(Arc::new(MockHost::default()), "send the report");
+        w.on_live(LiveOut::ToolFinished { name: "capability".into(), ok: true });
+        w.step_done("capability", Some(("capability: two files found", true)), false);
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::Model, text: "Which file should I send?".into() });
+        w.on_live(LiveOut::TurnComplete);
+        link_messages(&mut link);
+        w.watch_task(Instant::now() + WATCHDOG_IDLE * 2);
+        assert!(notes(&link_messages(&mut link)).is_empty(), "waiting on the user");
+        // the answer re-arms the same task
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::User, text: "the second one".into() });
+        w.on_live(LiveOut::ToolStarted { name: "capability".into() });
+        let task = &w.task.as_ref().unwrap().task;
+        assert_eq!(task.request, "send the report");
+        assert!(task.recap().contains("the user answered: the second one"), "{}", task.recap());
+        w.gate.hard_stop();
+        w.check_halt();
+        assert!(w.task.is_none() && w.resume.is_none());
+    }
+
+    #[test]
+    fn carry_on_sends_the_stored_task_to_the_model() {
+        let mut stored = ActiveTask::new("tidy the downloads folder");
+        stored.record("files: listed 40 files", true);
+        let host = Arc::new(MockHost { stored: Some(stored), ..MockHost::default() });
+        let (mut w, _m, mut link, _e) = worker_with_link(host);
+        w.live_text("carry on".into());
+        let sent = link_messages(&mut link);
+        assert!(!sent.iter().any(|m| matches!(m, LinkIn::Text(_))), "the two words alone tell the model nothing");
+        let sent = notes(&sent);
+        assert!(sent[0].contains("tidy the downloads folder") && sent[0].contains("listed 40 files"), "{}", sent[0]);
+    }
+
+    #[test]
+    fn a_refused_resume_handle_falls_back_to_a_fresh_session() {
+        let (endpoint, server) = scripted_server(2, |connection, msg| match msg.get("setup") {
+            Some(_) if connection == 0 => vec![json!({ "close": "BidiGenerateContent session not found" })],
+            Some(_) => {
+                vec![json!({ "setupComplete": {} }), json!({ "sessionResumptionUpdate": { "newHandle": "h-2", "resumable": true } })]
+            }
+            None => Vec::new(),
+        });
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let mut plan = live_plan(endpoint);
+        plan.resume = Some(("models/test-live-model".into(), "h-1".into()));
+        let link = spawn_live_link(1, plan, Arc::new(MockHost::default()), tx, Arc::default()).expect("link thread");
+        let events = events_until(&rx, |e| matches!(e, LiveOut::Resumption { .. }));
+        link.tx.send(LinkIn::Close).unwrap();
+        let seen = server.join().unwrap();
+        assert!(matches!(events[0], LiveOut::ResumeRefused), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, LiveOut::Ready { resumed: false, .. })), "{events:?}");
+        assert!(matches!(events.last(), Some(LiveOut::Resumption { handle }) if handle == "h-2"), "{events:?}");
+        assert_eq!(seen[0].1.pointer("/setup/sessionResumption/handle"), Some(&json!("h-1")));
+        assert_eq!(seen[1].1.pointer("/setup/sessionResumption"), Some(&json!({})));
     }
 }
