@@ -7,6 +7,8 @@ import app.kratos.mobile.link.LinkException
 import app.kratos.mobile.link.LinkSession
 import app.kratos.mobile.link.PhoneHandshake
 import app.kratos.mobile.link.newLinkHttp
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -31,11 +33,12 @@ class LinkSessionTest {
     private val server = MockWebServer()
     private val psk = ByteArray(32) { 7 }
 
-    @Volatile private var pcSide: WebSocket? = null
+    /** Counted down when the stand-in's end of the socket is gone. */
+    private val hungUp = CountDownLatch(1)
 
-    /** The stand-in lets go of its socket first: the server gives up with an error if one is still being read. */
+    /** The server gives its sockets half a second to end and then fails the test: on a busy machine, wait for ours first. */
     @After fun stop() {
-        pcSide?.cancel()
+        hungUp.await(5, TimeUnit.SECONDS)
         server.close()
     }
 
@@ -43,7 +46,8 @@ class LinkSessionTest {
     private fun pc(hello: ((WebSocket) -> Unit)? = null, linked: (send: (ByteArray) -> Unit) -> Unit = {}) {
         val listener = object : WebSocketListener() {
             private var keys: FrameCipher? = null
-            override fun onOpen(webSocket: WebSocket, response: Response) { pcSide = webSocket }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = hungUp.countDown()
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val m = JSONObject(text)
                 if (m.optString("t") == "hello") {
@@ -59,7 +63,7 @@ class LinkSessionTest {
                     linked { plain -> val f = keys!!.seal(plain); webSocket.send(f.toByteString(0, f.size)) }
                 }
             }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {}
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = hungUp.countDown()
         }
         server.enqueue(MockResponse.Builder().webSocketUpgrade(listener).build())
         server.start()

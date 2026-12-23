@@ -89,8 +89,15 @@ fun PairSheet(link: PairingLink, pairedWith: String?, samePc: Boolean, busy: Boo
                     }
                     if (samePc) Text("You are already paired with this PC. Pairing again renews the link.", color = K.sub, style = T.body)
                     else if (pairedWith != null) Text("This replaces the pairing with $pairedWith.", color = K.warn, style = T.body)
-                    Points("Your phone will be able to:", listOf("Ask the PC to do things", "See its screen", "Share the clipboard"))
-                    Points("Your PC will be able to:", listOf("Notify and ring this phone", "Set timers and alarms here", "Open apps and use the torch"), "You can switch each one off.")
+                    Text("From here you can give the PC tasks, see its screen and share the clipboard.", color = K.text, style = T.body)
+                    Points(
+                        "Your phone will be able to:",
+                        listOf(
+                            "Show notifications and read messages aloud", "Ring, set timers and alarms", "Use the torch, open apps, change the volume and read the battery level",
+                            "Start calls (you press Call)", "Open links and use the clipboard. These start switched off.",
+                        ),
+                        "You can switch each one off.",
+                    )
                     Text("You can unpair at any time.", color = K.sub, style = T.body)
                 }
                 if (!read) Fade(top = false, Modifier.align(Alignment.BottomCenter), K.surface)
