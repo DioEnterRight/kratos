@@ -272,7 +272,8 @@ $sums = foreach ($name in 'kratos.exe', 'kratos.com') {
 if ((Get-PeSubsystem $exe) -ne 2) { Write-Warn 'kratos.exe is not a GUI-subsystem binary; a double-click would open a console.' }
 if ((Get-PeSubsystem $com) -ne 3) { Write-Warn 'kratos.com is not a console-subsystem binary; shells would not wait for it.' }
 $sizeMb = [math]::Round((Get-Item $exe).Length / 1048576, 2)
-if ($sizeMb -gt 22) { Write-Warn "kratos.exe is $sizeMb MB, above the 22 MB budget." }
+# the same budget as .github/workflows/build-windows.yml
+if ($sizeMb -gt 16.5) { Write-Warn "kratos.exe is $sizeMb MB, above the 16.5 MB budget." }
 $info = (Get-Item $exe).VersionInfo
 if ($info.ProductName -eq 'KRATOS') {
     Write-Note "embedded version resource: $($info.ProductName) $($info.ProductVersion)"

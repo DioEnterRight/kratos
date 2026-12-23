@@ -18,14 +18,19 @@ const LIVE_ENDPOINT: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /// Live models tried in order after the configured one when session setup
-/// fails because a preview model was renamed, retired or is not enabled for
-/// the key's project.
-pub const FALLBACK_LIVE_MODELS: [&str; 4] = [
-    "models/gemini-2.5-flash-native-audio-preview-12-2025",
-    "models/gemini-2.5-flash-native-audio-preview-09-2025",
-    "models/gemini-live-2.5-flash-preview",
-    "models/gemini-2.0-flash-live-001",
-];
+/// fails because a model was renamed, retired or is not enabled for the key's
+/// project: stable ones first, the legacy preview last.
+pub const FALLBACK_LIVE_MODELS: [&str; 4] =
+    ["models/gemini-live-1", "models/gemini-4-live", "models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"];
+
+/// Models that keep talking while a tool call runs unless told to wait. The
+/// engine answers calls in order, so these are told to block. The extended
+/// thinking and duplex variants only work without blocking.
+fn async_tools_by_default(model: &str) -> bool {
+    let name = model.trim_start_matches("models/");
+    ["gemini-live-1", "gemini-4-live", "gemini-3.8-live"].iter().any(|family| name.starts_with(family))
+        && !["extended-thinking", "translate"].iter().any(|variant| name.contains(variant))
+}
 
 /// `gemini-2.5-flash` → `models/gemini-2.5-flash`; already-prefixed names and
 /// surrounding whitespace are normalised.
@@ -45,7 +50,10 @@ pub fn live_model_candidates(preferred: Option<&str>, configured: &str) -> Vec<S
     let mut out: Vec<String> = Vec::new();
     let all = preferred.into_iter().chain(std::iter::once(configured)).chain(FALLBACK_LIVE_MODELS.iter().copied());
     for model in all {
-        let m = normalize_model_name(model);
+        let mut m = normalize_model_name(model);
+        if kratos_core::config::is_retired_live_model(&m) {
+            m = FALLBACK_LIVE_MODELS[0].to_string();
+        }
         if !m.is_empty() && !out.contains(&m) {
             out.push(m);
         }
@@ -93,6 +101,8 @@ pub struct LiveConfig {
     pub endpoint_base: String,
     /// End-of-speech silence in ms (`[voice].patience_ms`).
     pub silence_ms: u32,
+    /// Handle of the session to carry on (`sessionResumptionUpdate.newHandle`).
+    pub resume: Option<String>,
 }
 
 impl LiveConfig {
@@ -108,6 +118,7 @@ impl LiveConfig {
             tools: Vec::new(),
             endpoint_base: LIVE_ENDPOINT.to_string(),
             silence_ms: kratos_core::config::PATIENCE_DEFAULT_MS,
+            resume: None,
         }
     }
 
@@ -152,11 +163,22 @@ pub fn setup_message(cfg: &LiveConfig) -> Value {
             }
         }
     });
+    // asking for resumption makes the server send handles
+    setup["sessionResumption"] = match &cfg.resume {
+        Some(handle) => json!({ "handle": handle }),
+        None => json!({}),
+    };
     if !cfg.system_prompt.trim().is_empty() {
         setup["systemInstruction"] = json!({ "parts": [{ "text": cfg.system_prompt }] });
     }
     if !cfg.tools.is_empty() {
-        setup["tools"] = json!([{ "functionDeclarations": cfg.tools }]);
+        let mut tools = cfg.tools.clone();
+        if async_tools_by_default(&cfg.model) {
+            for tool in &mut tools {
+                tool["behavior"] = json!("BLOCKING");
+            }
+        }
+        setup["tools"] = json!([{ "functionDeclarations": tools }]);
     }
     json!({ "setup": setup })
 }
@@ -227,6 +249,10 @@ pub enum LiveEvent {
     Interrupted,
     /// The server will close soon; reconnect before the deadline.
     GoAway,
+    /// A handle a later session can resume this one with.
+    Resumption {
+        handle: String,
+    },
     Closed,
 }
 
@@ -271,11 +297,9 @@ pub fn parse_server_message(value: &Value) -> Vec<LiveEvent> {
                         events.push(LiveEvent::Audio { pcm16le: bytes, mime });
                     }
                 }
-            } else if let Some(text) = part.get("text").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    events.push(LiveEvent::Transcript { who: TranscriptSource::Model, text: text.to_string() });
-                }
             }
+            // Text parts are never speech here (sessions are audio): they carry
+            // the model's reasoning. What was said is `outputTranscription`.
         }
     }
     if value.pointer("/serverContent/interrupted").and_then(Value::as_bool) == Some(true) {
@@ -295,6 +319,12 @@ pub fn parse_server_message(value: &Value) -> Vec<LiveEvent> {
     }
     if let Some(ids) = value.pointer("/toolCallCancellation/ids").and_then(Value::as_array) {
         events.push(LiveEvent::ToolCancel { ids: ids.iter().filter_map(|v| v.as_str().map(str::to_string)).collect() });
+    }
+    if let Some(update) = value.get("sessionResumptionUpdate") {
+        let handle = update.get("newHandle").and_then(Value::as_str).unwrap_or("");
+        if update.get("resumable").and_then(Value::as_bool) == Some(true) && !handle.is_empty() {
+            events.push(LiveEvent::Resumption { handle: handle.to_string() });
+        }
     }
     if value.get("goAway").is_some() {
         events.push(LiveEvent::GoAway);
@@ -450,6 +480,18 @@ impl LiveSink {
 
     pub async fn send_audio(&mut self, pcm16le: &[u8], rate: u32) -> Result<(), String> {
         self.send_json(audio_chunk_message(pcm16le, rate)).await
+    }
+
+    /// A WebSocket ping: keeps an idle session (and the NAT on the way) open.
+    pub async fn ping(&mut self) -> Result<(), String> {
+        if self.closed {
+            return Err("live voice session is closed".into());
+        }
+        let result = self.sink.send(Message::Ping(Vec::new().into())).await;
+        if result.is_err() {
+            self.closed = true;
+        }
+        result.map_err(|e| format!("live voice ping failed: {e}"))
     }
 
     /// Tell the server's activity detector the microphone closed so it
@@ -837,17 +879,51 @@ mod tests {
     }
 
     #[test]
+    fn tools_block_on_the_models_that_would_keep_talking() {
+        let behavior = |model: &str| {
+            let mut cfg = LiveConfig::new("k", model, "Charon");
+            cfg.tools = vec![json!({ "name": "capability" })];
+            setup_message(&cfg)["setup"]["tools"][0]["functionDeclarations"][0]["behavior"].clone()
+        };
+        for model in ["gemini-live-1", "models/gemini-4-live", "gemini-3.8-live"] {
+            assert_eq!(behavior(model), json!("BLOCKING"), "{model}");
+        }
+        for model in ["gemini-3.1-flash-live-preview", "gemini-3.8-live-extended-thinking", "gemini-live-duplex-1"] {
+            assert_eq!(behavior(model), Value::Null, "{model}");
+        }
+    }
+
+    #[test]
     fn model_candidates_dedupe_and_prefer_last_good() {
         let c = live_model_candidates(None, "gemini-2.5-flash-native-audio-preview-12-2025");
-        assert_eq!(c[0], "models/gemini-2.5-flash-native-audio-preview-12-2025");
+        assert_eq!(c[0], kratos_core::config::DEFAULT_LIVE_MODEL, "a retired default is replaced: it breaks on tool calls");
+        assert!(c.iter().all(|m| !m.contains("native-audio")), "{c:?}");
+        let old = "[voice]\ngemini_model = \"gemini-2.5-flash-native-audio-preview-09-2025\"\n";
+        assert_eq!(kratos_core::KratosConfig::from_toml(old).unwrap().voice.gemini_model, FALLBACK_LIVE_MODELS[0]);
         assert_eq!(c.len(), FALLBACK_LIVE_MODELS.len(), "configured model already in the list must not repeat: {c:?}");
         let c = live_model_candidates(Some("models/gemini-live-2.5-flash-preview"), "my-custom-live");
         assert_eq!(c[0], "models/gemini-live-2.5-flash-preview");
         assert_eq!(c[1], "models/my-custom-live");
-        assert_eq!(c.len(), FALLBACK_LIVE_MODELS.len() + 1);
-        assert_eq!(c.last().map(String::as_str), Some("models/gemini-2.0-flash-live-001"));
+        assert_eq!(c.len(), FALLBACK_LIVE_MODELS.len() + 2);
+        assert_eq!(c.last().map(String::as_str), FALLBACK_LIVE_MODELS.last().copied());
         assert_eq!(normalize_model_name("  tunedModels/x "), "tunedModels/x");
         assert!(live_model_candidates(Some(""), "").iter().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn model_reasoning_is_never_a_transcript() {
+        // the shape of a real leaked frame
+        let frame = json!({ "serverContent": {
+            "modelTurn": { "parts": [
+                { "text": "**Inspecting current screen state** \\n\\nI must avoid repeating the action.", "thought": true },
+                { "text": "Since my last attempt yielded a null trace, I will check." }
+            ] },
+            "outputTranscription": { "text": "Opening WhatsApp." }
+        } });
+        assert_eq!(
+            parse_server_message(&frame),
+            [LiveEvent::Transcript { who: TranscriptSource::Model, text: "Opening WhatsApp.".into() }]
+        );
     }
 
     #[test]

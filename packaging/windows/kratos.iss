@@ -1,0 +1,344 @@
+; KRATOS installer for Windows (Inno Setup 6.6 or newer, x64, per user, no administrator rights).
+;
+; CI compiles it (.github/workflows/build-windows.yml):
+;   ISCC /DAppVersion=1.2.3 /DBinDir=<folder with kratos.exe, kratos.com, THIRD-PARTY-NOTICES.txt, wizard.png>
+;        /DOutputDir=<folder> packaging\windows\kratos.iss
+;
+; Upgrades run in place: a running KRATOS from the install folder is asked to quit, then
+; started again. Uninstalling keeps %APPDATA%\Kratos unless the user chooses to delete it.
+
+#ifndef AppVersion
+  #error Pass /DAppVersion=x.y.z
+#endif
+#ifndef AppNumericVersion
+  #define AppNumericVersion AppVersion
+#endif
+#ifndef BinDir
+  #error Pass /DBinDir=<folder with the built binaries>
+#endif
+#ifndef OutputDir
+  #define OutputDir BinDir
+#endif
+
+#define AppName "KRATOS"
+#define Publisher "Kratos contributors"
+#define Url "https://github.com/DioEnterRight/kratos"
+; Never change: upgrades and uninstall find the installation by this id.
+#define AppGuid "7B0E5C52-3A1F-4C8B-9D6E-2F4A8C91D5E3"
+
+[Setup]
+AppId={{{#AppGuid}}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#Publisher}
+AppPublisherURL={#Url}
+AppSupportURL={#Url}/issues
+AppUpdatesURL={#Url}/releases
+AppCopyright=Copyright (c) {#Publisher}
+VersionInfoVersion={#AppNumericVersion}
+VersionInfoProductVersion={#AppNumericVersion}
+VersionInfoProductTextVersion={#AppVersion}
+VersionInfoCompany={#Publisher}
+VersionInfoProductName={#AppName}
+VersionInfoDescription={#AppName} Setup
+
+PrivilegesRequired=lowest
+DefaultDirName={autopf}\{#AppName}
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+
+DisableWelcomePage=yes
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+DisableReadyPage=yes
+WizardStyle=modern dynamic
+SetupIconFile=..\..\crates\kratos-app\assets\kratos.ico
+WizardImageFile={#BinDir}\wizard.png
+WizardImageFileDynamicDark={#BinDir}\wizard.png
+WizardSmallImageFile={#BinDir}\wizard.png
+WizardSmallImageFileDynamicDark={#BinDir}\wizard.png
+
+UninstallDisplayIcon={app}\kratos.exe
+UninstallDisplayName={#AppName}
+Compression=lzma2/max
+SolidCompression=yes
+OutputDir={#OutputDir}
+OutputBaseFilename=kratos-setup
+SetupLogging=yes
+; Running copies are closed by [Code] below, so KRATOS can quit on its own terms.
+CloseApplications=no
+
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
+Name: "startup"; Description: "&Start KRATOS when I sign in to Windows"; Flags: unchecked
+
+[Files]
+Source: "{#BinDir}\kratos.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\kratos.com"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\kratos.exe"; WorkingDir: "{app}"; Comment: "KRATOS desktop assistant"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\kratos.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Run]
+; The installer always runs kratos.exe, never kratos.com: the launcher owns the hidden console it
+; gets here and would wait for Enter forever.
+; KRATOS writes its own Run entry, so the installer and Settings always agree. Skipped on an
+; upgrade that already had the task: the user may have switched it off inside KRATOS since.
+Filename: "{app}\kratos.exe"; Parameters: "startup enable"; Tasks: startup; Check: StartupNewlyChosen; Flags: runhidden waituntilterminated
+Filename: "{app}\kratos.exe"; Parameters: "run --minimized"; WorkingDir: "{app}"; Check: WasRunning; Flags: nowait
+Filename: "{app}\kratos.exe"; WorkingDir: "{app}"; Description: "&Launch KRATOS"; Check: not WasRunning; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: dirifempty; Name: "{app}"
+
+[Code]
+const
+  HudWindowClass = 'KratosHud';
+  { Contract with the app: the HUD window quits like the orb's Quit when it receives this
+    registered window message. Versions without it are terminated after a short wait. }
+  QuitMessage = 'KRATOS.Quit';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  ApprovedKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+  RunValue = 'Kratos';
+
+var
+  HudWasRunning, HadStartupTask, FullAccessLeft: Boolean;
+
+function RegisterWindowMessage(Name: String): LongWord;
+  external 'RegisterWindowMessageW@user32.dll stdcall';
+function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: DWORD): DWORD;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+
+function WasRunning: Boolean;
+begin
+  Result := HudWasRunning;
+end;
+
+function StartupNewlyChosen: Boolean;
+begin
+  Result := not HadStartupTask;
+end;
+
+function IsUnder(const Path, Dir: String): Boolean;
+begin
+  Result := CompareText(Copy(Path, 1, Length(Dir) + 1), AddBackslash(Dir)) = 0;
+end;
+
+{ KRATOS processes whose program file is inside Dir. With Kill they are terminated.
+  Returns their process ids as ",12,34,". }
+function KratosProcesses(const Dir: String; Kill: Boolean): String;
+var
+  Locator, Service, Items, Item: Variant;
+  Exe: String;
+  I: Integer;
+begin
+  Result := ',';
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\cimv2');
+    Items := Service.ExecQuery('SELECT * FROM Win32_Process WHERE Name = ''kratos.exe'' OR Name = ''kratos.com''');
+    for I := 0 to Items.Count - 1 do
+    begin
+      try
+        Item := Items.ItemIndex(I);
+        { null for processes this user may not inspect, e.g. an elevated one }
+        if not VarIsNull(Item.ExecutablePath) then
+        begin
+          Exe := Item.ExecutablePath;
+          if IsUnder(Exe, Dir) then
+          begin
+            Result := Result + IntToStr(Item.ProcessId) + ',';
+            if Kill then
+              Item.Terminate();
+          end;
+        end;
+      except
+        Log('KRATOS process skipped: ' + GetExceptionMessage);
+      end;
+    end;
+  except
+    Log('Cannot list processes: ' + GetExceptionMessage);
+  end;
+end;
+
+{ A program file that cannot be opened for writing is still running. }
+function InUse(const Path: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  if not FileExists(Path) then
+    Exit;
+  try
+    Stream := TFileStream.Create(Path, fmOpenReadWrite or fmShareDenyNone);
+    Stream.Free;
+  except
+    Result := True;
+  end;
+end;
+
+{ Quit the HUD, then end what is left (MCP servers, a HUD that did not answer).
+  Returns False while a program file is still locked, e.g. KRATOS runs as administrator. }
+function CloseKratos(const Dir: String): Boolean;
+var
+  Wnd: HWND;
+  Pid: DWORD;
+  Id: String;
+  I, ResultCode: Integer;
+  Killed: Boolean;
+begin
+  Wnd := FindWindowByClassName(HudWindowClass);
+  if Wnd <> 0 then
+  begin
+    GetWindowThreadProcessId(Wnd, Pid);
+    Id := ',' + IntToStr(Pid) + ',';
+    if Pos(Id, KratosProcesses(Dir, False)) > 0 then
+    begin
+      HudWasRunning := True;
+      PostMessage(Wnd, RegisterWindowMessage(QuitMessage), 0, 0);
+      for I := 1 to 25 do
+      begin
+        if Pos(Id, KratosProcesses(Dir, False)) = 0 then
+          Break;
+        Sleep(200);
+      end;
+    end;
+  end;
+
+  Killed := KratosProcesses(Dir, True) <> ',';
+  for I := 1 to 25 do
+  begin
+    if not (InUse(AddBackslash(Dir) + 'kratos.exe') or InUse(AddBackslash(Dir) + 'kratos.com')) then
+      Break;
+    Sleep(200);
+  end;
+  Result := not (InUse(AddBackslash(Dir) + 'kratos.exe') or InUse(AddBackslash(Dir) + 'kratos.com'));
+
+  { a terminated HUD cannot restore the themed mouse cursor itself }
+  if Killed and Result and FileExists(AddBackslash(Dir) + 'kratos.exe') then
+    Exec(AddBackslash(Dir) + 'kratos.exe', 'cursor restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function StillRunningMessage: String;
+begin
+  Result := 'KRATOS is still running. If it runs as administrator, hold Quit on the orb, then try again.';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Tasks: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1',
+    'Inno Setup: Selected Tasks', Tasks) then
+    HadStartupTask := Pos(',startup,', ',' + Tasks + ',') > 0;
+  if not CloseKratos(ExpandConstant('{app}')) then
+    Result := StillRunningMessage;
+end;
+
+{ Full access is a scheduled task that starts KRATOS as administrator. }
+function FullAccessPointsAt(const Dir: String): Boolean;
+var
+  Service, Task: Variant;
+  Xml: String;
+begin
+  Result := False;
+  try
+    Service := CreateOleObject('Schedule.Service');
+    Service.Connect();
+    Task := Service.GetFolder('\KRATOS').GetTask('FullAccess');
+    Xml := Task.Xml;
+    Result := Pos(Lowercase(AddBackslash(Dir)), Lowercase(Xml)) > 0;
+  except
+    { no such task }
+  end;
+end;
+
+{ Remove the task when it points at this installation. schtasks succeeds when the uninstaller
+  already has the rights; otherwise an interactive uninstall lets KRATOS ask for approval.
+  A silent one never prompts: it records what is left and carries on. }
+procedure RemoveFullAccess(const Dir: String);
+var
+  ResultCode: Integer;
+begin
+  if not FullAccessPointsAt(Dir) then
+    Exit;
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /F /TN "KRATOS\FullAccess"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if FullAccessPointsAt(Dir) and not UninstallSilent then
+    Exec(AddBackslash(Dir) + 'kratos.exe', 'full-access off', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  FullAccessLeft := FullAccessPointsAt(Dir);
+  if FullAccessLeft then
+    Log('Full access task KRATOS\FullAccess was not removed: that needs administrator rights.')
+  else
+    Log('Full access task removed.');
+end;
+
+{ The last thing the user can read after an uninstall that had to leave the task behind. }
+procedure ReportLeftover;
+var
+  Note, Data: String;
+begin
+  Note := 'KRATOS was uninstalled, but the scheduled task KRATOS\FullAccess is still registered.' + #13#10 +
+    'Remove it from a terminal opened as administrator:' + #13#10#13#10 +
+    '    schtasks /Delete /F /TN "KRATOS\FullAccess"';
+  Data := ExpandConstant('{userappdata}\Kratos');
+  if DirExists(Data) then
+  begin
+    if SaveStringToFile(Data + '\uninstall-note.txt', Note + #13#10, False) then
+      Log('Leftover hint written to ' + Data + '\uninstall-note.txt')
+    else
+      Log('Could not write the leftover hint.');
+  end;
+  Log(Note);
+  if not UninstallSilent then
+    MsgBox(Note, mbInformation, MB_OK);
+end;
+
+procedure RemoveStartupEntry(const Dir: String);
+var
+  Command: String;
+begin
+  if RegQueryStringValue(HKCU, RunKey, RunValue, Command) then
+    if Pos(Lowercase(AddBackslash(Dir)), Lowercase(Command)) > 0 then
+    begin
+      RegDeleteValue(HKCU, RunKey, RunValue);
+      RegDeleteValue(HKCU, ApprovedKey, RunValue);
+    end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Dir, Data: String;
+  ResultCode: Integer;
+begin
+  Dir := ExpandConstant('{app}');
+  if CurUninstallStep = usUninstall then
+  begin
+    while not CloseKratos(Dir) do
+      if UninstallSilent or (MsgBox(StillRunningMessage, mbError, MB_RETRYCANCEL) <> IDRETRY) then
+        Abort;
+    if FileExists(AddBackslash(Dir) + 'kratos.exe') then
+      Exec(AddBackslash(Dir) + 'kratos.exe', 'cursor restore', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    RemoveFullAccess(Dir);
+    RemoveStartupEntry(Dir);
+  end
+  else if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
+  begin
+    Data := ExpandConstant('{userappdata}\Kratos');
+    if DirExists(Data) then
+      if MsgBox('Also delete your KRATOS data?' + #13#10#13#10 +
+        'Settings, memory, saved keys, voice profile and logs in' + #13#10 + Data + #13#10#13#10 +
+        'This cannot be undone. Choose No to keep it for a later reinstall.',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DelTree(Data, True, True, True);
+  end;
+  if (CurUninstallStep = usPostUninstall) and FullAccessLeft then
+    ReportLeftover;
+end;

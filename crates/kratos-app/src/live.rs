@@ -328,7 +328,7 @@ fn last_exchange(turns: &[Turn]) -> Option<Vec<(Speaker, String)>> {
     if let Some(user) = turns[..reply_at].iter().rev().find(|t| t.role == "user") {
         out.push((Speaker::User, clip(&user.content, CAPTION_CHARS)));
     }
-    out.push((Speaker::Kratos, clip(&turns[reply_at].content, CAPTION_CHARS)));
+    out.push((Speaker::Kratos, clip(&kratos_core::reasoning::clean(&turns[reply_at].content), CAPTION_CHARS)));
     Some(out)
 }
 
