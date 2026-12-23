@@ -51,7 +51,7 @@ pub fn is_current(command: &str, exe: &str) -> bool {
 /// Windows reports as disabled by the user.
 pub fn sync_registration(cfg: &KratosConfig) -> Option<String> {
     let state = platform::startup_state();
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let exe = crate::fullaccess::home_exe().display().to_string();
     match (cfg.general.startup, &state.command) {
         (true, _) if state.approved == Some(false) => {
             Some("Start with Windows is on in KRATOS but disabled in Task Manager › Startup apps; enable it there.".into())

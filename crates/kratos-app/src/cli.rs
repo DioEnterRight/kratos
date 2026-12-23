@@ -107,6 +107,9 @@ pub enum Command {
         /// on, off or status
         #[arg(default_value = "status")]
         action: String,
+        /// The account that asked, when KRATOS elevated itself for this
+        #[arg(long = "for", hide = true, value_name = "SID")]
+        account: Option<String>,
     },
     /// Release a hard stop latched by double-Esc or STOP in any KRATOS process of this session
     Resume,

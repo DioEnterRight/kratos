@@ -735,12 +735,23 @@ pub fn exclude_window_from_capture(hwnd: isize) -> bool {
     }
 }
 
+/// Be the helper an elevated KRATOS opens things with. `None` = a normal start.
+pub fn open_if_asked() -> Option<i32> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::shell::open_if_asked()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Register or remove the per-user sign-in entry (`kratos run --minimized`).
 pub fn set_startup(enabled: bool) -> Result<String> {
     #[cfg(target_os = "windows")]
     {
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "kratos.exe".into());
-        windows::set_startup(&exe, enabled)
+        windows::set_startup(&crate::fullaccess::home_exe().display().to_string(), enabled)
     }
     #[cfg(not(target_os = "windows"))]
     {

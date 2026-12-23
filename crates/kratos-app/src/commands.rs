@@ -16,13 +16,16 @@ use crate::cli::{
     AskArgs, BenchArgs, BriefArgs, CapabilitiesArgs, Cli, Command, ConfigAction, CursorAction, InvokeArgs, McpArgs, PluginAction, RunArgs,
     SecretAction, SnapshotArgs, StartupAction, VoiceAction,
 };
+use crate::fullaccess::Start;
 use crate::link::HudLink;
 use crate::runtime::{KratosRuntime, StartOptions};
 use crate::{bench, doctor, hud, logging, platform};
 use anyhow::{anyhow, bail, Context, Result};
 use kratos_actions::prometheus::Prometheus;
 use kratos_actions::{registry, PlatformHooks, Source, CAPABILITIES};
-use kratos_core::{AssistantMode, CapabilityOutcome, ConfirmView, EventBus, FeedKind, KratosConfig, KratosEvent, Secrets, Speaker};
+use kratos_core::{
+    AssistantMode, CapabilityOutcome, ConfirmView, EventBus, FeedKind, KratosConfig, KratosEvent, Secrets, Speaker, ToastLevel,
+};
 use kratos_voice::engine::{VoiceCommand, VoiceSettings, VoiceStatus};
 use kratos_voice::realtime::VoiceRoute;
 use serde_json::{json, Value};
@@ -86,13 +89,17 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Some(Command::Startup { action }) => return startup(action),
         Some(Command::Snapshot(args)) => return snapshot(args, cli.config.as_deref()),
         Some(Command::Resume) => return resume_global(),
-        Some(Command::FullAccess { action }) => {
-            return match crate::fullaccess::command(action) {
-                Ok(line) => {
-                    out!("{line}");
+        Some(Command::FullAccess { action, account }) => {
+            return match crate::fullaccess::command(action, account.as_deref()) {
+                Ok(text) => {
+                    out!("{text}");
                     Ok(ExitCode::SUCCESS)
                 }
-                Err(e) => Err(anyhow!("full access: {e}")),
+                Err(e) => {
+                    // the KRATOS that asked for this reads the exit code; the log keeps the reason
+                    report_fatal(&anyhow!("full access: {}", e.text), false);
+                    Ok(ExitCode::from(e.code))
+                }
             };
         }
         Some(Command::Cursor { action: CursorAction::Restore }) => return cursor_restore(),
@@ -147,13 +154,20 @@ pub fn report_fatal(err: &anyhow::Error, interactive_gui: bool) {
 // ---------------------------------------------------------------------------
 
 fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launch: bool, elevated: bool) -> Result<ExitCode> {
+    if elevated && crate::fullaccess::is_elevated() && !crate::fullaccess::copy::is_this_process() {
+        crate::fullaccess::retire();
+        return Ok(ExitCode::SUCCESS);
+    }
     // Full access: a normal launch hands over to the elevated task (no prompt) and exits.
-    if !elevated && !crate::fullaccess::is_elevated() && !platform::activate_existing_hud() && crate::fullaccess::enabled() {
-        if crate::fullaccess::hand_off(startup_launch) {
-            tracing::info!("full access: handed over to the elevated launcher");
-            return Ok(ExitCode::SUCCESS);
+    let mut notice = None;
+    if !elevated && !crate::fullaccess::is_elevated() && !platform::activate_existing_hud() {
+        match crate::fullaccess::start(startup_launch) {
+            Start::HandedOver => {
+                tracing::info!("full access: handed over to the elevated launcher");
+                return Ok(ExitCode::SUCCESS);
+            }
+            Start::Here(why) => notice = why,
         }
-        tracing::warn!("full access: the elevated launcher did not start; running without it");
     }
     let startup_launch = if elevated { crate::fullaccess::take_handoff() } else { startup_launch };
     // the instance that handed over (or switched full access on) may still be closing
@@ -185,6 +199,11 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
     let minimized = args.minimized || startup_launch;
     let greet = runtime.config.general.greet_on_start && !startup_launch;
     runtime.start(command_rx, StartOptions { minimized, initial_mode: args.mode, greet });
+    if let Some(notice) = notice {
+        tracing::warn!("{notice}");
+        bus.feed(FeedKind::Error, "Full access", notice.clone(), Some(false), None);
+        bus.toast(ToastLevel::Warning, notice);
+    }
     // keeps the Run entry current, runs the activity log and the wake-up sequence
     let _activity = crate::startup::begin(&runtime, startup_launch);
     let link = HudLink {
@@ -222,6 +241,7 @@ fn doctor_cmd(cfg: &KratosConfig, config_path: &Path, json: bool) -> Result<Exit
     let mut report = doctor::run(cfg, config_path, &hooks, &secrets);
     // One line per connector: reachable, tool count, auth state (servers are probed once).
     let vault = kratos_actions::engine::connector_host(secrets.clone(), std::sync::Arc::new(platform::NativeHooks::new()));
+    report.checks.push(crate::fullaccess::doctor_check());
     doctor::add_connector_checks(&mut report, kratos_connectors::Hub::new(vault, &cfg.connectors).doctor_lines(true));
     if json {
         out!("{}", serde_json::to_string_pretty(&report)?);
@@ -299,9 +319,7 @@ pub fn default_config_text() -> Result<String> {
 /// pipes the client hands it and never opens a console window, even when the
 /// question came through kratos.com.
 fn mcp_print_config() -> Result<ExitCode> {
-    let exe = std::env::current_exe()
-        .map(|p| platform::launcher_protocol::mcp_server_binary(&p).display().to_string())
-        .unwrap_or_else(|_| "kratos".into());
+    let exe = platform::launcher_protocol::mcp_server_binary(&crate::fullaccess::home_exe()).display().to_string();
     out!("{}", serde_json::to_string_pretty(&kratos_mcp::client_config(&exe))?);
     Ok(ExitCode::SUCCESS)
 }

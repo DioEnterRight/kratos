@@ -148,6 +148,12 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Imported DLLs come from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32), never from the
+        // folder of the program: other programs can write there, and `kratos full-access on` runs
+        // from it as administrator.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     if env::var("KRATOS_NO_RESOURCES").is_ok_and(|v| !v.is_empty() && v != "0") {
         println!("cargo:warning=KRATOS_NO_RESOURCES is set: {} is built without icon, version info and manifest", binary.original_filename);
         return;

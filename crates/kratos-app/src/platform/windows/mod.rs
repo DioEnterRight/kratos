@@ -31,7 +31,7 @@ mod power;
 pub(crate) mod secrets;
 mod sense;
 pub use sense::{watch_clipboard, ClipboardWatch};
-mod shell;
+pub mod shell;
 pub mod speech_rec;
 mod sysctl;
 mod system;
@@ -298,8 +298,7 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
                 .get("exe")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or_else(|| std::env::current_exe().ok().map(|p| p.display().to_string()))
-                .unwrap_or_else(|| "kratos.exe".into());
+                .unwrap_or_else(|| crate::fullaccess::home_exe().display().to_string());
             Ok(json!({ "summary": set_startup(&exe, enabled)? }))
         }
         "secret_store" => Ok(json!({ "summary": secrets::store(require_str(arg, "name")?, require_str(arg, "value")?)? })),
