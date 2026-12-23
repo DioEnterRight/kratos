@@ -206,6 +206,11 @@ $data = Join-Path $env:APPDATA 'Kratos'
 $env:KRATOS_CONFIG = Join-Path $Out 'kratos.toml'
 & $Com config init | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "kratos config init failed (exit $LASTEXITCODE)" }
+# The HUD hides itself from screen capture by default; the drawing check has to see it.
+$toml = [System.IO.File]::ReadAllText($env:KRATOS_CONFIG)
+$open = $toml -replace '(?m)^excluded_from_capture = true', 'excluded_from_capture = false'
+if ($open -ceq $toml) { throw 'kratos.toml has no excluded_from_capture = true to switch off' }
+[System.IO.File]::WriteAllText($env:KRATOS_CONFIG, $open)
 
 $problems = [System.Collections.Generic.List[string]]::new()
 $hud = Start-Process -FilePath $Exe -ArgumentList 'run' -PassThru
