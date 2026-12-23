@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: branch-check-${{ github.ref }}
+  # The caller is part of the group, or a manual build would cancel the check of the same branch.
+  group: branch-check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
