@@ -261,6 +261,8 @@ fn plain_trouble(err: &KratosError) -> &'static str {
         "The local model server isn't running."
     } else if lower.contains(NOT_INSTALLED) {
         "The local model isn't installed."
+    } else if lower.contains(OUT_OF_ROOM) {
+        "The model ran out of room before it answered; raise max_tokens or ask for less at once."
     } else if key_refused(&lower) {
         "The model provider refused the API key; check it in Settings."
     } else if ["http 402", "insufficient balance", "exceeded your current quota"].iter().any(|sign| lower.contains(sign)) {
@@ -272,6 +274,8 @@ fn plain_trouble(err: &KratosError) -> &'static str {
     }
 }
 
+/// The model spent its whole output limit without an answer. The provider is fine.
+const OUT_OF_ROOM: &str = "ran out of tokens before answering";
 const UNREACHABLE: &str = "I can't reach a language model right now.";
 
 /// Wait before a retry, in short slices: a Stop ends it at once.
@@ -291,6 +295,9 @@ fn retry_pause(wait: Duration) -> Result<()> {
 fn cooldown_for(err: &KratosError, default: Duration) -> Duration {
     let text = err.to_string();
     let lower = text.to_lowercase();
+    if lower.contains(OUT_OF_ROOM) {
+        return Duration::ZERO;
+    }
     if lower.contains(NOT_RUNNING) || lower.contains(NOT_INSTALLED) {
         // Only the owner can change this: one log line, then leave it be.
         return Duration::from_secs(600);
@@ -657,7 +664,21 @@ impl OpenAiCompatible {
         Self::encode_messages(&flat)
     }
 
-    fn body(&self, messages: &[ChatMessage], tools: &[ToolSpec], p: OaiParams) -> Value {
+    /// OpenAI's reasoning models: what they think counts against the limit.
+    fn thinks(&self) -> bool {
+        let model = self.model.to_lowercase();
+        self.provider == "openai" && ["gpt-5", "o1", "o3", "o4"].iter().any(|m| model.starts_with(m))
+    }
+
+    fn output_budget(&self) -> u32 {
+        if self.thinks() {
+            thinking_budget(self.max_tokens)
+        } else {
+            self.max_tokens
+        }
+    }
+
+    fn body(&self, messages: &[ChatMessage], tools: &[ToolSpec], p: OaiParams, budget: u32) -> Value {
         let send_tools = p.tools && !tools.is_empty();
         let encoded = if send_tools { Self::encode_messages(messages) } else { Self::encode_messages_flat(messages) };
         let mut body = json!({ "model": self.model, "messages": encoded, "stream": false });
@@ -669,7 +690,7 @@ impl OpenAiCompatible {
             body["temperature"] = tidy_temperature(self.temperature);
         }
         if !p.max_field.is_empty() {
-            body[p.max_field] = json!(self.max_tokens);
+            body[p.max_field] = json!(budget);
         }
         if send_tools {
             // `tool_choice` is left out: "auto" is the documented default
@@ -702,7 +723,7 @@ impl OpenAiCompatible {
     /// renamed, a model without tool support is retried bare (and
     /// remembered), and a short advertised rate-limit delay is waited out.
     /// Returns the parsed response and whether tools were sent.
-    fn request(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<(Value, bool)> {
+    fn request(&self, messages: &[ChatMessage], tools: &[ToolSpec], budget: u32) -> Result<(Value, bool)> {
         let mut p = OaiParams {
             tools: !tools.is_empty() && !self.no_tools.load(Ordering::Relaxed),
             temperature: !self.no_temperature.load(Ordering::Relaxed),
@@ -713,7 +734,7 @@ impl OpenAiCompatible {
         for _ in 0..6 {
             // no further request for a turn that was stopped meanwhile
             kratos_core::fence::check()?;
-            let (status, headers, text) = self.post(&self.body(messages, tools, p))?;
+            let (status, headers, text) = self.post(&self.body(messages, tools, p, budget))?;
             if (200..300).contains(&status) {
                 let value: Value =
                     serde_json::from_str(&text).map_err(|e| KratosError::Backend(format!("{} sent invalid JSON: {e}", self.provider)))?;
@@ -778,6 +799,11 @@ impl OpenAiCompatible {
     }
 }
 
+/// Room for a model whose thinking counts against its output limit.
+fn thinking_budget(max_tokens: u32) -> u32 {
+    max_tokens.max(256).saturating_mul(4).clamp(2048, 32_768)
+}
+
 /// `content` as a string, whether the server sent a string or an array of
 /// `{type:"text", text}` parts.
 fn content_text(content: Option<&Value>) -> String {
@@ -807,7 +833,15 @@ impl Brain for OpenAiCompatible {
 
     fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
         let started = Instant::now();
-        let (value, tools_sent) = self.request(messages, tools)?;
+        let budget = self.output_budget();
+        let (mut value, mut tools_sent) = self.request(messages, tools, budget)?;
+        // the whole budget went into thinking: once more with room to answer
+        let silent = value.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length")
+            && content_text(value.pointer("/choices/0/message/content")).trim().is_empty()
+            && value.pointer("/choices/0/message/tool_calls").is_none_or(|c| c.as_array().is_none_or(Vec::is_empty));
+        if silent && self.thinks() {
+            (value, tools_sent) = self.request(messages, tools, budget.saturating_mul(4).min(65_536))?;
+        }
         if let Some(err) = value.get("error").filter(|e| !e.is_null()) {
             let message = err.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| err.to_string());
             return Err(KratosError::Backend(format!("{} error: {}", self.provider, crate::host::truncate(&message, 300))));
@@ -852,10 +886,14 @@ impl Brain for OpenAiCompatible {
             } else if finish == "content_filter" {
                 text = "Blocked by provider filter.".into();
             } else if finish == "length" {
-                return Err(KratosError::Backend(format!("{} ran out of tokens before answering (finish_reason length)", self.provider)));
+                return Err(KratosError::Backend(format!("{} {OUT_OF_ROOM} (finish_reason length)", self.provider)));
             } else {
                 return Err(KratosError::Backend(format!("{} returned an empty reply", self.provider)));
             }
+        }
+        if finish == "length" && tool_calls.is_empty() {
+            // never pass a cut answer off as a complete one
+            text = format!("{}… That is as far as this answer fits; say \"go on\" for the rest.", text.trim_end());
         }
         Ok(BrainReply { text, tool_calls, provider: self.label(), raw: None, latency_ms: started.elapsed().as_secs_f32() * 1000.0 })
     }
@@ -1104,7 +1142,7 @@ impl GeminiRest {
     /// Output budget: thinking tokens count against `maxOutputTokens`, so a
     /// small budget can be spent entirely on reasoning.
     fn output_budget(&self) -> u32 {
-        self.max_tokens.max(256).saturating_mul(4).clamp(2048, 32_768)
+        thinking_budget(self.max_tokens)
     }
 
     fn encode(messages: &[ChatMessage]) -> (Option<Value>, Vec<Value>) {
@@ -1496,7 +1534,7 @@ impl Brain for OfflineBrain {
             }
         }
         let last = asked.map_or("", |at| messages[at].content.as_str());
-        let (text, tool_calls) = match intent::parse(last, &self.ctx) {
+        let (text, tool_calls) = match intent::guess(last, &self.ctx) {
             Intent::Capability { id, args } => (
                 String::new(),
                 vec![ToolCall { id: synthetic_call_id(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) }],

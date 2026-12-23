@@ -91,10 +91,52 @@ const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing.
 another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
 other route, say plainly what is blocking you.)";
 
-/// The task a directive is working on, and whether it reached the store.
+/// The task a directive is working on, who asked, and whether it reached the store.
 struct Job {
     task: ActiveTask,
     stored: bool,
+    source: Source,
+}
+
+/// A turn that stopped for the owner. It goes on from exactly here.
+struct Paused {
+    messages: Vec<ChatMessage>,
+    ledger: crate::repeat::Ledger,
+    task: ActiveTask,
+    source: Source,
+}
+
+/// A question put to the owner; the next thing they say is its answer.
+struct Question {
+    asked: Instant,
+    source: Source,
+    /// `None` when the live voice model asked: it keeps its own conversation.
+    turn: Option<Paused>,
+}
+
+/// A step waiting for its confirmation card.
+struct Held {
+    id: String,
+    what: String,
+    /// The turn that filed it, when something is left to do after it.
+    turn: Option<Paused>,
+}
+
+/// Where a model loop starts from.
+enum Start {
+    Fresh,
+    /// After a call that already ran for this directive.
+    After(ToolCall, String),
+    /// From a turn that waited for the owner.
+    Resume(Paused),
+}
+
+/// How long a question stays open for its answer.
+const QUESTION_OPEN: Duration = Duration::from_secs(600);
+
+fn same_side(a: Source, b: Source) -> bool {
+    let owner = |s: Source| matches!(s, Source::Hud | Source::Voice | Source::Cli);
+    a == b || (owner(a) && owner(b))
 }
 
 impl Job {
@@ -140,7 +182,10 @@ pub struct Agent {
     history: Mutex<Vec<ChatMessage>>,
     /// Short-term history is seeded from Cerebro's turn log once per process.
     seeded: AtomicBool,
-    recent_actions: Mutex<VecDeque<String>>,
+    /// What ran lately, each with the card it still waits for.
+    recent_actions: Mutex<VecDeque<(Option<String>, String)>>,
+    question: Mutex<Option<Question>>,
+    held: Mutex<Option<Held>>,
     /// A Cerebro `remember` ran during the current directive.
     remembered: AtomicBool,
     turn: Mutex<()>,
@@ -557,6 +602,8 @@ impl Agent {
             history: Mutex::new(Vec::new()),
             seeded: AtomicBool::new(false),
             recent_actions: Mutex::new(VecDeque::with_capacity(RECENT_ACTIONS)),
+            question: Mutex::new(None),
+            held: Mutex::new(None),
             remembered: AtomicBool::new(false),
             turn: Mutex::new(()),
             turn_phone: Mutex::new(None),
@@ -607,6 +654,7 @@ impl Agent {
     /// directive runs normally.
     pub fn stop(&self, text: &str, source: Source) -> AgentReply {
         let started = Instant::now();
+        self.drop_paused();
         let bus = &self.engine.ctx.bus;
         self.engine.ctx.gate.cancel_run();
         self.engine.guard.stopped();
@@ -772,7 +820,7 @@ How you work:\n\
         if let Some(pending) = self.engine.ctx.gate.pending_view() {
             prompt.push_str(&format!("Waiting on the HUD for {address}'s confirmation: {} ({}).\n", pending.summary, pending.reason));
         }
-        let recent: Vec<String> = self.recent_actions.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default();
+        let recent: Vec<String> = self.recent_actions.lock().map(|r| r.iter().map(|(_, line)| line.clone()).collect()).unwrap_or_default();
         if !recent.is_empty() {
             prompt.push_str("Recent actions, oldest first: ");
             prompt.push_str(&recent.join("; "));
@@ -813,8 +861,145 @@ How you work:\n\
             if recent.len() == RECENT_ACTIONS {
                 recent.pop_front();
             }
-            recent.push_back(entry);
+            let card = out.needs_confirmation.then(|| out.data["id"].as_str().unwrap_or("").to_string());
+            recent.push_back((card, entry));
         }
+        if out.needs_confirmation {
+            if let Some(id) = out.data.get("id").and_then(Value::as_str) {
+                let what = out.data["summary"].as_str().unwrap_or(&out.summary).to_string();
+                *self.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(Held { id: id.to_string(), what, turn: None });
+            }
+        }
+    }
+
+    /// A card was settled: the recent actions stop calling it open.
+    fn settle_action(&self, id: &str, status: &str) {
+        let mut recent = self.recent_actions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((card, line)) = recent.iter_mut().rev().find(|(card, _)| card.as_deref() == Some(id)) {
+            let label = line.split(" → ").next().unwrap_or("").to_string();
+            let what = line.split(": ").skip(1).collect::<Vec<_>>().join(": ");
+            *line = format!("{label} → {status}: {}", what.trim_start_matches("Awaiting your confirmation in the HUD: "));
+            *card = None;
+        }
+    }
+
+    fn take_held(&self, id: &str) -> Option<Held> {
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        if held.as_ref().is_some_and(|h| h.id == id) {
+            held.take()
+        } else {
+            None
+        }
+    }
+
+    /// A stop ends whatever waited for the owner.
+    fn drop_paused(&self) {
+        *self.question.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let held = self.held.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(held) = held {
+            self.settle_action(&held.id, "cancelled");
+        }
+    }
+
+    /// The next model turn knows what became of a card.
+    fn note_history(&self, note: &str) {
+        if let Ok(mut h) = self.history.lock() {
+            h.push(ChatMessage::user(note));
+        }
+    }
+
+    fn forget_waiting_task(&self) {
+        if crate::taskstore::load(&self.engine).is_some_and(|t| t.status == TaskStatus::Waiting) {
+            crate::taskstore::save(&self.engine, None);
+        }
+    }
+
+    /// The owner approved card `id` on this PC and it ran with `out`. When the
+    /// request had more to it, the turn goes on from there and its reply comes
+    /// back; else the caller has already said all there is to say.
+    pub fn approved(&self, id: &str, out: &CapabilityOutcome) -> Option<AgentReply> {
+        self.settle_action(id, if out.ok { "ok, approved by the owner" } else { "approved, but it failed" });
+        let held = self.take_held(id)?;
+        let outcome = if out.ok { "it ran" } else { "it ran and failed" };
+        let what = truncate(&held.what, 200);
+        let Some(mut turn) = held.turn.filter(|_| self.brain.has_language_model()) else {
+            self.note_history(&format!("{NOTE_PREFIX}: the owner approved \"{what}\" on this PC and {outcome}.)"));
+            self.forget_waiting_task();
+            return None;
+        };
+        // the waiting call gets its real result
+        let result = json!({ "ok": out.ok, "summary": out.summary, "needs_confirmation": false, "data": self.texts.compact(&out.data) });
+        if let Some(m) = turn.messages.iter_mut().rev().find(|m| m.role == Role::Tool && m.content.contains(id)) {
+            m.content = result.to_string();
+        }
+        turn.task.record(&what, out.ok);
+        let note = format!(
+            "{NOTE_PREFIX}: the owner approved that step on this PC and {outcome}; its result is above and the owner has heard it. Do what is \
+left of the request now. Do not repeat what is done. If nothing is left, say so in a few words.)"
+        );
+        self.go_on(turn, &note)
+    }
+
+    /// Card `id` was declined or ran out. Nothing ran.
+    pub fn withdrawn(&self, id: &str, why: &str) {
+        self.settle_action(id, why);
+        if let Some(held) = self.take_held(id) {
+            self.note_history(&format!("{NOTE_PREFIX}: \"{}\" was {why}; it did not run.)", truncate(&held.what, 200)));
+            self.forget_waiting_task();
+        }
+    }
+
+    /// The card that waits now, for a caller that only knows it is gone.
+    pub fn held_card(&self) -> Option<String> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|h| h.id.clone())
+    }
+
+    /// Continue a paused turn after `note`.
+    fn go_on(&self, turn: Paused, note: &str) -> Option<AgentReply> {
+        let started = Instant::now();
+        let _origin = kratos_core::autopilot::enter(turn.source.origin());
+        let _turn = self.turn.lock().unwrap_or_else(|p| p.into_inner());
+        self.corrected.store(false, Ordering::SeqCst);
+        self.turn_stops.store(self.engine.guard.stop_generation(), Ordering::SeqCst);
+        let epoch = self.engine.ctx.gate.begin_run()?;
+        let _fence = kratos_core::fence::arm(&self.engine.ctx.gate, epoch);
+        self.engine.ctx.bus.mode(AssistantMode::Thinking);
+        let mut task = turn.task.clone();
+        task.status = TaskStatus::Running;
+        let mut job = Job { task, stored: true, source: turn.source };
+        let (mut actions, mut pending, mut provider) = (Vec::new(), None, "local".to_string());
+        let reply = self.reason(note, &mut job, epoch, &mut actions, &mut pending, &mut provider, Start::Resume(turn));
+        Some(self.close_turn(note, false, reply, job, actions, pending, provider, started))
+    }
+
+    /// The live voice model asked something: the owner's next words answer it
+    /// and are no command, however much they look like one ("Chrome").
+    pub fn answers_question(&self) -> bool {
+        let mut question = self.question.lock().unwrap_or_else(|p| p.into_inner());
+        match question.as_ref() {
+            Some(q) if q.turn.is_none() => {
+                let open = q.asked.elapsed() < QUESTION_OPEN;
+                *question = None;
+                open
+            }
+            _ => false,
+        }
+    }
+
+    /// The open question `text` answers, if it does.
+    fn take_question(&self, text: &str, source: Source, intent: &Intent) -> Option<Question> {
+        let mut slot = self.question.lock().unwrap_or_else(|p| p.into_inner());
+        if !slot.as_ref().is_some_and(|q| same_side(q.source, source)) {
+            return None;
+        }
+        let question = slot.take()?;
+        let dropped = matches!(
+            intent::clean(text).as_str(),
+            "never mind" | "nevermind" | "forget it" | "leave it" | "skip it" | "rehne do" | "chhodo" | "jaane do"
+        ) || kratos_core::task::is_drop_request(text)
+            || kratos_core::task::is_resume_request(text);
+        let answers = !matches!(intent, Intent::Halt | Intent::Resume | Intent::Stop | Intent::Feedback) && !dropped;
+        (answers && question.asked.elapsed() < QUESTION_OPEN && self.brain.has_language_model()).then_some(question)
     }
 
     /// The agent's tools plus every connected connector tool.
@@ -1113,6 +1298,11 @@ How you work:\n\
                 json!({ "asking": question }),
             )
         };
+        if out.ok {
+            // the typed loop puts its own turn here when it ends on the question
+            let asked = Question { asked: Instant::now(), source: Source::Voice, turn: None };
+            *self.question.lock().unwrap_or_else(|p| p.into_inner()) = Some(asked);
+        }
         let result = json!({ "ok": out.ok, "summary": out.summary, "needs_confirmation": false, "data": out.data });
         (result.to_string(), out)
     }
@@ -1238,6 +1428,7 @@ How you work:\n\
             h.clear();
         }
         self.texts.clear();
+        *self.question.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     fn finish(
@@ -1339,7 +1530,7 @@ How you work:\n\
         bus.feed(FeedKind::Command, format!("{source:?}").to_uppercase(), truncate(text, 200), None, None);
 
         // the unfinished task: "carry on" picks it up, "forget the task" drops it
-        let mut job = Job { task: ActiveTask::new(text), stored: false };
+        let mut job = Job { task: ActiveTask::new(text), stored: false, source };
         let mut carry_on = None;
         if kratos_core::task::is_drop_request(text) && crate::taskstore::load(&self.engine).is_some() {
             crate::taskstore::save(&self.engine, None);
@@ -1350,13 +1541,14 @@ How you work:\n\
                 carry_on =
                     Some(format!("Carry on this unfinished task. Do what is left; do not repeat what is already done.\n{}", task.recap()));
                 task.status = TaskStatus::Running;
-                job = Job { task, stored: true };
+                job = Job { task, stored: true, source };
             }
         }
 
         match &intent {
             Intent::Halt => {
                 gate.hard_stop();
+                self.drop_paused();
                 bus.mode(AssistantMode::Halted);
                 bus.emit(KratosEvent::Halted { reason: format!("{source:?} stop command") });
                 bus.feed(FeedKind::Safety, "HARD STOP", "All actions blocked until a local resume.", Some(true), None);
@@ -1414,9 +1606,23 @@ How you work:\n\
             intent
         };
         // Reflex: unambiguous direct commands run without a model round-trip.
-        let reply = if carry_on.is_some() {
+        let looked_up = matches!(&intent, Intent::Capability { id: "web_search", .. }) && self.brain.has_language_model();
+        // "Chrome" after "Which browser?" is an answer, not a command.
+        let question = if carry_on.is_some() { None } else { self.take_question(text, source, &intent) };
+        let reply = if let Some(question) = question {
+            let start = match question.turn {
+                Some(turn) => {
+                    let mut task = turn.task.clone();
+                    task.status = TaskStatus::Running;
+                    job = Job { task, stored: true, source };
+                    Start::Resume(turn)
+                }
+                None => Start::Fresh,
+            };
+            self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, start)
+        } else if carry_on.is_some() {
             // the two words say nothing: the model gets the whole task
-            self.reason(carry_on.as_deref().unwrap_or(text), &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
+            self.reason(carry_on.as_deref().unwrap_or(text), &mut job, epoch, &mut actions, &mut pending, &mut provider, Start::Fresh)
         } else if intent::is_reflex(&intent) && !(correction && self.brain.has_language_model()) {
             match intent {
                 Intent::Reply(t) => t,
@@ -1430,11 +1636,13 @@ How you work:\n\
                     if out.needs_confirmation {
                         pending = serde_json::from_value(out.data.clone()).ok();
                         self.phrase(&out)
-                    } else if !out.ok && self.brain.has_language_model() && gate.run_allowed(epoch) {
+                    } else if (!out.ok || looked_up) && self.brain.has_language_model() && gate.run_allowed(epoch) {
                         // The direct attempt failed: let the model take over
                         // with the failure in context (it will not repeat it).
+                        // A web search is only half an answer: the model reads the
+                        // results and says what they mean.
                         bus.mode(AssistantMode::Thinking);
-                        self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, Some((call, result)))
+                        self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, Start::After(call, result))
                     } else {
                         self.phrase(&out)
                     }
@@ -1442,9 +1650,27 @@ How you work:\n\
                 _ => String::new(),
             }
         } else {
-            self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
+            self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, Start::Fresh)
         };
+        self.close_turn(text, true, reply, job, actions, pending, provider, started)
+    }
 
+    /// End a run: what stopped it, the stored task, the history, the reply.
+    /// `own` = `said` are the owner's words, not a note.
+    #[allow(clippy::too_many_arguments)]
+    fn close_turn(
+        &self,
+        said: &str,
+        own: bool,
+        reply: String,
+        mut job: Job,
+        actions: Vec<Value>,
+        pending: Option<ConfirmView>,
+        provider: String,
+        started: Instant,
+    ) -> AgentReply {
+        let gate = &self.engine.ctx.gate;
+        let address = self.engine.address();
         let halted = gate.mode() == SafetyMode::Stopped;
         let corrected = self.corrected.swap(false, Ordering::SeqCst);
         let reply = if corrected {
@@ -1478,7 +1704,12 @@ How you work:\n\
         // before `speakable`: it strips the markdown the heading is recognised by
         let reply = speakable(&kratos_core::reasoning::clean(&reply));
         let reply = if reply.is_empty() { Self::fallback_summary(&actions, &address) } else { reply };
-        self.remember_turn(text, &reply);
+        if own {
+            self.remember_turn(said, &reply);
+        } else if let Ok(mut h) = self.history.lock() {
+            h.push(ChatMessage::user(said));
+            h.push(ChatMessage::assistant(reply.clone()));
+        }
         self.finish(reply, provider, actions, pending, halted, started)
     }
 
@@ -1508,19 +1739,29 @@ How you work:\n\
         actions: &mut Vec<Value>,
         pending: &mut Option<ConfirmView>,
         provider: &mut String,
-        prior: Option<(ToolCall, String)>,
+        start: Start,
     ) -> String {
         let bus = &self.engine.ctx.bus;
         let gate = &self.engine.ctx.gate;
         let cfg = self.engine.config();
         let address = cfg.address();
         let mut messages = vec![ChatMessage::system(self.system_prompt(text))];
-        if let Ok(h) = self.history.lock() {
-            messages.extend(h.iter().cloned());
-        }
-        messages.push(ChatMessage::user(text));
+        let (start, prior) = match start {
+            Start::After(call, result) => (Start::Fresh, Some((call, result))),
+            other => (other, None),
+        };
         // What already ran for this directive.
         let mut ledger = crate::repeat::Ledger::default();
+        if let Start::Resume(paused) = start {
+            messages.extend(paused.messages.into_iter().filter(|m| m.role != Role::System));
+            messages.push(ChatMessage::user(text));
+            ledger = paused.ledger;
+        } else {
+            if let Ok(h) = self.history.lock() {
+                messages.extend(h.iter().cloned());
+            }
+            messages.push(ChatMessage::user(text));
+        }
         if let Some((call, result)) = prior {
             let earlier = serde_json::from_str::<Value>(&result).unwrap_or_default();
             let summary = earlier["summary"].as_str().unwrap_or("").to_string();
@@ -1616,7 +1857,7 @@ How you work:\n\
             self.forget_failed_window();
             let needs_confirmation = self.run_round(&reply.tool_calls, epoch, &mut ledger, &mut messages, actions);
             crate::results::trim_old(&mut messages);
-            for action in &actions[done..] {
+            for action in actions[done..].iter().filter(|a| a["waiting"] != true) {
                 // the capability says more than the word "capability"
                 let did = action["arguments"]["id"].as_str().or_else(|| action["tool"].as_str()).unwrap_or("");
                 let what = format!("{did}: {}", action["summary"].as_str().unwrap_or(""));
@@ -1626,6 +1867,13 @@ How you work:\n\
             if let Some(out) = needs_confirmation {
                 job.task.status = TaskStatus::Waiting;
                 *pending = serde_json::from_value(out.data.clone()).ok();
+                // is there anything to do once the owner has decided?
+                let left = actions.len() - done < reply.tool_calls.len() || crate::whole::has_tail(&job.task.request);
+                if out.needs_confirmation && left {
+                    if let Some(held) = self.held.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                        held.turn = Some(Paused { messages, ledger, task: job.task.clone(), source: job.source });
+                    }
+                }
                 return self.phrase(&out);
             }
             // ask_user: the turn ends on the question (spoken and on screen); the answer comes back as the next directive
@@ -1635,6 +1883,9 @@ How you work:\n\
                 let question = truncate(question.trim(), 160);
                 if !question.is_empty() {
                     job.task.status = TaskStatus::Waiting;
+                    let turn = Paused { messages, ledger, task: job.task.clone(), source: job.source };
+                    let asked = Question { asked: Instant::now(), source: job.source, turn: Some(turn) };
+                    *self.question.lock().unwrap_or_else(|p| p.into_inner()) = Some(asked);
                     return question;
                 }
             }
@@ -1718,7 +1969,7 @@ How you work:\n\
             todo.iter().zip(results).filter_map(|(&i, r)| r.map(|r| (i, r))).collect();
         for (i, call) in calls.iter().enumerate() {
             if let Some((result, out)) = ran.remove(&i) {
-                actions.push(json!({ "tool": call.name, "arguments": call.arguments, "ok": out.ok, "summary": out.summary }));
+                actions.push(json!({ "tool": call.name, "arguments": call.arguments, "ok": out.ok, "waiting": out.needs_confirmation, "summary": out.summary }));
                 ledger.record(call, &out);
                 messages.push(ChatMessage::tool(call, result));
                 if out.needs_confirmation || crate::engine::is_captcha_pause(&out) {
@@ -2121,6 +2372,10 @@ mod tests {
             "rounds".into()
         }
         fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+            // the memory extractor may use the same brain in the background
+            if messages.first().is_some_and(|m| m.content.starts_with("You extract durable")) {
+                return reply("[]", vec![]);
+            }
             *self.seen.lock().unwrap() = messages.to_vec();
             match self.script.lock().unwrap().pop_front() {
                 Some(calls) => reply("", calls),
@@ -2282,6 +2537,78 @@ mod tests {
         assert_eq!(seen[n - 2].role, Role::Assistant, "the failed reflex call is in context");
         assert_eq!(seen[n - 1].role, Role::Tool);
         assert!(seen[n - 1].content.contains("\"ok\":false"));
+    }
+
+    fn ask(question: &str) -> ToolCall {
+        ToolCall { id: synthetic_call_id(), name: "ask_user".into(), arguments: json!({ "question": question }) }
+    }
+
+    #[test]
+    fn a_one_word_answer_goes_to_the_question_not_to_the_launcher() {
+        let look = cap_call("screen_processor", json!({ "op": "ocr" }));
+        let brain = Rounds::new(vec![vec![look], vec![ask("Which browser should I use?")]]);
+        let (_d, agent, hooks) = mock_agent(brain.clone());
+        assert_eq!(agent.handle("sort out my reading list", Source::Hud).text, "Which browser should I use?");
+        let answer = agent.handle("Chrome.", Source::Voice);
+        assert_eq!(answer.text, "All set, sir.");
+        assert!(hooks.calls_of("open_target").is_empty(), "the word alone opens nothing");
+        {
+            let seen = brain.seen.lock().unwrap();
+            assert_eq!(seen.last().unwrap().content, "Chrome.");
+            assert!(seen.iter().any(|m| m.role == Role::Tool && m.content.contains("Build passed")), "what was found is still there");
+            assert!(seen.iter().any(|m| m.content == "sort out my reading list"));
+        }
+        // answered: the same word is a command again
+        agent.handle("chrome", Source::Hud);
+        assert_eq!(hooks.calls_of("open_target").len(), 1);
+    }
+
+    #[test]
+    fn a_question_is_dropped_by_never_mind_and_by_stop() {
+        for word in ["never mind", "stop"] {
+            let brain = Rounds::new(vec![vec![ask("Which browser should I use?")]]);
+            let (_d, agent, hooks) = mock_agent(brain);
+            agent.handle("sort out my reading list", Source::Hud);
+            agent.handle(word, Source::Hud);
+            agent.handle("chrome", Source::Hud);
+            assert_eq!(hooks.calls_of("open_target").len(), 1, "after {word} it is a plain command");
+        }
+    }
+
+    #[test]
+    fn an_approved_step_is_followed_by_the_rest_of_the_request() {
+        let shell = || cap_call("system_command", json!({ "op": "run", "command": "echo hi" }));
+        let timer = || cap_call("quick_timer", json!({ "op": "start", "seconds": 600, "label": "follow up" }));
+        let brain = Rounds::new(vec![vec![shell()], vec![timer()]]);
+        let (_d, agent, _hooks) = mock_agent(brain.clone());
+        let first = agent.handle("get the report ready and set me a follow up", Source::Hud);
+        let card = first.pending.expect("a card").id;
+        assert!(agent.system_prompt("x").contains("awaiting confirmation"));
+        assert!(agent.engine.ctx.gate.confirm_local(&card).is_some());
+        agent.engine.ctx.gate.end_run();
+        let rest = agent.approved(&card, &CapabilityOutcome::ok("Ran it: hi")).expect("the turn goes on");
+        assert_eq!(rest.text, "All set, sir.");
+        assert_eq!(agent.engine.timers().len(), 1, "the second half ran");
+        let results = brain.results();
+        assert_eq!((results[0]["ok"].as_bool(), results[0]["summary"].as_str()), (Some(true), Some("Ran it: hi")));
+        assert!(!agent.system_prompt("x").contains("awaiting confirmation"), "nothing is called open any more");
+        assert!(crate::taskstore::load(&agent.engine).is_none(), "done");
+        assert!(agent.approved(&card, &CapabilityOutcome::ok("again")).is_none(), "once");
+    }
+
+    #[test]
+    fn a_declined_step_is_known_as_declined_and_never_as_failed() {
+        let shell = cap_call("system_command", json!({ "op": "run", "command": "echo hi" }));
+        let brain = Rounds::new(vec![vec![shell]]);
+        let (_d, agent, _hooks) = mock_agent(brain.clone());
+        let card = agent.handle("get the report ready", Source::Hud).pending.expect("a card").id;
+        let stored = crate::taskstore::load(&agent.engine).expect("waiting");
+        assert!(!stored.recap().contains("Failed"), "{}", stored.recap());
+        agent.withdrawn(&card, "declined by the owner");
+        assert!(agent.system_prompt("x").contains("declined by the owner"));
+        assert!(crate::taskstore::load(&agent.engine).is_none());
+        agent.handle("did it go out", Source::Hud);
+        assert!(brain.seen.lock().unwrap().iter().any(|m| m.content.contains("it did not run")));
     }
 
     #[test]

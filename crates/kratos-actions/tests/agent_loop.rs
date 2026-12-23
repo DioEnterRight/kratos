@@ -385,6 +385,21 @@ fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
     assert!(kratos_actions::taskstore::load(&second.engine).is_none(), "finished: cleared");
 }
 
+#[test]
+fn a_web_search_is_answered_not_read_out() {
+    let hits = json!({ "results": [{ "title": "Live scores", "url": "https://example.com", "content": "India won by 6 wickets" }] });
+    let search = MockServer::start(vec![Reply::ok(hits)]);
+    let brain = Arc::new(Chatty(Mutex::new(Vec::new())));
+    let url = search.url();
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |cfg| cfg.browser.searx_url = Some(url));
+    let reply = agent.handle("google who won the match last night", Source::Hud);
+    assert_eq!(reply.text, "Understood.", "the model has the last word");
+    let asked = brain.0.lock().unwrap();
+    let last = asked.iter().flatten().find(|m| m.role == Role::Tool).expect("with the results in front of it");
+    assert!(last.content.contains("6 wickets"), "{}", last.content);
+    assert_eq!(search.requests().len(), 1, "searched once");
+}
+
 /// Answers with a thought summary and nothing else.
 struct Thinker(Mutex<u32>);
 

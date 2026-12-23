@@ -607,6 +607,9 @@ pub enum VoiceCommand {
     /// the current answer off). Without an open session the host answers it
     /// through [`VoiceHost::handle_typed`] and the reply is spoken.
     SendText(String),
+    /// Something the open Gemini Live session has to know (a card was
+    /// approved or declined). Not the owner's words; dropped without a session.
+    Note(String),
     /// Soft stop from another surface (typed "stop"): silence speech, drop
     /// the Live session and its pending function calls. The caller already
     /// cancelled the agent turn.
@@ -2335,6 +2338,7 @@ impl Worker {
             VoiceCommand::Speak(text) => self.enqueue_speech(text),
             VoiceCommand::Interrupt => self.interrupt_speech(),
             VoiceCommand::SendText(text) => self.live_text(text),
+            VoiceCommand::Note(text) => self.live_send(LinkIn::Note(text)),
             VoiceCommand::Stop => self.local_stop("", false, false),
             VoiceCommand::WakeHold(on) => self.wake_hold(on),
             VoiceCommand::Shutdown => {}

@@ -36,6 +36,7 @@ pub mod timeparse;
 pub mod uia;
 pub mod uiconn;
 pub mod verify;
+pub mod whole;
 
 pub use agent::{Agent, AgentReply, Source};
 pub use brain::{build_brain, Brain, FallbackBrain};
