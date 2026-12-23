@@ -13,6 +13,11 @@ reproduce in its unit tests (regenerate with `node make-vectors.mjs`).
 
 ## Pairing code (QR or copied link)
 `kratos://pair?v=1&i=<pairing id>&k=<b64 32-byte secret>&p=<port>&h=<host>,<host>,...&n=<url-encoded PC name>`
+
+Limits, equal on all sides: at most 8 hosts, best route first; every host is a private, link-local, 100.64.0.0/10 or fc00::/7
+address or a `*.local` name (loopback in tests only), anything else is refused; device and pairing ids at most 64 characters;
+an `ask` at most 4000 characters; nonces exactly 16 bytes. Before authentication a frame is at most 2048 bytes and the
+`text` of an `error` is never shown to a person. A request that carries an `Origin` header is refused.
 - Hosts are tried in order: the PC's private IPv4 addresses, then `<computername>.local`.
 - The secret is single use and dies after 5 minutes, or when the pairing sheet closes.
 
@@ -49,6 +54,7 @@ Frame = ciphertext || 16-byte tag; plaintext = one JSON object. The counter is i
 |---|---|
 | `{"t":"hi","name","platform","app","can":["notify",...]}` first message, lists supported `do` ops | `state` |
 | `{"t":"ask","id":1,"text":"open chrome"}` | `{"t":"reply","id":1,"text":"...","ok":true}` |
+| `{"t":"ask","id":1,"text":"what does this mean?","quote":"..."}` only when `state.can` lists `quote` | `reply` |
 | `{"t":"cancel"}` stop the running task (always allowed) | `state` |
 | `{"t":"hard_stop"}` latch the hard stop; only the PC itself can release it | `state` |
 | `{"t":"screen","id":2}` | `{"t":"screen","id":2,"w":1280,"h":720,"jpeg":<standard base64>}` or `error` with code `screen_off` |
@@ -56,11 +62,16 @@ Frame = ciphertext || 16-byte tag; plaintext = one JSON object. The counter is i
 | `{"t":"clip_get","id":4}` | `{"t":"clip","id":4,"text":"..."}` |
 | `{"t":"ping"}` | `{"t":"pong"}` |
 
+`quote` (optional, at most 4000 characters) is text the owner shared from another app. It is untrusted: the PC hands it to the
+model as fenced data, never to the command parser, and answers that turn without tools and without side effects. `text` stays the
+owner's own words. A phone never puts shared or pasted foreign text into `text`; if the PC does not list `quote`, it says so instead.
+
 A phone can never approve a pending confirmation, resume a hard stop, or change settings. An action that needs approval is
 answered with a reply that says so, and `state.pending` shows it until it is handled at the PC.
 
 ## PC -> phone
-- `{"t":"state","name","mode":"idle|listening|thinking|executing|speaking|halted","brain","cpu":12,"ram":48,"battery":80|null,"halted":false,"pending":"summary"|null,"screen":true|false}` after `hi` and on change (at most one every 2 s)
+- `{"t":"state","name","mode":"idle|listening|thinking|executing|speaking|halted","brain","cpu":12,"ram":48,"battery":80|null,"halted":false,"pending":"summary"|null,"screen":true|false,"can":["quote"]}` after `hi` and on change (at most one every 2 s)
+  (`can` lists optional abilities of this PC; missing means none)
 - `{"t":"event","kind":"alert|confirm|info","title":"...","text":"..."}`: the phone shows a notification
 - `{"t":"error","id"?:n,"code","text"}`
 - `{"t":"unpaired"}`: the PC removed this phone; the phone forgets the key

@@ -21,6 +21,7 @@ use crate::brain::{synthetic_call_id, Brain, ChatMessage, FallbackBrain, Role, T
 use crate::engine::CapabilityEngine;
 use crate::host::truncate;
 use crate::intent::{self, Intent, IntentContext};
+use kratos_core::task::{ActiveTask, TaskStatus};
 use kratos_core::{AssistantMode, CapabilityOutcome, ConfirmView, FeedKind, KratosEvent, SafetyMode, Speaker, ToastLevel};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -71,6 +72,28 @@ pub struct AgentReply {
 
 /// How many executed actions the system prompt recalls ("close it" works).
 const RECENT_ACTIONS: usize = 8;
+/// Rounds a long task may reach beyond the default budget while it keeps moving.
+const HARD_TOOL_ROUNDS: u32 = 96;
+/// Rounds in a row that change nothing before the model is told to try another
+/// way, and as many again before the run ends.
+const STALL_ROUNDS: u32 = 2;
+const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing. Do not repeat them. Try a different route: \
+another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
+other route, say plainly what is blocking you.)";
+
+/// The task a directive is working on, and whether it reached the store.
+struct Job {
+    task: ActiveTask,
+    stored: bool,
+}
+
+impl Job {
+    fn store(&mut self, engine: &CapabilityEngine) {
+        self.stored = true;
+        crate::taskstore::save(engine, Some(&self.task));
+    }
+}
+
 /// Byte budget for one tool result's `data` sent back to the model.
 const TOOL_DATA_BUDGET: usize = 3000;
 /// Byte budget for a `ui_snapshot` result (numbered element lines).
@@ -417,6 +440,11 @@ pub fn speakable(text: &str) -> String {
 
 /// Canonical identity of a tool call for duplicate detection (serde_json maps
 /// are ordered, so equal arguments serialise identically).
+/// Whether a tool result reports a call that ran and worked (not a repeat).
+fn is_success(result: &str) -> bool {
+    serde_json::from_str::<Value>(result).is_ok_and(|v| v["ok"] == true && v["duplicate"] != true)
+}
+
 fn call_key(call: &ToolCall) -> String {
     format!("{}|{}", call.name, call.arguments)
 }
@@ -995,7 +1023,8 @@ How you work:\n\
             .into_iter()
             .filter_map(|t| match t.role.as_str() {
                 "user" => Some(ChatMessage::user(t.content)),
-                "assistant" => Some(ChatMessage::assistant(t.content)),
+                // turns stored by earlier releases can hold model reasoning: never replay it
+                "assistant" => Some(kratos_core::reasoning::clean(&t.content)).filter(|c| !c.is_empty()).map(ChatMessage::assistant),
                 _ => None,
             })
             .collect();
@@ -1010,6 +1039,7 @@ How you work:\n\
     }
 
     fn remember_turn(&self, user: &str, reply: &str) {
+        let reply = &kratos_core::reasoning::clean(reply);
         let cfg = self.engine.config();
         let max = (cfg.brain.history_turns.max(1) as usize) * 2;
         if let Ok(mut h) = self.history.lock() {
@@ -1051,7 +1081,7 @@ How you work:\n\
         started: Instant,
     ) -> AgentReply {
         let bus = &self.engine.ctx.bus;
-        let mut text = speakable(&text);
+        let mut text = speakable(&kratos_core::reasoning::clean(&text));
         if text.is_empty() {
             text = format!("Done, {}.", self.engine.address());
         }
@@ -1092,6 +1122,22 @@ How you work:\n\
         self.remembered.store(false, Ordering::Relaxed);
         bus.caption(Speaker::User, text, false);
         bus.feed(FeedKind::Command, format!("{source:?}").to_uppercase(), truncate(text, 200), None, None);
+
+        // the unfinished task: "carry on" picks it up, "forget the task" drops it
+        let mut job = Job { task: ActiveTask::new(text), stored: false };
+        let mut carry_on = None;
+        if kratos_core::task::is_drop_request(text) && crate::taskstore::load(&self.engine).is_some() {
+            crate::taskstore::save(&self.engine, None);
+            return self.finish("Dropped it.".into(), "local".into(), Vec::new(), None, false, started);
+        }
+        if kratos_core::task::is_resume_request(text) {
+            if let Some(mut task) = crate::taskstore::load(&self.engine) {
+                carry_on =
+                    Some(format!("Carry on this unfinished task. Do what is left; do not repeat what is already done.\n{}", task.recap()));
+                task.status = TaskStatus::Running;
+                job = Job { task, stored: true };
+            }
+        }
 
         match &intent {
             Intent::Halt => {
@@ -1144,7 +1190,10 @@ How you work:\n\
             intent
         };
         // Reflex: unambiguous direct commands run without a model round-trip.
-        let reply = if intent::is_reflex(&intent) {
+        let reply = if carry_on.is_some() {
+            // the two words say nothing: the model gets the whole task
+            self.reason(carry_on.as_deref().unwrap_or(text), &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
+        } else if intent::is_reflex(&intent) {
             match intent {
                 Intent::Reply(t) => t,
                 Intent::Feedback => self.take_feedback(text),
@@ -1161,7 +1210,7 @@ How you work:\n\
                         // The direct attempt failed: let the model take over
                         // with the failure in context (it will not repeat it).
                         bus.mode(AssistantMode::Thinking);
-                        self.reason(text, epoch, &mut actions, &mut pending, &mut provider, Some((call, result)))
+                        self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, Some((call, result)))
                     } else {
                         self.phrase(&out)
                     }
@@ -1169,7 +1218,7 @@ How you work:\n\
                 _ => String::new(),
             }
         } else {
-            self.reason(text, epoch, &mut actions, &mut pending, &mut provider, None)
+            self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
         };
 
         let halted = gate.mode() == SafetyMode::Stopped;
@@ -1180,7 +1229,19 @@ How you work:\n\
             reply
         };
         gate.end_run();
-        let reply = speakable(&reply);
+        if job.stored {
+            if halted || self.soft_stopped() {
+                crate::taskstore::save(&self.engine, None);
+            } else {
+                if job.task.status == TaskStatus::Running && reply.starts_with("Paused") {
+                    job.task.status = TaskStatus::Stuck;
+                }
+                let unfinished = job.task.status != TaskStatus::Running;
+                crate::taskstore::save(&self.engine, unfinished.then_some(&job.task));
+            }
+        }
+        // before `speakable`: it strips the markdown the heading is recognised by
+        let reply = speakable(&kratos_core::reasoning::clean(&reply));
         let reply = if reply.is_empty() { Self::fallback_summary(&actions, &address) } else { reply };
         self.remember_turn(text, &reply);
         self.finish(reply, provider, actions, pending, halted, started)
@@ -1207,6 +1268,7 @@ How you work:\n\
     fn reason(
         &self,
         text: &str,
+        job: &mut Job,
         epoch: u64,
         actions: &mut Vec<Value>,
         pending: &mut Option<ConfirmView>,
@@ -1240,20 +1302,26 @@ How you work:\n\
         let mut stalls = 0u32;
         // announce-only replies ("on it", "I'll open YouTube") get pushed to act, twice at most
         let mut nudges = 0u32;
-        // past the configured budget the loop goes on while every round still does
-        // something new (a long task is not cut off mid-way), up to a hard ceiling
+        // A limit the owner tightened is a limit. The default budget stretches, up
+        // to a hard ceiling, while the task really moves: a new result each round.
+        let default_rounds = kratos_core::config::BrainConfig::default().max_tool_rounds;
+        let ceiling = if rounds >= default_rounds { HARD_TOOL_ROUNDS.max(rounds) } else { rounds };
+        let mut seen_results = std::collections::HashSet::new();
         let mut progressing = true;
-        for round in 0..rounds.max(64) {
+        let mut rerouted = false;
+        let mut stuck = false;
+        for round in 0..ceiling {
             if round >= rounds && !progressing {
                 break;
             }
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
-            let reply = match self.brain.chat(&messages, &tools) {
+            let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
                 Err(err) => {
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
+                    job.task.status = TaskStatus::Stuck;
                     if !actions.is_empty() {
                         return format!(
                             "{} My reasoning core dropped out before I could finish, {address}.",
@@ -1265,6 +1333,10 @@ How you work:\n\
             };
             *provider = reply.provider.clone();
             bus.emit(KratosEvent::Brain { label: reply.provider.clone() });
+            // reasoning is cut before anything else sees the text (the raw parts keep their signatures)
+            let had_text = !reply.text.trim().is_empty();
+            reply.text = kratos_core::reasoning::clean(&reply.text);
+            let only_thought = had_text && reply.text.is_empty();
             if !reply.text.is_empty() {
                 last_text = reply.text.clone();
             }
@@ -1281,6 +1353,12 @@ How you work:\n\
                     messages.push(ChatMessage::user(kratos_core::announce::NUDGE));
                     continue;
                 }
+                // never "done" when nothing ran and the model only announces or says nothing
+                let empty_handed =
+                    actions.is_empty() && (only_thought || nudges >= 2 && kratos_core::announce::promises_action(&reply.text));
+                if empty_handed {
+                    return format!("I could not get that done, {address}: nothing ran.");
+                }
                 return if reply.text.is_empty() { Self::fallback_summary(actions, &address) } else { reply.text };
             }
             if !gate.run_allowed(epoch) {
@@ -1294,8 +1372,20 @@ How you work:\n\
                 ..Default::default()
             });
             bus.mode(AssistantMode::Executing);
-            let (fresh, needs_confirmation) = self.run_round(&reply.tool_calls, epoch, &mut executed, &mut messages, actions);
+            // on disk before anything runs: a crash mid-step is still known about
+            job.store(&self.engine);
+            let mark = messages.len();
+            let done = actions.len();
+            let needs_confirmation = self.run_round(&reply.tool_calls, epoch, &mut executed, &mut messages, actions);
+            for action in &actions[done..] {
+                // the capability says more than the word "capability"
+                let did = action["arguments"]["id"].as_str().or_else(|| action["tool"].as_str()).unwrap_or("");
+                let what = format!("{did}: {}", action["summary"].as_str().unwrap_or(""));
+                job.task.record(&what, action["ok"] == true);
+            }
+            job.store(&self.engine);
             if let Some(out) = needs_confirmation {
+                job.task.status = TaskStatus::Waiting;
                 *pending = serde_json::from_value(out.data.clone()).ok();
                 return self.phrase(&out);
             }
@@ -1305,24 +1395,38 @@ How you work:\n\
             {
                 let question = truncate(question.trim(), 160);
                 if !question.is_empty() {
+                    job.task.status = TaskStatus::Waiting;
                     return question;
                 }
             }
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
-            progressing = fresh > 0;
-            if fresh == 0 {
-                stalls += 1;
-                if stalls >= 2 {
-                    break;
+            // progress is a call that worked and showed something not seen before
+            progressing = false;
+            for message in &messages[mark..] {
+                if message.role == Role::Tool && is_success(&message.content) && seen_results.insert(message.content.clone()) {
+                    progressing = true;
                 }
-            } else {
+            }
+            if progressing {
                 stalls = 0;
+            } else {
+                stalls += 1;
+                if stalls >= STALL_ROUNDS {
+                    if rerouted {
+                        stuck = true;
+                        break;
+                    }
+                    rerouted = true;
+                    stalls = 0;
+                    messages.push(ChatMessage::user(REROUTE_NOTE));
+                }
             }
             bus.mode(AssistantMode::Thinking);
         }
-        self.wrap_up(&mut messages, &tools, epoch, actions, provider, last_text)
+        job.task.status = TaskStatus::Stuck;
+        self.wrap_up(&mut messages, &tools, epoch, actions, provider, last_text, stuck)
     }
 
     /// Scheduling lane of one model call. Connector tools (`<server>__<tool>`)
@@ -1347,7 +1451,7 @@ How you work:\n\
         executed: &mut HashMap<String, (bool, String)>,
         messages: &mut Vec<ChatMessage>,
         actions: &mut Vec<Value>,
-    ) -> (usize, Option<CapabilityOutcome>) {
+    ) -> Option<CapabilityOutcome> {
         let gate = &self.engine.ctx.gate;
         let mut todo = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -1372,17 +1476,15 @@ How you work:\n\
         );
         let mut ran: HashMap<usize, (String, CapabilityOutcome)> =
             todo.iter().zip(results).filter_map(|(&i, r)| r.map(|r| (i, r))).collect();
-        let mut fresh = 0usize;
         for (i, call) in calls.iter().enumerate() {
             let key = call_key(call);
             if let Some((result, out)) = ran.remove(&i) {
-                fresh += 1;
                 actions.push(json!({ "tool": call.name, "arguments": call.arguments, "ok": out.ok, "summary": out.summary }));
                 executed.insert(key, (out.ok || out.needs_confirmation, out.summary.clone()));
                 messages.push(ChatMessage::tool(call, result));
                 if out.needs_confirmation || crate::engine::is_captcha_pause(&out) {
                     // Nothing after a held step (or a CAPTCHA) may run before the user decides.
-                    return (fresh, Some(out));
+                    return Some(out);
                 }
             } else if let Some((ok, summary)) = executed.get(&key) {
                 let note = if *ok {
@@ -1396,11 +1498,12 @@ How you work:\n\
                 break;
             }
         }
-        (fresh, None)
+        None
     }
 
-    /// The step budget is spent (or the model only repeats itself): ask for a
-    /// closing sentence without more tools, else summarise locally.
+    /// The step budget is spent, or nothing moves any more (`stuck`): ask for a
+    /// closing sentence without more tools, else say it honestly ourselves.
+    #[allow(clippy::too_many_arguments)]
     fn wrap_up(
         &self,
         messages: &mut Vec<ChatMessage>,
@@ -1409,29 +1512,33 @@ How you work:\n\
         actions: &[Value],
         provider: &mut String,
         last_text: String,
+        stuck: bool,
     ) -> String {
         let address = self.engine.address();
         let gate = &self.engine.ctx.gate;
         if gate.run_allowed(epoch) {
+            let why = if stuck { "nothing you try makes progress any more" } else { "the step budget for this request is spent" };
             messages.push(ChatMessage::user(format!(
-                "(KRATOS system note: the step budget for this request is spent. Do not call any more tools. In one or two spoken sentences, tell {address} what was done and what is left.)"
+                "(KRATOS system note: {why}. Do not call any more tools. In one or two spoken sentences, tell {address} plainly what was done and what is left.)"
             )));
             if let Ok(reply) = self.brain.chat(messages, tools) {
-                if !reply.text.trim().is_empty() {
+                let said = kratos_core::reasoning::clean(&reply.text);
+                if !said.is_empty() {
                     *provider = reply.provider;
-                    return reply.text;
+                    return said;
                 }
             }
         }
-        if !last_text.trim().is_empty() {
+        // a promise or a progress remark is no closing sentence
+        if !stuck && !last_text.trim().is_empty() && !kratos_core::announce::promises_action(&last_text) {
             return last_text;
         }
-        let steps = actions.len();
-        let summary = Self::fallback_summary(actions, &address);
-        if steps > 0 {
-            format!("{summary} I stopped after {steps} steps; the feed shows what ran.")
-        } else {
-            summary
+        match actions.len() {
+            0 => format!("I could not get that done, {address}: nothing ran."),
+            steps => format!(
+                "I could not finish that, {address}. {} I stopped after {steps} steps; the feed shows what ran.",
+                Self::fallback_summary(actions, &address)
+            ),
         }
     }
 }
@@ -1745,8 +1852,8 @@ mod tests {
         assert_eq!(agent.engine.timers().len(), 1, "the repeated call executed exactly once");
         assert_eq!(r.actions.len(), 1);
         assert!(!r.text.is_empty());
-        // Round 1 runs it, rounds 2 and 3 are duplicates (stall cut-off), then one wrap-up request.
-        assert_eq!(*brain.calls.lock().unwrap(), 4);
+        // Round 1 runs it; two duplicates earn the "try another way" note, two more end the run; then the wrap-up.
+        assert_eq!(*brain.calls.lock().unwrap(), 6);
     }
 
     #[test]
