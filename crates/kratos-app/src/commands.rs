@@ -100,6 +100,11 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Some(Command::Mcp(McpArgs { print_config: true })) => return mcp_print_config(),
         _ => {}
     }
+    if matches!(cli.command, None | Some(Command::Run(_))) {
+        if let Err(e) = crate::firsthour::settle_config(&config_path) {
+            tracing::warn!("kratos.toml left as it is: {e}");
+        }
+    }
     let cfg = load_config(&config_path)?;
     match cli.command {
         None => run_hud(cfg, config_path, RunArgs::default(), cli.startup, cli.elevated),
@@ -337,7 +342,7 @@ fn console_runtime(cfg: KratosConfig, config_path: PathBuf, bus: EventBus, with_
     let secrets = env_secrets(&config_path);
     let runtime = KratosRuntime::build(cfg, config_path, secrets, bus, with_voice)?;
     if runtime.sync_global_stop() {
-        eprintln!("kratos: a hard stop is latched (double-Esc or STOP); actions stay blocked until `kratos resume` or RESUME in the HUD.");
+        eprintln!("kratos: a hard stop is on (Esc twice or Stop); nothing runs until `kratos resume` or Resume in the HUD.");
     }
     Ok(runtime)
 }
@@ -638,7 +643,7 @@ fn resume_global() -> Result<ExitCode> {
     let was_active = platform::global_stop_active();
     platform::set_global_stop(false);
     if was_active {
-        out!("Hard stop released. A running HUD still shows HALTED until you press RESUME there.");
+        out!("Hard stop released. An open KRATOS window stays stopped until you press Resume there.");
     } else {
         out!("No hard stop is latched; all systems are live.");
     }

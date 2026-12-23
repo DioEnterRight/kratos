@@ -2969,7 +2969,7 @@ impl Worker {
 
     fn listen_start(&mut self) {
         if self.gate.mode() == SafetyMode::Stopped {
-            self.report_error("Voice input blocked", "the hard stop is latched; press RESUME in the HUD first");
+            self.report_error("Voice input blocked", "the hard stop is on; press Resume, or type resume");
             return;
         }
         if let VoiceRoute::Unavailable { reason } = &self.route {
@@ -3185,7 +3185,7 @@ impl Worker {
     }
 
     fn system_failed(&mut self, detail: String) {
-        self.bus.toast(ToastLevel::Warning, format!("Windows speech is unavailable — {detail}"));
+        self.bus.toast(ToastLevel::Warning, detail.clone());
         self.report_error("Speech recognition unavailable", detail);
     }
 

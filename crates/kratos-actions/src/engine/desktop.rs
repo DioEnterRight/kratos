@@ -1274,7 +1274,7 @@ pub fn timer(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 })
                 .collect();
             outcome(
-                format!("{} timer(s): {}.", timers.len(), line.join(", ")),
+                format!("{} timer{}: {}.", timers.len(), if timers.len() == 1 { "" } else { "s" }, line.join(", ")),
                 json!(timers
                     .iter()
                     .map(|t| json!({"id": t.id, "label": t.label, "remaining_secs": t.remaining().as_secs()}))
@@ -1295,7 +1295,11 @@ pub fn timer(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             }
             let removed = before - timers.len();
             outcome(
-                if removed == 0 { "No matching timer.".to_string() } else { format!("Cancelled {removed} timer(s).") },
+                if removed == 0 {
+                    "No matching timer.".to_string()
+                } else {
+                    format!("Cancelled {removed} timer{}.", if removed == 1 { "" } else { "s" })
+                },
                 json!({ "cancelled": removed }),
             )
         }

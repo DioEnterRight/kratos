@@ -14,17 +14,10 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use kratos_core::firsthour::VoiceBlock;
+
 /// Route label of this recognizer.
 pub const ENGINE: &str = "windows_speech";
-
-/// Where the dictation privacy switch lives.
-pub const PRIVACY_HINT: &str = "turn on Settings › Privacy & security › Speech › Online speech recognition, then press the mic again";
-/// Where speech languages are installed.
-pub const LANGUAGE_HINT: &str =
-    "add a speech language: Settings › Time & language › Speech › Manage voices / speech language (e.g. English (United States))";
-/// Where desktop apps get the microphone.
-pub const MICROPHONE_HINT: &str =
-    "allow the microphone: Settings › Privacy & security › Microphone › Let desktop apps access your microphone";
 
 /// `SPERR_SPEECH_PRIVACY_POLICY_NOT_ACCEPTED`.
 pub const HR_PRIVACY: u32 = 0x8004_5509;
@@ -38,10 +31,10 @@ pub const HR_NO_AUDIO: u32 = 0x8004_5508;
 /// An actionable message for a WinRT failure code.
 pub fn hint_for(code: u32, message: &str) -> String {
     match code {
-        HR_PRIVACY => format!("Windows speech needs online speech recognition — {PRIVACY_HINT}"),
-        HR_LANGUAGE => format!("no Windows speech language is installed — {LANGUAGE_HINT}"),
-        HR_ACCESS_DENIED => format!("Windows blocked the microphone — {MICROPHONE_HINT}"),
-        HR_NO_AUDIO => "no microphone found — plug one in or pick it under Settings › System › Sound › Input".to_string(),
+        HR_PRIVACY => VoiceBlock::OnlineSpeech.line(),
+        HR_LANGUAGE => VoiceBlock::Language.line(),
+        HR_ACCESS_DENIED => VoiceBlock::Microphone.line(),
+        HR_NO_AUDIO => VoiceBlock::NoMicrophone.line(),
         _ => {
             let message = message.trim();
             if message.is_empty() {
@@ -58,15 +51,15 @@ pub fn hint_for(code: u32, message: &str) -> String {
 pub fn status_problem(status: i32) -> Option<String> {
     Some(match status {
         0 => return None,
-        1 => format!("the speech language does not support dictation — {LANGUAGE_HINT}"),
-        2 | 3 => "the dictation grammar failed to compile".to_string(),
+        1 => VoiceBlock::Language.line(),
+        2 | 3 => "Windows speech could not start. Please try again.".to_string(),
         4 => "audio quality was too poor to recognize speech".to_string(),
         5 => "the session was cancelled".to_string(),
         6 => "recognition timed out (nothing was heard)".to_string(),
         7 => "the session stopped after a long pause".to_string(),
         8 => "network trouble reached the speech service".to_string(),
         9 => "the microphone is unavailable".to_string(),
-        10 => format!("Windows speech needs online speech recognition — {PRIVACY_HINT}"),
+        10 => VoiceBlock::OnlineSpeech.line(),
         other => format!("recognition failed (status {other})"),
     })
 }
@@ -179,32 +172,33 @@ mod imp {
         (status == 0).then_some(value)
     }
 
-    fn probe() -> Result<String, String> {
+    fn probe() -> Result<String, VoiceBlock> {
         let _mta = Mta::enter();
-        let language = SpeechRecognizer::SystemSpeechLanguage().map_err(|_| format!("no Windows speech language — {LANGUAGE_HINT}"))?;
+        let language = SpeechRecognizer::SystemSpeechLanguage().map_err(|_| VoiceBlock::Language)?;
         let tag = language.LanguageTag().map(|t| t.to_string()).unwrap_or_default();
         if let Ok(list) = SpeechRecognizer::SupportedTopicLanguages() {
             let supported = list.into_iter().any(|l| l.LanguageTag().map(|t| t.to_string().eq_ignore_ascii_case(&tag)).unwrap_or(false));
             if !supported {
-                return Err(format!("the Windows speech language {tag} has no dictation support — {LANGUAGE_HINT}"));
+                return Err(VoiceBlock::Language);
             }
         }
         if !privacy_accepted(read_privacy_flag()) {
-            return Err(format!("Windows speech needs online speech recognition — {PRIVACY_HINT}"));
+            return Err(VoiceBlock::OnlineSpeech);
         }
         Ok(tag)
     }
 
-    /// `Ok(language tag)` when dictation can start, `Err(how to enable it)` otherwise.
-    pub fn status() -> Result<String, String> {
+    /// `Ok(language tag)` when dictation can start, `Err(what is in the way)` otherwise.
+    pub fn status() -> Result<String, VoiceBlock> {
         let (tx, rx) = mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new().name("kratos-speech-probe".into()).spawn(move || {
             let _ = tx.send(probe());
         });
         if let Err(e) = spawned {
-            return Err(format!("cannot start the speech probe thread: {e}"));
+            tracing::warn!("cannot start the speech probe thread: {e}");
+            return Err(VoiceBlock::Silent);
         }
-        rx.recv_timeout(PROBE_TIMEOUT).unwrap_or_else(|_| Err("Windows speech did not answer".into()))
+        rx.recv_timeout(PROBE_TIMEOUT).unwrap_or(Err(VoiceBlock::Silent))
     }
 
     /// Stops the recognition thread when dropped.

@@ -258,8 +258,8 @@ pub fn synthesize_speech(text: &str, voice_hint: &str) -> Result<(Vec<f32>, u32)
 pub struct SpeechAvailability {
     /// Route label when this OS has a recognizer KRATOS drives (`windows_speech`).
     pub engine: Option<String>,
-    /// `Ok(language tag)` when dictation can start now, `Err(how to enable it)` otherwise.
-    pub ready: std::result::Result<String, String>,
+    /// `Ok(language tag)` when dictation can start now, `Err(what is in the way)` otherwise.
+    pub ready: std::result::Result<String, kratos_core::firsthour::VoiceBlock>,
 }
 
 /// Probe the built-in speech recognizer (Windows: speech language + the
@@ -271,7 +271,7 @@ pub fn speech_recognition_status() -> SpeechAvailability {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        SpeechAvailability { engine: None, ready: Err("this OS has no built-in speech recognizer KRATOS can use".into()) }
+        SpeechAvailability { engine: None, ready: Err(kratos_core::firsthour::VoiceBlock::Silent) }
     }
 }
 

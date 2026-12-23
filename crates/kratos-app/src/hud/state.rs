@@ -1251,6 +1251,7 @@ impl HudState {
                 }
             }
             KratosEvent::Settings { snapshot, open } => {
+                self.info.settings.talk_hint.clone_from(&snapshot.talk_hint);
                 self.settings.apply_snapshot(*snapshot);
                 if open {
                     self.open_settings();

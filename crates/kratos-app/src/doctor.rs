@@ -888,7 +888,7 @@ mod tests {
     }
 
     fn no_speech() -> crate::platform::SpeechAvailability {
-        crate::platform::SpeechAvailability { engine: None, ready: Err("not on this OS".into()) }
+        crate::platform::SpeechAvailability { engine: None, ready: Err(kratos_core::firsthour::VoiceBlock::Silent) }
     }
 
     fn windows_speech() -> crate::platform::SpeechAvailability {

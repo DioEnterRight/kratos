@@ -1204,11 +1204,11 @@ impl Brain for OfflineBrain {
                 vec![ToolCall { id: synthetic_call_id(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) }],
             ),
             Intent::Reply(text) => (text, Vec::new()),
-            Intent::Halt => (format!("Hard stop engaged, {}.", self.ctx.address), Vec::new()),
+            Intent::Halt => (kratos_core::firsthour::STOPPED.to_string(), Vec::new()),
             Intent::Stop => ("Stopped.".to_string(), Vec::new()),
             Intent::Feedback => ("Noted.".to_string(), Vec::new()),
-            Intent::Resume => (format!("Controls released, {}.", self.ctx.address), Vec::new()),
-            Intent::None => ("No brain. Add key in Settings. Try \"open spotify\" or \"system status\".".to_string(), Vec::new()),
+            Intent::Resume => (format!("I'm back, {}.", self.ctx.address), Vec::new()),
+            Intent::None => (kratos_core::firsthour::NO_KEY.to_string(), Vec::new()),
         };
         Ok(BrainReply { text, tool_calls, provider: self.label(), raw: None, latency_ms: started.elapsed().as_secs_f32() * 1000.0 })
     }

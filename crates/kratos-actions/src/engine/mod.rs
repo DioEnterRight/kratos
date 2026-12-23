@@ -540,7 +540,7 @@ impl CapabilityEngine {
     fn invoke_inner(&self, id: &str, args: &Value, confirmed: bool) -> CapabilityOutcome {
         let args = normalize_args(args);
         if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped {
-            return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+            return CapabilityOutcome::error(kratos_core::firsthour::STOPPED);
         }
         // every call a phone's task makes, however it was phrased or whichever tool made it
         if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
@@ -777,6 +777,7 @@ impl CapabilityEngine {
             } else {
                 format!("{address}, your {} timer is complete.", t.label)
             };
+            let text = kratos_core::firsthour::tidy_address(&text, &address);
             self.ctx.bus.toast(ToastLevel::Success, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Timer complete", text.clone(), Some(true), None);
             let _ = self.say(&text);
@@ -792,6 +793,7 @@ impl CapabilityEngine {
         let mut said = Vec::new();
         for r in due {
             let text = format!("Reminder, {address}: {}.", r.text.trim_end_matches('.'));
+            let text = kratos_core::firsthour::tidy_address(&text, &address);
             self.ctx.bus.toast(ToastLevel::Warning, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Reminder", text.clone(), None, None);
             self.ctx.bus.emit(kratos_core::KratosEvent::Summon);

@@ -127,7 +127,7 @@ fn heartbeat(rt: &KratosRuntime) {
         return;
     }
     let digest = rt.engine.proactive.digest(&rt.engine);
-    let messages = sentinel::heartbeat_messages(&digest, &rubric(), &rt.engine.address());
+    let messages = sentinel::heartbeat_messages(&digest, &rubric(), &rt.live_config().owner());
     match rt.brain.chat(&messages, &[]) {
         Ok(reply) => {
             if let Some(line) = sentinel::heartbeat_verdict(&reply.text) {

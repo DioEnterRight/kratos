@@ -610,16 +610,14 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     if t.starts_with("thank") || t == "thanks" || t == "cheers" || t == "nice work" || t == "good job" {
         return Intent::Reply(format!("Always a pleasure, {a}."));
     }
-    if t.contains("who are you") || t.contains("what are you") || t.contains("your name") || t == "introduce yourself" {
-        return Intent::Reply(format!(
-            "I'm {}, your native desktop intelligence. I run the voice matrix, memory core and fifty-three workstation capabilities on this machine, {a}.",
-            ctx.assistant
-        ));
+    if t.contains("who are you")
+        || matches!(t.as_str(), "what are you" | "introduce yourself" | "tum kaun ho" | "aap kaun ho")
+        || t.contains("your name")
+    {
+        return Intent::Reply(kratos_core::firsthour::identity(&ctx.assistant));
     }
     if t == "help" || t.contains("what can you do") || t == "capabilities" || t.contains("list your capabilities") {
-        return Intent::Reply(format!(
-            "Fifty-three capabilities across autonomy, voice, desktop, files, security, web and integrations, {a}. Try: open spotify, system status, remind me in ten minutes to stretch, read my screen, coding mode, or scan the network."
-        ));
+        return Intent::Reply(kratos_core::firsthour::HELP.to_string());
     }
     if t == "time" || t.contains("what time is it") || t.contains("what's the time") || t == "current time" {
         let now = chrono::Local::now();
@@ -1452,6 +1450,12 @@ mod tests {
     #[test]
     fn mail_and_calendar_phrases_go_to_connectors() {
         let ctx = IntentContext { assistant: "KRATOS".into(), address: "sir".into(), workspaces: vec![] };
+        // who KRATOS is, never mixed up with what it is doing, and in plain words
+        for ask in ["who are you", "what are you", "what's your name"] {
+            assert_eq!(parse(ask, &ctx), Intent::Reply(kratos_core::firsthour::identity("KRATOS")), "{ask}");
+        }
+        assert_ne!(parse("what are you doing", &ctx), Intent::Reply(kratos_core::firsthour::identity("KRATOS")));
+        assert_eq!(parse("help", &ctx), Intent::Reply(kratos_core::firsthour::HELP.into()));
         let args = |text: &str| match parse(text, &ctx) {
             Intent::Capability { id: "connectors", args } => Some(args),
             _ => None,

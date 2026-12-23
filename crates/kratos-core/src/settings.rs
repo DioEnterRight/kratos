@@ -34,7 +34,7 @@ pub struct KeySlot {
 
 /// The credentials offered by the panel, in display order.
 pub const KEY_SLOTS: [KeySlot; 4] = [
-    KeySlot { id: "gemini", label: "GEMINI API KEY", hint: "free at aistudio.google.com/apikey" },
+    KeySlot { id: "gemini", label: "GEMINI API KEY", hint: "free at aistudio.google.com/apikey · what you say then goes to Google" },
     KeySlot { id: "openai", label: "OPENAI API KEY", hint: "optional · OpenAI voice and brain" },
     KeySlot { id: "brave", label: "BRAVE SEARCH KEY", hint: "optional · web search · brave.com/search/api" },
     KeySlot { id: "home_assistant", label: "HOME ASSISTANT TOKEN", hint: "optional · long-lived token from your HA profile" },
@@ -174,6 +174,9 @@ pub struct SettingsSnapshot {
     /// `[hud].effects` and the per-effect `[hud].effect_*` switches.
     #[serde(default)]
     pub effects: crate::moments::MomentToggles,
+    /// How to talk to KRATOS right now ([`crate::firsthour::talk_hint`]), filled in by the runtime.
+    #[serde(default)]
+    pub talk_hint: String,
 }
 
 fn default_true() -> bool {
@@ -230,6 +233,7 @@ impl SettingsSnapshot {
             instructions: cfg.owner_instructions(),
             learnings: Vec::new(),
             effects: crate::moments::MomentToggles::from_hud(&cfg.hud),
+            talk_hint: String::new(),
         }
     }
 

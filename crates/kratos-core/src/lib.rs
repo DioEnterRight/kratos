@@ -10,6 +10,7 @@ pub mod config;
 pub mod connectors;
 pub mod events;
 pub mod fence;
+pub mod firsthour;
 pub mod ink;
 pub mod latency;
 pub mod memview;

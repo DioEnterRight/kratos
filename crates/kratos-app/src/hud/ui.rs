@@ -1103,8 +1103,8 @@ pub fn status_line(state: &HudState) -> String {
 
 fn status_text(state: &HudState) -> String {
     if state.halted() {
-        let reason = state.halted_reason.clone().unwrap_or_else(|| "Hard stop engaged".into());
-        return format!("{reason} — press RESUME to re-arm");
+        let reason = state.halted_reason.clone().unwrap_or_else(|| "You stopped everything".into());
+        return format!("{reason}. {}", kratos_core::firsthour::STOPPED);
     }
     if state.confirm_pending() {
         return "Authorization required — hold the core to confirm, Esc aborts".into();
@@ -2614,11 +2614,13 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
     if user.text.is_empty() && kr.text.is_empty() {
         let hint = ink.st(FontFace::Body, 14.0, rgba(c.faint, a));
         let sealed = st.sealed;
-        let text = ink.memo(skey(25, &st.prefs.hotkey, &[sealed as u64]), || {
+        // the runtime knows what is really listening; the HUD only shows it
+        let talk = &st.info.settings.talk_hint;
+        let text = ink.memo(skey(25, talk, &[sealed as u64]), || {
             if sealed {
-                format!("Say “unlock” or press {}", hotkey_label(&st.prefs.hotkey))
+                kratos_core::firsthour::sealed_hint(&hotkey_label(&st.prefs.hotkey))
             } else {
-                format!("Say “Kratos”, press {} — or just start typing.", hotkey_label(&st.prefs.hotkey))
+                talk.clone()
             }
         });
         let fitted = ink.fit(&text, &hint, area.w);
@@ -2829,9 +2831,9 @@ fn capsule(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput) {
             if drop {
                 "Drop to insert the path".to_string()
             } else if sealed {
-                format!("Say “unlock” or press {}", hotkey_label(&st.prefs.hotkey))
+                kratos_core::firsthour::sealed_hint(&hotkey_label(&st.prefs.hotkey))
             } else {
-                "Type a directive · Enter to send".to_string()
+                "Type what you need, or paste a key".to_string()
             }
         });
         let fitted = ink.fit(&text, &ph, tw);

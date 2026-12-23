@@ -121,7 +121,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let tst = ink.st(FontFace::Display, 17.0, rgba(mix(c.acc, WHITE, 0.6), a)).tracking(0.6).glow(0.5);
     let tw = ink.put("MEMORY", x0 + 36.0 * k, s.y + 18.0 * k, &tst)[0];
     let sub = ink.st(FontFace::Body, 11.0, rgba(c.dim, a));
-    let line = ink.fit("Cerebro · what KRATOS knows about you, on this PC only", &sub, inner - tw - 150.0 * k);
+    let line = ink.fit("Cerebro · what KRATOS knows about you, kept on this PC", &sub, inner - tw - 150.0 * k);
     ink.put(&line, x0 + 36.0 * k + tw + 16.0 * k, s.y + 23.0 * k, &sub);
     let close = Rect::new(s.right() - pad - 26.0 * k, s.y + 15.0 * k, 26.0 * k, 26.0 * k);
     let chv = hover(c, MemHit::Close);

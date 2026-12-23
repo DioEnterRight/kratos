@@ -166,11 +166,11 @@ mod tests {
     #[test]
     fn defaults_follow_the_config_defaults() {
         let p = WakePrefs::default();
-        assert!(!p.wake_word && p.startup_briefing && p.activity_log && p.wake_animation && !p.reduce_motion && !p.start_with_windows);
+        assert!(!p.wake_word && p.startup_briefing && !p.activity_log && p.wake_animation && !p.reduce_motion && !p.start_with_windows);
         assert_eq!((p.phrase.as_str(), p.sensitivity.as_str(), p.stt_provider.as_str()), ("kratos", "normal", "gemini_live"));
         assert_eq!(p.stt_index(), 0);
         let cfg = KratosConfig::default();
-        assert!(cfg.general.startup_briefing && cfg.general.activity_log && cfg.hud.wake_animation && !cfg.hud.reduce_motion);
+        assert!(cfg.general.startup_briefing && !cfg.general.activity_log && cfg.hud.wake_animation && !cfg.hud.reduce_motion);
         assert_eq!(cfg.voice.wake_sensitivity, "normal");
     }
 

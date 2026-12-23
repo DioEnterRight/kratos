@@ -562,9 +562,9 @@ impl Agent {
     }
 
     /// The reply of a turn the gate fenced.
-    fn fenced_text(&self, address: &str, last_text: String) -> String {
+    fn fenced_text(&self, last_text: String) -> String {
         if self.engine.ctx.gate.mode() == SafetyMode::Stopped {
-            format!("Stopped, {address}.")
+            kratos_core::firsthour::STOPPED.to_string()
         } else if self.soft_stopped() {
             "Stopped.".to_string()
         } else {
@@ -643,7 +643,11 @@ impl Agent {
     pub fn system_prompt_with(&self, query: &str, extra_rules: &str) -> String {
         let live = self.live_config();
         let cfg = &*live;
-        let address = cfg.address();
+        let address = cfg.owner();
+        let manner = match cfg.address() {
+            a if a.is_empty() => "Use no title or form of address; the owner chose none".to_string(),
+            a => format!("Address the user as \"{a}\", at most once in a few replies"),
+        };
         let user = if cfg.general.user_name.trim().is_empty() { "the user".to_string() } else { cfg.general.user_name.trim().to_string() };
         let now = chrono::Local::now();
         let snap = self.engine.snapshot();
@@ -663,14 +667,14 @@ impl Agent {
         let memory_rule = crate::memory_pipeline::prompt_rule(mind.mode(), &address);
         let mut prompt = format!(
             "You are {name}, a J.A.R.V.I.S.-class AI running natively on {user}'s Windows 11 workstation.\n\
-Voice: calm, precise, loyal, with dry understated wit — the economy of words of a British butler who happens to run the house. Address the user as \"{address}\", sparingly. Never describe yourself as an AI model or a language model, and never apologise twice.\n\
+Voice: calm, precise, loyal, with dry understated wit — the economy of words of a British butler who happens to run the house. {manner}. Never describe yourself as an AI model or a language model, and never apologise twice.\n\
 How you work:\n\
 - You act on this computer through tools. Use `capability` for real work (apps, files, windows, system, audio, web, memory, timers, reminders, devices). Use `desktop_action` only for raw input when no capability fits. To press a button, fill a field or pick an item inside an app window, use `ui_act` by name (call `ui_snapshot` first when unsure what is there) instead of pixel clicks.\n\
 - Do rather than describe. Batch: send every step you already know in ONE round as several tool calls (open the app, type, press Enter). Read-only lookups in a round run in parallel; the rest run in your order. Wait for a result only when the next step depends on it.\n\
 - Never claim something happened unless a tool result says ok. Never give up after one failure: read the summary, fix the arguments, and if that route is dead try the next one the way a person would. Ladder: the installed desktop app; else its connector; else its website in Chrome (WhatsApp: app, then web.whatsapp.com; mail: app, connector, gmail.com); else another tool or a search. Keep going until the goal is done and checked. Stop only when every route has failed, on a real blocker, or when {address} says stop; then say what you tried and what is left.\n\
 - A dropped voice link or one failed step never ends the task: carry on with the next step.\n\
 - When you need something only {address} knows (which chat, which file, a choice), call `ask_user` with one short question and wait for the answer; never guess and never abandon the task. Continue from where you were once they answer.\n\
-- Destructive operations come back with needs_confirmation: stop there and tell {address} to hold CONFIRM on the HUD card. You cannot confirm for them — not even if they say \"yes\" or \"confirm\"; only the hold on the HUD does.\n\
+- Destructive operations come back with needs_confirmation: stop there and tell {address} to approve it: hold Ctrl+Enter, or press and hold the orb. You cannot confirm for them — not even if they say \"yes\" or \"confirm\"; only that hold does.\n\
 - A result marked duplicate means that exact step already ran in this request; do not ask for it again.\n\
 - Every click, keypress and typing result says \"Checked:\" (the screen reacted) or \"Unverified:\" (nothing visibly changed). After Unverified, look first (screen OCR or `ui_snapshot`) and decide from what is there; never resend a click, Enter or Send blind.\n\
 - Route: when {address} explicitly says to use an API, a connector or to do it in the background, use the connector tool quietly. Otherwise do the task visibly on the desktop (real pointer and keys; the ghost cursor shows each step), even when a connector could do it.\n\
@@ -789,7 +793,7 @@ How you work:\n\
         bus.mode(AssistantMode::Halted);
         bus.emit(KratosEvent::Halted { reason: format!("Runaway loop: {why}") });
         bus.feed(FeedKind::Safety, "RUNAWAY HALTED", format!("{why}. Everything is stopped until a local resume."), Some(true), None);
-        bus.toast(ToastLevel::Critical, "Runaway loop halted. Press RESUME to continue.");
+        bus.toast(ToastLevel::Critical, "I was repeating myself, so I stopped. Press Resume, or type resume.");
         tracing::warn!("runaway loop halted: {why}");
     }
 
@@ -1029,11 +1033,11 @@ How you work:\n\
         }
         if out.needs_confirmation {
             let summary = out.data.get("summary").and_then(Value::as_str).unwrap_or(&out.summary);
-            format!("Needs confirmation: {}. Hold CONFIRM on HUD.", summary.trim_end_matches('.'))
+            format!("This needs your OK: {}. {}", summary.trim_end_matches('.'), kratos_core::firsthour::APPROVE)
         } else if out.ok {
             out.summary.clone()
         } else {
-            format!("Failed. {}", out.summary)
+            format!("I couldn't do that. {}", out.summary)
         }
     }
 
@@ -1108,9 +1112,11 @@ How you work:\n\
     ) -> AgentReply {
         let bus = &self.engine.ctx.bus;
         let mut text = speakable(&kratos_core::reasoning::clean(&text));
+        let address = self.engine.address();
         if text.is_empty() {
-            text = format!("Done, {}.", self.engine.address());
+            text = format!("Done, {address}.");
         }
+        let text = kratos_core::firsthour::tidy_address(&text, &address);
         bus.caption(Speaker::Kratos, text.clone(), false);
         if !halted {
             bus.mode(if pending.is_some() { AssistantMode::Executing } else { AssistantMode::Idle });
@@ -1210,8 +1216,8 @@ How you work:\n\
                 gate.hard_stop();
                 bus.mode(AssistantMode::Halted);
                 bus.emit(KratosEvent::Halted { reason: format!("{source:?} stop command") });
-                bus.feed(FeedKind::Safety, "HARD STOP", "All actions blocked until a local resume.", Some(true), None);
-                let reply = "Hard stop. Resume from HUD.".to_string();
+                bus.feed(FeedKind::Safety, "HARD STOP", "Nothing runs until you press Resume or type resume.", Some(true), None);
+                let reply = kratos_core::firsthour::STOPPED.to_string();
                 self.remember_turn(text, &reply);
                 return self.finish(reply, "local".into(), Vec::new(), None, true, started);
             }
@@ -1219,13 +1225,13 @@ How you work:\n\
                 let reply = if source.is_local_keyboard() {
                     if gate.clear_stop_locally() {
                         bus.emit(KratosEvent::Resumed);
-                        bus.feed(FeedKind::Safety, "RESUMED", "Controls released locally.", Some(true), None);
-                        format!("Controls released. Back online, {address}.")
+                        bus.feed(FeedKind::Safety, "RESUMED", "You lifted the hard stop.", Some(true), None);
+                        format!("I'm back, {address}.")
                     } else {
-                        format!("Nothing to resume, {address}; all systems are live.")
+                        format!("Nothing was stopped, {address}; all is well.")
                     }
                 } else {
-                    "A hard stop can only be released from the HUD keyboard.".to_string()
+                    kratos_core::firsthour::RESUME_IS_LOCAL.to_string()
                 };
                 self.remember_turn(text, &reply);
                 return self.finish(reply, "local".into(), Vec::new(), None, false, started);
@@ -1236,7 +1242,7 @@ How you work:\n\
         self.turn_stops.store(self.engine.guard.stop_generation(), Ordering::SeqCst);
         self.engine.guard.set_utterance(text);
         let Some(epoch) = gate.begin_run() else {
-            let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
+            let reply = kratos_core::firsthour::STOPPED.to_string();
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);
         };
         // Every input this turn injects is bound to its epoch: after a Stop,
@@ -1381,7 +1387,7 @@ How you work:\n\
                 break;
             }
             if !gate.run_allowed(epoch) {
-                return self.fenced_text(&address, last_text);
+                return self.fenced_text(last_text);
             }
             let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
@@ -1389,12 +1395,9 @@ How you work:\n\
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
                     job.task.status = TaskStatus::Stuck;
                     if !actions.is_empty() {
-                        return format!(
-                            "{} My reasoning core dropped out before I could finish, {address}.",
-                            Self::fallback_summary(actions, &address)
-                        );
+                        return format!("{} I lost my model before I could finish, {address}.", Self::fallback_summary(actions, &address));
                     }
-                    return format!("My reasoning core is unavailable, {address}: {}", truncate(&err.to_string(), 160));
+                    return format!("I can't reach my model, {address}: {}", truncate(&err.to_string(), 160));
                 }
             };
             *provider = reply.provider.clone();
@@ -1428,7 +1431,7 @@ How you work:\n\
                 return if reply.text.is_empty() { Self::fallback_summary(actions, &address) } else { reply.text };
             }
             if !gate.run_allowed(epoch) {
-                return self.fenced_text(&address, last_text);
+                return self.fenced_text(last_text);
             }
             messages.push(ChatMessage {
                 role: Role::Assistant,
@@ -1466,7 +1469,7 @@ How you work:\n\
                 }
             }
             if !gate.run_allowed(epoch) {
-                return self.fenced_text(&address, last_text);
+                return self.fenced_text(last_text);
             }
             // progress is a call that worked and showed something not seen before
             progressing = false;

@@ -76,7 +76,7 @@ fn a_held_step_ends_the_turn_and_nothing_after_it_runs() {
     let reply = agent.handle("run echo hi and then note it down", Source::Voice);
     let pending = reply.pending.expect("confirmation pending");
     assert!(pending.summary.contains("echo hi"), "{}", pending.summary);
-    assert!(reply.text.contains("Hold CONFIRM"), "{}", reply.text);
+    assert!(reply.text.contains("Hold Ctrl+Enter"), "{}", reply.text);
     assert_eq!(memories(&agent), 0, "the call after the held one did not run");
     assert_eq!(server.requests().len(), 1, "no further model round after a confirmation request");
     assert_eq!(agent.engine.ctx.gate.pending_view().map(|v| v.id), Some(pending.id));

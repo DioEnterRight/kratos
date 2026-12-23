@@ -442,7 +442,7 @@ pub fn heartbeat_messages(digest: &str, rubric: &str, address: &str) -> Vec<Chat
     vec![
         ChatMessage::system(format!(
             "You are KRATOS's background heartbeat. Read the state and the rubric. If nothing needs the user, reply exactly OK. \
-             Otherwise reply with ONE caveman line under 14 words addressed to {address}, facts first. Never invent facts.\n\nRUBRIC:\n{}",
+             Otherwise reply with ONE plain sentence under 14 words addressed to {address}, facts first. Never invent facts.\n\nRUBRIC:\n{}",
             rubric.trim()
         )),
         ChatMessage::user(format!("STATE:\n{}", digest.trim())),

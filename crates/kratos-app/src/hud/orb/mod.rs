@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(s.color, kratos_core::config::parse_hex_color(&cfg.orb.color).unwrap());
         assert_eq!((s.size, s.particles), (DEFAULT_SIZE, 12_000), "the old 176 default reads as the compact orb");
         assert_eq!(s.corner, "bottom-right");
-        assert!(s.system_cursor);
+        assert!(!s.system_cursor, "Windows' pointer is the owner's until they ask");
         assert!(s.data_dir.ends_with("Kratos") || s.data_dir.ends_with("kratos"));
         cfg.orb.color = "nonsense".into();
         cfg.orb.particles = 10;
