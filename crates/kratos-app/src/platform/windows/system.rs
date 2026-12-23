@@ -56,7 +56,11 @@ struct Shared(PSECURITY_DESCRIPTOR);
 impl Shared {
     fn new(rights: u32) -> io::Result<Self> {
         let sid = kratos_connectors::rights::user_sid()?;
-        let text = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{rights:x};;;{sid})"));
+        Self::from_text(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{rights:x};;;{sid})"))
+    }
+
+    fn from_text(sddl: &str) -> io::Result<Self> {
+        let text = wide(sddl);
         let mut raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: a NUL-terminated string; the descriptor is freed once, on drop.
         let ok =
@@ -325,6 +329,13 @@ mod tests {
         unsafe { WaitForSingleObject(handle as _, 0) == WAIT_OBJECT_0 }
     }
 
+    /// What an elevated KRATOS before 0.2.6 made: the default rights of an administrator
+    /// whose account also has a normal half. (The CI runner's account has none, so its
+    /// own default is open and would not show the fault.)
+    fn administrators_only() -> Shared {
+        Shared::from_text("D:(A;;GA;;;BA)(A;;GA;;;SY)").unwrap()
+    }
+
     // On the CI runner this process is elevated, so the two halves of these
     // tests are an elevated and a normal KRATOS. Elsewhere both are normal.
 
@@ -343,9 +354,16 @@ mod tests {
     #[test]
     fn a_hud_with_a_closed_mutex_counts_as_running() {
         let name = name("closed-hud");
-        // SAFETY: a NUL-terminated name; default security, as versions before 0.2.6 made it.
-        let old = unsafe { CreateMutexW(std::ptr::null(), 1, wide(&name).as_ptr()) };
+        let shared = administrators_only();
+        // SAFETY: attributes and the NUL-terminated name outlive the call.
+        let old = unsafe { CreateMutexW(&shared.attributes(), 1, wide(&name).as_ptr()) };
         assert!(!old.is_null());
+        // what a KRATOS before 0.2.6 asked for; it took the refusal for "nobody is running"
+        let refused = rights::as_normal_program(|| {
+            // SAFETY: a NUL-terminated name; the error is read at once.
+            unsafe { (CreateMutexW(std::ptr::null(), 1, wide(&name).as_ptr()).is_null(), GetLastError()) }
+        });
+        assert_eq!(refused.unwrap(), (true, ERROR_ACCESS_DENIED));
         assert_eq!(rights::as_normal_program(|| claim(&name).unwrap()).unwrap(), None);
         close(old as usize);
     }
@@ -372,14 +390,13 @@ mod tests {
     #[test]
     fn a_closed_stop_event_is_an_error_not_a_silent_no() {
         let name = name("closed-stop");
-        // SAFETY: a NUL-terminated name; default security, as versions before 0.2.6 made it.
-        let old = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide(&name).as_ptr()) };
+        let shared = administrators_only();
+        // SAFETY: attributes and the NUL-terminated name outlive the call.
+        let old = unsafe { CreateEventW(&shared.attributes(), 1, 0, wide(&name).as_ptr()) };
         assert!(!old.is_null());
-        let opened = rights::as_normal_program(|| open_event(&name)).unwrap();
-        assert_eq!(opened.is_err(), rights::elevation().is_elevated(), "{opened:?}");
-        if let Ok(handle) = opened {
-            close(handle);
-        }
+        let refused = rights::as_normal_program(|| open_event(&name)).unwrap().unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
         close(old as usize);
+        close(rights::as_normal_program(|| open_event(&name)).unwrap().expect("works again once that KRATOS is gone"));
     }
 }
