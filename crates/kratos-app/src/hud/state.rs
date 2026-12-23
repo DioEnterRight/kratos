@@ -390,7 +390,7 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         KratosEvent::Stats { .. } => 0xA,
         KratosEvent::Halted { .. } => 0xB,
         KratosEvent::Resumed => 0xC,
-        KratosEvent::Summon => 0xD,
+        KratosEvent::Summon | KratosEvent::Attention { .. } => 0xD,
         KratosEvent::Lock { .. } => 0xE,
         KratosEvent::Settings { .. }
         | KratosEvent::VoiceLock { .. }
@@ -623,6 +623,8 @@ pub enum Effect {
     Command(HudCommand),
     /// Show, un-minimize and focus the HUD window.
     Summon,
+    /// KRATOS speaks up by itself: draw the eye, never take the keyboard.
+    Attention,
     Quit,
     ToggleFullscreen,
     /// Minimize the HUD window (the orb takes over).
@@ -1247,6 +1249,11 @@ impl HudState {
                 self.unlock();
                 self.push_effect(Effect::Summon);
             }
+            KratosEvent::Attention { text } => {
+                // the words show beside the orb (and in the HUD), wherever the owner works
+                self.apply(KratosEvent::Caption { who: Speaker::Kratos, text, partial: false });
+                self.push_effect(Effect::Attention);
+            }
             KratosEvent::Lock { locked } => {
                 if locked {
                     self.lock();
@@ -1608,8 +1615,26 @@ impl HudState {
         }
     }
 
-    /// True while anything moves that needs the full frame rate.
+    /// True while anything moves at all.
+    #[cfg(test)]
     pub fn animating(&self) -> bool {
+        self.needs_full_rate() || self.decorating()
+    }
+
+    /// Small movements that never stop while KRATOS idles (a telemetry sample
+    /// lands twice a second, the sealed core breathes): the idle frame rate is
+    /// enough for them.
+    #[cfg(test)]
+    fn decorating(&self) -> bool {
+        self.telemetry_pulse > 0.0
+            || (self.motion && self.sealed)
+            || !self.telemetry.settled()
+            || self.data_cols.iter().any(|c| c.lag > 0.0)
+            || (self.motion && self.context_switched_at.is_some_and(|at| self.now - at < 0.8))
+    }
+
+    /// Something the user started or is watching moves: draw at full rate.
+    pub fn needs_full_rate(&self) -> bool {
         let busy_mode =
             matches!(self.mode, AssistantMode::Listening | AssistantMode::Thinking | AssistantMode::Executing | AssistantMode::Speaking);
         (self.motion && busy_mode)
@@ -1634,25 +1659,20 @@ impl HudState {
             || self.spectrum.iter().any(|b| *b > 0.004)
             || self.event_pulse > 0.0
             || self.memory_pulse > 0.0
-            || self.telemetry_pulse > 0.0
             || self.shock().is_some()
             || self.wing_glitch(0).is_some()
             || self.wing_glitch(1).is_some()
             || self.caption_flicker().is_some()
             || self.reveal_at.is_some_and(|at| self.motion && (self.now - at) < 2.0)
             || (self.motion && self.lock_changed_at.is_some() && self.lock_age() < UNLOCK_SECS.max(SEAL_SECS) + 1.2)
-            || (self.motion && self.sealed)
             || (self.motion && self.kinetic.active(self.now))
             || !self.captions.kratos.complete()
             || self.feed.iter().any(|f| !f.appear.settled())
             || self.toasts.iter().any(|t| !t.appear.settled())
             || self.confirm.as_ref().is_some_and(|c| c.holding() || c.hold > 0.0 || !c.appear.settled())
             || self.hover_springs.iter().any(|s| !s.settled())
-            || !self.telemetry.settled()
-            || self.data_cols.iter().any(|c| c.lag > 0.0)
             || self.pointer_trail.iter().any(|s| !s.settled())
             || !self.pointer_vis.settled()
-            || (self.motion && self.context_switched_at.is_some_and(|at| self.now - at < 0.8))
     }
 
     /// Seconds of uninterrupted focus on the current app, extrapolated
@@ -2208,6 +2228,43 @@ mod tests {
         still.tick(0.1, &AudioFrame::SILENT);
         assert!(!still.animating(), "reduced motion: no continuous animation");
         assert_eq!(still.spin, 0.0);
+    }
+
+    #[test]
+    fn a_due_reminder_shows_its_words_without_taking_the_keyboard() {
+        let mut s = state();
+        s.focused = false;
+        s.apply(KratosEvent::Attention { text: "Reminder: call the bank.".into() });
+        assert_eq!(s.take_effects(), vec![Effect::Attention], "no Summon: that one takes the focus");
+        assert!(!s.focused);
+        assert_eq!(s.captions.kratos.text, "Reminder: call the bank.");
+    }
+
+    #[test]
+    fn a_session_with_live_telemetry_idles_at_the_idle_rate() {
+        for locked in [false, true] {
+            let mut s = state();
+            s.configure(Prefs { lock_on_start: locked, relock_after_secs: 0, ..Prefs::default() });
+            run(&mut s, 8.0);
+            assert_eq!(s.sealed, locked);
+            for sample in 0..60 {
+                let snapshot = SystemSnapshot {
+                    cpu_percent: if sample % 2 == 0 { 4.0 } else { 37.0 },
+                    uptime_secs: sample,
+                    process_count: 200 + sample as usize % 5,
+                    ..Default::default()
+                };
+                s.apply(KratosEvent::Telemetry { snapshot });
+                for _ in 0..30 {
+                    s.tick(s.now + 1.0 / 60.0, &AudioFrame::SILENT);
+                    // the first sample unfolds the callouts once
+                    assert!(sample < 6 || !s.needs_full_rate(), "locked={locked}, sample {sample}");
+                }
+            }
+            assert!(s.animating(), "the samples still show");
+            s.apply(KratosEvent::Mode { mode: AssistantMode::Thinking });
+            assert!(s.needs_full_rate(), "work is drawn at full rate");
+        }
     }
 
     #[test]

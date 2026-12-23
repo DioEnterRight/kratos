@@ -1310,7 +1310,11 @@ impl KratosRuntime {
                 if interactive {
                     self.lock.set(false);
                     self.bus.emit(KratosEvent::Summon);
-                    self.voice_command(VoiceCommand::Listen, true);
+                    // an open approval is what the owner came for: the card gets the keyboard
+                    // (hold Ctrl+Enter), not the microphone
+                    if self.gate.pending().is_none() {
+                        self.voice_command(VoiceCommand::Listen, true);
+                    }
                 }
             }
             HotkeyEvent::Kill => {
@@ -2542,6 +2546,17 @@ mod tests {
         }
         rt.spawn("second", |_| {});
         assert_eq!(rt.workers.lock().unwrap().len(), 1, "starting a worker drops the ones that ended");
+    }
+
+    #[test]
+    fn a_due_reminder_never_takes_the_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, events) = runtime(dir.path());
+        rt.memory.reminder_add("call the bank", kratos_core::unix_secs() - 1).unwrap();
+        assert_eq!(rt.engine.tick_reminders().len(), 1);
+        let seen: Vec<KratosEvent> = events.try_iter().collect();
+        assert!(seen.iter().any(|e| matches!(e, KratosEvent::Attention { text } if text.contains("call the bank"))));
+        assert!(!seen.iter().any(|e| matches!(e, KratosEvent::Summon)), "Summon focuses the HUD: the next keys would go to KRATOS");
     }
 
     #[test]

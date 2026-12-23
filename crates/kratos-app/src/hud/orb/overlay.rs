@@ -688,6 +688,28 @@ impl OrbOverlay {
         self.window.id()
     }
 
+    /// After a monitor came or went: never stay on a screen that is gone. The owner's own
+    /// place is kept in the store, so the orb returns there with the monitor.
+    pub fn keep_on_a_monitor(&mut self, event_loop: &ActiveEventLoop) {
+        if self.drag_grab.is_some() || self.layout.is_some() {
+            return;
+        }
+        let Some(work) = crate::platform::primary_work_area() else { return };
+        let size = (self.side, self.side);
+        let margin = (store::CORNER_MARGIN * self.scale).round() as i32;
+        let corner = store::corner_position(work, size, self.corner, margin);
+        let from = self.collapsed_origin();
+        let to = store::place_after_change(from, self.store.resolve_position(self.corner), corner, size, &monitor_rects(event_loop));
+        if to != from {
+            self.cap_geom = None;
+            self.snap = None;
+            let side = self.side as i32;
+            self.set_window_rect([to[0], to[1], to[0] + side, to[1] + side]);
+            self.topmost.nudge();
+            self.window.request_redraw();
+        }
+    }
+
     /// Shows or hides the orb (`orb.show = "never"` keeps it hidden).
     pub fn set_visible(&mut self, visible: bool) {
         let visible = visible && self.settings.show != "never";
@@ -1247,7 +1269,8 @@ impl OrbOverlay {
                     self.last_move = Some((p, now));
                     // our own drag and snap moves are saved once they settle; window-manager
                     // drags (non-Windows) never report their end, so save as they go
-                    if self.drag_grab.is_none() && self.snap.is_none() {
+                    // (on Windows any other move is Windows clearing a removed monitor, not a choice)
+                    if cfg!(not(target_os = "windows")) && self.drag_grab.is_none() && self.snap.is_none() {
                         self.remember_position(p);
                     }
                 }

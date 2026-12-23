@@ -44,8 +44,8 @@ pub fn effective_scale(monitor_scale: f32, base_size: u32) -> f32 {
 
 #[cfg(target_os = "windows")]
 pub use native::{
-    apply_theme, bring_to_front, cursor_position, double_click_ms, ex_style, foreground_window, make_passive, mouse_button_down,
-    primary_work_area, restore, set_focusable, set_rect, set_region, work_area_at,
+    apply_theme, bring_to_front, cursor_position, double_click_ms, ex_style, foreground_window, foreground_work_area, make_passive,
+    mouse_button_down, primary_work_area, restore, set_focusable, set_rect, set_region, work_area_at,
 };
 
 #[cfg(target_os = "windows")]
@@ -59,16 +59,18 @@ mod native {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateBitmap, CreateDIBSection, CreateEllipticRgn, CreatePolygonRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject,
-        GetMonitorInfoW, MonitorFromPoint, SetWindowRgn, BITMAPINFO, BITMAPV5HEADER, BI_BITFIELDS, DIB_RGB_COLORS, HRGN, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, RGN_OR, WINDING,
+        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, SetWindowRgn, BITMAPINFO, BITMAPV5HEADER, BI_BITFIELDS, DIB_RGB_COLORS,
+        HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_OR, WINDING,
     };
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetDoubleClickTime, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconIndirect, DestroyCursor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
-        SetForegroundWindow, SetSystemCursor, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, HCURSOR, ICONINFO,
-        OCR_APPSTARTING, OCR_HAND, OCR_IBEAM, OCR_NORMAL, OCR_WAIT, SPI_GETWORKAREA, SPI_SETCURSORS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        CreateIconIndirect, DestroyCursor, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible, SetForegroundWindow, SetSystemCursor, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW,
+        GWL_EXSTYLE, HCURSOR, ICONINFO, OCR_APPSTARTING, OCR_HAND, OCR_IBEAM, OCR_NORMAL, OCR_WAIT, SPI_GETWORKAREA, SPI_SETCURSORS,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     };
 
     /// Colour (8-bit) and size (px) of the theme currently installed.
@@ -319,7 +321,22 @@ mod native {
 
     pub fn work_area_at(x: i32, y: i32) -> Option<[i32; 4]> {
         // SAFETY: MonitorFromPoint has no preconditions.
-        let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+        work_area(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    pub fn foreground_work_area() -> Option<[i32; 4]> {
+        // SAFETY: plain queries; a window that closes in between yields no process id.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let mut pid = 0;
+            if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == GetCurrentProcessId() {
+                return None;
+            }
+            work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+        }
+    }
+
+    fn work_area(monitor: HMONITOR) -> Option<[i32; 4]> {
         if monitor.is_null() {
             return None;
         }

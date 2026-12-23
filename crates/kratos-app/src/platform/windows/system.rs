@@ -12,11 +12,12 @@ use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, ResetEvent, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForSingleObject};
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+    BringWindowToTop, FindWindowW, GetWindowThreadProcessId, IsIconic, MessageBoxW, PostMessageW, RegisterWindowMessageW,
+    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -80,6 +81,23 @@ pub fn activate_existing_hud() -> bool {
         SetForegroundWindow(hwnd);
     }
     true
+}
+
+/// Post `KRATOS.Quit` to the HUD window of this very process: the same way out
+/// the installer uses. False when this process has no HUD.
+pub fn ask_own_hud_to_quit() -> bool {
+    let class = wide(HUD_WINDOW_CLASS);
+    let quit = wide("KRATOS.Quit");
+    let mut pid = 0;
+    // SAFETY: NUL-terminated names, an out-parameter that outlives the call, and a
+    // parameterless message to our own window.
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid != GetCurrentProcessId() {
+            return false;
+        }
+        PostMessageW(hwnd, RegisterWindowMessageW(quit.as_ptr()), 0, 0) != 0
+    }
 }
 
 /// Keep a window out of screenshots, recordings and screen sharing

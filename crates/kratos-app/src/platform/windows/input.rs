@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// Tag on every event Kratos injects (`dwExtraInfo`), for traceability in
 /// input logs and other hooks.
-const KRATOS_SIGNATURE: usize = 0x4B52_5453;
+pub(super) const KRATOS_SIGNATURE: usize = 0x4B52_5453;
 
 /// Longest text accepted by one `type` action.
 const MAX_TYPE_CHARS: usize = 20_000;

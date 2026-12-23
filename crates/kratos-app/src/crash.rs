@@ -1,13 +1,19 @@
 //! Crash capture.
 //!
-//! The panic hook first puts the standard system cursors back (the KRATOS
-//! cursor theme is applied system-wide and must not outlive the process),
-//! then writes a self-contained report — message, location, thread,
-//! backtrace, build and the tail of `kratos.log` — to
-//! `<data dir>/logs/crash-<unix>.log`, still prints the usual panic message to
-//! stderr, and when KRATOS runs as a windowed app (no console to read) shows a
-//! native message box pointing at the report. Release builds use
-//! `panic = "abort"`; the hook runs before the abort, so nothing is lost.
+//! The panic hook first latches the hard stop and lets go of held mouse
+//! buttons — the other threads are still running and nobody watches them any
+//! more — and puts the standard system cursors back (the KRATOS cursor theme
+//! is applied system-wide and must not outlive the process). Then it writes a
+//! self-contained report — message, location, thread, backtrace, build and the
+//! tail of `kratos.log` — to `<data dir>/logs/crash-<unix>.log` and still
+//! prints the usual panic message to stderr. A windowed KRATOS comes back by
+//! itself, quietly as the orb, and says what happened; after
+//! [`MAX_RESTARTS`] restarts in [`RESTART_WINDOW_SECS`] it stays closed and
+//! shows a native message box instead. Release builds use `panic = "abort"`;
+//! the hook runs before the abort, so nothing is lost.
+//!
+//! Faults that are not Rust panics (an access violation in a driver DLL) take
+//! the same way, with a minidump `crash-<unix>.dmp` beside the report.
 
 use std::any::Any;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -19,6 +25,11 @@ pub const CRASH_PREFIX: &str = "crash-";
 pub const KEEP_CRASH_REPORTS: usize = 10;
 /// Lines of `kratos.log` copied into each report.
 pub const LOG_TAIL_LINES: usize = 40;
+/// KRATOS restarts itself this often within [`RESTART_WINDOW_SECS`].
+pub const MAX_RESTARTS: usize = 2;
+pub const RESTART_WINDOW_SECS: i64 = 600;
+/// Set for the process that replaces a crashed one.
+const RECOVERED_ENV: &str = "KRATOS_RECOVERED";
 
 /// Everything a crash report contains, gathered by the hook.
 #[derive(Debug, Clone)]
@@ -28,6 +39,10 @@ pub struct CrashDetails {
     pub thread: String,
     pub backtrace: String,
     pub version: String,
+    /// Link stamp and image size of kratos.exe: which PDB resolves `frames`.
+    pub build: String,
+    /// `kratos.exe+0x1234` per frame, innermost first.
+    pub frames: Vec<String>,
     pub target: String,
     pub unix_secs: i64,
     pub log_tail: Vec<String>,
@@ -44,6 +59,7 @@ pub fn crash_report(details: &CrashDetails) -> String {
     let rows = [
         ("time", format!("{when} (unix {})", details.unix_secs)),
         ("version", details.version.clone()),
+        ("build", details.build.clone()),
         ("target", details.target.clone()),
         ("os", format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
         ("thread", details.thread.clone()),
@@ -61,6 +77,13 @@ pub fn crash_report(details: &CrashDetails) -> String {
     let trace = details.backtrace.trim_end();
     out.push_str(if trace.is_empty() { "(no backtrace captured)" } else { trace });
     out.push('\n');
+    if !details.frames.is_empty() {
+        out.push_str("\nframes (resolve with scripts/resolve-crash.ps1)\n------\n");
+        for frame in &details.frames {
+            out.push_str(frame);
+            out.push('\n');
+        }
+    }
     out.push_str(&format!("\nlast {} lines of kratos.log\n", details.log_tail.len()));
     out.push_str(&"-".repeat(26 + details.log_tail.len().to_string().len()));
     out.push('\n');
@@ -166,6 +189,7 @@ fn prune_reports(dir: &Path, keep: usize) {
     let reports = reports_in(dir);
     let excess = reports.len().saturating_sub(keep);
     for (_, old) in reports.into_iter().take(excess) {
+        let _ = std::fs::remove_file(old.with_extension("dmp"));
         let _ = std::fs::remove_file(old);
     }
 }
@@ -190,14 +214,86 @@ pub fn crash_dialog_text(message: &str, saved: &io::Result<PathBuf>) -> String {
     }
 }
 
+/// Whether a crash at `now`, already written to `dir`, is followed by a restart.
+fn may_restart(dir: &Path, now: i64) -> bool {
+    let recent = reports_in(dir).iter().filter(|((at, _), _)| (now - RESTART_WINDOW_SECS..=now).contains(at)).count();
+    (1..=MAX_RESTARTS).contains(&recent)
+}
+
+/// Start the KRATOS that takes over: orb only, waiting for this process to be gone.
+fn start_successor() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    std::process::Command::new(exe)
+        .args(["run", "--minimized"])
+        .env(RECOVERED_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// True once in a process that replaces a crashed one.
+pub fn take_recovered_mark() -> bool {
+    let marked = std::env::var_os(RECOVERED_ENV).is_some();
+    // programs KRATOS starts must not inherit it
+    std::env::remove_var(RECOVERED_ENV);
+    marked
+}
+
+/// Come back, or say why not. `dies`: the process ends after this.
+fn recover_or_tell(dir: &Path, details: &CrashDetails, saved: &io::Result<PathBuf>, interactive_gui: bool, dies: bool) {
+    if !interactive_gui || !dies {
+        return;
+    }
+    if saved.is_ok() && may_restart(dir, details.unix_secs) && start_successor() {
+        return;
+    }
+    crate::platform::message_box("KRATOS crashed", &crash_dialog_text(&details.message, saved), true);
+}
+
+static WINDOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A fault outside Rust (the Windows handler calls this on a helper thread).
+/// `dump` writes the minidump to the path it is given.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn on_fault(code: u32, address: usize, frames: &[usize], dump: impl FnOnce(&Path) -> bool) {
+    crate::platform::emergency_stop();
+    crate::platform::restore_system_cursors();
+    let dir = crate::logging::log_dir();
+    let details = CrashDetails {
+        message: format!("Windows ended KRATOS: exception {code:#010X}"),
+        location: crate::platform::code_location(address),
+        thread: "(outside Rust)".into(),
+        backtrace: String::new(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build: crate::platform::build_id(),
+        frames: frames.iter().map(|f| crate::platform::code_location(*f)).collect(),
+        target: crate::platform::target_label().to_string(),
+        unix_secs: kratos_core::unix_secs(),
+        log_tail: log_tail(&dir.join(crate::logging::LOG_FILE_NAME), LOG_TAIL_LINES),
+    };
+    let saved = write_crash_report(&dir, details.unix_secs, &crash_report(&details));
+    if let Ok(path) = &saved {
+        dump(&path.with_extension("dmp"));
+    }
+    recover_or_tell(&dir, &details, &saved, WINDOWED.load(std::sync::atomic::Ordering::Relaxed), true);
+}
+
 /// Install the crash hook. Call once, early in `main`, after logging is up.
 /// `interactive_gui` is true when no console is attached (double-clicked exe,
-/// sign-in startup): the user then gets a message box instead of stderr text.
+/// sign-in startup): KRATOS then restarts itself or shows a message box
+/// instead of stderr text.
 pub fn install_panic_hook(interactive_gui: bool) {
+    WINDOWED.store(interactive_gui, std::sync::atomic::Ordering::Relaxed);
+    crate::platform::install_fault_handler();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        // Before anything that could fail: a crashed KRATOS must not leave
-        // the user with its cursors (plain FFI, cannot panic).
+        // Before anything that could fail or wait: nothing may go on clicking behind a
+        // dead KRATOS, and the user must not be left with its cursors.
+        if cfg!(panic = "abort") {
+            crate::platform::emergency_stop();
+        }
         crate::platform::restore_system_cursors();
         let message = panic_message(info.payload());
         let location =
@@ -210,6 +306,8 @@ pub fn install_panic_hook(interactive_gui: bool) {
             thread: thread.clone(),
             backtrace: std::backtrace::Backtrace::force_capture().to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            build: crate::platform::build_id(),
+            frames: crate::platform::stack_frames(),
             target: crate::platform::target_label().to_string(),
             unix_secs: kratos_core::unix_secs(),
             log_tail: log_tail(&dir.join(crate::logging::LOG_FILE_NAME), LOG_TAIL_LINES),
@@ -218,9 +316,7 @@ pub fn install_panic_hook(interactive_gui: bool) {
         let saved = write_crash_report(&dir, details.unix_secs, &crash_report(&details));
         tracing::error!(target: "kratos::crash", %message, %location, %thread, report = ?saved.as_ref().ok(), "KRATOS panicked");
         default_hook(info);
-        if interactive_gui {
-            crate::platform::message_box("KRATOS crashed", &crash_dialog_text(&message, &saved), true);
-        }
+        recover_or_tell(&dir, &details, &saved, interactive_gui, cfg!(panic = "abort"));
     }));
 }
 
@@ -235,6 +331,8 @@ mod tests {
             thread: "main".into(),
             backtrace: "   0: kratos::hud::run\n   1: kratos::main".into(),
             version: "0.2.0".into(),
+            build: "694A1C20e4f000".into(),
+            frames: vec!["kratos.exe+0x1a2b3c".into()],
             target: "x86_64-pc-windows-msvc".into(),
             unix_secs: 1_797_000_000,
             log_tail: tail,
@@ -248,12 +346,14 @@ mod tests {
             "KRATOS CRASH REPORT",
             "time     :",
             "version  : 0.2.0",
+            "build    : 694A1C20e4f000",
             "target   : x86_64-pc-windows-msvc",
             "thread   : main",
             "location : crates/kratos-app/src/hud/mod.rs:120:9",
             "message  : called `Option::unwrap()`",
             "backtrace",
             "kratos::hud::run",
+            "kratos.exe+0x1a2b3c",
             "last 2 lines of kratos.log",
             "INFO boot",
             "WARN gpu fallback",
@@ -331,14 +431,30 @@ mod tests {
     }
 
     #[test]
+    fn a_crash_restarts_twice_and_then_stays_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let crash = |at: i64| {
+            write_crash_report(dir.path(), at, "report").unwrap();
+            may_restart(dir.path(), at)
+        };
+        assert!(!may_restart(dir.path(), 1_700_000_000), "no report on disk: something is wrong, do not loop");
+        assert!(crash(1_700_000_000));
+        assert!(crash(1_700_000_005));
+        assert!(!crash(1_700_000_010), "the third in ten minutes stays closed and tells the owner");
+        assert!(crash(1_700_000_010 + RESTART_WINDOW_SECS + 1), "a crash much later restarts again");
+    }
+
+    #[test]
     fn old_reports_are_pruned() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("crash-1700000000.dmp"), "MDMP").unwrap();
         for i in 0..(KEEP_CRASH_REPORTS as i64 + 4) {
             write_crash_report(dir.path(), 1_700_000_000 + i, "report").unwrap();
         }
         let remaining = reports_in(dir.path());
         assert_eq!(remaining.len(), KEEP_CRASH_REPORTS);
         assert_eq!(remaining.first().map(|(k, _)| k.0), Some(1_700_000_004), "the oldest four were removed");
+        assert!(!dir.path().join("crash-1700000000.dmp").exists(), "a dump goes with its report");
     }
 
     #[test]

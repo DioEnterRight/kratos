@@ -22,6 +22,7 @@ mod camera;
 mod capture;
 mod clipboard;
 pub mod console;
+pub mod crashdump;
 pub mod hotkeys;
 mod input;
 mod media;
@@ -369,9 +370,19 @@ pub fn platform_checks() -> Vec<HealthCheck> {
     ));
 
     checks.push(match hotkeys::wake_status() {
+        Some(_) if !hotkeys::is_running() => HealthCheck::warn(
+            "hotkeys",
+            "Global hotkeys",
+            "the safety hooks are not installed: double Esc cannot stop KRATOS; use Stop in the HUD",
+        ),
         Some((label, true)) => {
-            HealthCheck::ok("hotkeys", "Global hotkeys", format!("{label} wake registered; double-Esc kill switch armed"))
+            let renewed = match hotkeys::times_renewed() {
+                0 => String::new(),
+                n => format!(" (Windows dropped the hooks {n} times; renewed)"),
+            };
+            HealthCheck::ok("hotkeys", "Global hotkeys", format!("{label} wake registered; double-Esc kill switch armed{renewed}"))
         }
+
         Some((label, false)) => HealthCheck::warn(
             "hotkeys",
             "Global hotkeys",

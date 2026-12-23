@@ -156,8 +156,9 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
         tracing::warn!("full access: the elevated launcher did not start; running without it");
     }
     let startup_launch = if elevated { crate::fullaccess::take_handoff() } else { startup_launch };
-    // the instance that handed over (or switched full access on) may still be closing
-    let tries = if elevated { 40 } else { 1 };
+    let recovered = crate::crash::take_recovered_mark();
+    // the instance that handed over (or switched full access on, or crashed) may still be closing
+    let tries = if elevated || recovered { 40 } else { 1 };
     let mut claimed = false;
     for i in 0..tries {
         if platform::claim_hud_instance() {
@@ -183,7 +184,7 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
     // a sign-in launch (`--startup`) starts quietly: orb only, no boot briefing
     // (the morning briefing follows once sign-in settles)
     let minimized = args.minimized || startup_launch;
-    let greet = runtime.config.general.greet_on_start && !startup_launch;
+    let greet = runtime.config.general.greet_on_start && !startup_launch && !recovered;
     runtime.start(command_rx, StartOptions { minimized, initial_mode: args.mode, greet });
     // keeps the Run entry current, runs the activity log and the wake-up sequence
     let _activity = crate::startup::begin(&runtime, startup_launch);
@@ -206,6 +207,8 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
     }
     runtime.shutdown();
     runtime.join(Duration::from_millis(800));
+    // Windows may be waiting for this before it signs out
+    platform::session_end_handled();
     result.map_err(|e| {
         anyhow!("the HUD could not start: {e:#}. KRATOS needs a DirectX 12, Vulkan or OpenGL capable GPU and an interactive desktop session; run `kratos doctor` for details")
     })?;

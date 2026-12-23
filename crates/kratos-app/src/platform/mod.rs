@@ -95,6 +95,7 @@ use kratos_actions::{CameraFrame, PlatformHooks, PortableHooks};
 use kratos_core::KratosError;
 use kratos_core::{HealthCheck, Result, SafetyGate};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
@@ -350,6 +351,18 @@ pub enum HotkeyEvent {
     PhysicalTakeover,
     /// The push-to-talk combo was pressed (`true`) or released (`false`).
     PushToTalk(bool),
+}
+
+static SESSION_SAVED: AtomicBool = AtomicBool::new(false);
+
+/// The runtime has stopped its work; Windows may end the process.
+pub fn session_end_handled() {
+    SESSION_SAVED.store(true, Ordering::Release);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn session_end_done() -> bool {
+    SESSION_SAVED.load(Ordering::Acquire)
 }
 
 /// True once the global hotkey / safety hook thread runs.
@@ -869,6 +882,104 @@ pub fn work_area_at(x: i32, y: i32) -> Option<[i32; 4]> {
     }
 }
 
+/// Work area of the monitor the user is working on: the one that shows most of the
+/// foreground window (`None` when nothing, or KRATOS itself, is in front).
+pub fn foreground_work_area() -> Option<[i32; 4]> {
+    #[cfg(target_os = "windows")]
+    {
+        orb_native::foreground_work_area()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// What Windows announced since the last [`take_system_changes`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SystemChanges {
+    /// Monitors came, went or changed resolution, or the taskbar moved.
+    pub display: bool,
+    /// A Windows setting changed (animations, contrast, text size, …).
+    pub settings: bool,
+    /// The PC woke up or the session was unlocked.
+    pub resumed: bool,
+}
+
+static SYSTEM_CHANGES: AtomicU8 = AtomicU8::new(0);
+
+// Only the Windows message window reports these.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn note_system_changes(changes: SystemChanges) {
+    let bits = u8::from(changes.display) | u8::from(changes.settings) << 1 | u8::from(changes.resumed) << 2;
+    SYSTEM_CHANGES.fetch_or(bits, Ordering::AcqRel);
+}
+
+/// Everything announced since the last call. Costs one atomic read when nothing happened.
+pub fn take_system_changes() -> SystemChanges {
+    if SYSTEM_CHANGES.load(Ordering::Acquire) == 0 {
+        return SystemChanges::default();
+    }
+    let bits = SYSTEM_CHANGES.swap(0, Ordering::AcqRel);
+    SystemChanges { display: bits & 1 != 0, settings: bits & 2 != 0, resumed: bits & 4 != 0 }
+}
+
+/// Start noticing when Windows has silently dropped the safety hooks. Call after the event
+/// loop let go of raw input: a process can receive it in one window only.
+pub fn watch_safety_hooks() {
+    #[cfg(target_os = "windows")]
+    windows::hotkeys::watch_hooks();
+}
+
+/// The assistant is going down unexpectedly: block every further step, let go of held
+/// buttons and keys. Safe to call from a panic hook.
+pub fn emergency_stop() {
+    #[cfg(target_os = "windows")]
+    windows::hotkeys::emergency_stop();
+}
+
+/// Report crashes outside Rust too (Windows' last-chance exception handler).
+pub fn install_fault_handler() {
+    #[cfg(target_os = "windows")]
+    windows::crashdump::install_fault_handler();
+}
+
+/// `module+0x1234` for a code address, resolvable with the PDB of that build.
+pub fn code_location(address: usize) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        windows::crashdump::locate(address)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        format!("{address:#x}")
+    }
+}
+
+/// The calling thread's frames as [`code_location`]s (empty off Windows).
+pub fn stack_frames() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::crashdump::stack().into_iter().map(windows::crashdump::locate).collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Identifies this exact program file (`unknown` off Windows).
+pub fn build_id() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        windows::crashdump::build_id()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "unknown".into()
+    }
+}
+
 /// The pointer position in virtual-desktop physical pixels.
 pub fn cursor_screen_position() -> Option<[i32; 2]> {
     #[cfg(target_os = "windows")]
@@ -1199,6 +1310,14 @@ mod tests {
         let hooks = NativeHooks::new();
         let snap = hooks.system_control("snapshot", &Value::Null).unwrap();
         assert!(snap.get("process_count").is_some());
+    }
+
+    #[test]
+    fn system_changes_are_told_once() {
+        note_system_changes(SystemChanges { display: true, ..Default::default() });
+        note_system_changes(SystemChanges { resumed: true, ..Default::default() });
+        assert_eq!(take_system_changes(), SystemChanges { display: true, settings: false, resumed: true });
+        assert_eq!(take_system_changes(), SystemChanges::default());
     }
 
     #[test]

@@ -76,6 +76,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(380);
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     Wake,
+    /// Another process (the installer) asked KRATOS to quit.
+    Quit,
 }
 
 /// Frame interval for the given pacing inputs (pure, unit-tested): full rate
@@ -108,15 +110,35 @@ pub fn resize_direction(x: f64, y: f64, width: f64, height: f64, border: f64) ->
     }
 }
 
-/// Initial logical window size: the configured size, clamped to 94 % of the monitor.
-pub fn initial_size(width: u32, height: u32, monitor_logical: Option<(f64, f64)>) -> (f64, f64) {
-    let mut w = f64::from(width).max(MIN_WIDTH);
-    let mut h = f64::from(height).max(MIN_HEIGHT);
-    if let Some((mw, mh)) = monitor_logical {
-        w = w.min((mw * 0.94).max(MIN_WIDTH));
-        h = h.min((mh * 0.94).max(MIN_HEIGHT));
+/// Smallest logical window size on a monitor with this much free room: at high
+/// display scaling the room can be smaller than the usual minimum.
+pub fn min_size(room_logical: Option<(f64, f64)>) -> (f64, f64) {
+    room_logical.map_or((MIN_WIDTH, MIN_HEIGHT), |(w, h)| (MIN_WIDTH.min(w), MIN_HEIGHT.min(h)))
+}
+
+/// Initial logical window size: the configured size, clamped to 94 % of the room
+/// on the monitor (its work area: never under the taskbar).
+pub fn initial_size(width: u32, height: u32, room_logical: Option<(f64, f64)>) -> (f64, f64) {
+    let (min_w, min_h) = min_size(room_logical);
+    let mut w = f64::from(width).max(min_w);
+    let mut h = f64::from(height).max(min_h);
+    if let Some((rw, rh)) = room_logical {
+        w = w.min((rw * 0.94).max(min_w));
+        h = h.min((rh * 0.94).max(min_h));
     }
     (w, h)
+}
+
+/// A window of `size` (physical px) in the middle of `work` (`[l, t, r, b]`).
+pub fn centred(size: [i32; 2], work: [i32; 4]) -> [i32; 2] {
+    [work[0] + ((work[2] - work[0] - size[0]) / 2).max(0), work[1] + ((work[3] - work[1] - size[1]) / 2).max(0)]
+}
+
+/// `rect` (`[x, y, w, h]`, physical px) made to lie fully inside `work`, moved
+/// and shrunk no more than needed.
+pub fn fit_into(rect: [i32; 4], work: [i32; 4]) -> [i32; 4] {
+    let (w, h) = (rect[2].min(work[2] - work[0]), rect[3].min(work[3] - work[1]));
+    [rect[0].clamp(work[0], work[2] - w), rect[1].clamp(work[1], work[3] - h), w, h]
 }
 
 /// Pixel scale for an offscreen snapshot of the given size.
@@ -254,6 +276,10 @@ struct App {
     orb: Option<OrbOverlay>,
     /// Rebuilds the renderers after a lost GPU device.
     recovery: gpu::Recovery,
+    /// Frames the HUD surface refused in a row.
+    surface_faults: gpu::SurfaceFaults,
+    /// Windows' own "Animation effects" switch, read again when a setting changes.
+    windows_animations: Option<bool>,
     /// The ghost cursor that leads KRATOS's injected input (`[hud] agent_cursor`).
     ghost: Option<ghost::GhostOverlay>,
     /// The ghost cursor window could not be created here (never retried).
@@ -308,6 +334,8 @@ impl App {
         state.configure(Prefs::from_config(&config));
         state.speak_replies = speak_replies;
         state.line.focused = true;
+        let windows_animations = crate::platform::system_animations();
+        state.motion = motion_allowed(&config, &state, windows_animations);
         let now = Instant::now();
         Self {
             events,
@@ -319,6 +347,8 @@ impl App {
             state,
             gfx: None,
             recovery: gpu::Recovery::default(),
+            surface_faults: gpu::SurfaceFaults::default(),
+            windows_animations,
             orb: None,
             ghost: None,
             ghost_refused: false,
@@ -359,29 +389,29 @@ impl App {
     fn window_attributes(&self, event_loop: &ActiveEventLoop, transparent: bool) -> WindowAttributes {
         let hud = &self.config.hud;
         let monitor = event_loop.primary_monitor();
-        let logical = monitor.as_ref().map(|m| {
-            let s = m.scale_factor();
-            let size = m.size();
-            (f64::from(size.width) / s, f64::from(size.height) / s)
+        // the room beside the taskbar, never the whole screen: the command bar sits at the
+        // bottom edge of the window and would be the first thing covered
+        let room = monitor.as_ref().map(|m| {
+            let (p, s) = (m.position(), m.size());
+            let full = [p.x, p.y, p.x + s.width as i32, p.y + s.height as i32];
+            (crate::platform::work_area_at((full[0] + full[2]) / 2, (full[1] + full[3]) / 2).unwrap_or(full), m.scale_factor())
         });
+        let logical = room.map(|(r, s)| (f64::from(r[2] - r[0]) / s, f64::from(r[3] - r[1]) / s));
         let (width, height) = initial_size(hud.width, hud.height, logical);
+        let (min_w, min_h) = min_size(logical);
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("KRATOS")
             .with_inner_size(LogicalSize::new(width, height))
-            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT))
+            .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_decorations(false)
             .with_transparent(transparent)
             .with_visible(false)
             .with_window_level(if hud.always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal })
             .with_active(!self.start_minimized);
-        if let Some(m) = monitor.as_ref() {
-            let s = m.scale_factor();
-            let (mw, mh) = logical.unwrap_or((width, height));
-            let pos = m.position();
-            let x = f64::from(pos.x) + ((mw - width) * 0.5).max(0.0) * s;
-            let y = f64::from(pos.y) + ((mh - height) * 0.5).max(0.0) * s;
-            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        if let Some((work, s)) = room {
+            let at = centred([(width * s).round() as i32, (height * s).round() as i32], work);
+            attrs = attrs.with_position(PhysicalPosition::new(at[0], at[1]));
         }
         #[cfg(target_os = "windows")]
         {
@@ -406,6 +436,7 @@ impl App {
         let open = self.gfx.take().map(|gfx| (gfx.window.clone(), gfx.transparent));
         // everything on the lost device is gone before a new surface is made
         self.orb = None;
+        self.wakefx = None;
         let rebuilt = match self.recovery.window(open) {
             Some((window, transparent)) => match Gfx::new(window, transparent, self.config.orb.particles) {
                 // an adapter that lost alpha still draws: an opaque HUD beats a dead one
@@ -579,16 +610,81 @@ impl App {
         event_loop.exit();
     }
 
+    /// The owner asked for the HUD: show it where they work and give it the keyboard.
     fn summon(&mut self) {
+        let was_away = !self.hud_visible || self.minimized;
+        let their_work = was_away.then(crate::platform::foreground_work_area).flatten();
         if let Some(gfx) = &self.gfx {
-            gfx.window.set_visible(true);
             gfx.window.set_minimized(false);
+            if was_away {
+                self.fit_window(their_work);
+            }
+            gfx.window.set_visible(true);
             gfx.window.focus_window();
             gfx.window.request_redraw();
         }
         self.hud_visible = true;
         self.minimized = false;
         self.state.focused = true;
+    }
+
+    /// Keep the whole HUD window inside the free room of its monitor, or bring it to
+    /// the monitor whose work area is `target`.
+    fn fit_window(&self, target: Option<[i32; 4]>) {
+        let Some(gfx) = &self.gfx else { return };
+        let window = &gfx.window;
+        if window.is_maximized() || window.fullscreen().is_some() || window.is_minimized() == Some(true) {
+            return;
+        }
+        let Ok(at) = window.outer_position() else { return };
+        let size = window.inner_size();
+        let rect = [at.x, at.y, size.width as i32, size.height as i32];
+        let Some(home) = crate::platform::work_area_at(rect[0] + rect[2] / 2, rect[1] + rect[3] / 2) else { return };
+        let fitted = match target.filter(|t| *t != home) {
+            Some(other) => {
+                let on_it = fit_into(rect, other);
+                let at = centred([on_it[2], on_it[3]], other);
+                [at[0], at[1], on_it[2], on_it[3]]
+            }
+            None => fit_into(rect, home),
+        };
+        if [fitted[2], fitted[3]] != [rect[2], rect[3]] {
+            let scale = window.scale_factor();
+            let work = target.unwrap_or(home);
+            let (w, h) = min_size(Some((f64::from(work[2] - work[0]) / scale, f64::from(work[3] - work[1]) / scale)));
+            window.set_min_inner_size(Some(LogicalSize::new(w, h)));
+            let _ = window.request_inner_size(PhysicalSize::new(fitted[2] as u32, fitted[3] as u32));
+        }
+        if [fitted[0], fitted[1]] != [rect[0], rect[1]] {
+            window.set_outer_position(PhysicalPosition::new(fitted[0], fitted[1]));
+        }
+    }
+
+    /// KRATOS has something to say that nobody asked for just now (a reminder came due).
+    /// It never takes the keyboard: whoever is typing keeps typing where they are.
+    fn call_attention(&mut self) {
+        if let Some(orb) = self.orb.as_mut() {
+            orb.flash();
+        }
+        if let Some(gfx) = self.gfx.as_ref().filter(|_| self.hud_visible && !self.state.focused) {
+            gfx.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+        self.request_redraw();
+    }
+
+    /// What Windows told us since the last turn: monitors, settings, waking up.
+    fn follow_system(&mut self, event_loop: &ActiveEventLoop) {
+        let changes = crate::platform::take_system_changes();
+        if changes.settings || changes.resumed {
+            self.windows_animations = crate::platform::system_animations();
+        }
+        if changes.display || changes.resumed {
+            self.fit_window(None);
+            if let Some(orb) = self.orb.as_mut() {
+                orb.keep_on_a_monitor(event_loop);
+            }
+        }
+        self.state.motion = motion_allowed(&self.config, &self.state, self.windows_animations);
     }
 
     /// A second launch shows our hidden window from its own process
@@ -623,6 +719,7 @@ impl App {
                     self.send(command);
                 }
                 Effect::Summon => self.summon(),
+                Effect::Attention => self.call_attention(),
                 Effect::Quit => self.quit(event_loop),
                 Effect::ToggleFullscreen => {
                     if let Some(gfx) = &self.gfx {
@@ -651,24 +748,7 @@ impl App {
                 }
                 Effect::Paste => {
                     if let Some(text) = clipboard_get() {
-                        let now = self.state.now;
-                        let single_line: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-                        if self.state.settings.learned.open {
-                            self.state.settings.learned.insert(&single_line);
-                        } else if self.state.settings.instructions.open {
-                            // multi-line paste keeps its line breaks
-                            self.state.settings.instructions.insert(&text);
-                        } else if self.state.connectors.open {
-                            // pasted credentials go to the focused CONNECTORS field
-                            self.state.connectors.insert(&single_line);
-                        } else if self.state.settings.wake.open {
-                            self.state.settings.wake.insert(&single_line);
-                        } else if self.state.settings.open {
-                            // a pasted key goes into the focused SETTINGS field, never the command line
-                            self.state.settings.insert(&single_line);
-                        } else {
-                            self.state.line.insert(&single_line, now);
-                        }
+                        input::insert_text(&mut self.state, &text);
                     }
                 }
                 Effect::OrbColor(hex) => {
@@ -869,6 +949,11 @@ impl App {
     }
 
     fn render(&mut self) {
+        // whatever becomes of this frame, the next one waits for its turn
+        self.last_frame = Some(Instant::now());
+        if self.recovery.broken(gpu::lost_devices()) {
+            return;
+        }
         let now = self.now();
         let dt = (now - self.state.now).clamp(0.0, 0.25) as f32;
         self.guard_hold();
@@ -893,18 +978,20 @@ impl App {
         let Some(gfx) = self.gfx.as_mut() else { return };
         let surface_texture = match gfx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                gfx.surface.configure(&gfx.device, &gfx.config);
-                gfx.window.request_redraw();
-                return;
-            }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
-            wgpu::CurrentSurfaceTexture::Validation => {
-                tracing::error!("HUD surface validation error; reconfiguring");
+            refused => {
+                let next = self.surface_faults.refused();
+                if next.log && matches!(refused, wgpu::CurrentSurfaceTexture::Validation) {
+                    tracing::error!("HUD surface validation error; reconfiguring");
+                }
                 gfx.surface.configure(&gfx.device, &gfx.config);
+                if next.retry_now {
+                    gfx.window.request_redraw();
+                }
                 return;
             }
         };
+        self.surface_faults.drawn();
         let view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
         gfx.renderer.set_wing_size(&gfx.device, self.layout.wings[0].tex);
         gfx.text.clear();
@@ -925,6 +1012,9 @@ impl App {
 
     /// One orb overlay frame (ticks the state too when the HUD itself is not drawing).
     fn render_orb(&mut self, hud_drawing: bool) {
+        if self.recovery.broken(gpu::lost_devices()) {
+            return;
+        }
         if !hud_drawing {
             let now = self.now();
             self.guard_hold();
@@ -988,7 +1078,7 @@ impl App {
             return;
         }
         let Some(gfx) = self.gfx.as_ref() else { return };
-        let reduced = wakefx::reduced_motion(prefs.reduce_motion, crate::platform::system_animations(), self.state.motion);
+        let reduced = !self.state.motion;
         let primary = event_loop.primary_monitor().map(|m| (m.position(), m.size()));
         let mut monitors: Vec<[i32; 4]> = event_loop
             .available_monitors()
@@ -1046,7 +1136,7 @@ impl App {
             level: self.bus.levels.input(),
             orb: self.orb.as_ref().filter(|o| o.is_visible()).map(|o| o.screen_target()),
             toggles: snap.effects,
-            reduce_motion: snap.wake.reduce_motion || !self.state.motion,
+            reduce_motion: !self.state.motion,
             accent: self.orb_color,
         };
         self.moments.tick(now, &inputs)
@@ -1092,8 +1182,12 @@ impl App {
             WindowEvent::Resized(size) => {
                 self.minimized = size.width == 0 || size.height == 0;
                 self.state.screen_origin = None;
+                // a rebuild after a lost device reads the size again
+                let broken = self.recovery.broken(gpu::lost_devices());
                 if let Some(gfx) = self.gfx.as_mut() {
-                    gfx.resize(size);
+                    if !broken {
+                        gfx.resize(size);
+                    }
                     if !self.minimized {
                         self.layout = Layout::compute(size.width as f32, size.height as f32, gfx.window.scale_factor() as f32);
                         gfx.window.request_redraw();
@@ -1209,13 +1303,16 @@ impl App {
                 self.request_redraw();
             }
             WindowEvent::Ime(ime) => {
-                let now = self.state.now;
                 match ime {
                     Ime::Commit(text) => {
                         self.state.line.preedit.clear();
-                        self.state.line.insert(&text, now);
+                        input::insert_text(&mut self.state, &text);
+                        self.apply_effects(event_loop);
                     }
-                    Ime::Preedit(text, _) => self.state.line.preedit = text,
+                    Ime::Preedit(text, _) => {
+                        let on_the_line = !input::sheet_takes_text(&self.state);
+                        self.state.line.preedit = if on_the_line { text } else { String::new() };
+                    }
                     Ime::Enabled | Ime::Disabled => {}
                 }
                 self.request_redraw();
@@ -1262,8 +1359,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            // the same way out as the orb's Quit, so the cursor comes back
+            UserEvent::Quit => self.quit(event_loop),
             UserEvent::Wake => {
                 if self.drain_events() {
                     self.request_redraw();
@@ -1295,6 +1394,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let received = self.drain_events();
         self.recover_gpu(event_loop);
+        self.follow_system(event_loop);
         self.state.sync_gate(self.gate.mode());
         self.state.autopilot = self.gate.autopilot();
         self.apply_effects(event_loop);
@@ -1308,7 +1408,8 @@ impl ApplicationHandler<UserEvent> for App {
         let max_fps = self.config.general.max_fps;
         let hud_drawing = self.gfx.is_some() && self.hud_visible && !self.minimized && !self.occluded;
         if hud_drawing {
-            let interval = frame_interval(self.state.animating(), self.state.focused, self.state.motion, max_fps, self.config.hud.idle_fps);
+            let full = self.state.needs_full_rate();
+            let interval = frame_interval(full, self.state.focused, self.state.motion, max_fps, self.config.hud.idle_fps);
             let due = self.last_frame.map(|t| t + interval).unwrap_or(now);
             if received || due <= now {
                 self.request_redraw();
@@ -1319,8 +1420,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if self.orb.as_ref().is_some_and(OrbOverlay::is_visible) {
             // full rate while the orb or KRATOS is doing something; idle breathing at idle_fps
-            let full = self.state.animating() || self.state.voice_active || self.orb.as_ref().is_some_and(OrbOverlay::wants_full_rate);
-            let interval = frame_interval(full, false, true, max_fps, self.config.hud.idle_fps);
+            let full =
+                self.state.needs_full_rate() || self.state.voice_active || self.orb.as_ref().is_some_and(OrbOverlay::wants_full_rate);
+            let interval = frame_interval(full, false, self.state.motion, max_fps, self.config.hud.idle_fps);
             let due = self.last_orb_frame.map(|t| t + interval).unwrap_or(now);
             if due <= now {
                 self.render_orb(hud_drawing);
@@ -1386,9 +1488,48 @@ fn ghost_monitors(event_loop: &ActiveEventLoop) -> Vec<ghost::Monitor> {
         .collect()
 }
 
+/// Whether anything may move: `[general].animations`, the owner's "Reduce motion"
+/// switch and Windows' "Animation effects" all have a veto.
+fn motion_allowed(config: &KratosConfig, state: &HudState, windows_animations: Option<bool>) -> bool {
+    !wakefx::reduced_motion(state.settings.snapshot.wake.reduce_motion, windows_animations, config.general.animations)
+}
+
+/// Quit when the registered message `KRATOS.Quit` is posted to our window
+/// (class "KratosHud"): the installer uses it to close KRATOS gracefully.
+#[cfg(target_os = "windows")]
+fn listen_for_quit(
+    builder: &mut winit::event_loop::EventLoopBuilder<UserEvent>,
+    proxy: Arc<std::sync::OnceLock<winit::event_loop::EventLoopProxy<UserEvent>>>,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, MSG};
+    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+    let name: Vec<u16> = "KRATOS.Quit\0".encode_utf16().collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+    let quit = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+    builder.with_msg_hook(move |msg| {
+        // SAFETY: winit passes a pointer to the MSG it has just retrieved.
+        let asked = quit != 0 && unsafe { (*msg.cast::<MSG>()).message } == quit;
+        if asked {
+            if let Some(proxy) = proxy.get() {
+                let _ = proxy.send_event(UserEvent::Quit);
+            }
+        }
+        asked
+    });
+}
+
 /// Open the HUD window and block until it closes. Sends [`HudCommand::Quit`] on exit.
 pub fn run(link: HudLink) -> anyhow::Result<()> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("cannot start the window event loop")?;
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    let quit_proxy = Arc::new(std::sync::OnceLock::new());
+    #[cfg(target_os = "windows")]
+    listen_for_quit(&mut builder, quit_proxy.clone());
+    let event_loop = builder.build().context("cannot start the window event loop")?;
+    let _ = quit_proxy.set(event_loop.create_proxy());
+    // raw device events are not used here; the safety hooks read them to notice when Windows
+    // has dropped them, and a process can only listen in one place
+    event_loop.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    crate::platform::watch_safety_hooks();
     let proxy = Mutex::new(event_loop.create_proxy());
     link.bus.set_waker(Arc::new(move || {
         if let Ok(proxy) = proxy.lock() {
@@ -1680,6 +1821,57 @@ mod tests {
         let (w, h) = initial_size(1600, 900, Some((1536.0, 864.0)));
         assert!(w <= 1536.0 * 0.94 + 0.01 && h <= 864.0 * 0.94 + 0.01, "{w}×{h}");
         assert_eq!(initial_size(100, 100, Some((4000.0, 3000.0))), (MIN_WIDTH, MIN_HEIGHT));
+    }
+
+    /// Every common screen at every Windows scaling step: the window and its whole
+    /// command bar lie beside the taskbar.
+    #[test]
+    fn the_command_bar_is_on_screen_at_every_scaling() {
+        for (w, h) in [(1366, 768), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for percent in [100, 125, 150, 175, 200, 250, 300] {
+                let s = f64::from(percent) / 100.0;
+                let work = [0, 0, w, h - (48.0 * s) as i32];
+                let room = (f64::from(work[2]) / s, f64::from(work[3]) / s);
+                let (lw, lh) = initial_size(1600, 900, Some(room));
+                let size = [(lw * s).round() as i32, (lh * s).round() as i32];
+                let at = centred(size, work);
+                let case = format!("{w}x{h} at {percent} %");
+                assert!(at[0] >= 0 && at[1] >= 0 && at[0] + size[0] <= work[2] && at[1] + size[1] <= work[3], "{case}: {at:?} {size:?}");
+                let (min_w, min_h) = min_size(Some(room));
+                assert!(min_w <= lw && min_h <= lh, "{case}: the minimum must not push the window out again");
+                let bar = Layout::compute(size[0] as f32, size[1] as f32, s as f32).capsule;
+                assert!(bar.y >= 0.0 && at[1] as f32 + bar.y + bar.h <= work[3] as f32, "{case}: bar {bar:?}");
+                assert!(bar.x >= 0.0 && bar.x + bar.w <= size[0] as f32, "{case}: bar {bar:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_from_a_removed_or_rescaled_monitor_comes_back_whole() {
+        let work = [0, 0, 1920, 1032];
+        assert_eq!(fit_into([100, 80, 1200, 800], work), [100, 80, 1200, 800], "already fine: untouched");
+        assert_eq!(fit_into([2500, 300, 1200, 800], work), [720, 232, 1200, 800]);
+        assert_eq!(fit_into([-3000, -50, 2400, 1300], work), [0, 0, 1920, 1032], "too large: shrunk to the room");
+        assert_eq!(centred([1000, 600], [1920, 0, 3840, 1040]), [2380, 220]);
+    }
+
+    #[test]
+    fn any_of_the_three_switches_stops_the_motion() {
+        let mut cfg = KratosConfig::default();
+        let mut state = HudState::new(Default::default(), Theme::ion(), true, AssistantMode::Idle);
+        assert!(motion_allowed(&cfg, &state, Some(true)) && motion_allowed(&cfg, &state, None));
+        assert!(!motion_allowed(&cfg, &state, Some(false)), "Windows' animation effects are off");
+        state.settings.snapshot.wake.reduce_motion = true;
+        assert!(!motion_allowed(&cfg, &state, Some(true)), "the switch in the settings");
+        state.settings.snapshot.wake.reduce_motion = false;
+        cfg.general.animations = false;
+        assert!(!motion_allowed(&cfg, &state, Some(true)));
+        // and the switch reaches the frame clock
+        state.motion = false;
+        for i in 1..60 {
+            state.tick(f64::from(i) / 60.0, &AudioFrame::SILENT);
+        }
+        assert_eq!(frame_interval(state.needs_full_rate(), true, state.motion, 144, 30), Duration::from_secs(1));
     }
 
     #[test]
