@@ -87,12 +87,18 @@ final class DeviceActions {
         guard allowed.contains(op) else { return ActionResult(ok: false, text: "Switched off on this phone: \(op)") }
         func int(_ k: String) -> Int? { (args[k] as? NSNumber)?.intValue }
         func str(_ k: String) -> String? { args[k] as? String }
+        /// Words the PC wants shown or spoken here.
+        func words(_ k: String) -> String { cleanText(str(k) ?? "", limit: 2000) }
         switch op {
-        case "notify": return await run(.notify(title: str("title") ?? "KRATOS", text: str("text") ?? ""))
-        case "say": return await run(.say(str("text") ?? ""))
+        case "notify": return await run(.notify(title: cleanName(str("title") ?? "", fallback: "KRATOS"), text: words("text")))
+        case "say": return await run(.say(words("text")))
         case "ring": return await run(.ring((args["on"] as? Bool) ?? true))
         case "open_url":
             guard let s = str("url"), let u = Self.validated(s) else { return ActionResult(ok: false, text: "URL not allowed.") }
+            // A link to a number is a call: it needs that switch too.
+            if u.scheme?.lowercased() == "tel", !allowed.contains("dial") {
+                return ActionResult(ok: false, text: "Switched off on this phone: dial")
+            }
             return await run(.openURL(u))
         case "torch": return await run(.torch((args["on"] as? Bool) ?? true))
         case "clip_set": return await run(.clipSet(str("text") ?? ""))
@@ -100,12 +106,12 @@ final class DeviceActions {
         case "battery": return battery()
         case "timer":
             guard let s = int("seconds"), (1...86_400).contains(s) else { return ActionResult(ok: false, text: "Bad seconds.") }
-            return await run(.timer(seconds: s, label: str("label") ?? ""))
+            return await run(.timer(seconds: s, label: words("label")))
         case "alarm":
             guard let h = int("hour"), let m = int("minute"), (0...23).contains(h), (0...59).contains(m) else {
                 return ActionResult(ok: false, text: "Bad time.")
             }
-            return await run(.alarm(hour: h, minute: m, label: str("label") ?? ""))
+            return await run(.alarm(hour: h, minute: m, label: words("label")))
         case "dial": return await run(.dial(str("number") ?? ""))
         default: return ActionResult(ok: false, text: "Not supported.")
         }

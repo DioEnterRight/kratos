@@ -34,6 +34,26 @@ final class ActionsTests: XCTestCase {
         XCTAssertFalse(badAlarm.ok)
     }
 
+    /// Links and calls have their own switches: one must not open what the other keeps shut.
+    func testALinkToANumberNeedsTheCallSwitch() async {
+        let a = DeviceActions()
+        for url in ["tel:+911234567", "TEL:+911234567"] {
+            let r = await a.runDo(op: "open_url", args: ["url": url], allowed: ["open_url"])
+            XCTAssertFalse(r.ok)
+            XCTAssertEqual(r.text, "Switched off on this phone: dial")
+        }
+    }
+
+    func testWhatThePCSaysIsCleanedAndBounded() async {
+        let a = DeviceActions()
+        var said: [String] = []
+        a.speak = { said.append($0) }
+        _ = await a.runDo(op: "say", args: ["text": "Open\u{202E} it" + String(repeating: "a", count: 5000)], allowed: ["say"])
+        XCTAssertEqual(said.count, 1)
+        XCTAssertTrue(said[0].hasPrefix("Open it"))
+        XCTAssertLessThanOrEqual(said[0].count, 2000)
+    }
+
     func testPretty() {
         XCTAssertEqual(DeviceActions.pretty(300), "5 min")
         XCTAssertEqual(DeviceActions.pretty(45), "45 s")
