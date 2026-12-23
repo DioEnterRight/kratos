@@ -18,6 +18,7 @@ pub mod persona;
 pub mod proactive;
 pub mod reasoning;
 pub mod safety;
+pub mod sense;
 pub mod settings;
 pub mod task;
 pub mod tool_lane;

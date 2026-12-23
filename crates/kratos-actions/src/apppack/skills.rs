@@ -57,6 +57,10 @@ pub const MAX_WAIT_MS: u64 = 5_000;
 pub const MAX_WINDOW_WAIT_MS: u64 = 15_000;
 /// Steps in one skill.
 pub const MAX_STEPS: usize = 24;
+/// One argument on a confirmation card: longer ones keep their head and tail.
+const CARD_ARG: usize = 90;
+/// What a confirmation card can show without cutting anything out of the middle.
+pub(crate) const CARD_LIMIT: usize = 600;
 
 /// One step of a skill. Exactly one kind: a pack action (`app` + `action`),
 /// `wait_window`, `wait_ms`, `text` (with `app`) or `cap`.
@@ -166,8 +170,25 @@ impl SkillStep {
             Ok(StepKind::Wait(d)) => format!("wait {} ms", d.as_millis()),
             Ok(StepKind::Text { app, text }) => format!("type \"{}\" into {app}", crate::host::truncate(text, 40)),
             Ok(StepKind::Cap { id }) => {
-                let op = self.args.as_ref().and_then(|a| a.get("op")).and_then(Value::as_str).unwrap_or("");
-                format!("{id} {op}").trim().to_string()
+                // every argument is on the card: a blind hold must not be possible
+                let args = self.args.as_ref().and_then(Value::as_object);
+                let op = args.and_then(|a| a.get("op")).and_then(Value::as_str).unwrap_or("");
+                let shown: Vec<String> = args
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, _)| k.as_str() != "op")
+                    .map(|(k, v)| {
+                        let v = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                        let line = kratos_core::safety::redact_secrets(&format!("{k}={v}"));
+                        kratos_core::safety::display_for_confirmation(&line, CARD_ARG)
+                    })
+                    .collect();
+                let head = format!("{id} {op}").trim().to_string();
+                if shown.is_empty() {
+                    head
+                } else {
+                    format!("{head} ({})", shown.join(", "))
+                }
             }
             Err(e) => format!("invalid step: {e}"),
         }
@@ -498,13 +519,13 @@ pub fn teach(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabili
     };
     let toml_text = skill.to_toml().map_err(KratosError::Backend)?;
     let save = json!({ "op": "skill_save", "name": skill.name, "toml": toml_text });
-    if let Some(p) = e.confirm_always(
-        confirmed,
-        "macro_protocol",
-        &save,
-        format!("Save skill \"{}\": {}", skill.name, skill.numbered()),
-        "A skill runs these steps whenever you say its name.".into(),
-    ) {
+    let card = format!("Save skill \"{}\": {}", skill.name, skill.numbered());
+    if skill.steps.iter().any(|s| s.cap.is_some()) && card.chars().count() > CARD_LIMIT {
+        return Err(KratosError::Denied("that skill is too long to show in full on a confirmation card; make it shorter".into()));
+    }
+    if let Some(p) =
+        e.confirm_always(confirmed, "macro_protocol", &save, card, "A skill runs these steps whenever you say its name.".into())
+    {
         return Ok(p);
     }
     let dir = use_engine_dir(e);

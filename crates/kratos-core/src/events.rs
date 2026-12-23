@@ -9,7 +9,7 @@ use crate::types::{AssistantMode, ConfirmView, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,6 +192,11 @@ pub enum KratosEvent {
     Routines {
         view: Box<crate::proactive::RoutinesView>,
     },
+    /// Cards and notes from the sense features ("while you were away", a
+    /// swapped clipboard, how long a task usually takes, ...).
+    Sense {
+        note: crate::sense::SenseNote,
+    },
 }
 
 /// What woke KRATOS ([`KratosEvent::Wake`]).
@@ -292,9 +297,14 @@ impl LiveLevels {
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// Cloneable sender side of the HUD event channel.
+/// Sees every event as it is emitted (for the sound cues). Must return at once
+/// and must not emit.
+pub type Tap = Arc<dyn Fn(&KratosEvent) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: Sender<KratosEvent>,
+    tap: Arc<OnceLock<Tap>>,
     waker: Arc<Mutex<Option<Waker>>>,
     pub levels: Arc<LiveLevels>,
 }
@@ -303,7 +313,7 @@ impl EventBus {
     /// Create a bus and the receiver the HUD (or a CLI printer) drains.
     pub fn channel() -> (Self, Receiver<KratosEvent>) {
         let (tx, rx) = channel();
-        (Self { tx, waker: Arc::new(Mutex::new(None)), levels: Arc::new(LiveLevels::default()) }, rx)
+        (Self { tx, tap: Arc::new(OnceLock::new()), waker: Arc::new(Mutex::new(None)), levels: Arc::new(LiveLevels::default()) }, rx)
     }
 
     /// A bus whose receiver is dropped: every event is discarded. Used by
@@ -319,7 +329,15 @@ impl EventBus {
         }
     }
 
+    /// Register the one listener that sees events besides the consumer.
+    pub fn set_tap(&self, tap: Tap) {
+        let _ = self.tap.set(tap);
+    }
+
     pub fn emit(&self, event: KratosEvent) {
+        if let Some(tap) = self.tap.get() {
+            tap(&event);
+        }
         if self.tx.send(event).is_ok() {
             if let Ok(slot) = self.waker.lock() {
                 if let Some(wake) = slot.as_ref() {

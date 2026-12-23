@@ -25,6 +25,7 @@ pub mod registry;
 pub mod routines;
 pub mod selfknow;
 pub mod selflearn;
+pub mod sense;
 pub mod sentinel;
 pub mod sysctl;
 pub mod taskstore;

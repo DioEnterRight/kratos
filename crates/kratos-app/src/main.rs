@@ -39,6 +39,7 @@ mod memory;
 mod platform;
 mod proactive;
 mod runtime;
+mod sense;
 mod speculate;
 mod uia_cli;
 mod voicelock;
