@@ -9,6 +9,7 @@ import app.kratos.mobile.ui.Body
 import app.kratos.mobile.ui.ChatMsg
 import app.kratos.mobile.ui.OrbState
 import app.kratos.mobile.ui.Target
+import app.kratos.mobile.ui.homeIdeas
 import app.kratos.mobile.ui.homeOrb
 import app.kratos.mobile.ui.orbOf
 import app.kratos.mobile.ui.turns
@@ -63,6 +64,20 @@ class AssistantTest {
         assertFalse(a.pcBusy.value)
         assertEquals("Stopped.", a.pcReply.value?.text)
         assertEquals(1, body.cancels)
+    }
+
+    /** The PC screen has to be able to say that the PC did not answer. */
+    @Test fun theNoteReachesThePcScreen() {
+        val a = assistant(FakeBody()) { Reply("a parcel notice", note = "Answered on this phone") }
+        a.quote.value = Quote.of("your parcel is waiting")
+        a.askPcOnly("what is this")
+        assertEquals("Answered on this phone", a.pcReply.value?.note)
+        assertNull(a.quote.value)
+    }
+
+    @Test fun shortPagesOfferLess() {
+        for (toPc in listOf(true, false)) assertTrue(homeIdeas(toPc, true).size < homeIdeas(toPc, false).size)
+        assertEquals(listOf("What is on my screen?"), homeIdeas(toPc = true, oneLine = true))
     }
 
     @Test fun aQuoteTravelsBesideTheWordsAndOnlyOnce() {

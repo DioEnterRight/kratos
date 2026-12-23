@@ -106,8 +106,12 @@ fun PcScreen(ui: PcUi, act: PcActions, field: TextFieldState, scroll: ScrollStat
         if (ui.asking) Text("Waiting for your PC", color = K.sub, style = T.body, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         else if (ui.reply != null) Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
             if (!ui.reply.ok) Box(Modifier.padding(top = 10.dp)) { Dot(K.warn) }
-            Text(ui.reply.text, color = K.text, style = T.reply)
-        } else Chips(listOf("What is on my screen?", "Open Chrome", "Mute the volume"), act.ask)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(ui.reply.text, color = K.text, style = T.reply)
+                // such as "Answered on this phone": on this screen everyone would think it was the PC
+                if (ui.reply.note != null) Text(ui.reply.note, color = K.sub, style = T.small)
+            }
+        } else if (s?.halted != true) Chips(listOf("What is on my screen?", "Open Chrome", "Mute the volume"), act.ask)
 
         Section("Clipboard") {
             LinkRow("Send to PC", act.clipSend, glyph = Glyph.Copy)

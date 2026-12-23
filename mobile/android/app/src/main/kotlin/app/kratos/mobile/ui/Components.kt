@@ -60,6 +60,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -237,14 +238,15 @@ fun Dot(color: Color) = Box(Modifier.size(8.dp).clip(CircleShape).background(col
 
 /** Something that needs attention: a coloured dot, what happened, what to do. */
 @Composable
-fun Notice(title: String, color: Color, modifier: Modifier = Modifier, detail: String? = null, content: (@Composable ColumnScope.() -> Unit)? = null) {
+fun Notice(title: String, color: Color, modifier: Modifier = Modifier, detail: String? = null, detailLines: Int = Int.MAX_VALUE, content: (@Composable ColumnScope.() -> Unit)? = null) {
     Panel(modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Dot(color)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                // beside the first line, however many there are
+                Box(Modifier.height(with(LocalDensity.current) { T.label.lineHeight.toDp() }), contentAlignment = Alignment.Center) { Dot(color) }
                 Text(title, color = K.text, style = T.label)
             }
-            if (detail != null) Text(detail, color = K.sub, style = T.small)
+            if (detail != null) Text(detail, color = K.sub, style = T.small, maxLines = detailLines, overflow = TextOverflow.Ellipsis)
             content?.invoke(this)
         }
     }

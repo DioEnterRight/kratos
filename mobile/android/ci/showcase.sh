@@ -19,7 +19,7 @@ clock
 adb logcat -c
 
 MAIN="idle listening thinking speaking working stopped offline link-lost approval long-name long-reply hindi violet permissions unpair viewer"
-MORE="speaking-core halted-home approval-home problem quote quote-answer quote-sheet typing pc pc-screen pc-working pc-end pc-halted unpaired settings settings-unpaired appearance settings-end pair pair-again pair-replace"
+MORE="idle-pc approval-chat offline-chat pc-note speaking-core halted-home approval-home problem quote quote-answer quote-sheet typing pc pc-screen pc-working pc-end pc-halted unpaired settings settings-unpaired appearance settings-end pair pair-again pair-replace"
 
 shoot() { # suffix, states
   local suffix="$1"; shift
@@ -40,7 +40,7 @@ shoot small-150 $MAIN $MORE
 adb shell settings put system font_scale 1.0
 shoot small-100 $MAIN
 adb shell wm size 1920x1080
-shoot landscape-100 idle listening long-reply approval-home pc-working settings
+shoot landscape-100 idle listening long-reply approval-home halted-home pc-working viewer settings
 adb shell wm size reset; adb shell wm density reset
 
 adb logcat -d > "$OUT/logcat.txt"

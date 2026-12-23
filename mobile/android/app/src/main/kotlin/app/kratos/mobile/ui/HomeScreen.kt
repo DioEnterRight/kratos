@@ -6,6 +6,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -97,6 +98,12 @@ class HomeActions(
     val appSettings: () -> Unit = {},
 )
 
+/** What the resting page offers. On a short page that also asks who answers, one line, so the core keeps its size. */
+fun homeIdeas(toPc: Boolean, oneLine: Boolean): List<String> = when {
+    toPc -> listOf("What is on my screen?", "Open Chrome", "Mute the volume").take(if (oneLine) 1 else 3)
+    else -> listOf("Battery", "5 minute timer", "Torch on", "What can you do").take(if (oneLine) 2 else 4)
+}
+
 @Composable
 fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
     val haptic = rememberHaptic()
@@ -120,7 +127,7 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
         // on its side the phone has no height to spare, so the choice of who answers moves into the header
         val beside = low && maxWidth > 520.dp && ui.pc != PcLight.None
         val short = beside || (folded && (maxWidth < 380.dp || LocalDensity.current.fontScale > 1.15f))
-        val ideas = if (ui.toPc) listOf("What is on my screen?", "Open Chrome", "Mute the volume") else listOf("Battery", "5 minute timer", "Torch on", "What can you do")
+        val ideas = homeIdeas(ui.toPc, oneLine = !low && maxHeight < 560.dp && ui.pc != PcLight.None)
         val who: @Composable (Modifier) -> Unit = { Segmented(listOf("This phone", "PC"), if (ui.toPc) 1 else 0, { act.target(Target.entries[it]) }, it) }
         val seats = remember { CoreSeats() }
 
@@ -130,9 +137,7 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
                     Box(Modifier.size(48.dp).onGloballyPositioned { seats.badgeAt = it; seats.measure() })
                     Column(Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
                         Text(word, color = K.text, style = T.title, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        if (ui.orb == OrbState.Listening || ui.needsOk != null) {
-                            Text(if (ui.needsOk != null) "Approve on your PC" else hint, color = K.sub, style = T.small, maxLines = 1, overflow = TextOverflow.StartEllipsis)
-                        }
+                        if (ui.orb == OrbState.Listening) Text(hint, color = K.sub, style = T.small, maxLines = 1, overflow = TextOverflow.StartEllipsis)
                     }
                 } else {
                     Text("KRATOS", color = K.text, style = T.wordmark, modifier = Modifier.weight(1f), maxLines = 1)
@@ -172,7 +177,13 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
 
             Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (ui.ringing) KButton("Stop ringing", act.stopRing, Modifier.fillMaxWidth(), tone = Tone.Danger, glyph = Glyph.Stop)
-                if (ui.micOff) Notice("The microphone is off", K.warn, detail = "Typing still works. You can allow it in the app settings.") {
+                // the header has room for the state word only: what stands under the large core is said here
+                if (folded) when {
+                    ui.needsOk != null -> Notice("Approve on your PC", K.warn, detail = ui.needsOk, detailLines = 3)
+                    ui.halted -> Notice("Hard stop is on", K.bad, detail = "Only someone at the PC can release it.")
+                    chatting && ui.orb == OrbState.Offline -> KButton("Try again", act.retry, Modifier.align(Alignment.CenterHorizontally), tone = Tone.Tonal, glyph = Glyph.Refresh)
+                }
+                if (ui.micOff) Notice("The microphone is off", K.warn, detail = if (chatting) null else "Typing still works. You can allow it in the app settings.") {
                     KButton("Open app settings", act.appSettings, tone = Tone.Tonal, glyph = Glyph.External)
                 } else ui.problem?.let { Notice(it, K.warn) }
                 if (ui.pc != PcLight.None && !beside) who(Modifier.fillMaxWidth())
@@ -257,7 +268,8 @@ private fun Status(ui: HomeUi, short: Boolean, onOpen: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             GlyphIcon(Glyph.Pc, if (ui.pc == PcLight.Linked) K.text else K.sub, 24.dp)
-            Box(Modifier.align(Alignment.TopEnd).padding(9.dp)) { Dot(dot) }
+            // on the corner of the sign, cut out of it by a ring of the background
+            Box(Modifier.align(Alignment.TopEnd).padding(top = 11.dp, end = 8.dp).background(K.bg, CircleShape).padding(2.dp)) { Dot(dot) }
         }
         return
     }

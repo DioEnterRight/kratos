@@ -9,12 +9,17 @@ import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -31,6 +36,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -47,18 +53,31 @@ fun ScreenViewer(shot: Bitmap, live: Boolean, status: String, stop: StopControl?
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false, securePolicy = if (secure) SecureFlagPolicy.SecureOn else SecureFlagPolicy.SecureOff),
     ) {
-        Column(Modifier.fillMaxSize().background(K.bg).safeDrawingPadding()) {
+        val window = LocalWindowInfo.current.containerSize
+        val wide = window.width > window.height
+        val controls: @Composable ColumnScope.() -> Unit = {
+            if (status.isNotEmpty()) Text(status, color = K.warn, style = T.small)
+            ToggleRow("Follow live", "Refreshes every two seconds while this is open.", live, onLive)
+            if (stop != null) StopButton(stop.onStop, stop.onHold, Modifier.fillMaxWidth().heightIn(min = 56.dp), hint = if (stop.onHold != null && !wide) "Hold for a hard stop" else null)
+        }
+        // the PC's screen is wide: on its side the phone gives the picture its full height, the controls stand beside it
+        if (wide) Row(Modifier.fillMaxSize().background(K.bg).safeDrawingPadding()) {
+            Zoomable(shot, Modifier.weight(1f).fillMaxHeight())
+            Column(Modifier.width(232.dp).fillMaxHeight().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    RoundButton(Glyph.Refresh, "Refresh", onRefresh)
+                    RoundButton(Glyph.Close, "Close", onClose)
+                }
+                controls()
+            }
+        } else Column(Modifier.fillMaxSize().background(K.bg).safeDrawingPadding()) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 RoundButton(Glyph.Close, "Close", onClose)
                 Text("PC screen", color = K.text, style = T.title, modifier = Modifier.weight(1f).padding(start = 8.dp), maxLines = 1)
                 RoundButton(Glyph.Refresh, "Refresh", onRefresh)
             }
             Zoomable(shot, Modifier.fillMaxWidth().weight(1f))
-            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (status.isNotEmpty()) Text(status, color = K.warn, style = T.small)
-                ToggleRow("Follow live", "Refreshes every two seconds while this is open.", live, onLive)
-                if (stop != null) StopButton(stop.onStop, stop.onHold, Modifier.fillMaxWidth().heightIn(min = 56.dp), hint = if (stop.onHold != null) "Hold for a hard stop" else null)
-            }
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = controls)
         }
     }
 }
