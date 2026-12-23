@@ -184,6 +184,41 @@ begin
   end;
 end;
 
+{ Full access is a scheduled task that starts a copy of KRATOS as administrator. The copy lives
+  where only administrators can change it; versions before 0.2.6 started the installed file. }
+function ProtectedDir: String;
+begin
+  Result := ExpandConstant('{commonpf64}\KRATOS Full Access');
+end;
+
+function FullAccessTaskUses(const Dir: String): Boolean;
+var
+  Service, Task: Variant;
+  Xml: String;
+begin
+  Result := False;
+  try
+    Service := CreateOleObject('Schedule.Service');
+    Service.Connect();
+    Task := Service.GetFolder('\KRATOS').GetTask('FullAccess');
+    Xml := Task.Xml;
+    Result := Pos(Lowercase(AddBackslash(Dir)), Lowercase(Xml)) > 0;
+  except
+    { no such task }
+  end;
+end;
+
+{ Full access was switched on from the installation in Dir: the first line of origin.txt says so. }
+function FullAccessComesFrom(const Dir: String): Boolean;
+var
+  Origin: TArrayOfString;
+begin
+  Result := FullAccessTaskUses(Dir);
+  if not Result and LoadStringsFromFile(ProtectedDir + '\origin.txt', Origin) then
+    if GetArrayLength(Origin) > 0 then
+      Result := IsUnder(Origin[0], Dir);
+end;
+
 { Quit the HUD, then end what is left (MCP servers, a HUD that did not answer).
   Returns False while a program file is still locked, e.g. KRATOS runs as administrator. }
 function CloseKratos(const Dir: String): Boolean;
@@ -192,20 +227,24 @@ var
   Pid: DWORD;
   Id: String;
   I, ResultCode: Integer;
-  Killed: Boolean;
+  Killed, Elevated: Boolean;
 begin
+  { With full access on, the HUD runs from the protected copy, as administrator. This setup
+    usually may not look into or end that process; it can only ask it to quit. }
+  Elevated := FullAccessComesFrom(Dir);
   Wnd := FindWindowByClassName(HudWindowClass);
   if Wnd <> 0 then
   begin
     GetWindowThreadProcessId(Wnd, Pid);
     Id := ',' + IntToStr(Pid) + ',';
-    if Pos(Id, KratosProcesses(Dir, False)) > 0 then
+    Elevated := Elevated and (Pos(Id, KratosProcesses(Dir, False)) = 0);
+    if Elevated or (Pos(Id, KratosProcesses(Dir, False)) > 0) then
     begin
       HudWasRunning := True;
       PostMessage(Wnd, RegisterWindowMessage(QuitMessage), 0, 0);
       for I := 1 to 25 do
       begin
-        if Pos(Id, KratosProcesses(Dir, False)) = 0 then
+        if FindWindowByClassName(HudWindowClass) = 0 then
           Break;
         Sleep(200);
       end;
@@ -213,6 +252,8 @@ begin
   end;
 
   Killed := KratosProcesses(Dir, True) <> ',';
+  if FullAccessComesFrom(Dir) then
+    Killed := (KratosProcesses(ProtectedDir, True) <> ',') or Killed;
   for I := 1 to 25 do
   begin
     if not (InUse(AddBackslash(Dir) + 'kratos.exe') or InUse(AddBackslash(Dir) + 'kratos.com')) then
@@ -220,6 +261,8 @@ begin
     Sleep(200);
   end;
   Result := not (InUse(AddBackslash(Dir) + 'kratos.exe') or InUse(AddBackslash(Dir) + 'kratos.com'));
+  if Elevated and (FindWindowByClassName(HudWindowClass) <> 0) then
+    Result := False;
 
   { a terminated HUD cannot restore the themed mouse cursor itself }
   if Killed and Result and FileExists(AddBackslash(Dir) + 'kratos.exe') then
@@ -243,41 +286,24 @@ begin
     Result := StillRunningMessage;
 end;
 
-{ Full access is a scheduled task that starts KRATOS as administrator. }
-function FullAccessPointsAt(const Dir: String): Boolean;
-var
-  Service, Task: Variant;
-  Xml: String;
-begin
-  Result := False;
-  try
-    Service := CreateOleObject('Schedule.Service');
-    Service.Connect();
-    Task := Service.GetFolder('\KRATOS').GetTask('FullAccess');
-    Xml := Task.Xml;
-    Result := Pos(Lowercase(AddBackslash(Dir)), Lowercase(Xml)) > 0;
-  except
-    { no such task }
-  end;
-end;
-
-{ Remove the task when it points at this installation. schtasks succeeds when the uninstaller
-  already has the rights; otherwise an interactive uninstall lets KRATOS ask for approval.
-  A silent one never prompts: it records what is left and carries on. }
+{ Remove full access (the task and the protected copy) when it belongs to this installation.
+  KRATOS does it itself: with the rights of an elevated uninstaller, or after asking for approval.
+  A silent uninstall without those rights never prompts: it records what is left and carries on. }
 procedure RemoveFullAccess(const Dir: String);
 var
   ResultCode: Integer;
 begin
-  if not FullAccessPointsAt(Dir) then
+  if not FullAccessComesFrom(Dir) then
     Exit;
-  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /F /TN "KRATOS\FullAccess"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  if FullAccessPointsAt(Dir) and not UninstallSilent then
+  if IsAdmin or not UninstallSilent then
     Exec(AddBackslash(Dir) + 'kratos.exe', 'full-access off', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  FullAccessLeft := FullAccessPointsAt(Dir);
+  if FullAccessTaskUses(Dir) or FullAccessTaskUses(ProtectedDir) then
+    Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /F /TN "KRATOS\FullAccess"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  FullAccessLeft := FullAccessComesFrom(Dir);
   if FullAccessLeft then
-    Log('Full access task KRATOS\FullAccess was not removed: that needs administrator rights.')
+    Log('Full access was not removed: that needs administrator rights.')
   else
-    Log('Full access task removed.');
+    Log('Full access removed.');
 end;
 
 { The last thing the user can read after an uninstall that had to leave the task behind. }
@@ -285,9 +311,11 @@ procedure ReportLeftover;
 var
   Note, Data: String;
 begin
-  Note := 'KRATOS was uninstalled, but the scheduled task KRATOS\FullAccess is still registered.' + #13#10 +
-    'Remove it from a terminal opened as administrator:' + #13#10#13#10 +
-    '    schtasks /Delete /F /TN "KRATOS\FullAccess"';
+  Note := 'KRATOS was uninstalled, but full access is still set up: removing it needs administrator rights.' + #13#10 +
+    'Delete the task in a terminal opened as administrator:' + #13#10#13#10 +
+    '    schtasks /Delete /F /TN "KRATOS\FullAccess"' + #13#10#13#10 +
+    'and then delete this folder in Explorer:' + #13#10#13#10 +
+    '    ' + ProtectedDir;
   Data := ExpandConstant('{userappdata}\Kratos');
   if DirExists(Data) then
   begin

@@ -7,6 +7,10 @@
     folder, upgrades while an MCP server (and, when the runner can show it, the HUD) is running,
     uninstalls silently and asserts that nothing is left except the user's data.
 
+    Full access is switched on for real in between: who may change the protected copy and its
+    task, what a program with normal rights can do with them, the pause after an update, the
+    entry of an older version, and that the uninstaller removes everything.
+
     It changes the current user's profile, so it refuses to run outside GitHub Actions.
 
 .PARAMETER Setup
@@ -50,6 +54,20 @@ function Invoke-Setup([string]$path, [string]$log, [string[]]$extra = @()) {
     if (-not $process.WaitForExit(180000)) { $process.Kill(); throw "$log did not finish within 180 s" }
     return $process.ExitCode
 }
+# Runs a program to its end with captured output, also a GUI-subsystem one like kratos.exe.
+function Run([string]$file, [string]$arguments, [int]$seconds = 60) {
+    $info = [System.Diagnostics.ProcessStartInfo]::new($file, $arguments)
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit($seconds * 1000)) { $process.Kill(); throw "$file $arguments did not finish within $seconds s" }
+    return [pscustomobject]@{ Code = $process.ExitCode; Out = $stdout.Result.Trim(); Err = $stderr.Result.Trim() }
+}
+function Full-Access([string]$action) { Run $exe "full-access $action" }
+function Full-Access-Task { Get-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -ErrorAction SilentlyContinue }
 function Installed-Processes {
     @(Get-Process kratos, kratos.com -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$app\", 'OrdinalIgnoreCase') })
 }
@@ -72,6 +90,79 @@ Write-Host "  kratos.com doctor exit $LASTEXITCODE (informational on a bare runn
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 $sentinel = Join-Path $data 'installer-test-sentinel.txt'
 Set-Content -Path $sentinel -Value 'owner data'
+
+Write-Host '== programs started with normal rights'
+$echo = Run $exe '--normal-rights cmd.exe /D /C "echo to-stdout& echo to-stderr 1>&2& exit 5"'
+Assert ($echo.Code -eq 5 -and $echo.Out -eq 'to-stdout' -and $echo.Err -eq 'to-stderr') "exit code and output pass through: $($echo.Code) $($echo.Out) $($echo.Err)"
+$groups = (Run $exe '--normal-rights whoami.exe /groups /fo csv').Out
+Assert ($groups -match 'S-1-16-8192') 'the program has medium integrity'
+Assert ($groups -match '"S-1-5-32-544","Group used for deny only"') 'the program is no administrator'
+
+Write-Host '== DLLs beside kratos.exe are not loaded'
+$planted = 'dwmapi.dll', 'powrprof.dll', 'wlanapi.dll', 'iphlpapi.dll', 'uiautomationcore.dll' | ForEach-Object { Join-Path $app $_ }
+foreach ($dll in $planted) { Set-Content -Path $dll -Value 'not a library' }
+$version = Run $exe '--version'
+Assert ($version.Code -eq 0) "kratos.exe starts beside planted DLLs: $($version.Code) $($version.Err)"
+$planted | Remove-Item
+
+Write-Host '== full access'
+$vault = Join-Path $env:ProgramFiles 'KRATOS Full Access'
+$copy = Join-Path $vault 'kratos.exe'
+Assert ((Full-Access 'status').Out -match '^full access: off') 'off after a fresh install'
+$on = Full-Access 'on'
+Assert ($on.Code -eq 0) "switched on: $($on.Out) $($on.Err)"
+Assert ($on.Out -match 'could still steer KRATOS') 'what remains possible is said'
+Assert ((Get-FileHash $copy).Hash -eq (Get-FileHash $exe).Hash) 'the protected copy is the installed build'
+Assert ((Get-Content (Join-Path $vault 'origin.txt') -Encoding utf8)[0] -eq $exe) 'the origin is recorded'
+Assert (@(Get-ChildItem $vault).Count -eq 2) "nothing else in the folder: $((Get-ChildItem $vault).Name -join ', ')"
+foreach ($path in $vault, $copy) {
+    $acl = Get-Acl $path
+    Write-Host "  $path $($acl.Sddl)"
+    Assert ($acl.AreAccessRulesProtected) 'no rights are inherited'
+    Assert ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'Administrators own it'
+    $writers = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
+        Where-Object { ($_.FileSystemRights -band ([System.Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership')) -ne 0 }
+    Assert ("$($writers.IdentityReference.Value | Sort-Object -Unique)" -eq 'S-1-5-18 S-1-5-32-544') 'only SYSTEM and Administrators can write'
+}
+$task = Full-Access-Task
+Assert ($task.Actions[0].Execute -eq $copy -and $task.Actions[0].Arguments -eq '--elevated') "the task starts the protected copy: $($task.Actions[0].Execute)"
+Assert ("$($task.Principal.RunLevel)" -eq 'Highest' -and -not $task.Triggers) 'highest rights, on demand only'
+$service = New-Object -ComObject Schedule.Service
+$service.Connect()
+$sddl = $service.GetFolder('\KRATOS').GetTask('FullAccess').GetSecurityDescriptor(5)
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Write-Host "  task rights $sddl"
+Assert ($sddl.StartsWith('O:BA') -and $sddl -match "\(A;;(FRFX|0x1200a9);;;$sid\)") 'the account may look at the task and start it'
+Assert (-not ($sddl -match "\(A;;(FA|GA|0x1f01ff)[^)]*;;;(?!BA|SY)")) 'nobody else controls it'
+Assert ((Full-Access 'status').Out -match '^full access: on') 'on'
+
+Write-Host '== what a program with normal rights can do with it'
+$before = (Get-FileHash $copy).Hash
+$system = Join-Path $env:SystemRoot 'System32'
+Assert ((Run $exe "--normal-rights cmd.exe /D /C copy /Y `"$system\cmd.exe`" `"$copy`"").Code -ne 0) 'it cannot overwrite the copy'
+Assert ((Run $exe "--normal-rights cmd.exe /D /C ren `"$vault`" moved").Code -ne 0) 'it cannot move the folder away'
+Assert ((Run $exe "--normal-rights cmd.exe /D /C echo x> `"$vault\dwmapi.dll`"").Code -ne 0) 'it cannot add a DLL'
+Assert ((Run $exe '--normal-rights schtasks.exe /Create /F /TN KRATOS\FullAccess /TR cmd.exe /SC ONCE /ST 00:00').Code -ne 0) 'it cannot replace the task'
+Assert ((Run $exe '--normal-rights schtasks.exe /Delete /F /TN KRATOS\FullAccess').Code -ne 0) 'it cannot delete the task'
+Assert ((Get-FileHash $copy).Hash -eq $before -and (Full-Access-Task).Actions[0].Execute -eq $copy) 'copy and task are unchanged'
+Assert ((Run $exe "--normal-rights `"$exe`" full-access status").Out -match '^full access: on \(this process not elevated\)') 'a normal KRATOS trusts what it finds'
+
+Write-Host '== a normal launch hands over to the protected copy'
+$launch = Run $exe "--normal-rights `"$exe`" run --minimized"
+$elevated = $null
+for ($i = 0; $i -lt 60 -and -not $elevated; $i++) {
+    Start-Sleep -Milliseconds 250
+    $elevated = Get-Process kratos -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $copy } | Select-Object -First 1
+}
+Assert ($launch.Code -eq 0) "the normal launch ends: $($launch.Code) $($launch.Err)"
+if ($elevated) {
+    Write-Host "  ok: the protected copy runs (pid $($elevated.Id))"
+    $elevated | Stop-Process -Force
+    $elevated.WaitForExit(10000) | Out-Null
+} else {
+    $last = $service.GetFolder('\KRATOS').GetTask('FullAccess')
+    Write-Host "::warning::the protected copy was not seen running (task state $($last.State), last result 0x$('{0:X}' -f $last.LastTaskResult)): interactive tasks may not run on this runner"
+}
 
 Write-Host '== upgrade over a running copy'
 # An MCP server has no window and waits on stdin: the hardest kind to close.
@@ -99,10 +190,28 @@ if ($hudRan) {
     else { Write-Host '::warning::KRATOS was not running 5 s after the upgrade restarted it' }
 }
 
-Write-Host '== uninstall (while running, with a full access task)'
-# Stands in for `kratos full-access on`. The runner is an administrator, so removal must succeed.
+Write-Host '== full access after an update'
+$status = (Full-Access 'status').Out
+Assert ($status -match 'full access: paused' -and $status -match 'was updated') "paused until the new version is approved: $status"
+Assert ((Get-FileHash $copy).Hash -eq $before) 'the update did not touch the approved copy'
+Assert ((Full-Access 'on').Code -eq 0) 'approved again'
+Assert ((Get-FileHash $copy).Hash -eq (Get-FileHash $exe).Hash) 'the copy is the new version now'
+Assert ((Full-Access 'status').Out -match '^full access: on') 'on again'
+Assert ((Full-Access 'off').Code -eq 0) 'switched off'
+Assert (-not (Full-Access-Task) -and -not (Test-Path $vault)) 'task and folder are gone'
+
+Write-Host '== the entry of an older version'
+# Versions up to 0.2.5 had the task start the installed kratos.exe, which the user can replace.
 $action = New-ScheduledTaskAction -Execute $exe -Argument '--elevated'
-Register-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -Action $action -Force | Out-Null
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Highest
+Register-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -Action $action -Principal $principal -Force | Out-Null
+$status = (Full-Access 'status').Out
+Assert ($status -match 'full access: paused' -and $status -match 'older version') "recognised: $status"
+Assert ((Run $exe '--elevated').Code -eq 0) 'started by that task, KRATOS ends at once'
+Assert (-not (Full-Access-Task)) 'and removes the entry instead of running as administrator'
+
+Write-Host '== uninstall (while running, with full access on)'
+Assert ((Full-Access 'on').Code -eq 0) 'full access on'
 $uninstaller = Join-Path $app 'unins000.exe'
 Assert (Test-Path $uninstaller) 'uninstaller present'
 # unins000.exe continues in a temporary copy of itself, so wait for the result, not the process.
@@ -115,7 +224,8 @@ Assert (-not (Test-Path $arpKey)) 'Apps list entry removed'
 Assert (-not (Test-Path $startMenu)) 'Start menu shortcut removed'
 Assert (-not (Test-Path $desktop)) 'desktop shortcut removed'
 Assert ($null -eq (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).Kratos) 'Run entry removed'
-Assert ($null -eq (Get-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -ErrorAction SilentlyContinue)) 'full access task removed'
+Assert ($null -eq (Full-Access-Task)) 'full access task removed'
+Assert (-not (Test-Path $vault)) 'protected copy removed'
 Assert (@(Installed-Processes).Count -eq 0) 'no process left'
 Assert (Test-Path $sentinel) "user data kept: $data"
 Write-Host 'installer: install, upgrade and uninstall passed'

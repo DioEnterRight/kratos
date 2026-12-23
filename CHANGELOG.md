@@ -4,6 +4,11 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+### Security
+- Full access no longer starts the kratos.exe in your own folder as administrator, a file any program you run could replace. It starts a copy in `Program Files\KRATOS Full Access` that only administrators can change, and an update pauses it until you approve the new version (one Windows prompt). KRATOS removes the entry of an older version by itself and says how to switch full access on again.
+- With full access on, the programs, documents and connectors KRATOS starts and its file work get your normal rights, not administrator rights; DLLs come from System32 only, and folder links made by other programs are not followed.
+- What remains is said where you switch it on: a program already running under your account can edit your KRATOS files and so steer KRATOS. Use full access only on a PC you trust.
+
 ## 0.2.5 — 2026-12-21
 
 ### Added
