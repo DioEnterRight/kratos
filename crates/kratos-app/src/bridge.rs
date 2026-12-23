@@ -195,7 +195,16 @@ impl RuntimeBridge {
                 pending_confirmation: None,
             };
         }
-        let view = self.gate().request_confirmation(action, reason);
+        let summary = action.summary();
+        let Some(view) = self.gate().request_confirmation(action, reason) else {
+            return ActOutcome {
+                ok: false,
+                summary: format!("the hard stop is latched; nothing was queued for: {summary}"),
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                revision: self.revision(),
+                pending_confirmation: None,
+            };
+        };
         self.bus().confirm(Some(view.clone()));
         self.bus().feed(FeedKind::Safety, "Confirmation required", format!("MCP · {} — {}", view.summary, view.reason), None, None);
         ActOutcome {

@@ -470,7 +470,8 @@ impl CapabilityEngine {
     /// Autopilot keeps says why on the card.
     fn autopilot_approves(&self, id: &str, args: &Value, summary: &str, reason: &str) -> bool {
         use kratos_core::autopilot::{self, Decision};
-        let enabled = self.ctx.gate.autopilot();
+        // a page or mail this task just read may be what is asking
+        let enabled = self.ctx.gate.autopilot() && !self.ctx.gate.read_untrusted();
         // A probe only asks whether a step would need the hold, and a macro's
         // own pause card is judged step by step ([`Self::autopilot_approves_step`]).
         if !enabled || PROBE.with(Cell::get) || id == "macro_protocol" {
@@ -521,7 +522,13 @@ impl CapabilityEngine {
             };
         }
         let action = Action::Capability { id: id.to_string(), args: args.clone(), summary };
-        let view = self.ctx.gate.request_confirmation(action, reason);
+        let replaced = self.ctx.gate.pending_view();
+        let Some(view) = self.ctx.gate.request_confirmation(action, reason) else {
+            return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+        };
+        if let Some(old) = replaced {
+            self.ctx.bus.feed(FeedKind::Safety, "Card replaced", format!("Nothing ran for: {}", old.summary), None, None);
+        }
         self.ctx.bus.confirm(Some(view.clone()));
         self.ctx.bus.feed(FeedKind::Safety, "Confirmation required", format!("{} — {}", view.summary, view.reason), None, None);
         CapabilityOutcome::pending(view)
