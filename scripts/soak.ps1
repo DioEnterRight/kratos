@@ -165,6 +165,9 @@ function Test-HardStop {
     try { return $handle.WaitOne(0) } finally { $handle.Dispose() }
 }
 
+# A crashed HUD keeps its process while the crash message is on screen, so look for the report too.
+function Test-Ended { $hud.HasExited -or (Test-Path (Join-Path $data 'logs\crash-*.log')) }
+
 $samples = [System.Collections.Generic.List[object]]::new()
 $actions = [System.Collections.Generic.List[object]]::new()
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -208,7 +211,7 @@ $problems = [System.Collections.Generic.List[string]]::new()
 $hud = Start-Process -FilePath $Exe -ArgumentList 'run' -PassThru
 $null = $hud.Handle # keeps the exit code readable
 try {
-    if (-not (Wait-For { [Soak]::Visible() -or $hud.HasExited } 60) -or $hud.HasExited) { throw 'the HUD did not open on this runner: nothing was tested' }
+    if (-not (Wait-For { [Soak]::Visible() -or (Test-Ended) } 60) -or (Test-Ended)) { throw 'the HUD did not open: nothing was tested (see logs/ in the artifact)' }
     Start-Sleep -Seconds 10
     Save-Screen 'start'
 
@@ -250,7 +253,7 @@ try {
             Add-Action $cycle 'resume' (Wait-For { -not (Test-HardStop) })
         }
         Start-Sleep -Seconds 2
-        if ($hud.HasExited) { break }
+        if (Test-Ended) { break }
         Add-Sample $cycle 'hud'
 
         if ($cycle % 4 -eq 0) {
@@ -264,12 +267,12 @@ try {
         Add-Action $cycle 'close to the orb' (Wait-For { -not [Soak]::Visible() })
         $left = $end - $clock.Elapsed.TotalSeconds
         Start-Sleep -Seconds ([math]::Max(5, $left))
-        if ($hud.HasExited) { break }
+        if (Test-Ended) { break }
         Add-Sample $cycle 'orb'
     }
 
-    if ($hud.HasExited) {
-        $problems.Add("KRATOS ended by itself in cycle $cycle (exit $($hud.ExitCode))")
+    if (Test-Ended) {
+        $problems.Add("KRATOS ended by itself in cycle $cycle")
     } else {
         Send-Key $vk.Space $vk.Alt
         [void](Wait-For { [Soak]::Front() })
@@ -282,6 +285,8 @@ try {
 } finally {
     if (-not $hud.HasExited) { $hud.Kill(); $hud.WaitForExit() }
     & $Com cursor restore | Out-Null
+    Get-ChildItem (Join-Path $data 'logs') -Filter 'crash-*.log' -ErrorAction SilentlyContinue |
+        ForEach-Object { Write-Host "$($_.Name):"; Get-Content $_.FullName -TotalCount 40 | Write-Host }
     if (Test-Path (Join-Path $data 'logs')) { Copy-Item -Recurse -Force (Join-Path $data 'logs') (Join-Path $Out 'logs') }
 }
 
