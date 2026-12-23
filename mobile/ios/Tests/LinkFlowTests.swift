@@ -86,6 +86,20 @@ final class LinkFlowTests: XCTestCase {
         mgr.stop()
     }
 
+    func testRepliesCannotTurnTheReadingDirection() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        try await mgr.pair(PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a"], name: "Fake"))
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        let reply = try await mgr.ask("invoice\u{202E}fdp.exe")
+        XCTAssertEqual(reply.text, "echo: invoicefdp.exe")
+        mgr.stop()
+    }
+
     func testAPCThatTurnsUsAwayIsNotALink() async throws {
         let pc = FakePC()
         let mgr = LinkManager(store: MemoryStore(), deviceName: "x", firstRetry: 0.02, factory: { _ in

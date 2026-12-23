@@ -5,6 +5,7 @@ struct PCView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var ask = ""
     @State private var quote: Quote?
     @State private var focused = false
@@ -80,6 +81,18 @@ struct PCView: View {
     }
 
     private var content: some View {
+        ScrollViewReader { proxy in
+            page.task(id: focused) {
+                guard focused else { return }
+                // Once the keyboard and the Stop bar have taken their room, the field must still be in view.
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { proxy.scrollTo("ask", anchor: .center) }
+            }
+        }
+    }
+
+    private var page: some View {
         ScrollView {
             VStack(spacing: 12) {
                 if connected, let pending = link.state?.pending { approvalCard(pending) }
@@ -213,6 +226,7 @@ struct PCView: View {
     private var askCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             AskBox(text: $ask, quote: $quote, focused: $focused, prompt: "Ask your PC", accent: accent, alwaysShowsSend: true, send: sendAsk) { EmptyView() }
+                .id("ask")
             if let reply = model.assistant.pcReply, !model.assistant.waitsForPC {
                 Text(reply.text)
                     .font(.body)

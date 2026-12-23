@@ -85,6 +85,8 @@ struct HomeView: View {
                     }
                 }
             }
+            // Keeps the light of the core below the status bar of a phone without a notch.
+            .padding(.top, collapsed ? 8 : 0)
             .padding(.leading, collapsed ? 12 : Theme.margin)
             .padding(.trailing, collapsed ? 8 : Theme.margin)
         }
@@ -168,14 +170,20 @@ struct HomeView: View {
                     LazyVStack(alignment: .leading, spacing: 4) {
                         // The space above a message is part of it: scrolled to the top, its first line is below the fade.
                         ForEach(messages) { m in
-                            MessageRow(message: m).padding(.top, 16).id(m.id)
+                            MessageRow(message: m)
+                                .padding(.top, 16)
+                                // The space over the fade belongs to the last one, so scrolling to it clears the fade.
+                                .padding(.bottom, m.id == messages.last?.id && model.voice.partial.isEmpty ? 28 : 0)
+                                .id(m.id)
                         }
                         if model.voice.listening, !model.voice.partial.isEmpty {
-                            MessageRow(message: ChatMessage(role: .user, text: model.voice.partial)).padding(.top, 16).id("live")
+                            MessageRow(message: ChatMessage(role: .user, text: model.voice.partial))
+                                .padding(.top, 16)
+                                .padding(.bottom, 28)
+                                .id("live")
                         }
                     }
                     .padding(.horizontal, Theme.margin)
-                    .padding(.bottom, 28)
                 }
             }
             .scrollBounceBehavior(.basedOnSize)
@@ -189,6 +197,13 @@ struct HomeView: View {
             }
             .onAppear {
                 if let last = messages.last { proxy.scrollTo(last.id, anchor: .top) }
+            }
+            .task(id: focused) {
+                guard focused, let last = messages.last else { return }
+                // Once the keyboard is up, what was said last must still be in view.
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { proxy.scrollTo(last.id) }
             }
             .onChange(of: model.voice.partial) { _, words in
                 if !words.isEmpty { proxy.scrollTo("live", anchor: .bottom) }

@@ -61,13 +61,13 @@ func cleanName(_ raw: String, fallback: String = "PC") -> String {
     return name.isEmpty ? fallback : name
 }
 
-/// Longer text from the PC for a card or a notification: bounded, and without characters that change the reading
+/// Longer text from the PC for a reply, a card or a notification: bounded, and without characters that change the reading
 /// direction, which could make a file name in an approval read as another one. Joiners stay: Hindi needs them.
 func cleanText(_ raw: String, limit: Int) -> String {
     let turning: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
     var kept = String.UnicodeScalarView()
     for scalar in raw.unicodeScalars.prefix(limit) where !turning.contains(scalar.value) {
-        if scalar.properties.generalCategory != .control || scalar == "\n" { kept.append(scalar) }
+        if scalar.properties.generalCategory != .control || scalar == "\n" || scalar == "\t" { kept.append(scalar) }
     }
     return String(kept).trimmingCharacters(in: .whitespacesAndNewlines)
 }

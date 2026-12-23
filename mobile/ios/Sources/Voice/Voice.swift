@@ -118,7 +118,11 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
         starting = true
         defer { starting = false }
         failure = nil
-        if permission != .granted, !(await requestPermissions()) { return }
+        if permission != .granted {
+            let asked = generation
+            // KRATOS may have left the screen while iOS was asking: then the microphone stays off.
+            guard await requestPermissions(), generation == asked else { return }
+        }
         synth.stopSpeaking(at: .immediate)
         partial = ""
         delivered = false

@@ -122,13 +122,17 @@ final class ScreenshotTests: XCTestCase {
         field.typeText("How long is the flight")
         see(app.buttons["Send"].firstMatch, "Send")
         snap("41-typing")
+        let last = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Battery 82%")).firstMatch
+        XCTAssertLessThanOrEqual(last.frame.maxY, field.frame.minY, "the last answer is behind the field")
         app.terminate()
         let pc = launch("running")
         let ask = pc.textViews["ask"].firstMatch
         see(ask, "the PC field")
         ask.tap()
-        see(pc.descendants(matching: .any).matching(identifier: "stop").firstMatch, "Stop above the keyboard")
+        let stop = pc.descendants(matching: .any).matching(identifier: "stop").firstMatch
+        see(stop, "Stop above the keyboard")
         snap("42-pc-typing")
+        XCTAssertLessThanOrEqual(ask.frame.maxY, stop.frame.minY, "the field is behind Stop")
     }
 
     func testViewerTurns() {

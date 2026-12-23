@@ -19,6 +19,8 @@ final class LinkManager {
     static let account = "pc"
     nonisolated static let maxAsk = 4000
     nonisolated static let maxQuote = 4000
+    /// Longest answer of the PC that is shown.
+    nonisolated static let maxReply = 20_000
 
     private(set) var status: Status = .unpaired
     private(set) var pc: PairedPC?
@@ -305,7 +307,7 @@ final class LinkManager {
             if let id = (m["id"] as? NSNumber)?.intValue, let k = pending.removeValue(forKey: id) {
                 if t == "error" {
                     let code = m["code"] as? String ?? "error"
-                    if code != "screen_off", let why = m["text"] as? String, !why.isEmpty {
+                    if code != "screen_off", let why = Self.words(m), !why.isEmpty {
                         k.resume(throwing: LinkError.refused(why))
                     } else {
                         k.resume(throwing: LinkError.server(code))
@@ -314,11 +316,16 @@ final class LinkManager {
                     k.resume(returning: m)
                 }
             } else if t == "error" {
-                lastError = m["text"] as? String ?? m["code"] as? String
+                lastError = Self.words(m) ?? LinkError.server(m["code"] as? String ?? "error").errorDescription
             }
         default:
             break
         }
+    }
+
+    /// What a message of the PC says, without characters that would turn its reading direction.
+    private static func words(_ m: [String: Any]) -> String? {
+        (m["text"] as? String).map { cleanText($0, limit: maxReply) }
     }
 
     // MARK: requests
@@ -365,7 +372,7 @@ final class LinkManager {
             fields["quote"] = quote
         }
         let m = try await request("ask", fields, timeout: 120)
-        return (m["text"] as? String ?? "", m["ok"] as? Bool ?? true)
+        return (Self.words(m) ?? "", m["ok"] as? Bool ?? true)
     }
 
     @discardableResult func cancel() -> Bool { fire("cancel") }

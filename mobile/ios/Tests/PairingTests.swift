@@ -26,7 +26,7 @@ final class PairingTests: XCTestCase {
     /// A file name in an approval must not read as another one, and an approval never disappears.
     func testTextFromThePCCarriesNoTricks() {
         XCTAssertEqual(cleanText("Delete invoice\u{202E}fdp.exe\u{0007}\n", limit: 100), "Delete invoicefdp.exe")
-        XCTAssertEqual(cleanText("two\nlines", limit: 100), "two\nlines")
+        XCTAssertEqual(cleanText("two\nlines\tand a tab", limit: 100), "two\nlines\tand a tab")
         XCTAssertEqual(cleanText("क्\u{200D}ष", limit: 100), "क्\u{200D}ष")
         XCTAssertEqual(cleanText(String(repeating: "a", count: 5000), limit: 2000).count, 2000)
         XCTAssertEqual(PCState(["pending": "Run a\u{2066}b"]).pending, "Run ab")
