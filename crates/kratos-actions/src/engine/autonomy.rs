@@ -489,11 +489,14 @@ pub fn swarm(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 }
             }
             let started = Instant::now();
+            // drones act for whoever gave the order, never for nobody
+            let origin = kratos_core::autopilot::current();
             let results: Vec<Value> = std::thread::scope(|scope| {
                 let handles: Vec<_> = tasks
                     .iter()
                     .map(|t| {
                         scope.spawn(move || {
+                            let _origin = kratos_core::autopilot::enter(origin);
                             let id = t.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                             let args = t.get("args").cloned().unwrap_or_else(|| json!({}));
                             let t0 = Instant::now();

@@ -65,7 +65,7 @@ pub enum Command {
     Doctor(JsonFlag),
     /// Measure memory, embedding, capability and telemetry latency
     Bench(BenchArgs),
-    /// List the 52 native capabilities
+    /// List the 53 native capabilities
     Capabilities(CapabilitiesArgs),
     /// Inspect or create the configuration file
     Config {
@@ -214,6 +214,55 @@ pub enum VoiceAction {
         #[arg(long, default_value_t = 45)]
         seconds: u64,
     },
+    /// Developer diagnostic: one scripted Gemini Live session (no microphone, no real action)
+    #[command(hide = true)]
+    Probe(ProbeArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ProbeArgs {
+    /// List the models this key can use and exit
+    #[arg(long)]
+    pub models: bool,
+    /// Live model (default: the configured one)
+    #[arg(long)]
+    pub model: Option<String>,
+    /// A user turn (repeatable)
+    #[arg(long)]
+    pub say: Vec<String>,
+    /// content, realtime or audio
+    #[arg(long, default_value = "content")]
+    pub input: String,
+    /// While a call is pending: nothing, silence, end, content or realtime
+    #[arg(long, default_value = "nothing")]
+    pub during: String,
+    /// Tool answer id: right, unknown or twice
+    #[arg(long, default_value = "right")]
+    pub answer: String,
+    #[arg(long, default_value_t = 1500)]
+    pub tool_ms: u64,
+    #[arg(long)]
+    pub ping: bool,
+    /// Stream silence all the time, like an open microphone
+    #[arg(long)]
+    pub open_mic: bool,
+    /// Declare the real tools (their calls are still answered with a canned result)
+    #[arg(long)]
+    pub real_tools: bool,
+    /// Set `behavior` on every declared tool (BLOCKING or NON_BLOCKING)
+    #[arg(long)]
+    pub behavior: Option<String>,
+    /// System prompt text, or @file
+    #[arg(long)]
+    pub prompt: Option<String>,
+    /// JSON merged into the setup message
+    #[arg(long, default_value = "{}")]
+    pub patch: String,
+    /// Open a second session on the first one's resumption handle and ask what was said
+    #[arg(long)]
+    pub resume: bool,
+    #[arg(long, default_value_t = 60)]
+    pub limit: u64,
 }
 
 #[derive(Args, Debug)]

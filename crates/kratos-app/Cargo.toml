@@ -20,6 +20,7 @@ image.workspace = true
 kratos-actions = { path = "../kratos-actions" }
 kratos-connectors = { path = "../kratos-connectors" }
 kratos-core = { path = "../kratos-core" }
+kratos-phone = { path = "../kratos-phone" }
 kratos-mcp = { path = "../kratos-mcp" }
 kratos-memory = { path = "../kratos-memory" }
 kratos-voice = { path = "../kratos-voice" }
@@ -38,6 +39,7 @@ wgpu.workspace = true
 winit.workspace = true
 
 [dev-dependencies]
+kratos-phone = { path = "../kratos-phone", features = ["client"] }
 naga.workspace = true
 tempfile.workspace = true
 

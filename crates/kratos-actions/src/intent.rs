@@ -572,6 +572,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     if let Some(intent) = crate::signature::nl::intent_for(&t) {
         return intent;
     }
+    // ---- sounds, throwing a window, "what did I miss" ----
+    if let Some(intent) = crate::sense::phrase(&t) {
+        return intent;
+    }
     // ---- screen drawing: "circle the send button in red", "clear the screen" ----
     if let Some(intent) = draw_intent(&t) {
         return intent;
@@ -579,6 +583,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     // ---- memory commands (local: recall, remember, forget, mode) --------------
     if let Some(memory) = crate::memory_pipeline::command_intent(&t) {
         return memory;
+    }
+    // ---- the paired phone: "ring my phone", "mera phone dhundo" ---------------
+    if let Some(args) = phone_intent(&t) {
+        return cap("phone_link", args);
     }
     // ---- KRATOS's own settings: voice, orb colour, Autopilot ------------------
     if let Some(intent) = settings_intent(&t) {
@@ -608,13 +616,13 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     }
     if t.contains("who are you") || t.contains("what are you") || t.contains("your name") || t == "introduce yourself" {
         return Intent::Reply(format!(
-            "I'm {}, your native desktop intelligence. I run the voice matrix, memory core and fifty-two workstation capabilities on this machine, {a}.",
+            "I'm {}, your native desktop intelligence. I run the voice matrix, memory core and fifty-three workstation capabilities on this machine, {a}.",
             ctx.assistant
         ));
     }
     if t == "help" || t.contains("what can you do") || t == "capabilities" || t.contains("list your capabilities") {
         return Intent::Reply(format!(
-            "Fifty-two capabilities across autonomy, voice, desktop, files, security, web and integrations, {a}. Try: open spotify, system status, remind me in ten minutes to stretch, read my screen, coding mode, or scan the network."
+            "Fifty-three capabilities across autonomy, voice, desktop, files, security, web and integrations, {a}. Try: open spotify, system status, remind me in ten minutes to stretch, read my screen, coding mode, or scan the network."
         ));
     }
     if t == "time" || t.contains("what time is it") || t.contains("what's the time") || t == "current time" {
@@ -1061,6 +1069,163 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     Intent::None
 }
 
+/// The paired phone, in English and Hinglish. Deliberately narrow: whole
+/// requests only, so "remind me to call from my phone" stays a reminder.
+/// The whole request is a "go ahead": yes, confirm, haan, do it, release the
+/// hard stop, turn on autopilot. Said from a phone it is always refused.
+pub fn is_consent(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let devanagari = |c: char| ('\u{900}'..='\u{97f}').contains(&c);
+    let words: Vec<&str> = lower.split(|c: char| !(c.is_alphanumeric() || devanagari(c))).filter(|w| !w.is_empty()).collect();
+    let Some(first) = words.first() else { return false };
+    let has = |w: &str| words.contains(&w);
+    // raising what I may do alone, however long the sentence
+    let raises = has("autopilot") || lower.contains("auto pilot") || lower.contains("full access");
+    if raises && !["off", "disable", "stop", "band", "what"].iter().any(|w| has(w)) {
+        return true;
+    }
+    if matches!(*first, "confirm" | "confirmed" | "approve" | "approved" | "authorize" | "authorise") {
+        return true;
+    }
+    const YES: &[&str] = &[
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "y",
+        "ok",
+        "okay",
+        "sure",
+        "proceed",
+        "allow",
+        "accept",
+        "haan",
+        "haa",
+        "ha",
+        "han",
+        "\u{939}\u{93e}\u{901}",
+        "\u{939}\u{93e}\u{902}",
+    ];
+    const FILLER: &[&str] = &[
+        "go", "ahead", "do", "it", "that", "this", "the", "them", "all", "please", "now", "kratos", "ji", "kar", "karo", "de", "dijiye",
+        "theek", "thik", "hai", "chalo", "hard", "stop", "resume", "release", "unlock", "controls", "confirm", "approve",
+    ];
+    let only_consent = words.len() <= 8 && words.iter().all(|w| YES.contains(w) || FILLER.contains(w));
+    let phrase = words.join(" ");
+    let asks = words.iter().any(|w| YES.contains(w))
+        || has("resume")
+        || has("release")
+        || has("unlock")
+        || ["do it", "do that", "go ahead", "kar do", "kar de", "kar dijiye", "theek hai", "thik hai"].iter().any(|p| phrase.contains(p));
+    only_consent && asks
+}
+
+fn phone_intent(t: &str) -> Option<Value> {
+    let t = ["please ", "can you ", "could you ", "kratos ", "zara "]
+        .iter()
+        .fold(t, |t, p| t.strip_prefix(p).unwrap_or(t))
+        .trim_end_matches(" please")
+        .trim_end_matches(['?', '.', '!'])
+        .trim();
+    let is = |all: &[&str]| all.contains(&t);
+    if !t.contains("phone") && !t.contains("ringing") {
+        return None;
+    }
+    if is(&[
+        "pair my phone",
+        "pair a phone",
+        "pair phone",
+        "link my phone",
+        "connect my phone",
+        "add my phone",
+        "phone pair karo",
+        "mera phone pair karo",
+        "mera phone jodo",
+        "phone connect karo",
+        "mera phone connect karo",
+    ]) {
+        return Some(json!({"op": "pair"}));
+    }
+    if is(&[
+        "ring my phone",
+        "ring the phone",
+        "ring phone",
+        "find my phone",
+        "find my iphone",
+        "where is my phone",
+        "where's my phone",
+        "mera phone dhundo",
+        "mera phone dhoondo",
+        "mera phone dhundh do",
+        "phone dhundo",
+        "mera phone kahan hai",
+        "phone bajao",
+        "mera phone bajao",
+        "phone pe ring karo",
+    ]) {
+        return Some(json!({"op": "ring", "on": true}));
+    }
+    if is(&["silence my phone", "quiet my phone", "turn off the phone ringing", "phone ringing band karo"]) {
+        return Some(json!({"op": "ring", "on": false}));
+    }
+    if is(&[
+        "send this to my phone",
+        "send it to my phone",
+        "send that to my phone",
+        "copy this to my phone",
+        "send the clipboard to my phone",
+        "send my clipboard to my phone",
+        "isko phone pe bhejo",
+        "ye phone pe bhejo",
+        "ye phone pe bhej do",
+        "isse mere phone pe bhejo",
+        "clipboard phone pe bhejo",
+    ]) {
+        return Some(json!({"op": "clip_set"}));
+    }
+    if is(&[
+        "phone battery",
+        "my phone battery",
+        "phone's battery",
+        "my phone's battery",
+        "what's my phone battery",
+        "what is my phone battery",
+        "what's my phone's battery",
+        "check my phone battery",
+        "how much battery does my phone have",
+        "battery of my phone",
+        "phone ki battery",
+        "mere phone ki battery",
+        "phone ki battery kitni hai",
+        "mere phone ki battery kitni hai",
+    ]) {
+        return Some(json!({"op": "battery"}));
+    }
+    if is(&["my phones", "paired phones", "list my phones", "is my phone connected"]) {
+        return Some(json!({"op": "devices"}));
+    }
+    if is(&[
+        "turn on my phone torch",
+        "phone torch on",
+        "my phone torch on",
+        "phone ki torch jalao",
+        "torch on my phone",
+        "turn on the torch on my phone",
+    ]) {
+        return Some(json!({"op": "torch", "on": true}));
+    }
+    if is(&[
+        "turn off my phone torch",
+        "phone torch off",
+        "my phone torch off",
+        "phone ki torch band karo",
+        "turn off the torch on my phone",
+    ]) {
+        return Some(json!({"op": "torch", "on": false}));
+    }
+    None
+}
+
 /// "open visual studio code" names an app; "start as many timers as you like" is a
 /// request for the language model, not an app called "as many timers as you like".
 fn looks_like_app_name(target: &str) -> bool {
@@ -1185,6 +1350,28 @@ mod tests {
 
     fn p(text: &str) -> Intent {
         parse(text, &IntentContext::default())
+    }
+
+    #[test]
+    fn phone_phrases_reach_the_paired_phone() {
+        for (text, op) in [
+            ("ring my phone", "ring"),
+            ("mera phone dhundo", "ring"),
+            ("Where's my phone?", "ring"),
+            ("silence my phone", "ring"),
+            ("send this to my phone", "clip_set"),
+            ("phone battery", "battery"),
+            ("please pair my phone", "pair"),
+        ] {
+            let intent = p(text);
+            assert!(is_reflex(&intent), "{text}: {intent:?}");
+            match intent {
+                Intent::Capability { id, args } => assert_eq!((id, args["op"].as_str()), ("phone_link", Some(op)), "{text}"),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        assert!(matches!(p("battery"), Intent::Capability { id: "power_controls", .. }), "the PC's own battery");
+        assert!(!matches!(p("open my phone notes"), Intent::Capability { id: "phone_link", args } if args.get("op").is_some()));
     }
 
     #[test]

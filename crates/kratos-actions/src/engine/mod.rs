@@ -1,4 +1,4 @@
-//! The capability engine: real implementations of all 52 capabilities.
+//! The capability engine: real implementations of all 53 capabilities.
 //!
 //! Every invocation flows through [`CapabilityEngine::invoke`]. Operations
 //! that can destroy data, end processes, run shell commands or speak for the
@@ -22,6 +22,8 @@ mod custom_api;
 mod desktop;
 mod draw;
 mod knowledge;
+mod phone;
+mod phone_gate;
 mod pointer;
 mod security;
 mod settings;
@@ -48,6 +50,8 @@ use std::time::{Duration, Instant};
 pub use autonomy::ChronosState;
 pub use connectors::{connector_host, CREDENTIAL_NAMES};
 pub(crate) use desktop::run_action_for;
+pub use phone::{PhoneAnswer, PhonePort};
+pub(crate) use phone_gate::APPROVE_ON_PC;
 pub use security::SentryHandle;
 pub use settings::{colour_hex, colour_names, SettingsPort, SETTABLE};
 
@@ -120,8 +124,12 @@ pub struct CapabilityEngine {
     pub(crate) effects: crate::effect::EffectState,
     /// Routines, proactive alerts, sentinels and KRATOS do-not-disturb.
     pub proactive: crate::routines::ProactiveHub,
+    /// Natural pause, sounds, estimates, habits and friends.
+    pub sense: crate::sense::Sense,
     /// The app's SETTINGS save path for the `kratos_settings` tool.
     pub(crate) settings_port: RwLock<Option<Arc<dyn settings::SettingsPort>>>,
+    /// The app's paired-phone link for `phone_link`.
+    pub(crate) phone_port: RwLock<Option<Arc<dyn phone::PhonePort>>>,
     /// Live `[safety].confirm_destructive` (the settings tool changes it).
     pub(crate) confirm_destructive: AtomicBool,
     /// Long tasks: durable plans the runtime's plan worker drives.
@@ -294,6 +302,16 @@ impl<T: Copy + 'static> Drop for Restore<T> {
     }
 }
 
+/// Only asking what a call would do: nothing runs.
+pub(crate) fn probing() -> bool {
+    PROBE.with(Cell::get)
+}
+
+/// How many capability calls this thread is inside of.
+pub(crate) fn depth() -> u32 {
+    DEPTH.with(Cell::get)
+}
+
 /// Run `f` in probe mode: capabilities that would file a confirmation return
 /// a `needs_confirmation` outcome describing it instead of filing it. Used to
 /// pause macros at a destructive step with one macro-level confirmation.
@@ -336,12 +354,14 @@ impl CapabilityEngine {
         let draw = draw::DrawState::new(&ctx.config.hud);
         let signature = crate::signature::Signature::new(ctx.config.history);
         crate::signature::pointing::attach(&signature.ears, &ctx.bus);
+        let sense = crate::sense::Sense::new(ctx.config.sense.clone());
         Self {
             mind,
             plans,
             ctx,
             connectors,
             proactive,
+            sense,
             telemetry: Mutex::new(Telemetry::new()),
             timers: Mutex::new(Vec::new()),
             next_timer: AtomicU64::new(1),
@@ -359,6 +379,7 @@ impl CapabilityEngine {
             uia: uia::UiaState::default(),
             effects: crate::effect::EffectState::default(),
             settings_port: RwLock::new(None),
+            phone_port: RwLock::new(None),
             confirm_destructive,
             draw,
             signature,
@@ -425,7 +446,9 @@ impl CapabilityEngine {
     /// unless this call already carries one. Honours
     /// `[safety].confirm_destructive`.
     pub(crate) fn confirm(&self, confirmed: bool, id: &str, args: &Value, summary: String, reason: String) -> Option<CapabilityOutcome> {
-        if confirmed || !self.confirm_destructive() || self.autopilot_approves(id, args, &summary, &reason) {
+        // "stop asking before reversible actions" is for the person at this PC, never for a phone
+        let relaxed = !self.confirm_destructive() && kratos_core::autopilot::current() != kratos_core::autopilot::Origin::Phone;
+        if confirmed || relaxed || self.autopilot_approves(id, args, &summary, &reason) {
             return None;
         }
         Some(self.file_confirmation(id, args, summary, reason))
@@ -489,6 +512,11 @@ impl CapabilityEngine {
         // Head *and* tail survive (a padded payload cannot hide past a cut),
         // and bidi / zero-width tricks are stripped before the card renders.
         let summary = kratos_core::safety::display_for_confirmation(&summary, 600);
+        let reason = if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
+            format!("Asked from your phone. {reason}")
+        } else {
+            reason
+        };
         if PROBE.with(Cell::get) {
             return CapabilityOutcome {
                 ok: false,
@@ -506,18 +534,27 @@ impl CapabilityEngine {
 
     /// Invoke a capability. Destructive operations return a pending confirmation.
     pub fn invoke(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.invoke_inner(id, args, false)
+        self.sense.around(self, id, args, false, || self.invoke_inner(id, args, false))
     }
 
     /// Invoke after the local, hardware-gated confirmation.
     pub fn invoke_confirmed(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.invoke_inner(id, args, true)
+        self.sense.around(self, id, args, true, || self.invoke_inner(id, args, true))
     }
 
     fn invoke_inner(&self, id: &str, args: &Value, confirmed: bool) -> CapabilityOutcome {
         let args = normalize_args(args);
         if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped {
             return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+        }
+        // every call a phone's task makes, however it was phrased or whichever tool made it
+        if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
+            let port = self.phone_port.read().ok().and_then(|p| p.clone());
+            let (screen, clipboard) = port.map_or((false, false), |p| (p.may_see_screen(), p.may_use_clipboard()));
+            if let Some(why) = phone_gate::refusal(id, &args, screen, clipboard) {
+                self.ctx.bus.feed(FeedKind::Safety, "Refused for a phone", why, Some(false), None);
+                return CapabilityOutcome::error(why);
+            }
         }
         if id.trim() == kratos_core::autopilot::SETTINGS_TOOL {
             let mark = crate::signature::before(self, id.trim(), &args);
@@ -714,6 +751,7 @@ impl CapabilityEngine {
             "game_updater" => web::games(self, &a),
             "purge_protocol" => knowledge::purge(self, &a, confirmed),
             "system_utility" => desktop::system_utility(self, &a),
+            "phone_link" => phone::phone_link(self, &a, confirmed),
             "computer_settings" if crate::sysctl::is_control_op(&a) => crate::sysctl::run(self, &a),
             "computer_settings" => desktop::settings(self, &a),
             "connectors" => connectors::connectors(self, &a, confirmed),

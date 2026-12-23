@@ -25,7 +25,7 @@
     { id: 'iot_overlord', name: 'Smart home', group: 'Autonomy & evolution', summary: 'Home Assistant scenes and services: coding cyan, crimson alert, amber focus, stealth.', setup: 'Needs setup', usage: 'scene {name} | service {domain, service, entity_id} | list' },
     { id: 'voice_matrix', name: 'Voice matrix', group: 'Interface & voice', summary: 'Executive DSP voice presets and native speech synthesis routing.', setup: 'Local', usage: 'speak {text} | preset {name: executive|tactical|warm|bypass} | presets | voices' },
     { id: 'screen_processor', name: 'Screen understanding', group: 'Interface & voice', summary: 'Capture the display without the HUD, read it with local Windows OCR or a vision model.', setup: 'Local', usage: 'capture {monitor?} | ocr | describe {prompt?, monitor?} | active' },
-    { id: 'desktop_control', name: 'Desktop control', group: 'Desktop & workstation', summary: 'Bézier pointer motor, paced typing, shortcuts and window management.', setup: 'Local', usage: 'act {action} | move {x, y, motion?: human|instant} | click {x, y, button?} | type {text} | hotkey {keys:[..]} | windows | focus|minimize|maximize|restore|close {title} | tile {title, zone} | this {verb: what|close|minimize|maximize|restore|focus|open|copy|delete|move, to?: other_screen} (what the user pointed at when saying this/that/there) | cursor | ui_snapshot {max?} | ui_act {id|name, action?: click|invoke|type|set_value|toggle|select|expand|collapse|scroll|focus, text?} | ui_show {id|name, action?, text?, label?} | do_it | draw {shape: circle|box|arrow|underline|highlight|text|stroke, target? | x, y.., color?, label?, text?, hold?} or {shapes:[..]} | clear_drawing | app_action {app, action, params?} | app_actions {app?} | ui_connector_build {app, max_steps?} | ui_connector_list | ui_connector_enable|ui_connector_disable|ui_connector_remove {app}' },
+    { id: 'desktop_control', name: 'Desktop control', group: 'Desktop & workstation', summary: 'Bézier pointer motor, paced typing, shortcuts and window management.', setup: 'Local', usage: 'act {action} | move {x, y, motion?: human|instant} | click {x, y, button?} | type {text} | hotkey {keys:[..]} | windows | focus|minimize|maximize|restore|close {title} | tile {title, zone} | this {verb: what|close|minimize|maximize|restore|focus|open|copy|delete|move, to?: other_screen} (what the user pointed at when saying this/that/there) | cursor | ui_snapshot {max?} | ui_act {id|name, action?: click|invoke|type|set_value|toggle|select|expand|collapse|scroll|focus, text?} | ui_show {id|name, action?, text?, label?} | do_it | draw {shape: circle|box|arrow|underline|highlight|text|stroke, target? | x, y.., color?, label?, text?, hold?} or {shapes:[..]} | clear_drawing | app_action {app, action, params?} | app_actions {app?} | ui_connector_build {app, max_steps?} | ui_connector_list | ui_connector_enable|ui_connector_disable|ui_connector_remove {app} | throw {screen?} (move the front window to the next screen)' },
     { id: 'clipboard_control', name: 'Smart clipboard', group: 'Desktop & workstation', summary: 'Clipboard read/write with persistent history and text transforms.', setup: 'Local', usage: 'read | write {text} | history {limit?} | transform {kind: uppercase|lowercase|title_case|trim|pretty_json|base64|unbase64|url_encode|url_decode|slug|sort_lines|dedupe|count}' },
     { id: 'file_controller', name: 'File operations', group: 'Files & knowledge', summary: 'List, search, organise with undo and recycle files safely.', setup: 'Local', usage: 'list {path} | search {query, root?} | organize {path?, dry_run?} | undo | trash {path} | restore {name} | trash_list | open {path} | reveal {path} | mkdir {path} | copy {from, to} | move {from, to}' },
     { id: 'file_processor', name: 'File processing', group: 'Files & knowledge', summary: 'Hash, inspect, de-duplicate and preview text and image metadata.', setup: 'Local', usage: 'hash {path} | info {path} | preview {path} | duplicates {root} | resize_image {path, max_edge, out?}' },
@@ -66,6 +66,7 @@
     { id: 'flight_finder', name: 'Travel scout', group: 'Integrations', summary: 'Build flight/hotel search links and remember travel constraints.', setup: 'Local', usage: 'search {from, to, date?, return_date?, adults?} | hotels {city, checkin?, checkout?} | remember {note}' },
     { id: 'drone_swarm', name: 'Drone swarm', group: 'Integrations', summary: 'Fan out read-only tasks to parallel worker threads and merge their reports.', setup: 'Local', usage: 'run {tasks:[{id, args}]}' },
     { id: 'android_bridge', name: 'Android bridge', group: 'Integrations', summary: 'Use a connected ADB device for notifications, taps, text and screenshots.', setup: 'Hardware', usage: 'devices | notifications | screenshot | tap {x, y} | text {text} | key {code} | open {url} | battery' },
+    { id: 'phone_link', name: 'Phone link', group: 'Integrations', summary: 'Your own paired Android phone or iPhone over your network: notify, speak, ring, open links and apps, torch, clipboard, battery, volume, timers, alarms and the dialer.', setup: 'Needs setup', usage: 'devices | notify {title?, text} | say {text} | ring {on?} | open_url {url} | open_app {name} | torch {on?} | clip_set {text?: default the PC clipboard} | clip_get | battery | volume {level} | timer {seconds, label?} | alarm {hour, minute, label?} | dial {number} | pair | unpair {name}; phone: "name" picks one phone' },
     { id: 'game_updater', name: 'Game updater', group: 'Integrations', summary: 'Find Steam/Epic clients and installed games and open their update queues.', setup: 'Local', usage: 'scan | update {app?}' },
     { id: 'purge_protocol', name: 'Purge protocol', group: 'Autonomy & evolution', summary: 'Dry-run and confirmed cleanup of stale files in user temp folders.', setup: 'Local', usage: 'scan {days?} | purge {days?}' },
     { id: 'system_utility', name: 'System utility', group: 'Desktop & workstation', summary: 'Hostname, OS, CPU, disk usage, environment names, locale and PATH diagnostics.', setup: 'Local', usage: 'info | path_check' },
@@ -1324,7 +1325,7 @@
     },
     {
       re: /^(hi|hello|hey|yo|good (morning|afternoon|evening)|who are you|what are you)\b/i,
-      run: async () => say('At your service, sir. KRATOS — native Windows intelligence, fifty-two capabilities, one safety gate. What do you need?'),
+      run: async () => say('At your service, sir. KRATOS — native Windows intelligence, fifty-three capabilities, one safety gate. What do you need?'),
     },
     {
       re: /\b(what time|time is it|what'?s the time|date today|what day)\b/i,
@@ -1619,7 +1620,7 @@
       re: /\b(what can you do|capabilit(?:y|ies)|help me|commands)\b|^help$/i,
       run: async () => {
         if (K.overlays) K.overlays.openCapabilities();
-        await say('Fifty-two capabilities across seven domains. The matrix is open — pick any card and I will show you how to ask.');
+        await say('Fifty-three capabilities across seven domains. The matrix is open — pick any card and I will show you how to ask.');
       },
     },
   ];
@@ -1982,8 +1983,8 @@
     state.booted = true;
     glass.measure();
     placeGlider(true);
-    feed('info', 'Systems online', 'Cerebro 1,284 memories · 52 capabilities · safety gate armed · voice gemini_live', { ok: true, elapsed_ms: 1840 });
-    say('Welcome back, sir. All systems online — fifty-two capabilities armed and the safety gate is green.');
+    feed('info', 'Systems online', 'Cerebro 1,284 memories · 53 capabilities · safety gate armed · voice gemini_live', { ok: true, elapsed_ms: 1840 });
+    say('Welcome back, sir. All systems online — fifty-three capabilities armed and the safety gate is green.');
   }
   bus.on('boot:done', onBooted);
   setTimeout(onBooted, 4200);

@@ -21,6 +21,7 @@ use kratos_memory::MemoryMode;
 use rewind::{Journal, Scope};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,13 +99,33 @@ impl Signature {
         task.id += 1;
         task.asked = kratos_core::safety::redact_secrets(asked.trim());
         task.last_ms = kratos_core::unix_ms();
+        TURN.with(|t| t.set(task.id));
+    }
+
+    /// This thread works for the running request too (a worker, or a tool call
+    /// of the realtime voice model).
+    pub fn join_task(&self) {
+        TURN.with(|t| t.set(self.task_id()));
+    }
+
+    /// The running request's number.
+    pub(crate) fn task_id(&self) -> u64 {
+        lock(&self.task).id
+    }
+
+    /// This thread was started by, or joined, the running request.
+    pub(crate) fn in_turn(&self) -> bool {
+        let id = self.task_id();
+        id != 0 && TURN.with(Cell::get) == id
     }
 
     /// Like [`Self::begin_task`], but repeated tool calls of one spoken turn
     /// stay in the same task.
     pub fn continue_task(&self, asked: &str) {
         let same = lock(&self.task).asked == kratos_core::safety::redact_secrets(asked.trim());
-        if !same {
+        if same {
+            self.join_task();
+        } else {
             self.begin_task(asked);
         }
     }
@@ -134,6 +155,11 @@ impl Signature {
     }
 }
 
+thread_local! {
+    /// The request this thread works for (0: none).
+    static TURN: Cell<u64> = const { Cell::new(0) };
+}
+
 /// A Stop (said, typed or Esc Esc) since `since`, or a latched one: checked
 /// before every step and wait of a long operation.
 pub(crate) fn stopped(e: &CapabilityEngine, since: u64) -> bool {
@@ -144,23 +170,27 @@ pub(crate) fn stopped(e: &CapabilityEngine, since: u64) -> bool {
 pub(crate) struct Mark {
     cap: String,
     pre: Option<rewind::Pre>,
+    /// The app in front, when a playbook step would need it.
+    front: String,
 }
 
 /// Call before a capability runs.
 pub(crate) fn before(e: &CapabilityEngine, cap: &str, args: &Value) -> Mark {
     let rewind = e.signature.rewind_on.load(Ordering::Relaxed);
-    Mark { cap: cap.to_string(), pre: rewind.then(|| rewind::capture(e, cap, args)).flatten() }
+    let front = crate::selflearn::playbooks::front_before(e, cap, args);
+    Mark { cap: cap.to_string(), pre: rewind.then(|| rewind::capture(e, cap, args)).flatten(), front }
 }
 
 /// Call after it ran: journal what really changed.
 pub(crate) fn after(e: &CapabilityEngine, mark: Mark, args: &Value, out: &CapabilityOutcome) {
     if out.needs_confirmation {
+        crate::selflearn::playbooks::note(e, &mark.cap, args, out, &[], mark.front);
         return;
     }
     // the call may have just switched rewind off
     let pre = mark.pre.filter(|_| out.ok && e.signature.rewind_on.load(Ordering::Relaxed));
     let lines = pre.map(|pre| rewind::commit(e, &mark.cap, pre, args, out)).unwrap_or_default();
-    crate::selflearn::playbooks::note(e, &mark.cap, args, out, &lines);
+    crate::selflearn::playbooks::note(e, &mark.cap, args, out, &lines, mark.front);
     if e.signature.receipts_on.load(Ordering::Relaxed) {
         receipts::note(e, &mark.cap, args, out, &lines);
     }

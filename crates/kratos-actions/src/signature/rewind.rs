@@ -304,6 +304,7 @@ pub(crate) fn capture(e: &CapabilityEngine, cap: &str, args: &Value) -> Option<P
         }
         "desktop_control" => match a.op("act").as_str() {
             "minimize" | "maximize" | "restore" | "tile" | "snap" => windows(),
+            "throw" | "throw_window" | "next_screen" | "move_to_screen" | "move_to_monitor" => windows(),
             "this" if matches!(a.str("verb").as_deref(), Some("move" | "minimize" | "maximize" | "restore")) => windows(),
             "close" => Some(Pre::Kept("a closed window can't be brought back as it was; open the app again")),
             "this" if a.str("verb").as_deref() == Some("close") => {
@@ -885,6 +886,10 @@ fn undo_one(e: &CapabilityEngine, entry: &Entry, stop_gen: u64) -> Undone {
         }
         Change::Setting { key, before, after } => {
             let what = key.replace('_', " ");
+            // only a direct request may lower those, never a step of an undo
+            if (key == "autopilot" && before.as_bool() == Some(true)) || (key == "confirm_destructive" && before.as_bool() == Some(false)) {
+                return Undone::Cannot(format!("ask me directly to change {what} back"));
+            }
             if settings_now(e).get(key) != Some(after) {
                 return since(&what);
             }

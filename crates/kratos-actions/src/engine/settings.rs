@@ -52,6 +52,16 @@ pub const SETTABLE: &[&str] = &[
     "rewind_history",
     "receipts",
     "pointer_trail",
+    // [sense]
+    "natural_pause",
+    "sounds",
+    "sound_volume",
+    "etas",
+    "habit_offers",
+    "away_card",
+    "away_after_mins",
+    "clipboard_guard",
+    "throw_window",
 ];
 
 /// Orb colour names → `#RRGGBB` (the panel's swatches plus everyday names).
@@ -100,6 +110,8 @@ fn canonical(key: &str) -> String {
         "rewind" | "undo_history" => "rewind_history".into(),
         "receipt" | "receipt_history" => "receipts".into(),
         "pointing" | "this_and_there" => "pointer_trail".into(),
+        "sound" | "cues" => "sounds".into(),
+        "volume_of_sounds" | "cue_volume" => "sound_volume".into(),
         _ => k,
     }
 }
@@ -234,6 +246,9 @@ impl CapabilityEngine {
         };
         let result = match op.as_str() {
             "get" | "list" | "show" | "read" => self.settings_get(),
+            "set" | "change" | "update" | "toggle" if !confirmed && autopilot::current() == Origin::Phone => {
+                Err(KratosError::Denied("a phone cannot change my settings; change them on this PC".into()))
+            }
             "set" | "change" | "update" | "toggle" => self.settings_set(&a, confirmed),
             other => Err(KratosError::Denied(format!("kratos_settings has no operation `{other}`; operations: get | set {{key, value}}"))),
         };
@@ -270,6 +285,7 @@ impl CapabilityEngine {
             "agent_cursor": snap.agent_cursor,
             "patience_ms": snap.patience_ms,
             "voice_lock": snap.voice_lock,
+            "sense": self.sense.config(),
             "keys_set": keys,
             "rewind_history": self.signature.history().rewind,
             "receipts": self.signature.history().receipts,
@@ -345,6 +361,13 @@ impl CapabilityEngine {
                     }
                     said.push(self.history_switch(&key, on)?);
                     data.insert(key.clone(), json!(on));
+                }
+                k if kratos_core::sense::KEYS.contains(&k) => {
+                    if let Some(held) = self.sense_hold(k, value, confirmed)? {
+                        return Ok(held);
+                    }
+                    said.push(self.sense_setting(k, value)?);
+                    data.insert(key.clone(), value.clone());
                 }
                 _ if SETTABLE.contains(&key.as_str()) => panel.push((key, value.clone())),
                 _ => {

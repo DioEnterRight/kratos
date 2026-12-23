@@ -4,19 +4,24 @@
 //! most one hint inside the lessons budget.
 //!
 //! Stored in Cerebro's key/value table, so it follows the memory mode and
-//! "forget everything". Private values become slots filled from the request;
-//! a step that holds a value the request does not name, a secret or screen
-//! coordinates is never saved. A playbook is data: every replayed step asks
-//! for the same confirmations and is verified like a new one.
+//! "forget everything". Only the user's own turn at this PC is recorded. Text
+//! in a step is either the shape of the command, the name of a control that
+//! was checked, or a slot filled from the request; a step with any other text,
+//! a secret or something that only meant something on the screen of that moment
+//! is never saved, and neither is a run that was stopped, held or cut short.
+//! A playbook is data: every replayed step asks for the same confirmations and
+//! is verified like a new one.
 
 use super::sanitize;
 use crate::engine::{outcome, Args, CapabilityEngine};
 use crate::signature::rewind::Change;
+use crate::signature::{stopped, world};
 use kratos_core::safety::redact_secrets;
-use kratos_core::{CapabilityOutcome, KratosError, Result};
+use kratos_core::{autopilot, CapabilityOutcome, KratosError, Result};
 use kratos_memory::MemoryRouter;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 const KEY: &str = "playbooks";
@@ -26,37 +31,55 @@ const STRIKES: u8 = 2;
 /// A run with no new step for this long is finished.
 const QUIET: Duration = Duration::from_secs(45);
 
-/// Arguments whose text is the user's own, not the shape of the app.
-const PRIVATE: &[&str] = &[
-    "text",
-    "message",
-    "body",
-    "content",
-    "query",
-    "url",
-    "to",
-    "recipient",
-    "contact",
-    "title",
-    "value",
-    "path",
-    "from",
-    "file",
-    "folder",
-    "number",
-    "phone",
-    "email",
-    "subject",
-    "note",
-];
-/// Arguments that only meant something on the screen as it was then.
-const FLEETING: &[&str] = &["x", "y", "pid", "hwnd", "window_id"];
-const NEVER: &[&str] = &["macro_protocol", "cerebro_memory", "system_command", "self_evolution", "power_control", "kratos_settings"];
+/// How long a replayed step waits for its app to come to the front.
+const FRONT: Duration = Duration::from_millis(1500);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Arguments whose text is the shape of a command, never the user's own words.
+const SHAPE: &[&str] = &[
+    "op", "operation", "action", "verb", "type", "app", "mode", "kind", "preset", "direction", "role", "zone", "key", "keys", "motion",
+    "button", "page", "radio", "scope", "sort", "state", "unit",
+];
+/// Arguments that name a control on screen.
+const NAMES: &[&str] = &["name", "element", "target", "label"];
+/// Arguments that only meant something on the screen as it was then.
+const FLEETING: &[&str] = &["x", "y", "id", "pin", "pid", "hwnd", "window_id"];
+/// Steps no playbook may hold; a run with one of them is not a recipe.
+const NEVER: &[&str] = &["macro_protocol", "cerebro_memory", "system_command", "self_evolution", "power_controls", "kratos_settings"];
+/// Words that point at something outside the request.
+const DEICTIC: &[&str] = &[
+    "it", "this", "that", "these", "those", "them", "there", "here", "again", "same", "ye", "yeh", "woh", "isko", "usko", "yahan", "wahan",
+    "phir",
+];
+
+thread_local! {
+    /// This thread is replaying a playbook: its steps are one level deeper.
+    static REPLAY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks a replay until it drops (also on unwind).
+struct Replaying;
+
+impl Replaying {
+    fn start() -> Self {
+        REPLAY.with(|r| r.set(true));
+        Self
+    }
+}
+
+impl Drop for Replaying {
+    fn drop(&mut self) {
+        REPLAY.with(|r| r.set(false));
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Step {
     pub id: String,
     pub args: Value,
+    /// The app in front, for a step that acts on whatever is in front.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +103,9 @@ struct Ran {
     ok: bool,
     checked: bool,
     changed: bool,
+    /// The element action read its result back from the control it names.
+    seen: bool,
+    front: String,
 }
 
 /// The run of the request in progress (RAM only).
@@ -95,6 +121,17 @@ pub struct Pending {
     unproven: Option<u64>,
     /// When the last step ran, until the run has been saved.
     unsaved_since: Option<Instant>,
+    /// Held, stopped or cut short: never a recipe, whatever follows.
+    spoiled: bool,
+    /// Stops counted when the run began.
+    stops: u64,
+}
+
+impl Pending {
+    fn start(&mut self, task: u64, asked: String, stops: u64) {
+        // a rejection must not land on the playbook of an earlier request
+        *self = Self { task, asked, stops, ..Self::default() };
+    }
 }
 
 fn pending(e: &CapabilityEngine) -> std::sync::MutexGuard<'_, Pending> {
@@ -118,18 +155,73 @@ fn flat(text: &str) -> String {
     text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches(['.', '!', '?', ',']).to_string()
 }
 
-fn about_this(cap: &str, args: &Value) -> bool {
-    NEVER.contains(&cap) || Args(args).op("") == "this"
+/// Reading or steering what KRATOS remembers of its own work is no step.
+fn about_history(cap: &str, args: &Value) -> bool {
+    cap == "macro_protocol"
+        && matches!(
+            Args(args).op("").as_str(),
+            "playbooks" | "playbook_run" | "playbook_reject" | "playbook_delete" | "receipt" | "changes" | "rewind" | "history_clear" | "list"
+        )
+}
+
+/// A step that cannot be part of any recipe.
+fn unrepeatable(cap: &str, args: &Value) -> bool {
+    (NEVER.contains(&cap) && !crate::signature::receipts::is_read(args))
+        || (cap == "desktop_control" && matches!(Args(args).op("").as_str(), "this" | "do_it" | "do_shown"))
+}
+
+/// The step acts on whatever window is in front.
+fn needs_front(cap: &str, args: &Value) -> bool {
+    let a = Args(args);
+    cap == "desktop_control"
+        && a.any_str(&["app", "title", "window"]).is_none()
+        && !matches!(a.op("act").as_str(), "windows" | "cursor" | "clear_drawing" | "ui_connector_list")
+}
+
+fn front_app(e: &CapabilityEngine) -> String {
+    let windows = world::windows(e.ctx.hooks.as_ref(), false).unwrap_or_default();
+    windows.iter().find(|w| w.focused).map(world::Win::stem).unwrap_or_default()
+}
+
+/// This thread works on the user's own turn: asked for at this PC, and not a
+/// call inside another call.
+fn own_turn(e: &CapabilityEngine) -> bool {
+    let direct = crate::engine::depth() <= 1 + u32::from(REPLAY.with(Cell::get));
+    direct && !crate::engine::probing() && autopilot::current().is_local_user() && e.signature.in_turn()
+}
+
+/// Before a call: the app it is about to act on, if a playbook would need it.
+pub(crate) fn front_before(e: &CapabilityEngine, cap: &str, args: &Value) -> String {
+    let wanted = needs_front(cap, args) && e.mind.mode().stores() && own_turn(e);
+    if wanted {
+        front_app(e)
+    } else {
+        String::new()
+    }
 }
 
 /// One finished call of the current request.
-pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &CapabilityOutcome, changes: &[(String, Change)]) {
-    if !e.mind.mode().stores() || about_this(cap, args) || out.needs_confirmation {
+pub(crate) fn note(
+    e: &CapabilityEngine,
+    cap: &str,
+    args: &Value,
+    out: &CapabilityOutcome,
+    changes: &[(String, Change)],
+    front: String,
+) {
+    if !e.mind.mode().stores() || about_history(cap, args) || !own_turn(e) {
         return;
     }
     let (task, asked) = e.signature.task_now();
     if pending(e).task != task {
         promote(e);
+        pending(e).start(task, asked, e.guard.stop_generation());
+    }
+    if out.needs_confirmation || crate::engine::is_captcha_pause(out) || unrepeatable(cap, args) {
+        return discard(e);
+    }
+    if NEVER.contains(&cap) {
+        return;
     }
     let changed = changes.iter().any(|(_, c)| !matches!(c, Change::Kept { .. }));
     let verified = out.data.get("verified").and_then(Value::as_bool);
@@ -139,14 +231,6 @@ pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &Capabili
         None => changed || crate::signature::receipts::is_read(args),
     };
     let mut run = pending(e);
-    if run.task != task {
-        run.task = task;
-        run.asked = asked;
-        run.ran.clear();
-        // a rejection must not land on the playbook of an earlier request
-        run.last = None;
-        run.unproven = None;
-    }
     run.unsaved_since = Some(Instant::now());
     if run.ran.len() <= MAX_STEPS {
         run.ran.push(Ran {
@@ -155,50 +239,127 @@ pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &Capabili
             ok: out.ok,
             checked: out.ok && checked,
             changed: out.ok && (changed || verified == Some(true)),
+            seen: out.ok && verified == Some(true),
+            front,
         });
     }
 }
 
-/// Swap private values for slots. `None`: this step must not be saved.
-fn slotted(args: &Value, goal: &mut String, slots: &mut usize, key: &str) -> Option<Value> {
-    match args {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (k, v) in map {
-                if FLEETING.contains(&k.as_str()) {
-                    return None;
-                }
-                out.insert(k.clone(), slotted(v, goal, slots, k)?);
-            }
-            Some(Value::Object(out))
+/// The run was stopped, held, or ended before it was finished: what ran is no
+/// recipe, and neither is what was already saved of it. An earlier request's
+/// run is left alone.
+pub fn discard(e: &CapabilityEngine) {
+    let unproven = {
+        let mut run = pending(e);
+        if run.task != e.signature.task_id() {
+            return;
         }
-        Value::Array(items) => items.iter().map(|v| slotted(v, goal, slots, key)).collect::<Option<Vec<_>>>().map(Value::Array),
-        Value::String(s) if PRIVATE.contains(&key) && !s.is_empty() => {
-            let value = flat(s);
-            if let Some(n) = (0..*slots).find(|n| value == format!("{{{n}}}")) {
-                return Some(json!(format!("{{{n}}}")));
-            }
-            // the request must name it, or it cannot be asked for again
-            if value.is_empty() || !goal.contains(&value) {
-                return None;
-            }
-            let mark = format!("{{{}}}", *slots);
-            *goal = goal.replacen(&value, &mark, 1);
-            *slots += 1;
-            Some(json!(mark))
-        }
-        other => Some(other.clone()),
+        run.ran.clear();
+        run.unsaved_since = None;
+        run.spoiled = true;
+        run.unproven.take()
+    };
+    remove(&e.mind, unproven);
+}
+
+fn remove(router: &MemoryRouter, id: Option<u64>) {
+    if let Some(id) = id {
+        let mut books = load(router);
+        books.retain(|b| b.id != id);
+        store(router, &books);
     }
 }
 
-fn describe(r: &Ran) -> String {
-    let a = Args(&r.args);
+/// `value` in `text` as whole words, outside a slot.
+fn find_words(text: &str, value: &str) -> Option<usize> {
+    let ends = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    text.match_indices(value).map(|(at, _)| at).find(|&at| {
+        let before = text[..at].chars().next_back();
+        before != Some('{') && ends(before) && ends(text[at + value.len()..].chars().next())
+    })
+}
+
+/// Short, one line, and neither a path, an address nor a link.
+fn plain_shape(s: &str) -> bool {
+    s.chars().count() <= 2 || (s.chars().count() <= 40 && !s.contains(['/', '\\', ':', '@', '\n', '\r']))
+}
+
+/// Turns the arguments of one run into steps that can be shared by requests.
+struct Slots {
+    goal: String,
+    values: Vec<String>,
+}
+
+impl Slots {
+    /// The slot for `value`, if the request names it.
+    fn slot(&mut self, value: &str) -> Option<Value> {
+        let value = flat(value);
+        if let Some(n) = self.values.iter().position(|v| *v == value) {
+            return Some(json!(format!("{{{n}}}")));
+        }
+        let at = (!value.is_empty()).then(|| find_words(&self.goal, &value)).flatten()?;
+        let mark = format!("{{{}}}", self.values.len());
+        self.goal.replace_range(at..at + value.len(), &mark);
+        self.values.push(value);
+        Some(json!(mark))
+    }
+
+    /// `None`: this step must not be saved. `seen`: its control was checked.
+    fn take(&mut self, cap: &str, seen: bool, key: &str, args: &Value) -> Option<Value> {
+        match args {
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, v) in map {
+                    if FLEETING.contains(&k.as_str()) {
+                        return None;
+                    }
+                    out.insert(k.clone(), self.take(cap, seen, k, v)?);
+                }
+                Some(Value::Object(out))
+            }
+            Value::Array(items) => items.iter().map(|v| self.take(cap, seen, key, v)).collect::<Option<Vec<_>>>().map(Value::Array),
+            Value::String(s) if s.is_empty() => Some(args.clone()),
+            // audio presets are a fixed list
+            Value::String(s) if SHAPE.contains(&key) || (key == "name" && cap == "audio_matrix") => {
+                plain_shape(s).then(|| args.clone())
+            }
+            Value::String(s) => self.slot(s).or_else(|| {
+                let control = seen && cap == "desktop_control" && NAMES.contains(&key) && plain_shape(s);
+                control.then(|| args.clone())
+            }),
+            // a level or a count, not a phone number or a record's id
+            Value::Number(n) => n.as_f64().is_some_and(|n| n.abs() < 100_000.0).then(|| args.clone()),
+            Value::Bool(_) | Value::Null => Some(args.clone()),
+        }
+    }
+}
+
+/// The pattern stands on words of its own: two of them outside the slots, one
+/// between any two slots, and none that points at something else.
+fn anchored(goal: &str) -> bool {
+    let words = |t: &str| -> Vec<String> {
+        t.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() > 1).map(str::to_string).collect()
+    };
+    let parts: Vec<Vec<String>> = goal.split('{').map(|p| words(p.split_once('}').map_or(p, |(_, rest)| rest))).collect();
+    if parts.iter().flatten().any(|w| DEICTIC.contains(&w.as_str())) {
+        return false;
+    }
+    let last = parts.len() - 1;
+    let apart = parts.iter().enumerate().all(|(i, p)| i == 0 || i == last || !p.is_empty());
+    last == 0 || (apart && parts.iter().map(Vec::len).sum::<usize>() >= 2)
+}
+
+fn describe(id: &str, args: &Value) -> String {
+    let a = Args(args);
     let target = a.any_str(&["name", "app", "action"]).map(|n| format!(" {}", sanitize(&n, 30))).unwrap_or_default();
-    format!("{} {}{target}", r.id, a.op(""))
+    format!("{id} {}{target}", a.op(""))
 }
 
 /// Build a playbook from a run, if every step of it holds up.
 fn build(run: &Pending) -> Option<Playbook> {
+    if run.spoiled {
+        return None;
+    }
     let good: Vec<&Ran> = run.ran.iter().filter(|r| r.ok).collect();
     if good.len() < 2 || good.len() > MAX_STEPS || good.iter().any(|r| !r.checked) || !good.iter().any(|r| r.changed) {
         return None;
@@ -207,21 +368,30 @@ fn build(run: &Pending) -> Option<Playbook> {
     let mut scars = Vec::new();
     for (i, failed) in run.ran.iter().enumerate().filter(|(_, r)| !r.ok) {
         let fix = run.ran[i + 1..].iter().find(|r| r.ok && r.id == failed.id)?;
-        scars.push(sanitize(&format!("tried {}, it did nothing; {} worked", describe(failed), describe(fix)), 120));
+        scars.push(sanitize(&format!("tried {}, it did nothing; {} worked", describe(&failed.id, &failed.args), describe(&fix.id, &fix.args)), 120));
     }
     scars.truncate(3);
-    let asked = flat(&run.asked);
-    if asked.is_empty() || redact_secrets(&asked) != asked || asked.contains("[redacted]") {
+    // the same cleaning as the request it will be compared with
+    let asked = flat(&crate::intent::clean(&run.asked));
+    if asked.is_empty() || asked.contains(['{', '}']) || redact_secrets(&asked) != asked || asked.contains("[redacted]") {
         return None;
     }
-    let (mut goal, mut slots) = (asked, 0);
+    let mut slots = Slots { goal: asked, values: Vec::new() };
     let mut steps = Vec::new();
     for r in good {
         let raw = r.args.to_string();
         if redact_secrets(&raw) != raw {
             return None;
         }
-        steps.push(Step { id: r.id.clone(), args: slotted(&r.args, &mut goal, &mut slots, "")? });
+        // typed into something unknown: it could land anywhere next time
+        if r.front.is_empty() && needs_front(&r.id, &r.args) {
+            return None;
+        }
+        steps.push(Step { id: r.id.clone(), args: slots.take(&r.id, r.seen, "", &r.args)?, app: r.front.clone() });
+    }
+    let goal = slots.goal;
+    if !anchored(&goal) {
+        return None;
     }
     let app = steps.iter().find_map(|s| Args(&s.args).str("app")).unwrap_or_default();
     Some(Playbook { id: 0, goal, app: sanitize(&app, 40), steps, scars, strikes: 0 })
@@ -236,6 +406,8 @@ fn save_run(e: &CapabilityEngine) {
         if run.ran.is_empty() {
             return;
         }
+        // a Stop since the first step: the run was not accepted
+        run.spoiled |= stopped(e, run.stops);
         (build(&run), run.last, run.unproven)
     };
     if !e.mind.mode().stores() {
@@ -244,11 +416,8 @@ fn save_run(e: &CapabilityEngine) {
     let mut books = load(&e.mind);
     let Some(mut book) = book else {
         // a later step spoiled a run that was already saved
-        if let Some(id) = unproven {
-            books.retain(|b| b.id != id);
-            store(&e.mind, &books);
-            pending(e).unproven = None;
-        }
+        remove(&e.mind, unproven);
+        pending(e).unproven = None;
         return;
     };
     let old = books.iter().position(|b| Some(b.id) == unproven || b.goal == book.goal || (Some(b.id) == replayed && b.steps == book.steps));
@@ -312,10 +481,8 @@ pub(crate) fn reject(e: &CapabilityEngine) -> Option<bool> {
         run.unsaved_since = None;
         (unsaved, run.last, run.unproven.take())
     };
-    if let Some(id) = unproven {
-        let mut books = load(&e.mind);
-        books.retain(|b| b.id != id);
-        store(&e.mind, &books);
+    if unproven.is_some() {
+        remove(&e.mind, unproven);
         return Some(false);
     }
     last.and_then(|id| strike(&e.mind, id)).or(unsaved.then_some(false))
@@ -415,37 +582,84 @@ pub(crate) fn hint(router: &MemoryRouter, task: &str, room: usize) -> String {
     out
 }
 
+/// Give a bound value back the capitals it was said with.
+fn as_said(value: &str, said: &str) -> String {
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    // lower-casing may change lengths outside ASCII; then the bound text stays
+    let at = said.is_ascii().then(|| find_words(&said.to_ascii_lowercase(), value)).flatten();
+    at.map_or_else(|| value.to_string(), |at| said[at..at + value.len()].to_string())
+}
+
+/// Wait for the app a step was made for to be in front again.
+fn in_front(e: &CapabilityEngine, app: &str, since: u64) -> bool {
+    let deadline = Instant::now() + FRONT;
+    loop {
+        if !app.is_empty() && front_app(e) == app {
+            return true;
+        }
+        if app.is_empty() || stopped(e, since) || Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn replay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     let id = a.u64("id").unwrap_or(0);
     let asked = a.str("asked").unwrap_or_default();
     let Some(book) = load(&e.mind).into_iter().find(|b| b.id == id) else {
         return Err(KratosError::Denied("there is no such playbook".into()));
     };
-    let Some(slots) = bind(&book.goal, &asked) else { return Err(KratosError::Denied("that playbook does not fit this request".into())) };
+    let Some(mut slots) = bind(&book.goal, &asked) else { return Err(KratosError::Denied("that playbook does not fit this request".into())) };
+    let since = e.guard.stop_generation();
     {
-        let (task, asked) = e.signature.task_now();
+        let (task, said) = e.signature.task_now();
+        for (_, value) in &mut slots {
+            *value = as_said(value, &said);
+        }
         let mut run = pending(e);
-        (run.task, run.asked, run.last) = (task, asked, Some(id));
-        run.ran.clear();
+        run.start(task, said, since);
+        run.last = Some(id);
     }
+    let _replaying = Replaying::start();
     let mut done: Vec<String> = Vec::new();
-    for step in &book.steps {
-        let out = e.invoke(&step.id, &fill(&step.args, &slots));
+    // a run that ends early is no playbook, and the model must know what it did
+    let ended = |done: &[String], why: String| {
+        discard(e);
+        let so_far = if done.is_empty() {
+            "Nothing was changed yet.".to_string()
+        } else {
+            format!("Already done, do not repeat: {}.", done.join("; "))
+        };
+        Err(KratosError::Denied(format!("{why} {so_far}")))
+    };
+    for (i, step) in book.steps.iter().enumerate() {
+        if stopped(e, since) {
+            return ended(&done, "stopped before the next saved step.".into());
+        }
+        if needs_front(&step.id, &step.args) && !in_front(e, &step.app, since) {
+            let app = if step.app.is_empty() { "the right app" } else { &step.app };
+            return ended(&done, format!("the saved steps stopped at `{}`: {app} is not in front.", step.id));
+        }
+        let mut out = e.invoke(&step.id, &fill(&step.args, &slots));
         if out.needs_confirmation {
-            // half a run is not a playbook
-            pending(e).ran.clear();
+            discard(e);
+            let left: Vec<String> = book.steps[i + 1..].iter().map(|s| describe(&s.id, &fill(&s.args, &slots))).collect();
+            if !left.is_empty() {
+                let left = format!("Not done yet: {}. Ask me again for the rest.", sanitize(&left.join("; "), 200));
+                out.summary = format!("{} {left}", out.summary);
+                if let Value::Object(data) = &mut out.data {
+                    data.insert("left".into(), json!(left));
+                }
+            }
             return Ok(out);
         }
-        let stale = !out.ok || out.data.get("verified").and_then(Value::as_bool) == Some(false);
-        if stale {
-            strike(&e.mind, id);
-            pending(e).ran.clear();
-            let so_far = if done.is_empty() {
-                "Nothing was changed yet.".to_string()
-            } else {
-                format!("Already done, do not repeat: {}.", done.join("; "))
-            };
-            return Err(KratosError::Denied(format!("the saved steps stopped at `{}`: {} {so_far}", step.id, out.summary)));
+        if !out.ok || out.data.get("verified").and_then(Value::as_bool) == Some(false) {
+            // a Stop or a takeover is no fault of the playbook
+            if !stopped(e, since) && !crate::engine::is_captcha_pause(&out) {
+                strike(&e.mind, id);
+            }
+            return ended(&done, format!("the saved steps stopped at `{}`: {}", step.id, out.summary));
         }
         done.push(out.summary.trim_end_matches('.').to_string());
     }
@@ -454,7 +668,12 @@ fn replay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
 
 /// `macro_protocol {op: "playbooks" | "playbook_run" | "playbook_reject" | "playbook_delete"}`.
 pub(crate) fn run(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
-    match a.op("").as_str() {
+    let op = a.op("");
+    // they act for the user, or change what KRATOS learned from the user
+    if op != "playbooks" && !autopilot::current().is_local_user() {
+        return Err(KratosError::Denied("only you, at this PC, can run or change playbooks".into()));
+    }
+    match op.as_str() {
         "playbook_run" => replay(e, a),
         "playbook_reject" => {
             let said = match reject(e) {

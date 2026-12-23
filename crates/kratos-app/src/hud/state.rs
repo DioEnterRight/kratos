@@ -395,7 +395,9 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         | KratosEvent::Memory { .. }
         | KratosEvent::Routines { .. }
         | KratosEvent::Receipt { .. }
-        | KratosEvent::Wake { .. } => 0xF,
+        | KratosEvent::Phone { .. }
+        | KratosEvent::Wake { .. }
+        | KratosEvent::Sense { .. } => 0xF,
         // the ghost cursor and marks overlays consume these before the HUD state does
         KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } | KratosEvent::Draw { .. } => 0x0,
     }
@@ -1274,7 +1276,7 @@ impl HudState {
             }
             KratosEvent::VoiceLockDenied => self.settings.enroll.denied(self.now),
             // the window shell plays the wake sequence (hud/wakefx); nothing to mirror here
-            KratosEvent::Wake { .. } => {}
+            KratosEvent::Wake { .. } | KratosEvent::Sense { .. } => {}
             KratosEvent::Memory { view } => {
                 if self.settings.memory.apply(*view) {
                     self.unlock();
@@ -1282,6 +1284,8 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
+            // drawn once the PHONE sheet lands
+            KratosEvent::Phone { .. } => {}
             KratosEvent::Routines { view } => {
                 if self.settings.routines.apply(*view) {
                     if !self.settings.open {

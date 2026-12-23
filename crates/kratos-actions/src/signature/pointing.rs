@@ -248,7 +248,7 @@ static HOOKED: OnceLock<Arc<Ears>> = OnceLock::new();
 pub(crate) fn attach(ears: &Arc<Ears>, bus: &EventBus) {
     let _ = HOOKED.set(ears.clone());
     let ears = ears.clone();
-    bus.set_tap(Box::new(move |event| ears.on_event(event)));
+    bus.set_tap("pointing", Some(Arc::new(move |event| ears.on_event(event))));
 }
 
 /// Called by the low-level mouse hook on every physical or injected move.
