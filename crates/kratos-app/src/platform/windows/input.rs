@@ -9,10 +9,12 @@
 
 use super::hotkeys;
 use crate::platform::logic::{keys, motion};
+use kratos_core::autopilot::{self, Origin};
 use kratos_core::{Button, KratosError, MediaAction, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{HWND, POINT};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -20,7 +22,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, SetCursorPos, WindowFromPoint,
+    GWL_EXSTYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_TRANSPARENT,
 };
 
 /// Tag on every event Kratos injects (`dwExtraInfo`), for traceability in
@@ -68,10 +71,68 @@ fn virtual_desktop() -> (i32, i32, i32, i32) {
     }
 }
 
+/// What a batch presses: (keys, pointer). Releases are never counted, so a
+/// held button can always be let go, and volume and media keys go to Windows
+/// whatever is in front.
+fn presses(inputs: &[INPUT]) -> (bool, bool) {
+    const PUSH: MOUSE_EVENT_FLAGS =
+        MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL;
+    let mut found = (false, false);
+    for input in inputs {
+        if input.r#type == INPUT_KEYBOARD {
+            // SAFETY: the tag says which member of the union was written.
+            let key = unsafe { input.Anonymous.ki };
+            found.0 |= key.dwFlags & KEYEVENTF_KEYUP == 0 && !(0xAD..=0xB3).contains(&key.wVk);
+        } else if input.r#type == INPUT_MOUSE {
+            // SAFETY: as above.
+            found.1 |= unsafe { input.Anonymous.mi }.dwFlags & PUSH != 0;
+        }
+    }
+    found
+}
+
+/// The window belongs to this process and takes input (click-through overlays do not).
+fn is_kratos(window: HWND) -> bool {
+    let mut process = 0;
+    // SAFETY: plain queries; a stale or null handle just answers nothing.
+    unsafe {
+        GetWindowThreadProcessId(window, &mut process);
+        process == GetCurrentProcessId() && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT == 0
+    }
+}
+
+/// KRATOS never presses its own controls: what it typed there would count as
+/// the person at the keyboard (an approval, a setting).
+fn refuse_own_window(inputs: &[INPUT]) -> Result<()> {
+    let (keys, pointer) = presses(inputs);
+    // SAFETY: plain queries with a local out-parameter.
+    let under_pointer = || unsafe {
+        let mut at = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut at);
+        WindowFromPoint(at)
+    };
+    // SAFETY: no arguments.
+    if (keys && is_kratos(unsafe { GetForegroundWindow() })) || (pointer && is_kratos(under_pointer())) {
+        return Err(KratosError::Denied("that would press my own controls; only you can do that".into()));
+    }
+    Ok(())
+}
+
+/// Typing is running anything: a terminal, the Run box, `kratos` itself. So a
+/// phone's task types nothing, whichever tool asked.
+fn refuse_phone_typing(inputs: &[INPUT]) -> Result<()> {
+    if presses(inputs).0 && autopilot::current() == Origin::Phone {
+        return Err(KratosError::Denied("A phone cannot type on this PC. Approve this on the PC.".into()));
+    }
+    Ok(())
+}
+
 fn send(inputs: &[INPUT]) -> Result<()> {
     if inputs.is_empty() {
         return Ok(());
     }
+    refuse_phone_typing(inputs)?;
+    refuse_own_window(inputs)?;
     // SAFETY: `inputs` is a valid slice of fully initialised INPUT structures.
     let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
     if sent as usize == inputs.len() {
@@ -386,4 +447,27 @@ pub fn media_key(action: MediaAction) -> Result<String> {
         MediaAction::Mute => "mute toggle",
     };
     Ok(format!("media key sent: {label}"))
+}
+
+#[cfg(test)]
+mod own_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_phones_task_types_nothing() {
+        let _phone = autopilot::enter(Origin::Phone);
+        // F24: harmless even if the guard ever broke
+        assert!(send(&[key_input(0x87, 0, 0)]).is_err());
+        assert!(refuse_phone_typing(&[key_input(0x87, 0, KEYEVENTF_KEYUP)]).is_ok(), "releases go through");
+    }
+
+    #[test]
+    fn only_presses_are_guarded() {
+        let (left_down, left_up) = (mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN), mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
+        assert_eq!(presses(&[key_input(0x0D, 0, 0)]), (true, false));
+        assert_eq!(presses(&[key_input(0, u16::from(b'y'), KEYEVENTF_UNICODE)]), (true, false));
+        assert_eq!(presses(&[left_down]), (false, true));
+        assert_eq!(presses(&[left_up, key_input(0x0D, 0, KEYEVENTF_KEYUP)]), (false, false), "releases always go through");
+        assert_eq!(presses(&[key_input(0xAF, 0, 0), mouse_input(5, 5, 0, MOUSEEVENTF_MOVE)]), (false, false), "volume and moves");
+    }
 }

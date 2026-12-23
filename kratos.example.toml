@@ -581,3 +581,11 @@ max_runs_per_minute = 6
 max_chain_depth = 2
 missed_grace_minutes = 120
 idle_minutes = 5
+
+# Your Android phone or iPhone on the same network (KRATOS Link). Off until you turn it on.
+[phone]
+enabled = false
+port = 47815
+# what a paired phone may see or touch; both off by default
+allow_screen = false
+allow_clipboard = false
