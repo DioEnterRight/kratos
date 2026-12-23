@@ -25,6 +25,8 @@ struct Present {
   petals: array<vec4<f32>, 6>,      // a0, a1 (rad, fan-relative), unfold (0..≈1.07), hover (0..1)
   dots: array<vec4<f32>, 7>,        // swatch beads: centre x, y, radius (px), reveal
   dot_colors: array<vec4<f32>, 7>,  // swatch colours (linear rgb), 1 when present
+  sats: array<vec4<f32>, 8>,        // task satellites: x, y (px), visibility, depth (>0 in front)
+  sat_info: array<vec4<f32>, 8>,    // phase (0 run, 1 needs you, 2 done, 3 failed), progress (-1 unknown), radius (px), scale
 };
 
 @group(0) @binding(0) var hdr: texture_2d<f32>;
@@ -334,32 +336,42 @@ fn menu_layer(px: vec2<f32>) -> Layer {
   return l;
 }
 
-// the caption pill under the orb: smoked glass, a faint accent rim, glowing text
-fn caption_layer(l_in: Layer, px: vec2<f32>) -> Layer {
+// Tasks in orbit: a dot with a dark keyline (it has to read on a white
+// desktop too), a soft halo and, when its length is known, a progress ring.
+fn satellites(l_in: Layer, px: vec2<f32>, front: bool) -> Layer {
   var l = l_in;
-  let s = max(p.orb.y, 0.25);
-  let k = clamp(p.extra.w, 0.0, 1.0);
-  let r = p.caption;
-  let h = (r.w - r.y) * 0.5;
-  let d = sd_round_box(px, (r.xy + r.zw) * 0.5, (r.zw - r.xy) * 0.5, h);
-  if (d > 6.0 * s) {
-    return l;
-  }
-  let accent = p.accent.rgb;
-  let cov = clamp(0.5 - d, 0.0, 1.0);
-  l = over(l, vec3<f32>(0.016, 0.018, 0.026) + accent * 0.03, 0.62 * cov * k);
-  let rim = exp(-pow((d + 0.7 * s) / (0.8 * s), 2.0));
-  l.rgb = l.rgb + mix(accent, vec3<f32>(1.0), 0.3) * rim * 0.35 * k;
-  l.a = clamp(l.a + rim * 0.3 * k, 0.0, 1.0);
-  let glow = exp(-max(d, 0.0) / (4.0 * s)) * (1.0 - cov);
-  l.rgb = l.rgb + accent * glow * 0.12 * k;
-  l.a = clamp(l.a + glow * 0.08 * k, 0.0, 1.0);
-  if (d < 1.0) {
-    let o = 1.3 * s;
-    let halo = (content_at(px + vec2<f32>(o, 0.0)).a + content_at(px - vec2<f32>(o, 0.0)).a
-              + content_at(px + vec2<f32>(0.0, o)).a + content_at(px - vec2<f32>(0.0, o)).a) * 0.25;
-    l.rgb = l.rgb + accent * halo * 0.4 * k;
-    l = put(l, content_at(px), k);
+  for (var i = 0; i < 8; i++) {
+    let at = p.sats[i];
+    let info = p.sat_info[i];
+    let s = info.w;
+    if (at.z < 0.01 || (at.w >= 0.0) != front) {
+      continue;
+    }
+    let r = info.z * (1.0 + 0.12 * at.w);
+    let v = px - at.xy;
+    let d = length(v);
+    if (d > r + 10.0 * s) {
+      continue;
+    }
+    var color = mix(p.accent.rgb, vec3<f32>(1.0), 0.12);
+    if (info.x > 2.5) {
+      color = vec3<f32>(1.0, 0.06, 0.05);
+    } else if (info.x > 1.5) {
+      color = vec3<f32>(0.03, 0.62, 0.10);
+    } else if (info.x > 0.5) {
+      color = vec3<f32>(1.0, 0.45, 0.04);
+    }
+    let k = at.z;
+    let keyline = clamp(r + 2.2 * s - d, 0.0, 1.0);
+    l = over(l, vec3<f32>(0.006), 0.90 * keyline * k);
+    l.rgb = l.rgb + color * exp(-max(d - r, 0.0) / (2.6 * s)) * 0.14 * k * (1.0 - keyline);
+    l = over(l, color, clamp(r - d + 0.5, 0.0, 1.0) * k);
+    if (info.y >= 0.0) {
+      let ring = clamp(1.6 * s - abs(d - r - 4.0 * s), 0.0, 1.0);
+      let turn = fract(atan2(v.x, -v.y) / TAU);
+      l = over(l, vec3<f32>(0.006), 0.85 * ring * k);
+      l = over(l, color, ring * select(0.22, 1.0, turn <= info.y) * k);
+    }
   }
   return l;
 }
@@ -405,12 +417,15 @@ fn fs_present(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   if (p.orb.z > 0.0) {
     l = menu_layer(px);
   }
-  if (p.extra.w > 0.001) {
-    l = caption_layer(l, px);
-  }
-  // the orb floats above its menu
+  l = satellites(l, px, false);
+  // the orb floats above its menu and the tasks behind it
   l.rgb = orb.rgb + l.rgb * (1.0 - orb.a);
   l.a = orb.a + l.a * (1.0 - orb.a);
+  l = satellites(l, px, true);
+  // the pill is painted on the CPU and sits on top of the glow
+  if (p.extra.w > 0.001) {
+    l = put(l, content_at(px), clamp(p.extra.w, 0.0, 1.0));
+  }
 
   let mode = p.disc.w;
   var out: vec4<f32>;

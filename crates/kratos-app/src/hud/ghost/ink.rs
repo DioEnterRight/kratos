@@ -16,6 +16,18 @@ pub fn seed_of(shape: &OverlayShape) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// A smoked patch under a note, so it reads over the text it sits on.
+fn backing(c: &mut Canvas, at: [f32; 2], width: f32, px: f32, alpha: f32) {
+    let (half_w, half_h) = (width * 0.5 + px * 0.34, px * 0.70);
+    let mid = [at[0] + width * 0.5, at[1] + px * 0.66];
+    let radius = px * 0.42;
+    let bounds = [mid[0] - half_w - 2.0, mid[1] - half_h - 2.0, mid[0] + half_w + 2.0, mid[1] + half_h + 2.0];
+    c.fill_sdf(bounds, [0.006, 0.007, 0.011], 0.80 * alpha, |x, y| {
+        let q = [(x - mid[0]).abs() - half_w + radius, (y - mid[1]).abs() - half_h + radius];
+        q[0].max(0.0).hypot(q[1].max(0.0)) + q[0].max(q[1]).min(0.0) - radius
+    });
+}
+
 /// splitmix64: small, fast and deterministic.
 #[derive(Debug, Clone)]
 struct Rng(u64);
@@ -294,6 +306,7 @@ impl Sketch {
             let shown = (t * count as f32).ceil() as usize;
             if shown > 0 {
                 let baseline = n.at[1] - o[1] + n.px * 0.95;
+                backing(c, [n.at[0] - o[0], n.at[1] - o[1]], n.width * t, n.px, alpha);
                 painter.hand_text(c, &n.text, n.px, n.at[0] - o[0], baseline, color, alpha, self.seed, shown);
             }
         }
