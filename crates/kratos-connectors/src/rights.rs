@@ -865,6 +865,8 @@ mod tests {
         let line = r#""C:\Program Files\KRATOS Full Access\kratos.exe" --normal-rights "C:\My Tools\npx.cmd" -y "a b""#;
         assert_eq!(command_tail(line), Some(r#""C:\My Tools\npx.cmd" -y "a b""#));
         assert_eq!(command_tail("kratos.exe --normal-rights cmd /C exit 3"), Some("cmd /C exit 3"));
+        let approved = r#"C:\Windows\System32\cmd.exe /D /S /C "rd "Old Project"""#;
+        assert_eq!(command_tail(&format!("kratos.exe --normal-rights {approved}")), Some(approved), "a command runs exactly as approved");
         assert_eq!(command_tail("kratos.exe --normal-rights "), None);
         assert_eq!(command_tail("kratos.exe --normal-rightsx cmd"), None);
         assert_eq!(command_tail("kratos.exe run --normal-rights cmd"), None);

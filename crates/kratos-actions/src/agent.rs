@@ -582,6 +582,8 @@ impl Agent {
         let bus = &self.engine.ctx.bus;
         self.engine.ctx.gate.cancel_run();
         self.engine.guard.stopped();
+        let kept_on = self.engine.stop_pending_power();
+        let said = if kept_on { "Stopped. The PC stays on." } else { "Stopped." };
         bus.confirm(None);
         // Stop also takes down show-then-do marks and the step they wait for
         self.engine.uia.clear_shown();
@@ -590,13 +592,13 @@ impl Agent {
             bus.caption(Speaker::User, text.trim(), false);
         }
         bus.feed(FeedKind::Safety, "STOP", format!("{source:?}: turn and pending actions cancelled."), Some(true), None);
-        bus.toast(ToastLevel::Info, "Stopped.");
+        bus.toast(ToastLevel::Info, said);
         // a removed phone stops without having said anything
         if let Some(mut h) = self.history.lock().ok().filter(|_| !text.trim().is_empty()) {
             h.push(ChatMessage::user(text.trim()));
-            h.push(ChatMessage::assistant("Stopped."));
+            h.push(ChatMessage::assistant(said));
         }
-        self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started)
+        self.finish(said.to_string(), "local".into(), Vec::new(), None, false, started)
     }
 
     /// Feedback ("do it faster next time"): remembered as a preference and

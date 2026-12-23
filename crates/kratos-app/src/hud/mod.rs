@@ -252,6 +252,8 @@ struct App {
     state: HudState,
     gfx: Option<Gfx>,
     orb: Option<OrbOverlay>,
+    /// Rebuilds the renderers after a lost GPU device.
+    recovery: gpu::Recovery,
     /// The ghost cursor that leads KRATOS's injected input (`[hud] agent_cursor`).
     ghost: Option<ghost::GhostOverlay>,
     /// The ghost cursor window could not be created here (never retried).
@@ -316,6 +318,7 @@ impl App {
             start_minimized: minimized,
             state,
             gfx: None,
+            recovery: gpu::Recovery::default(),
             orb: None,
             ghost: None,
             ghost_refused: false,
@@ -394,6 +397,32 @@ impl App {
         attrs
     }
 
+    /// Rebuilds the renderers after a lost GPU device on the window that is
+    /// already open, so it is never shown, moved or focused again.
+    fn recover_gpu(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.recovery.due(gpu::lost_devices(), Instant::now()) {
+            return;
+        }
+        let open = self.gfx.take().map(|gfx| (gfx.window.clone(), gfx.transparent));
+        // everything on the lost device is gone before a new surface is made
+        self.orb = None;
+        let rebuilt = match self.recovery.window(open) {
+            Some((window, transparent)) => match Gfx::new(window, transparent, self.config.orb.particles) {
+                // an adapter that lost alpha still draws: an opaque HUD beats a dead one
+                Ok(gfx) => {
+                    self.attach(event_loop, gfx);
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!("the GPU is not back yet: {err:#}");
+                    false
+                }
+            },
+            None => true,
+        };
+        self.recovery.done(rebuilt, Instant::now());
+    }
+
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
         let particles = self.config.orb.particles;
         let want = self.config.hud.transparent;
@@ -432,6 +461,13 @@ impl App {
         } else {
             window.focus_window();
         }
+        self.attach(event_loop, gfx);
+        Ok(())
+    }
+
+    /// Builds what draws beside the HUD window (orb, cursors) and adopts `gfx`.
+    fn attach(&mut self, event_loop: &ActiveEventLoop, gfx: Gfx) {
+        let window = gfx.window.clone();
         // the particle orb overlay shares the HUD's GPU device
         if self.config.orb.enabled && self.config.orb.show != "never" {
             let settings = OrbSettings::from_config(&self.config);
@@ -451,7 +487,6 @@ impl App {
         self.cursors_dirty = true;
         self.refresh_cursors(event_loop);
         window.request_redraw();
-        Ok(())
     }
 
     /// Opens or closes the ghost cursor to match the saved `[hud] agent_cursor`
@@ -1243,6 +1278,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let received = self.drain_events();
+        self.recover_gpu(event_loop);
         self.state.sync_gate(self.gate.mode());
         self.state.autopilot = self.gate.autopilot();
         self.apply_effects(event_loop);

@@ -336,12 +336,18 @@ pub fn run_shell_portable(command: &str, cwd: Option<&str>, timeout: Duration) -
     }
     let mut cmd = if cfg!(target_os = "windows") {
         let mut c = rights::command("cmd");
-        c.args(["/D", "/S", "/C", command]);
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
+            // cmd.exe gets the approved text untouched. `Command::args` would
+            // turn every inner quote into \", which cmd does not understand:
+            // `rd "Old Project"` would then name a different folder. With /S
+            // only this outer pair of quotes is stripped.
+            c.raw_arg(format!("/D /S /C \"{command}\""));
             c.creation_flags(0x0800_0000);
         }
+        #[cfg(not(target_os = "windows"))]
+        c.args(["/D", "/S", "/C", command]);
         c
     } else {
         let mut c = Command::new("/bin/sh");
@@ -554,9 +560,10 @@ pub fn run_captured(cmd: Command, timeout: Duration) -> Result<String> {
     }
     let text = text.trim().to_string();
     match status {
-        Some(s) if s.success() => Ok(text),
-        Some(s) => Err(KratosError::Backend(format!("command exited with {s}: {}", truncate(&text, 1800)))),
-        None => Err(KratosError::Backend(format!("command timed out after {}s: {}", timeout.as_secs(), truncate(&text, 600)))),
+        Ended::Exit(s) if s.success() => Ok(text),
+        Ended::Exit(s) => Err(KratosError::Backend(format!("command exited with {s}: {}", truncate(&text, 1800)))),
+        Ended::TimedOut => Err(KratosError::Backend(format!("command timed out after {}s: {}", timeout.as_secs(), truncate(&text, 600)))),
+        Ended::Stopped(after) => Err(stopped_error(after, &text)),
     }
 }
 
@@ -573,17 +580,78 @@ pub fn run_program_bytes(program: &str, args: &[&str], timeout: Duration, max: u
     let (status, out, err) = supervise(cmd, timeout, (max, 0))?;
     let err = String::from_utf8_lossy(&err).trim().to_string();
     match status {
-        None => Err(KratosError::Backend(format!("{program} timed out after {}s", timeout.as_secs()))),
-        Some(s) if !s.success() => Err(KratosError::Backend(format!("{program} exited with {s}: {}", truncate(&err, 600)))),
-        Some(_) if out.len() > max => Err(KratosError::Backend(format!("{program} returned more than {max} bytes"))),
-        Some(_) => Ok(out),
+        Ended::TimedOut => Err(KratosError::Backend(format!("{program} timed out after {}s", timeout.as_secs()))),
+        Ended::Stopped(after) => Err(stopped_error(after, "")),
+        Ended::Exit(s) if !s.success() => Err(KratosError::Backend(format!("{program} exited with {s}: {}", truncate(&err, 600)))),
+        Ended::Exit(_) if out.len() > max => Err(KratosError::Backend(format!("{program} returned more than {max} bytes"))),
+        Ended::Exit(_) => Ok(out),
     }
 }
 
+/// How a supervised program ended.
+enum Ended {
+    Exit(std::process::ExitStatus),
+    TimedOut,
+    /// The owner said stop; the whole process tree was ended after this long.
+    Stopped(Duration),
+}
+
+fn stopped_error(after: Duration, text: &str) -> KratosError {
+    let done = if text.is_empty() { String::new() } else { format!(" Output so far: {}", truncate(text, 600)) };
+    KratosError::Denied(format!(
+        "stopped after {:.0} s, as you asked. What it had already done stays done.{done}",
+        after.as_secs_f32().ceil()
+    ))
+}
+
+type StopSignal = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+thread_local! {
+    static STOP: std::cell::RefCell<Option<StopSignal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restores this thread's previous stop signal when dropped.
+#[must_use = "the signal is removed as soon as this guard is dropped"]
+pub struct StopScope {
+    prev: Option<StopSignal>,
+}
+
+impl Drop for StopScope {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        STOP.with(|s| *s.borrow_mut() = prev);
+    }
+}
+
+/// Programs and file work started on this thread end when `signal` turns true.
+/// Unlike the input fence ([`kratos_core::fence`]) this is only the owner's
+/// Stop: moving the mouse or asking for something else does not end an
+/// approved build. A nested call keeps the outer (older) signal.
+pub fn stop_scope(signal: impl Fn() -> bool + Send + Sync + 'static) -> StopScope {
+    STOP.with(|s| {
+        let mut slot = s.borrow_mut();
+        let prev = slot.clone();
+        if prev.is_none() {
+            *slot = Some(std::sync::Arc::new(signal));
+        }
+        StopScope { prev }
+    })
+}
+
+/// True once the owner said stop during the work this thread is doing.
+/// Long loops (copying, hashing, waiting) ask this between steps.
+pub fn stop_requested() -> bool {
+    let signal = STOP.with(|s| s.borrow().clone());
+    signal.is_some_and(|stopped| stopped())
+}
+
 /// Spawn `cmd` in its own job, drain stdout (`(head, tail)` bytes kept) and
-/// stderr, enforce the timeout on the whole tree and join both readers.
-/// Returns the exit status (`None` = timed out and killed), stdout, stderr.
-fn supervise(mut cmd: Command, timeout: Duration, keep: (usize, usize)) -> Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+/// stderr, enforce Stop and the timeout on the whole tree and join both
+/// readers. Returns how it ended, stdout, stderr.
+fn supervise(mut cmd: Command, timeout: Duration, keep: (usize, usize)) -> Result<(Ended, Vec<u8>, Vec<u8>)> {
+    if stop_requested() {
+        return Err(KratosError::Denied("stopped before it started".into()));
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -597,15 +665,19 @@ fn supervise(mut cmd: Command, timeout: Duration, keep: (usize, usize)) -> Resul
     let stderr = child.stderr.take().map(|pipe| PipeReader::spawn(pipe, CAPTURE_HEAD / 2, CAPTURE_TAIL / 2));
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => break Ended::Exit(status),
+            Ok(None) if stop_requested() => {
+                supervisor.kill(&mut child);
+                break Ended::Stopped(start.elapsed());
+            }
             Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(15)),
             _ => {
                 supervisor.kill(&mut child);
-                break None;
+                break Ended::TimedOut;
             }
         }
     };
-    if status.is_some() {
+    if matches!(status, Ended::Exit(_)) {
         supervisor.release();
     }
     // Join both readers: give inherited pipes two seconds to close, then
@@ -861,6 +933,57 @@ mod tests {
         assert_eq!(ok.trim(), "kratos-ready");
         let err = run_shell_portable("exit 7", None, Duration::from_secs(5)).unwrap_err();
         assert!(err.to_string().contains("exited"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quoted_paths_reach_the_shell_exactly_as_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Old Project");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a b.txt"), "kratos-quoted").unwrap();
+        let run = |command: &str| run_shell_portable(command, Some(&dir.path().to_string_lossy()), Duration::from_secs(10));
+        let absolute = run(&format!("type \"{}\"", folder.join("a b.txt").display())).unwrap();
+        assert_eq!(absolute.trim(), "kratos-quoted", "a quoted absolute path");
+        assert_eq!(run("dir /b \"Old Project\"").unwrap().trim(), "a b.txt", "a quoted name stays inside the working directory");
+        let piped = run("type \"Old Project\\a b.txt\" | findstr /C:\"kratos-quoted\"").unwrap();
+        assert_eq!(piped.trim(), "kratos-quoted", "quotes on both sides of a pipe");
+        assert_eq!(run("echo \"one\" & echo two").unwrap().lines().map(str::trim).collect::<Vec<_>>(), ["\"one\"", "two"]);
+        run("rd /s /q \"Old Project\"").unwrap();
+        assert!(!folder.exists(), "the folder on the card is the folder that was removed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_ends_a_running_command_and_everything_it_started() {
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stopped.clone();
+        let _scope = stop_scope(move || flag.load(std::sync::atomic::Ordering::SeqCst));
+        let later = stopped.clone();
+        let speaker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            later.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let start = Instant::now();
+        let err = run_shell_portable("ping -n 30 127.0.0.1", None, Duration::from_secs(60)).unwrap_err();
+        assert!(err.to_string().contains("as you asked"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5), "ended after {:?}", start.elapsed());
+        speaker.join().unwrap();
+        let late = run_shell_portable("echo never", None, Duration::from_secs(5)).unwrap_err();
+        assert!(late.to_string().contains("before it started"), "{late}");
+    }
+
+    #[test]
+    fn a_nested_stop_scope_keeps_the_outer_signal() {
+        assert!(!stop_requested());
+        let outer = stop_scope(|| true);
+        {
+            let _inner = stop_scope(|| false);
+            assert!(stop_requested(), "the work still belongs to the request that was stopped");
+        }
+        assert!(stop_requested());
+        drop(outer);
+        assert!(!stop_requested());
     }
 
     #[cfg(windows)]

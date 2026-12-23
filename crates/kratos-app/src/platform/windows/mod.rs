@@ -259,6 +259,7 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             let zone = arg.get("zone").and_then(Value::as_str);
             Ok(json!({ "summary": windows_mgmt::control(title, operation, zone)? }))
         }
+        "close_app_windows" => Ok(json!({ "asked": windows_mgmt::close_app(require_str(arg, "image")?) })),
         "monitors" => Ok(json!(windows_mgmt::monitors())),
         "tile_all" => windows_mgmt::tile_all(arg.get("layout").and_then(Value::as_str).unwrap_or("grid")),
         "act" => act(base, arg),
