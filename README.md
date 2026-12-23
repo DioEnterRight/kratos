@@ -13,13 +13,13 @@ KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written e
 
 No Electron, no WebView, no Python or Node in the product.
 
-**Version 0.2.0 "Generational"** — see [CHANGELOG.md](CHANGELOG.md).
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 > `preview/` is a browser design showcase only. It never touches your desktop, microphone, network or files. The product is the `kratos` binary built from `crates/`.
 
 ## Contents
 
-1. [Get kratos.exe](#1-get-kratosexe)
+1. [Download and install](#1-download-and-install)
 2. [First run](#2-first-run)
 3. [The HUD](#3-the-hud)
 4. [Safety model](#4-safety-model)
@@ -37,33 +37,36 @@ No Electron, no WebView, no Python or Node in the product.
 16. [Project layout](#16-project-layout)
 17. [Browser preview](#17-browser-preview)
 
-## 1. Get kratos.exe
+## 1. Download and install
 
-**From a release.** Open the repository's **Releases** page and download `kratos.exe` from the latest `v*` release (for example `v0.2.0`).
+Windows 11 x64. Get the files from the latest release on the repository's **Releases** page.
 
-**From GitHub Actions.** Every push runs [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) on GitHub's `windows-latest` runner with the MSVC toolchain:
+Run `kratos-setup.exe`. It installs for your user only, with no administrator prompt, and upgrades an existing installation in place. Uninstall it from Settings > Apps; your data in `%APPDATA%\Kratos` is kept unless you choose to delete it.
 
-1. `cargo fmt --check` (informational), `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`;
-2. `cargo build --release -p kratos-app`;
-3. smoke tests of the built exe: `--version`, `capabilities --json` (must list 52), `doctor --json`, `bench --json`, `ask "what time is it" --json`;
-4. `kratos snapshot --out hud.png` — one offscreen HUD frame (the runner has no GPU, so this uses the WARP software adapter and may be skipped);
-5. uploads the artifact **`kratos-windows-x64`**: `kratos.exe`, its SHA-256 and `hud.png` when the snapshot succeeded.
+Prefer no installer? Download `kratos.exe` and `kratos.com` into one folder.
 
-Pushing a tag that starts with `v` also attaches `kratos.exe` to a GitHub Release:
+### Verify your download
+
+The Windows files are **not code-signed**, so SmartScreen may show "Windows protected your PC" the first time. Check the file before you run it:
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+# 1. The hash must match the line for this file in SHA256SUMS
+(Get-FileHash .\kratos-setup.exe -Algorithm SHA256).Hash.ToLower()
+
+# 2. The file must come from this repository's own build (GitHub CLI)
+gh attestation verify .\kratos-setup.exe -R DioEnterRight/kratos
 ```
 
-The release profile is `opt-level = "z"`, fat LTO, `codegen-units = 1`, `panic = "abort"` and stripped symbols. `crates/kratos-app/build.rs` embeds the arc-reactor icon, version information and an application manifest (per-monitor-v2 DPI awareness, long paths, Common Controls v6, Windows 10/11 compatibility, UTF-8 code page). Two binaries ship side by side: `kratos.exe` (Windows GUI subsystem: a double-click never shows a console) and `kratos.com` (a 0.45 MB console launcher: typing `kratos …` in cmd/PowerShell resolves `.com` first, runs `kratos.exe` attached to your terminal and waits, so CLI output, exit codes and y/N prompts behave normally). Keep both in the same folder.
+If both checks pass, choose **More info > Run anyway**. If either fails, delete the file.
 
-The exe is not code-signed, so SmartScreen may warn on first launch — see [Troubleshooting](#15-troubleshooting).
+The phone packages each have their own checksum file (`kratos-android.apk.sha256`, `kratos-ios-unsigned.ipa.sha256`).
+
+To build it yourself instead, see [Build from source](#13-build-from-source).
 
 ## 2. First run
 
-1. Put `kratos.exe` anywhere, for example `%LOCALAPPDATA%\Programs\Kratos\`.
-2. **Double-click `kratos.exe`.** The HUD opens with no console window on every Windows version; there is no subcommand to remember. In a terminal, type `kratos <command>` (resolved to `kratos.com`) for the CLI.
+1. Install with `kratos-setup.exe` (or keep `kratos.exe` and `kratos.com` together in one folder).
+2. **Open KRATOS** from the Start menu (or double-click `kratos.exe`). The HUD opens with no console window on every Windows version; there is no subcommand to remember. In a terminal, type `kratos <command>` (resolved to `kratos.com`) for the CLI.
 3. KRATOS greets you with a boot briefing (time, weather, open reminders, system vitals) in the HUD and speaks it aloud (`[general].greet_on_start`, `speak_on_start`).
 
 From PowerShell the same exe is a CLI. Subcommands attach to your terminal and print normally:
@@ -663,14 +666,14 @@ One-click build from the project folder:
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 ```
 
-The script checks the toolchain, builds `target\release\kratos.exe`, writes `doctor-report.json` and `bench-report.json`, optionally registers the sign-in entry and launches the HUD. Switches: `-SkipBuild` (reuse the existing exe), `-InstallToolchain` (install Rust 1.97 with clippy and rustfmt if missing), `-Startup` (register the sign-in entry via `kratos startup enable` without asking), `-RemoveStartup` (remove it), `-NoStartupPrompt` (never ask), `-NoLaunch` (do not open the HUD). The HUD is started with `Start-Process`, so the terminal stays free.
+The script checks the toolchain, builds the release binaries, copies `kratos.exe` and `kratos.com` to `dist\`, writes `doctor-report.json` and `bench-report.json`, optionally registers the sign-in entry and launches the HUD. Switches: `-SkipBuild` (reuse the existing exe), `-InstallToolchain` (install Rust 1.97 with clippy and rustfmt if missing), `-Startup` (register the sign-in entry via `kratos startup enable` without asking), `-RemoveStartup` (remove it), `-NoStartupPrompt` (never ask), `-NoLaunch` (do not open the HUD). The HUD is started with `Start-Process`, so the terminal stays free.
 
 `crates/kratos-app/build.rs` embeds the icon, version information and the application manifest (DPI awareness, long paths, UTF-8 code page, for both `kratos.exe` and the `kratos.com` launcher from `crates/kratos-console`). MSVC links the generated `.res` directly; the GNU toolchain uses `windres` (`WINDRES` overrides the tool) or a built-in resource writer. Set `KRATOS_NO_RESOURCES=1` to skip resource embedding.
 
 Manual equivalent:
 
 ```powershell
-cargo build --release -p kratos-app
+cargo build --release -p kratos-app -p kratos-console
 .\target\release\kratos.exe doctor
 .\target\release\kratos.exe
 ```
@@ -697,7 +700,7 @@ What these checks cover: the portable crates and HUD logic run their tests on Li
 
 - **Start with `kratos doctor`.** It reports every subsystem with a level and a detail line (`--json`: `checks[].level` is `Ok`, `Warn` or `Fail`) and exits non-zero when any check fails.
 - **Logs.** `%APPDATA%\Kratos\logs\kratos.log`. A crash writes `crash-<unix-time>.log` there and, when no console is attached, shows a message box pointing to it.
-- **SmartScreen ("Windows protected your PC").** The exe is unsigned: choose **More info → Run anyway**, or remove the downloaded-file mark with `Unblock-File .\kratos.exe`.
+- **SmartScreen ("Windows protected your PC").** The files are unsigned. [Verify your download](#verify-your-download), then choose **More info → Run anyway**.
 - **The HUD does not open or stays black.** Update GPU drivers. `kratos snapshot --out test.png` renders a frame offscreen (hardware adapter, then WARP); if that works, the window path is at fault — check the log. Remote Desktop sessions and VMs without GPU acceleration may only offer the software adapter.
 - **`Alt+Space` does nothing.** Another app owns the hotkey (PowerToys Run uses `Alt+Space` by default). KRATOS logs a warning and keeps running; use the mic button, or change the other app's shortcut.
 - **A console window flashes on double-click.** Expected on Windows builds older than 11 24H2; the console is released immediately.
@@ -728,8 +731,9 @@ crates/
                    bridge (MCP), doctor, bench, logging, crash, hud/ (wgpu renderer, text system, WGSL shaders),
                    platform/ (Windows backend), build.rs (icon, version, manifest), assets/ (icon, fonts)
 preview/           browser design showcase (not the product)
-scripts/           build-windows.ps1 one-click build
-.github/workflows/ build-windows.yml — CI build, smoke tests, artifacts, releases
+scripts/           build-windows.ps1 one-click build; release, installer-test and source-zip scripts
+packaging/windows/ kratos.iss (per-user installer)
+.github/workflows/ build-windows.yml (build, installer, release), branch-check.yml (fmt, clippy, tests, cargo-deny)
 ```
 
 ## 17. Browser preview

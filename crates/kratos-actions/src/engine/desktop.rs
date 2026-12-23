@@ -56,6 +56,7 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
     let target = a.any_str(&["target", "element", "label"]);
     let target = target.as_deref();
     match op.as_str() {
+        "throw" | "throw_window" | "next_screen" | "move_to_screen" | "move_to_monitor" => e.throw_window(a),
         "act" => {
             let raw = match a.0.get("action") {
                 Some(Value::String(s)) => {

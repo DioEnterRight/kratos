@@ -398,7 +398,8 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         | KratosEvent::Connectors { .. }
         | KratosEvent::Memory { .. }
         | KratosEvent::Routines { .. }
-        | KratosEvent::Wake { .. } => 0xF,
+        | KratosEvent::Wake { .. }
+        | KratosEvent::Sense { .. } => 0xF,
         // the ghost cursor and marks overlays consume these before the HUD state does
         KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } | KratosEvent::Draw { .. } => 0x0,
     }
@@ -1277,7 +1278,7 @@ impl HudState {
             }
             KratosEvent::VoiceLockDenied => self.settings.enroll.denied(self.now),
             // the window shell plays the wake sequence (hud/wakefx); nothing to mirror here
-            KratosEvent::Wake { .. } => {}
+            KratosEvent::Wake { .. } | KratosEvent::Sense { .. } => {}
             KratosEvent::Memory { view } => {
                 if self.settings.memory.apply(*view) {
                     self.unlock();
