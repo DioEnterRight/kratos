@@ -400,8 +400,8 @@ begin
     FindClose(Item);
   end;
   if not UninstallSilent then
-    MsgBox('Your KRATOS data was deleted. The files you deleted with KRATOS could not be moved to the desktop; they are still in' +
-      #13#10#13#10 + Data + '\trash', mbInformation, MB_OK);
+    MsgBox('Your KRATOS data was deleted. The files you deleted with KRATOS could not be moved to the desktop; they are still in' + #13#10#13#10 +
+      Data + '\trash', mbInformation, MB_OK);
 end;
 
 function DeleteDataQuestion(const Data: String): String;
