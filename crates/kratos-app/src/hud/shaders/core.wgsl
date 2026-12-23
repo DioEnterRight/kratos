@@ -4,15 +4,15 @@
 // orb.rs draws between them:
 //
 //   fs_main   behind the heart, clears the scene: neutral backdrop, floor pool,
-//             voice ribbon, pressure waves, thought paths, task flow, the four
-//             telemetry arcs, the outer frame, the confirm hold ring and the
-//             back half of the task orbit.
+//             level ring, pressure waves, thought paths, task flow,
+//             the outer tick ring, the confirm hold ring and the back half of
+//             the task orbit.
 //   fs_front  over the heart: an eight-blade camera aperture (it clamps shut
 //             over the heart when halted or sealed) and the front half of the
 //             task orbit.
 //
 // Every mode has its own behaviour, not only its own colour:
-//   listening  the blades open and the ribbon deforms with the voice spectrum
+//   listening  the blades open and the ring deforms with the voice spectrum
 //   thinking   the blades turn and light folds inward along spiral paths
 //   executing  light flows outward toward the running task
 //   speaking   pressure waves leave the core, shaped by the real output level
@@ -68,8 +68,8 @@ const FAILED: vec3<f32> = vec3<f32>(1.0, 0.035, 0.05);
 
 // Radii as fractions of R. The heart reaches 0.36.
 const BLADE_R: f32 = 0.565;
-const RIBBON_R: f32 = 0.665;
-const GAUGE_R: f32 = 0.805;
+// the one ring that carries data: the voice, or the task's progress
+const RING_R: f32 = 0.80;
 const FRAME_R: f32 = 0.985;
 const HOLD_R: f32 = 1.235;
 // The task orbit: a circle seen at an angle.
@@ -205,11 +205,6 @@ fn spec_smooth(x: f32) -> f32 {
   return mix(spec_at(i), spec_at(i + 1), f * f * (3.0 - 2.0 * f));
 }
 
-fn core_at(i: i32) -> f32 {
-  let k = clamp(i, 0, 31);
-  return clamp(u.cores[k / 4][k % 4], 0.0, 1.0);
-}
-
 // Voice level `x` samples ago (30 a second), interpolated.
 fn level_at(x: f32) -> f32 {
   let at = clamp(x - m.aim.z, 0.0, 30.0);
@@ -237,36 +232,54 @@ fn heart_glow(c: Ctx, r: f32) -> vec3<f32> {
   return c.acc * (exp(-x * x) * 0.16 + exp(-x * 0.9) * 0.05) * energy;
 }
 
-// A single soft pool of light under the core: it sets the core in a room
-// without reaching the words below it.
+// A soft pool of light under the core: it sets the core in a room without
+// drawing anything there.
 fn floor_pool(c: Ctx, p: vec2<f32>) -> vec3<f32> {
   let at = u.center.xy + vec2<f32>(0.0, 1.20 * c.rr);
-  let q = (p - at) * vec2<f32>(1.0, 6.2);
-  let d = length(q);
-  let pool = halo(d, 0.55 * c.rr) * 0.035;
-  let rim = halo((d - 0.92 * c.rr) / 6.2, 0.9 * c.s) * 0.11 + halo((d - 0.62 * c.rr) / 6.2, 0.7 * c.s) * 0.06;
-  return c.acc * (pool + rim);
+  let d = length((p - at) * vec2<f32>(1.0, 4.5));
+  return c.acc * halo(d, 0.75 * c.rr) * 0.045;
 }
 
-// ------------------------------------------------------------ voice ribbon ---
+// ------------------------------------------------------------- level ring ---
 
-// A thin closed curve that is a perfect circle in silence and takes the shape
-// of the voice spectrum (mirrored left/right) while someone speaks.
-fn ribbon(c: Ctx, r: f32, a: f32) -> vec3<f32> {
-  let base = RIBBON_R * c.rr;
-  if (abs(r - base) > 0.16 * c.rr) {
+// The one ring that means something. A dim track until there is data: while
+// someone speaks it takes the shape of the voice (spectrum mirrored left and
+// right); with a task running it fills clockwise from 12 o'clock as far as the
+// task has got, or carries a travelling mark when its length is unknown.
+fn level_ring(c: Ctx, r: f32, a: f32) -> vec3<f32> {
+  let base = RING_R * c.rr;
+  if (abs(r - base) > 0.17 * c.rr) {
     return vec3<f32>(0.0);
   }
-  let voice = max(c.listen, c.speak) * (1.0 - c.halt) * (1.0 - c.sealed);
+  let live = (1.0 - c.halt) * (1.0 - c.sealed);
+  let voice = max(c.listen, c.speak) * live;
   let x = abs(wrap_pi(a)) / PI * 40.0;
-  let swell = spec_smooth(x + 1.0) * 0.105 * voice * c.rr;
-  let edge = base + swell;
-  let lit = 0.16 + 0.75 * voice + 0.12 * c.think;
-  var col = mix(c.acc, c.acc2, voice) * line(r - edge, 0.8 * c.s + 0.5 * c.s * voice) * lit;
+  let edge = base + spec_smooth(x + 1.0) * 0.105 * voice * c.rr;
+  var col = c.acc * line(r - edge, 1.3 * c.s) * 0.20 * (1.0 - 0.6 * voice);
+  // 12 o'clock, where progress starts
+  col += c.acc2 * line(spoke_dist(a, 1.0, 0.0, r), 0.9 * c.s) * band(r - base, -6.0 * c.s, 6.0 * c.s) * 0.30 * (1.0 - voice);
+
+  col += mix(c.acc, c.acc2, voice) * line(r - edge, 1.2 * c.s + 0.6 * c.s * voice) * 0.90 * voice;
   col += c.acc * halo(r - edge, 5.0 * c.s) * 0.22 * voice;
-  // the body between the rest circle and the curve
   col += c.acc * band(r, base, edge) * 0.10 * voice;
-  col += c.acc * line(r - base, 0.45 * c.s) * 0.16 * voice;
+
+  let kind = m.axis_n.w;
+  let strength = (0.55 + 0.45 * c.exec) * live * (1.0 - voice);
+  if (kind > 0.5 && strength > 0.01) {
+    let turn = from_start(a, 0.0) / TAU;
+    var lit = 0.0;
+    var at = 0.0;
+    if (kind < 1.5) {
+      at = clamp(m.axis_y.w, 0.0, 1.0);
+      lit = arc_cov(a, 0.0, TAU * at, r);
+    } else {
+      at = fract(mix(0.12, m.spin.z * 0.5, c.still));
+      lit = 1.0 - smoothstep(0.0, 0.20, fract(at - turn));
+    }
+    col += c.acc2 * (line(r - base, 2.6 * c.s) + halo(r - base, 7.0 * c.s) * 0.20) * lit * strength;
+    let tip = polar_dir(at * TAU) * base;
+    col += c.hot * halo(length(polar_dir(a) * r - tip), 3.6 * c.s) * 1.2 * strength;
+  }
   return col;
 }
 
@@ -282,7 +295,7 @@ fn waves(c: Ctx, r: f32) -> vec3<f32> {
   }
   let out_way = (r - lo) / (hi - lo);
   let age = mix(1.0 - out_way, out_way, step(c.listen, c.speak));
-  let window = smoothstep(0.0, 0.1, out_way) * smoothstep(1.0, 0.7, out_way);
+  let window = smoothstep(0.0, 0.1, out_way) * (1.0 - smoothstep(0.7, 1.0, out_way));
   if (c.still < 0.5) {
     // still form: two rings whose brightness is the current level
     let level = max(c.mic * c.listen, c.out * c.speak);
@@ -315,7 +328,7 @@ fn thought(c: Ctx, r: f32, a: f32) -> vec3<f32> {
   let lane = f32(u32(i32(cell) + 64) % 6u);
   let head = fract(x * 2.1 + m.spin.w + lane * 0.37);
   let pulse = pow(1.0 - head, 5.0) * c.still + (1.0 - c.still) * 0.3;
-  let window = smoothstep(0.56, 0.64, x) * smoothstep(0.99, 0.88, x);
+  let window = smoothstep(0.56, 0.64, x) * (1.0 - smoothstep(0.88, 0.99, x));
   let path = line(d, 0.7 * c.s) * 0.34 + (line(d, 1.7 * c.s) * 2.0 + halo(d, 6.0 * c.s) * 0.55) * pulse;
   return mix(c.acc, c.acc2, pulse) * path * window * amount;
 }
@@ -333,14 +346,14 @@ fn flow(c: Ctx, q: vec2<f32>, r: f32, a: f32) -> vec3<f32> {
   if (abs(off) > 0.55) {
     return vec3<f32>(0.0);
   }
-  var col = c.acc * exp(-pow(off / 0.30, 2.0)) * 0.09 * smoothstep(0.57, 0.75, x) * smoothstep(1.20, 0.90, x);
+  var col = c.acc * exp(-pow(off / 0.30, 2.0)) * 0.09 * smoothstep(0.57, 0.75, x) * (1.0 - smoothstep(0.90, 1.20, x));
   let lane = round(off / 0.115);
   if (abs(lane) <= 3.0 && x < 1.10) {
     let d = abs(off - lane * 0.115) * r;
     let phase = fract(x * 3.2 - m.spin.z - lane * 0.31 - abs(lane) * 0.19);
     let dash = mix(0.55, pow(phase, 2.0) * 1.7, c.still) + 0.15;
     let fade = 1.0 - abs(lane) / 4.5;
-    col += c.acc2 * (line(d, 1.5 * c.s) + halo(d, 4.5 * c.s) * 0.3) * dash * fade * smoothstep(0.57, 0.72, x) * smoothstep(1.10, 0.95, x);
+    col += c.acc2 * (line(d, 1.5 * c.s) + halo(d, 4.5 * c.s) * 0.3) * dash * fade * smoothstep(0.57, 0.72, x) * (1.0 - smoothstep(0.95, 1.10, x));
   }
   // two chevrons pointing the way
   let dir = polar_dir(m.aim.x);
@@ -355,54 +368,6 @@ fn flow(c: Ctx, q: vec2<f32>, r: f32, a: f32) -> vec3<f32> {
   return col * amount;
 }
 
-// ------------------------------------------------------------ telemetry arcs ---
-
-// Four quarter arcs: processor (top, one cell per core), memory (right),
-// disk (bottom), network (left). A dim track, a bright fill, a bright tip.
-fn gauges(c: Ctx, r: f32, a: f32) -> vec3<f32> {
-  let at = GAUGE_R * c.rr;
-  let half = 3.4 * c.s;
-  if (abs(r - at) > half + 10.0 * c.s) {
-    return vec3<f32>(0.0);
-  }
-  let span = TAU / 4.0 - 0.26;
-  let quarter = floor(from_start(a, -TAU / 8.0) / (TAU / 4.0));
-  let start = quarter * TAU / 4.0 - span * 0.5;
-  let pos = from_start(a, start);
-  if (pos > span + 0.05) {
-    return vec3<f32>(0.0);
-  }
-  let inside = arc_cov(a, start, span, r);
-  let across = band(r - at, -half, half);
-  var value = u.telem.y;
-  if (quarter > 1.5) {
-    value = select(u.telem.w, u.telem.z, quarter < 2.5);
-  }
-  value = clamp(value, 0.0, 1.0);
-  var col = vec3<f32>(0.0);
-  if (quarter < 0.5) {
-    let cores = clamp(round(u.misc.x), 1.0, 32.0);
-    let cell = span / cores;
-    let i = floor(pos / cell);
-    let gap = min(pos - i * cell, (i + 1.0) * cell - pos) * r;
-    let seg = smoothstep(0.6 * c.s, 1.6 * c.s, gap) * inside;
-    let load = core_at(i32(i));
-    let fill = band(r - at, -half, -half + 2.0 * half * max(load, 0.08));
-    let warn = mix(c.acc2, AMBER, smoothstep(0.88, 0.97, load));
-    col = c.acc * across * seg * 0.13 + warn * fill * seg * (0.55 + 0.6 * load);
-  } else {
-    let lit = band(pos * r, 0.0, span * value * r) * inside;
-    let warn = mix(c.acc2, AMBER, smoothstep(0.88, 0.97, value) * step(quarter, 2.5));
-    col = c.acc * across * inside * 0.13 + warn * across * lit * 0.85;
-    let tip = polar_dir(start + span * value) * at;
-    let q = polar_dir(a) * r;
-    col += c.hot * halo(length(q - tip), 3.2 * c.s) * 1.1;
-  }
-  // quarter marks under the arc
-  let marks = line(spoke_dist(pos, TAU / (span / 4.0), 0.0, r), 0.6 * c.s) * band(r - at, half + 2.0 * c.s, half + 5.0 * c.s) * inside;
-  return col + c.acc * marks * 0.25;
-}
-
 // -------------------------------------------------------------------- frame ---
 
 fn frame_ring(c: Ctx, r: f32, a: f32) -> vec3<f32> {
@@ -411,12 +376,9 @@ fn frame_ring(c: Ctx, r: f32, a: f32) -> vec3<f32> {
     return vec3<f32>(0.0);
   }
   let turn = m.spin.y;
-  let ticks = line(spoke_dist(a, 120.0, turn, r), 0.55 * c.s) * band(r - at, 3.0 * c.s, 6.5 * c.s);
-  let majors = line(spoke_dist(a, 12.0, turn, r), 0.8 * c.s) * band(r - at, 3.0 * c.s, 11.0 * c.s);
-  var col = c.acc * (line(r - at, 0.55 * c.s) * 0.24 + ticks * 0.14 + majors * 0.42);
-  // two long arcs give the silhouette a direction of rotation
-  let arcs = arc_cov(a, turn * 2.0, 0.55, r) + arc_cov(a, turn * 2.0 + PI, 0.55, r);
-  col += c.acc2 * arcs * line(r - at, 1.5 * c.s) * 0.55;
+  let ticks = line(spoke_dist(a, 60.0, turn, r), 0.55 * c.s) * band(r - at, 3.0 * c.s, 6.0 * c.s);
+  let majors = line(spoke_dist(a, 12.0, turn, r), 0.7 * c.s) * band(r - at, 3.0 * c.s, 9.0 * c.s);
+  var col = c.acc * (line(r - at, 0.55 * c.s) * 0.18 + ticks * 0.14 + majors * 0.22);
   // halted: the frame breaks into four heavy clamps
   if (c.halt > 0.01) {
     let clamp_a = arc_cov(a, TAU / 8.0 - 0.2, 0.4, r) + arc_cov(a, 3.0 * TAU / 8.0 - 0.2, 0.4, r)
@@ -626,15 +588,21 @@ fn aperture(c: Ctx, q: vec2<f32>, r: f32) -> vec4<f32> {
   }
   let flash = clamp(m.aim.y, 0.0, 1.0);
   col += mix(c.acc, c.hot, flash) * line(r - outer, 1.1 * c.s) * (0.55 + 0.6 * flash);
-  col += c.acc * line(r - outer - 6.0 * c.s, 0.5 * c.s) * 0.22;
-  // the hub that holds a shut aperture
+  // the hub that holds a shut aperture; halted it carries a stop mark, so the
+  // state reads without any colour
   if (shut > 0.01) {
-    let hub = band(r, -1.0, 0.085 * c.rr);
+    let hub_r = mix(0.085, 0.130, c.halt) * c.rr;
+    let hub = band(r, -1.0, hub_r);
     let under = vec3<f32>(0.004, 0.004, 0.006);
     col = mix(col, under, hub * shut);
     alpha = mix(alpha, 1.0, hub * shut);
-    col += c.acc * line(r - 0.085 * c.rr, 1.4 * c.s) * shut * 1.3;
-    col += c.hot * halo(r, 0.022 * c.rr) * shut * (0.9 + 0.5 * c.alarm * c.still);
+    col += c.acc * line(r - hub_r, 1.4 * c.s) * shut * 1.3;
+    col += c.hot * halo(r, 0.022 * c.rr) * shut * 0.9 * (1.0 - c.halt);
+    let corner = 0.010 * c.rr;
+    let v = abs(q) - vec2<f32>(0.050 * c.rr - corner);
+    let square = length(max(v, vec2<f32>(0.0))) + min(max(v.x, v.y), 0.0) - corner;
+    let glyph = clamp(0.5 - square, 0.0, 1.0) * c.halt * (1.0 - c.sealed);
+    col = mix(col, vec3<f32>(1.0, 0.95, 0.93), glyph);
   }
   // sealed: the four-quadrant cross and its cold scan
   if (c.sealed > 0.005 && r < outer) {
@@ -664,11 +632,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   if (core_d < 1.45 * c.rr) {
     let a = angle_of(q);
     col += heart_glow(c, r);
-    col += ribbon(c, r, a);
+    col += level_ring(c, r, a);
     col += waves(c, r);
     col += thought(c, r, a);
     col += flow(c, q, r, a);
-    col += gauges(c, r, a);
     col += frame_ring(c, r, a);
     col += hold_ring(c, q, r, a);
     col += orbit_path(c, q) + satellites(c, q, -1.0).rgb * 0.7;

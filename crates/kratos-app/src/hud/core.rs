@@ -184,6 +184,15 @@ impl Orbit {
     }
 }
 
+/// What the level ring shows for the newest running task (the one the aperture
+/// points at): kind (0 no task, 1 known share, 2 length unknown) and share.
+fn ring_progress(tasks: &OrbitTasks) -> [f32; 2] {
+    match tasks.as_slice().iter().rev().find(|t| t.phase == TaskPhase::Running) {
+        None => [0.0, 0.0],
+        Some(t) => t.progress.filter(|p| p.is_finite()).map_or([2.0, 0.0], |p| [1.0, p.clamp(0.0, 1.0)]),
+    }
+}
+
 /// Uniform block mirrored by `CoreMotion` in `core.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -214,6 +223,8 @@ pub struct Motion {
     flow: f32,
     fold: f32,
     heading: f32,
+    /// The heading task's progress: kind (0 none, 1 known, 2 unknown), share.
+    progress: [f32; 2],
     flash: f32,
     wave: [f32; WAVE_SAMPLES],
     wave_clock: f32,
@@ -262,6 +273,7 @@ impl Motion {
             self.turn = 0.0;
             self.frame = wrap(0.03 * t, TAU);
             self.heading = FRAC_PI_2;
+            self.progress = ring_progress(tasks);
             self.mode = Some(dominant_mode(p));
             self.seeded = true;
             self.orbit.step(tasks, 0.0, still);
@@ -274,6 +286,9 @@ impl Motion {
 
         self.orbit.step(tasks, dt * (1.0 - halted), still);
         let target = self.orbit.heading(tasks);
+        let [kind, share] = ring_progress(tasks);
+        let glide = kind == 1.0 && self.progress[0] == 1.0;
+        self.progress = [kind, if glide { approach(self.progress[1], share, 6.0, dt) } else { share }];
         self.heading = wrap(self.heading + turn_toward(self.heading, target) * (1.0 - (-6.0 * dt).exp()), TAU);
 
         // the aperture turns while thinking and lines a blade up with the task
@@ -328,8 +343,8 @@ impl Motion {
             spin: [self.turn, self.frame, self.flow, self.fold],
             aim: [self.heading, self.flash, self.wave_clock.clamp(0.0, 1.0), 0.0],
             axis_x: [x[0], x[1], x[2], focal],
-            axis_y: [y[0], y[1], y[2], 0.0],
-            axis_n: [n[0], n[1], n[2], 0.0],
+            axis_y: [y[0], y[1], y[2], self.progress[1]],
+            axis_n: [n[0], n[1], n[2], self.progress[0]],
             ..CoreMotion::default()
         };
         for (i, level) in self.wave.iter().enumerate() {
@@ -516,6 +531,23 @@ pub(crate) mod tests {
             }
             other => panic!("`{name}` is not a struct: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_level_ring_shows_only_the_running_tasks_real_progress() {
+        let show = |list: &[(TaskPhase, Option<f32>)]| {
+            let mut tasks = OrbitTasks::EMPTY;
+            for (id, &(phase, progress)) in (1..).zip(list) {
+                tasks.push(crate::hud::frame::OrbitTask { id, progress, activity: 0.5, phase });
+            }
+            ring_progress(&tasks)
+        };
+        assert_eq!(show(&[]), [0.0, 0.0]);
+        assert_eq!(show(&[(TaskPhase::Failed, Some(0.4)), (TaskPhase::NeedsYou, Some(0.6))]), [0.0, 0.0], "nothing runs");
+        assert_eq!(show(&[(TaskPhase::Running, Some(0.2)), (TaskPhase::Running, Some(0.65))]), [1.0, 0.65], "the newest one");
+        assert_eq!(show(&[(TaskPhase::Running, Some(1.7))]), [1.0, 1.0]);
+        assert_eq!(show(&[(TaskPhase::Running, None)]), [2.0, 0.0], "length unknown");
+        assert_eq!(show(&[(TaskPhase::Running, Some(f32::NAN))]), [2.0, 0.0]);
     }
 
     #[test]

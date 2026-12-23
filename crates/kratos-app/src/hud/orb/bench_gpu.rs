@@ -12,6 +12,7 @@ use super::sim::Sim;
 use super::stage::{OrbStage, OutputMode, StageFrame, ORB_FRACTION};
 use super::OrbInput;
 use crate::hud::core::CoreRenderer;
+use crate::hud::frame::TaskPhase;
 use crate::hud::frame::SCENE_FORMAT;
 use crate::hud::gpu::{self, Renderer};
 use crate::hud::text::TextRenderer;
@@ -131,6 +132,22 @@ fn bench_gpu_frames() {
         let ms = timer.measure(&device, &queue, |sim| renderer.render(&device, &queue, &view, &sim.frame(W, H), &mut text), mode);
         report += &format!("hud {W}x{H} {name}: {ms:.3}\n");
     }
+
+    let mut tasks = crate::hud::frame::OrbitTasks::EMPTY;
+    for (id, phase) in [(1, TaskPhase::Failed), (2, TaskPhase::NeedsYou), (3, TaskPhase::Running)] {
+        tasks.push(crate::hud::frame::OrbitTask { id, progress: Some(0.6), activity: 0.5, phase });
+    }
+    let ms = timer.measure(
+        &device,
+        &queue,
+        |sim| {
+            let mut sim = sim.clone();
+            sim.tasks = tasks;
+            renderer.render(&device, &queue, &view, &sim.frame(W, H), &mut text);
+        },
+        OrbInput::EXECUTING,
+    );
+    report += &format!("hud {W}x{H} executing, 3 tasks: {ms:.3}\n");
 
     for side in [120u32, 180] {
         let orb_tex = target(&device, side, side, format);

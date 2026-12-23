@@ -4,8 +4,11 @@
 //! compiled into the product: the product only ever draws live data.
 
 use super::OrbInput;
-use crate::hud::frame::{glass_kind, pack_corners, wing_corners, wing_fx_matrix, CoreParams, GlassShape, Hinge, WingCamera, WingFx};
+use crate::hud::frame::{
+    glass_kind, pack_corners, wing_corners, wing_fx_matrix, CoreParams, GlassShape, Hinge, OrbitTasks, WingCamera, WingFx,
+};
 use crate::hud::gpu::FrameData;
+use crate::hud::theme::Theme;
 
 pub const DT: f32 = 1.0 / 60.0;
 pub const RED: [f32; 3] = [1.0, 0.231, 0.122];
@@ -44,13 +47,14 @@ pub struct Sim {
     vel: [f32; 6],
     pub reduced: bool,
     pub color: [f32; 3],
+    pub tasks: OrbitTasks,
 }
 
 impl Sim {
     pub fn new(mode: usize) -> Self {
         let mut weights = [0.0; 6];
         weights[mode] = 1.0;
-        Self { t: 10.0, mode, weights, vel: [0.0; 6], reduced: false, color: RED }
+        Self { t: 10.0, mode, weights, vel: [0.0; 6], reduced: false, color: RED, tasks: OrbitTasks::EMPTY }
     }
 
     pub fn step(&mut self) {
@@ -88,14 +92,16 @@ impl Sim {
     /// A full HUD frame at `w`×`h`: core, heart, both wings, the command capsule.
     pub fn frame(&self, w: u32, h: u32) -> FrameData {
         let mut f = FrameData::new();
+        f.tasks = self.tasks;
         let k = (w as f32 / 1600.0).min(h as f32 / 900.0);
         let (cx, cy, r) = (w as f32 * 0.5, h as f32 * 0.44, 230.0 * k);
         let res = [w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32];
         let input = self.orb_input();
         let m = input.mode_weights;
-        let linear = |c: [f32; 3]| c.map(super::render::srgb_to_linear);
-        let a = linear(self.color);
-        let b = linear(self.color.map(|c| c + (1.0 - c) * 0.45));
+        // the product's own palette for this orb colour
+        let theme = Theme::from_orb(self.color);
+        let (a, b) = theme.blend(&m);
+        let alert = theme.alert();
         f.core = CoreParams {
             res,
             time: [self.t, DT, (self.t * 60.0) as u32 as f32, 0.0],
@@ -107,7 +113,7 @@ impl Sim {
             telem: [0.37, 0.58, 0.82, 0.27],
             color_a: [a[0], a[1], a[2], 1.0],
             color_b: [b[0], b[1], b[2], 1.0],
-            color_alert: [1.0, 0.04, 0.06, m[4]],
+            color_alert: [alert[0], alert[1], alert[2], m[4]],
             backdrop: [0.0058, 0.0062, 0.0078, 0.5],
             misc: [12.0, 0.0, 0.0, if self.reduced { 1.0 } else { 0.0 }],
             ..CoreParams::default()
