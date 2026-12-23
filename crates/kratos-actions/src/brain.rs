@@ -247,6 +247,46 @@ fn has_model(listed: &Value, model: &str) -> bool {
         .is_some_and(|all| all.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).any(|id| full(id) == full(model)))
 }
 
+/// Did the provider turn the key down? (`lower` is the lower-cased error.)
+fn key_refused(lower: &str) -> bool {
+    ["http 401", "http 403", "api_key_invalid", "api key not valid", "invalid api key", "incorrect api key"]
+        .iter()
+        .any(|sign| lower.contains(sign))
+}
+
+/// Why a model that is set up did not answer, in one sentence for the owner.
+fn plain_trouble(err: &KratosError) -> &'static str {
+    let lower = err.to_string().to_lowercase();
+    if lower.contains(NOT_RUNNING) {
+        "The local model server isn't running."
+    } else if lower.contains(NOT_INSTALLED) {
+        "The local model isn't installed."
+    } else if key_refused(&lower) {
+        "The model provider refused the API key; check it in Settings."
+    } else if ["http 402", "insufficient balance", "exceeded your current quota"].iter().any(|sign| lower.contains(sign)) {
+        "The model provider says the account has no credit left."
+    } else if ["http 429", "http 503", "http 529"].iter().any(|sign| lower.contains(sign)) {
+        "The language model is busy right now; try again in a minute."
+    } else {
+        UNREACHABLE
+    }
+}
+
+const UNREACHABLE: &str = "I can't reach a language model right now.";
+
+/// Wait before a retry, in short slices: a Stop ends it at once.
+fn retry_pause(wait: Duration) -> Result<()> {
+    let until = Instant::now() + wait;
+    loop {
+        kratos_core::fence::check()?;
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
+}
+
 /// How long the fallback chain should skip a brain after `err`.
 fn cooldown_for(err: &KratosError, default: Duration) -> Duration {
     let text = err.to_string();
@@ -255,13 +295,7 @@ fn cooldown_for(err: &KratosError, default: Duration) -> Duration {
         // Only the owner can change this: one log line, then leave it be.
         return Duration::from_secs(600);
     }
-    if lower.contains("http 401")
-        || lower.contains("http 403")
-        || lower.contains("api_key_invalid")
-        || lower.contains("api key not valid")
-        || lower.contains("invalid api key")
-        || lower.contains("incorrect api key")
-    {
+    if key_refused(&lower) {
         // A bad key does not fix itself; do not hammer the provider.
         return Duration::from_secs(600);
     }
@@ -677,6 +711,8 @@ impl OpenAiCompatible {
         let mut tried_max: Vec<&'static str> = Vec::new();
         let mut waited = false;
         for _ in 0..6 {
+            // no further request for a turn that was stopped meanwhile
+            kratos_core::fence::check()?;
             let (status, headers, text) = self.post(&self.body(messages, tools, p))?;
             if (200..300).contains(&status) {
                 let value: Value =
@@ -721,12 +757,12 @@ impl OpenAiCompatible {
             if matches!(status, 429 | 500 | 502 | 503 | 504) && !waited {
                 match delay {
                     Some(d) if d <= INLINE_RETRY_LIMIT => {
-                        std::thread::sleep(d);
+                        retry_pause(d)?;
                         waited = true;
                         continue;
                     }
                     None if status != 429 => {
-                        std::thread::sleep(Duration::from_millis(400));
+                        retry_pause(Duration::from_millis(400))?;
                         waited = true;
                         continue;
                     }
@@ -1257,12 +1293,12 @@ impl Brain for GeminiRest {
                 if matches!(status, 429 | 500 | 503 | 504) && !waited {
                     match delay {
                         Some(d) if d <= INLINE_RETRY_LIMIT => {
-                            std::thread::sleep(d);
+                            retry_pause(d)?;
                             waited = true;
                             continue;
                         }
                         None if status != 429 => {
-                            std::thread::sleep(Duration::from_millis(500));
+                            retry_pause(Duration::from_millis(500))?;
                             waited = true;
                             continue;
                         }
@@ -1408,6 +1444,21 @@ impl OfflineBrain {
         }
         lines.join(" ")
     }
+
+    /// Everything the turn did, in one sentence (its tool results, oldest first).
+    fn summarize_turn(&self, since: &[ChatMessage]) -> String {
+        let results = since.iter().filter(|m| m.role == Role::Tool).filter_map(|m| serde_json::from_str::<Value>(&m.content).ok());
+        let steps: Vec<Value> = results.filter(|v| v.get("duplicate").is_none()).collect();
+        if steps.is_empty() {
+            return "The feed shows what ran.".into();
+        }
+        crate::agent::Agent::fallback_summary(&steps, &self.ctx.address)
+    }
+}
+
+/// A note KRATOS put into the conversation in the user role.
+fn is_note(m: &ChatMessage) -> bool {
+    m.role == Role::User && (m.content == kratos_core::announce::NUDGE || m.content.starts_with(crate::agent::NOTE_PREFIX))
 }
 
 /// The offline engine did not understand and nothing else is set up. When a
@@ -1434,7 +1485,17 @@ impl Brain for OfflineBrain {
                 latency_ms: 0.0,
             });
         }
-        let last = messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.content.as_str()).unwrap_or("");
+        // A note KRATOS wrote is never parsed as a command: after one, say what
+        // the turn has done so far, or read the owner's own words again.
+        let asked = messages.iter().rposition(|m| m.role == Role::User && !is_note(m));
+        if messages.last().is_some_and(is_note) {
+            let since = &messages[asked.map_or(0, |at| at + 1)..];
+            if since.iter().any(|m| m.role == Role::Tool) {
+                let text = self.summarize_turn(since);
+                return Ok(BrainReply { text, tool_calls: Vec::new(), provider: self.label(), raw: None, latency_ms: 0.0 });
+            }
+        }
+        let last = asked.map_or("", |at| messages[at].content.as_str());
         let (text, tool_calls) = match intent::parse(last, &self.ctx) {
             Intent::Capability { id, args } => (
                 String::new(),
@@ -1467,6 +1528,8 @@ pub struct FallbackBrain {
     cooldown: Duration,
     /// Per brain: when its used-up quota returns.
     quota_until: Mutex<Vec<Option<Instant>>>,
+    /// Per brain: why its last request failed, in the owner's words.
+    trouble: Mutex<Vec<Option<&'static str>>>,
     /// The owner has been told once since a model last answered.
     quota_told: AtomicBool,
     /// `brain.expert_model`, tried first on hard turns, and when it may be
@@ -1484,6 +1547,7 @@ impl FallbackBrain {
             last_used: Mutex::new(String::new()),
             cooldown: Duration::from_secs(45),
             quota_until: Mutex::new(vec![None; n]),
+            trouble: Mutex::new(vec![None; n]),
             quota_told: AtomicBool::new(false),
             expert: RwLock::new(None),
             expert_down: Mutex::new(None),
@@ -1540,6 +1604,9 @@ impl FallbackBrain {
         if let Ok(mut quota) = self.quota_until.lock() {
             *quota = vec![None; n];
         }
+        if let Ok(mut trouble) = self.trouble.lock() {
+            *trouble = vec![None; n];
+        }
         self.quota_told.store(false, Ordering::Relaxed);
         if let (Ok(mut mine), Ok(mut down)) = (self.expert.write(), self.expert_down.lock()) {
             *mine = other.expert.read().ok().and_then(|e| e.clone());
@@ -1555,22 +1622,26 @@ impl FallbackBrain {
     }
 
     /// The expert's answer to a hard agent turn, when one is set and well.
-    fn ask_expert(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Option<BrainReply> {
+    fn ask_expert(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<Option<BrainReply>> {
         use kratos_core::autopilot::{current, Origin};
         // The owner's own turns only: a routine or an MCP client never spends it.
         if tools.is_empty() || matches!(current(), Origin::Mcp | Origin::Routine) || !is_hard(messages) {
-            return None;
+            return Ok(None);
         }
-        let expert = self.expert.read().ok()?.clone()?;
-        if self.expert_down.lock().ok()?.is_some_and(|t| Instant::now() < t) {
-            return None;
+        let Some(expert) = self.expert.read().ok().and_then(|e| e.clone()) else { return Ok(None) };
+        if self.expert_down.lock().map_or(true, |down| down.is_some_and(|t| Instant::now() < t)) {
+            return Ok(None);
         }
         match expert.chat(messages, tools) {
-            Ok(reply) => Some(reply),
+            Ok(reply) => Ok(Some(reply)),
             Err(err) => {
+                // a Stop is not the expert's fault, and nobody else is asked after it
+                kratos_core::fence::check()?;
                 tracing::warn!(brain = %expert.label(), error = %err, "the expert model failed; using the usual chain");
-                *self.expert_down.lock().ok()? = Some(Instant::now() + cooldown_for(&err, self.cooldown));
-                None
+                if let Ok(mut down) = self.expert_down.lock() {
+                    *down = Some(Instant::now() + cooldown_for(&err, self.cooldown));
+                }
+                Ok(None)
             }
         }
     }
@@ -1579,6 +1650,14 @@ impl FallbackBrain {
         if let Ok(mut quota) = self.quota_until.lock() {
             if let Some(q) = quota.get_mut(slot) {
                 *q = until;
+            }
+        }
+    }
+
+    fn set_trouble(&self, slot: usize, why: Option<&'static str>) {
+        if let Ok(mut trouble) = self.trouble.lock() {
+            if let Some(t) = trouble.get_mut(slot) {
+                *t = why;
             }
         }
     }
@@ -1595,7 +1674,8 @@ impl FallbackBrain {
         let soonest = self.quota_until.lock().ok().and_then(|q| q.iter().flatten().filter(|t| **t > now).min().copied());
         let Some(until) = soonest else {
             if unanswered {
-                reply.text = "I can't reach a language model right now. Basic commands still work.".into();
+                let why = self.trouble.lock().ok().and_then(|t| t.iter().flatten().next().copied()).unwrap_or(UNREACHABLE);
+                reply.text = format!("{why} Basic commands still work.");
             }
             return;
         };
@@ -1669,7 +1749,7 @@ impl Brain for FallbackBrain {
     }
 
     fn chat(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<BrainReply> {
-        if let Some(reply) = self.ask_expert(messages, tools) {
+        if let Some(reply) = self.ask_expert(messages, tools)? {
             if let Ok(mut last) = self.last_used.lock() {
                 *last = reply.provider.clone();
             }
@@ -1682,6 +1762,8 @@ impl Brain for FallbackBrain {
             if skip && i + 1 < chain.len() {
                 continue;
             }
+            // a stopped turn asks no further model
+            kratos_core::fence::check()?;
             match brain.chat(messages, tools) {
                 Ok(mut reply) => {
                     if reply.provider.starts_with("offline") {
@@ -1691,6 +1773,7 @@ impl Brain for FallbackBrain {
                         }
                     } else {
                         self.set_quota(i, None);
+                        self.set_trouble(i, None);
                         self.quota_told.store(false, Ordering::Relaxed);
                     }
                     if let Ok(mut d) = self.down_until.lock() {
@@ -1706,6 +1789,7 @@ impl Brain for FallbackBrain {
                 Err(err) if retriable(&err) && i + 1 < chain.len() => {
                     tracing::warn!(brain = %brain.label(), error = %err, "brain failed; falling back");
                     let pause = cooldown_for(&err, self.cooldown);
+                    self.set_trouble(i, Some(plain_trouble(&err)));
                     if let Some(wait) = quota_wait(&err) {
                         self.set_quota(i, Some(Instant::now() + wait));
                     }
@@ -1742,11 +1826,19 @@ fn is_hard(messages: &[ChatMessage]) -> bool {
     const ASKS: &[&str] =
         &["think hard", "think deeply", "think carefully", "strong model", "expert model", "deep dive", "step by step", "soch samajh"];
     const WORK: &[&str] = &["analyze ", "analyse ", "debug ", "refactor ", "research ", "investigate "];
-    let note = |m: &ChatMessage| m.content == kratos_core::announce::NUDGE || m.content.starts_with(crate::agent::NOTE_PREFIX);
-    let Some(at) = messages.iter().rposition(|m| m.role == Role::User && !note(m)) else { return false };
+    let Some(at) = messages.iter().rposition(|m| m.role == Role::User && !is_note(m)) else { return false };
     let text = messages[at].content.to_lowercase();
     let mut since = &messages[at + 1..];
-    if text.chars().count() <= 400 && !ASKS.iter().chain(WORK).any(|w| text.contains(w)) {
+    // "research a laptop", "please debug it"; not "open my research folder"
+    let works = |verb: &&str| {
+        text.match_indices(*verb).any(|(at, _)| {
+            let before = text[..at].trim_end();
+            before.is_empty()
+                || before.ends_with([',', '.', ':', ';', '!', '?'])
+                || ["and", "then", "please", "to", "you", "kratos"].contains(&before.rsplit(char::is_whitespace).next().unwrap_or(""))
+        })
+    };
+    if text.chars().count() <= 400 && !ASKS.iter().any(|w| text.contains(w)) && !WORK.iter().any(works) {
         let mut steps = since.iter().enumerate().filter(|(_, m)| m.role == Role::Tool);
         let Some((nth, _)) = steps.nth(HARD_STEPS - 1) else { return false };
         since = &since[nth + 1..];
@@ -1805,6 +1897,51 @@ fn expert_config(cfg: &KratosConfig) -> Option<KratosConfig> {
     Some(only)
 }
 
+fn gemini_key(cfg: &KratosConfig, secrets: &Secrets) -> Option<String> {
+    secrets
+        .get(&cfg.voice.gemini_key_env)
+        .or_else(|| secrets.get("GEMINI_API_KEY"))
+        .or_else(|| secrets.get("GOOGLE_API_KEY"))
+        .map(str::to_string)
+}
+
+/// The brain behind `brain.expert_model`; `None` when none is set, else why it
+/// cannot be used (it would otherwise be missing without a word).
+fn expert_brain(cfg: &KratosConfig, secrets: &Secrets) -> Option<std::result::Result<Arc<dyn Brain>, String>> {
+    let only = expert_config(cfg)?;
+    let (provider, model) = (only.brain.provider.as_str(), only.brain.model.as_str());
+    if provider == "gemini" {
+        // Without the free alternates: when the expert cannot answer, the usual
+        // chain (its best model first) does, not a lighter stand-in.
+        if let Some(key) = gemini_key(cfg, secrets) {
+            return Some(Ok(Arc::new(GeminiRest::new(model, key, &only.brain))));
+        }
+    }
+    let first = build_brain(&only, secrets).chain().first().cloned();
+    if let Some(expert) = first.filter(|f| !f.label().starts_with("offline")) {
+        return Some(Ok(expert));
+    }
+    let env = only.brain.api_key_env.as_str();
+    let needs = match provider {
+        "offline" => "the provider is offline; write it as \"provider:model\"".to_string(),
+        "gemini" => format!("{} is not set", cfg.voice.gemini_key_env),
+        "openai" if env.is_empty() => "OPENAI_API_KEY is not set".to_string(),
+        "openai" => format!("neither {env} nor OPENAI_API_KEY is set"),
+        _ if env.is_empty() => format!(
+            "{provider} has no key name of its own while [brain].api_key_env belongs to {}; use a model of {0}, of gemini or of openai",
+            cfg.brain.provider
+        ),
+        _ => format!("{env} is not set"),
+    };
+    Some(Err(format!("the expert model {provider}:{model} is not used: {needs}")))
+}
+
+/// For `kratos doctor`: the label of the expert model in use, or why the
+/// configured one is not used. `None` when none is configured.
+pub fn expert_status(cfg: &KratosConfig, secrets: &Secrets) -> Option<std::result::Result<String, String>> {
+    expert_brain(cfg, secrets).map(|expert| expert.map(|brain| brain.label()))
+}
+
 /// Resolve the configured provider into a brain chain ending in the offline
 /// intent engine, so KRATOS always answers.
 pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> {
@@ -1815,11 +1952,7 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
         workspaces: cfg.workspaces.keys().cloned().collect(),
     };
     let key = secrets.get(&b.api_key_env).map(str::to_string);
-    let gemini_key = secrets
-        .get(&cfg.voice.gemini_key_env)
-        .or_else(|| secrets.get("GEMINI_API_KEY"))
-        .or_else(|| secrets.get("GOOGLE_API_KEY"))
-        .map(str::to_string);
+    let gemini_key = gemini_key(cfg, secrets);
     let openai_key = key.clone().or_else(|| secrets.get("OPENAI_API_KEY").map(str::to_string));
     let default_local = b.base_url.contains("127.0.0.1:11434") || b.base_url.contains("localhost:11434");
     let default_model = b.model == "llama3.2";
@@ -1914,9 +2047,10 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
     chain.retain(|brain| seen.insert(brain.label()));
     chain.push(Arc::new(OfflineBrain::new(ctx)));
     let brain = FallbackBrain::new(chain);
-    if let Some(only) = expert_config(cfg) {
-        let first = build_brain(&only, secrets).chain().first().cloned();
-        brain.set_expert(first.filter(|f| !f.label().starts_with("offline")));
+    match expert_brain(cfg, secrets) {
+        Some(Ok(expert)) => brain.set_expert(Some(expert)),
+        Some(Err(why)) => tracing::warn!("{why}"),
+        None => {}
     }
     Arc::new(brain)
 }
@@ -2250,6 +2384,135 @@ mod tests {
         let text = ask(&down);
         assert!(text.contains("can't reach") && !text.contains("Add key"), "{text}");
         assert_eq!(ask(&FallbackBrain::new(vec![offline()])), NO_BRAIN, "no model set up: the key is the fault");
+    }
+
+    #[test]
+    fn the_reason_a_set_up_model_does_not_answer_is_named() {
+        for (err, says) in [
+            ("openai returned HTTP 401: Incorrect API key provided", "refused the API key"),
+            ("openai is rate limited (HTTP 429): You exceeded your current quota, please check your plan", "no credit left"),
+            ("Gemini is busy (HTTP 503); retry after 60s", "busy right now"),
+            ("the local model server is not running at http://127.0.0.1:11434/v1", "local model server isn't running"),
+            ("Gemini unreachable: dns", "can't reach"),
+        ] {
+            let text = plain_trouble(&KratosError::Backend(err.into()));
+            assert!(text.contains(says), "{err}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_offline_engine_never_takes_a_kratos_note_for_a_command() {
+        let brain = OfflineBrain::new(IntentContext::default());
+        let result = |ok: bool, summary: &str| ChatMessage {
+            role: Role::Tool,
+            content: json!({ "ok": ok, "summary": summary }).to_string(),
+            ..Default::default()
+        };
+        let note = || ChatMessage::user(format!("{}: open notepad now)", crate::agent::NOTE_PREFIX));
+        let called = || ChatMessage { role: Role::Assistant, ..Default::default() };
+
+        let turn = [
+            ChatMessage::user("start my work"),
+            called(),
+            result(true, "Opened Slack."),
+            called(),
+            result(true, "Opened Figma."),
+            called(),
+            result(false, "No such window."),
+            note(),
+        ];
+        let reply = brain.chat(&turn, &[]).unwrap();
+        assert!(reply.tool_calls.is_empty());
+        assert!(reply.text.starts_with("Opened Figma — 2 steps done"), "{}", reply.text);
+
+        // nothing ran yet: the owner's own words count, not the note
+        for pushed in [note(), ChatMessage::user(kratos_core::announce::NUDGE)] {
+            let reply = brain.chat(&[ChatMessage::user("open spotify"), ChatMessage::assistant("On it."), pushed], &[]).unwrap();
+            assert_eq!(reply.tool_calls[0].arguments["args"]["app"], "spotify");
+        }
+    }
+
+    #[test]
+    fn naming_a_folder_is_not_asking_for_research() {
+        for text in ["open my research folder", "play the debug podcast"] {
+            assert!(!is_hard(&[ChatMessage::user(text)]), "{text}");
+        }
+        for text in ["research a good laptop", "Kratos, debug my build", "look at it and analyze the numbers", "I want you to refactor this"] {
+            assert!(is_hard(&[ChatMessage::user(text)]), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_a_retry_pause_and_asks_no_other_model() {
+        struct Stopping(Arc<kratos_core::SafetyGate>);
+        impl Brain for Stopping {
+            fn label(&self) -> String {
+                "stopping".into()
+            }
+            fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+                self.0.cancel_run();
+                Err(KratosError::Backend("connection reset".into()))
+            }
+        }
+        struct Never;
+        impl Brain for Never {
+            fn label(&self) -> String {
+                "never".into()
+            }
+            fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+                panic!("asked after a Stop")
+            }
+        }
+        let gate = Arc::new(kratos_core::SafetyGate::default());
+        let tools = [ToolSpec { name: "t".into(), description: String::new(), parameters: json!({}) }];
+
+        // the usual chain
+        let _fence = kratos_core::fence::arm(&gate, gate.begin_run().unwrap());
+        let brain = FallbackBrain::new(vec![Arc::new(Stopping(gate.clone())), Arc::new(Never)]);
+        assert!(matches!(brain.chat(&[ChatMessage::user("hi")], &tools), Err(KratosError::Denied(_))));
+        drop(_fence);
+
+        // the expert: not asked again, and not marked as broken
+        let _fence = kratos_core::fence::arm(&gate, gate.begin_run().unwrap());
+        let brain = FallbackBrain::new(vec![Arc::new(Never)]);
+        brain.set_expert(Some(Arc::new(Stopping(gate.clone()))));
+        assert!(matches!(brain.chat(&[ChatMessage::user("think hard")], &tools), Err(KratosError::Denied(_))));
+        assert!(brain.expert_down.lock().unwrap().is_none());
+        drop(_fence);
+
+        let _fence = kratos_core::fence::arm(&gate, gate.begin_run().unwrap());
+        let other = gate.clone();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            other.cancel_run();
+        });
+        let started = Instant::now();
+        assert!(retry_pause(Duration::from_secs(3)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        stop.join().unwrap();
+    }
+
+    #[test]
+    fn an_expert_that_cannot_be_built_says_why() {
+        let mut cfg = KratosConfig::default();
+        let set = |names: &[&str]| {
+            let mut secrets = Secrets::default();
+            names.iter().for_each(|name| secrets.insert_for_test(name, "k"));
+            secrets
+        };
+        assert_eq!(expert_status(&cfg, &set(&[])), None);
+        cfg.brain.provider = "deepseek".into();
+        cfg.brain.expert_model = "groq:big".into();
+        let why = expert_status(&cfg, &set(&["KRATOS_API_KEY"])).unwrap().unwrap_err();
+        assert!(why.contains("groq:big") && why.contains("belongs to deepseek"), "{why}");
+        cfg.brain.expert_model = "gemini:gemini-4-carbon".into();
+        let why = expert_status(&cfg, &set(&["KRATOS_API_KEY"])).unwrap().unwrap_err();
+        assert!(why.contains("GEMINI_API_KEY is not set"), "{why}");
+        let label = expert_status(&cfg, &set(&["KRATOS_API_KEY", "GEMINI_API_KEY"])).unwrap().unwrap();
+        assert_eq!(label, "gemini · gemini-4-carbon");
+        cfg.brain.provider = "auto".into();
+        cfg.brain.expert_model = "groq:big".into();
+        assert_eq!(expert_status(&cfg, &set(&["KRATOS_API_KEY"])).unwrap().unwrap(), "groq · big");
     }
 
     #[test]

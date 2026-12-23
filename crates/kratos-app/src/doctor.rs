@@ -654,6 +654,12 @@ pub fn run_with(cfg: &KratosConfig, config_path: &Path, hooks: &dyn PlatformHook
     // Language brain chain (constructed only; nothing is contacted).
     let brain_chain = build_brain(cfg, secrets).labels();
     checks.push(brain_check(cfg, &brain_chain));
+    if let Some(expert) = kratos_actions::brain::expert_status(cfg, secrets) {
+        checks.push(match expert {
+            Ok(label) => HealthCheck::ok("expert_model", "Expert model", format!("{label} · for hard turns only")),
+            Err(why) => HealthCheck::warn("expert_model", "Expert model", why),
+        });
+    }
     if cfg.brain.local_model {
         checks.push(match kratos_actions::brain::local_model_problem(&cfg.brain) {
             Some(problem) => HealthCheck::warn("local_model", "Local model", problem.detail),
@@ -1192,6 +1198,21 @@ lights = true
         assert!(brain.detail.contains("KRATOS_API_KEY"), "{}", brain.detail);
         assert_eq!(find(&report, "secret:KRATOS_API_KEY").level_name(), "Warn");
         assert_eq!(report.brain_chain, vec!["offline · intent engine".to_string()]);
+        assert!(!report.checks.iter().any(|c| c.id == "expert_model"), "none configured, nothing to say");
+    }
+
+    #[test]
+    fn an_expert_model_without_a_key_of_its_own_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = KratosConfig::default();
+        cfg.brain.provider = "deepseek".into();
+        cfg.brain.expert_model = "openrouter:vendor/big".into();
+        let mut secrets = Secrets::default();
+        secrets.insert_for_test("KRATOS_API_KEY", "k");
+        let report = run_with(&cfg, &dir.path().join("kratos.toml"), &PortableHooks::default(), &secrets, &test_env(dir.path()));
+        let expert = find(&report, "expert_model");
+        assert_eq!(expert.level_name(), "Warn");
+        assert!(expert.detail.contains("openrouter:vendor/big") && expert.detail.contains("deepseek"), "{}", expert.detail);
     }
 
     #[test]
