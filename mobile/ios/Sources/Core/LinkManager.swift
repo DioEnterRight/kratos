@@ -17,8 +17,8 @@ final class LinkManager {
     }
 
     static let account = "pc"
-    static let maxAsk = 4000
-    static let maxQuote = 4000
+    nonisolated static let maxAsk = 4000
+    nonisolated static let maxQuote = 4000
 
     private(set) var status: Status = .unpaired
     private(set) var pc: PairedPC?
@@ -48,10 +48,10 @@ final class LinkManager {
     /// Seconds until the next attempt. Only a session that really started brings it back down.
     @ObservationIgnored private(set) var retryDelay: Double
 
-    init(store: SecretStore, deviceName: String = UIDevice.current.name, appVersion: String = "0.1.0", firstRetry: Double = 1,
+    init(store: SecretStore, deviceName: String? = nil, appVersion: String = "0.1.0", firstRetry: Double = 1,
          factory: @escaping (URL) -> LinkTransport = { WebSocketTransport(url: $0) }) {
         self.store = store
-        self.deviceName = deviceName
+        self.deviceName = deviceName ?? UIDevice.current.name
         self.appVersion = appVersion
         self.factory = factory
         self.firstRetry = firstRetry
