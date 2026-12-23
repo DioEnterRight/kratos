@@ -350,7 +350,7 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 |---|---|---|---|---|
 | `desktop_control` | Desktop control | Local | Bézier pointer motor, paced typing, shortcuts and window management. | `act {action} \| move {x, y, motion?: human\|instant} \| click {x, y, button?} \| type {text} \| hotkey {keys:[..]} \| windows \| focus\|minimize\|maximize\|restore\|close {title} \| tile {title, zone} \| cursor \| ui_snapshot {max?} \| ui_act {id\|name, action?: click\|invoke\|type\|set_value\|toggle\|select\|expand\|collapse\|scroll\|focus, text?}` |
 | `clipboard_control` | Smart clipboard | Local | Clipboard read/write with persistent history and text transforms. | `read \| write {text} \| history {limit?} \| transform {kind: uppercase\|lowercase\|title_case\|trim\|pretty_json\|base64\|unbase64\|url_encode\|url_decode\|slug\|sort_lines\|dedupe\|count}` |
-| `open_app` | App launcher | Local | Launch applications, Start Menu shortcuts and documents by spoken name. | `open {app, args?} \| list {query?} \| close {app}` |
+| `open_app` | App launcher | Local | Launch applications, Start Menu shortcuts and documents by spoken name. | `open {app, args?} \| list {query?} \| close {app} (asks it; never loses work) \| force_close {app}` |
 | `process_manager` | Process manager | Local | Inspect resource-heavy processes and end tasks behind a local confirmation. | `list {limit?, sort?: cpu\|memory} \| find {name} \| kill {pid\|name}` |
 | `system_monitor` | System monitor | Local | CPU, memory, network throughput, uptime and storage telemetry. | `snapshot \| disks` |
 | `system_command` | System command | Local | Run shell commands only after local hardware-gated confirmation. | `run {command, cwd?}` |

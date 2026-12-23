@@ -136,6 +136,8 @@ pub struct CapabilityEngine {
     pub plans: crate::plans::PlanHub,
     /// Screen drawing: `[hud] auto_draw` and the last automatic mark.
     pub(crate) draw: draw::DrawState,
+    /// Until when a shutdown or restart that KRATOS started can still be called off.
+    pub(crate) power_due: Mutex<Option<Instant>>,
 }
 
 /// Typed access to a JSON argument object.
@@ -372,6 +374,7 @@ impl CapabilityEngine {
             data_dir,
             paths,
             guard: crate::guard::ActionGuard::new(),
+            power_due: Mutex::new(None),
             uia: uia::UiaState::default(),
             effects: crate::effect::EffectState::default(),
             settings_port: RwLock::new(None),
@@ -537,9 +540,17 @@ impl CapabilityEngine {
         self.sense.around(self, id, args, true, || self.invoke_inner(id, args, true))
     }
 
+    /// Turns true when the owner says stop (soft or hard) after this call.
+    pub fn stop_signal(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (gate, stops) = (self.ctx.gate.clone(), self.guard.stop_counter());
+        let begun = stops.load(std::sync::atomic::Ordering::SeqCst);
+        move || stops.load(std::sync::atomic::Ordering::SeqCst) != begun || gate.mode() == kratos_core::SafetyMode::Stopped
+    }
+
     fn invoke_inner(&self, id: &str, args: &Value, confirmed: bool) -> CapabilityOutcome {
         let args = normalize_args(args);
-        if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped {
+        // Calling off a shutdown is never an action to hold back: it works under a hard stop too.
+        if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped && !desktop::cancels_power(id, &args) {
             return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
         }
         // every call a phone's task makes, however it was phrased or whichever tool made it
@@ -587,6 +598,8 @@ impl CapabilityEngine {
         });
         kratos_core::latency::mark(kratos_core::latency::Stage::ActionStart);
         let started = std::time::Instant::now();
+        // "Stop" also ends a command, build or copy that is already running
+        let _stop = (!desktop::cancels_power(id, &args)).then(|| crate::host::stop_scope(self.stop_signal()));
         let mut out = match self.dispatch(cap.id, &args, confirmed) {
             Ok(outcome) => outcome,
             Err(KratosError::NotConfigured(msg)) => CapabilityOutcome {

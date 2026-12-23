@@ -238,6 +238,16 @@ fn find(title: &str) -> Option<Entry> {
     })
 }
 
+/// Ask every application window of `image` (`winword.exe`) to close, each by
+/// its own handle. Returns how many accepted the request.
+pub fn close_app(image: &str) -> usize {
+    let stem = |name: &str| name.trim().to_lowercase().trim_end_matches(".exe").to_string();
+    let wanted = stem(image);
+    let asked = entries().into_iter().filter(|e| stem(&e.info.app) == wanted);
+    // SAFETY: posting WM_CLOSE asks the app to close; it may prompt to save.
+    asked.filter(|e| unsafe { PostMessageW(e.hwnd, WM_CLOSE, 0, 0) } != 0).count()
+}
+
 /// Bring a window to the foreground past the foreground lock by briefly
 /// attaching to the current foreground thread's input queue.
 fn force_foreground(hwnd: HWND) -> bool {
