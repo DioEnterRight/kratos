@@ -2437,7 +2437,9 @@ mod tests {
         for text in ["open my research folder", "play the debug podcast"] {
             assert!(!is_hard(&[ChatMessage::user(text)]), "{text}");
         }
-        for text in ["research a good laptop", "Kratos, debug my build", "look at it and analyze the numbers", "I want you to refactor this"] {
+        for text in
+            ["research a good laptop", "Kratos, debug my build", "look at it and analyze the numbers", "I want you to refactor this"]
+        {
             assert!(is_hard(&[ChatMessage::user(text)]), "{text}");
         }
     }

@@ -385,6 +385,44 @@ fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
     assert!(kratos_actions::taskstore::load(&second.engine).is_none(), "finished: cleared");
 }
 
+/// Starts a new timer for two rounds, then its quota is used up.
+struct RunsDry(Mutex<u32>);
+
+impl Brain for RunsDry {
+    fn label(&self) -> String {
+        "gemini · m".into()
+    }
+    fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+        let mut n = self.0.lock().unwrap();
+        *n += 1;
+        if *n > 2 {
+            return Err(kratos_core::KratosError::Backend("the Gemini limit is used up, back in about 5 h (retry after 18000s)".into()));
+        }
+        calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600 + *n, "label": format!("t{n}")}))])
+    }
+}
+
+#[test]
+fn a_quota_that_ends_mid_task_is_named_and_the_task_is_kept() {
+    use kratos_actions::brain::OfflineBrain;
+    use kratos_actions::intent::IntentContext;
+    // the limit is hit by the closing question (budget of two), or in the middle
+    for budget in [2, BrainConfig::default().max_tool_rounds] {
+        let (_d, agent) = agent_over(Arc::new(RunsDry(Mutex::new(0))), Arc::new(SafetyGate::default()), |cfg| {
+            cfg.brain.max_tool_rounds = budget;
+        });
+        let chain: Vec<Arc<dyn Brain>> = vec![Arc::new(RunsDry(Mutex::new(0))), Arc::new(OfflineBrain::new(IntentContext::default()))];
+        let agent = Agent::new(agent.engine.clone(), Arc::new(FallbackBrain::new(chain)));
+        let reply = agent.handle("start as many timers as you like", Source::Hud);
+        assert_eq!(agent.engine.timers().len(), 2, "the closing note is not run as a command");
+        assert!(reply.text.contains("limit is used up") && reply.text.contains("5 h"), "{}", reply.text);
+        assert!(!reply.text.contains("No brain"), "{}", reply.text);
+        assert_eq!(reply.text.starts_with("I could not finish that"), budget == 2, "{}", reply.text);
+        let kept = kratos_actions::taskstore::load(&agent.engine).expect("the rest is kept for later");
+        assert_eq!((kept.status, kept.steps.len()), (TaskStatus::Stuck, 2));
+    }
+}
+
 /// Answers with a thought summary and nothing else.
 struct Thinker(Mutex<u32>);
 

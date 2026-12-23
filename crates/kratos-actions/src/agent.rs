@@ -1450,6 +1450,13 @@ How you work:\n\
                     return format!("My reasoning core is unavailable, {address}: {}", truncate(&err.to_string(), 160));
                 }
             };
+            // the model dropped out mid-task and the offline engine only says what
+            // ran so far: the rest is kept for "carry on"
+            let lost =
+                !actions.is_empty() && provider != "reflex" && !provider.starts_with("offline") && reply.provider.starts_with("offline");
+            if lost && reply.tool_calls.is_empty() {
+                job.task.status = TaskStatus::Stuck;
+            }
             *provider = reply.provider.clone();
             bus.emit(KratosEvent::Brain { label: reply.provider.clone() });
             // reasoning is cut before anything else sees the text (the raw parts keep their signatures)
