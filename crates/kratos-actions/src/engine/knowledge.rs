@@ -410,6 +410,9 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                 return Ok(p);
             }
             let wiped = m.forget_everything().map_err(mem_err)?;
+            if m.mode() == MemoryMode::LongTerm {
+                let _ = e.ctx.memory.kv_delete(REMEMBERED_PROJECTS);
+            }
             outcome(format!("Done. I forgot {} memories and {} conversation turns.", wiped.memories, wiped.turns), json!(wiped))
         }
         "mode" => {
@@ -927,7 +930,10 @@ pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             if let Ok(mut m) = e.meeting.lock() {
                 *m = Some(Meeting { title: title.clone(), path: path.clone(), started: std::time::Instant::now() });
             }
-            outcome(format!("Meeting \"{title}\" started{closed}. Notes go to {}.", path.display()), json!({ "path": path }))
+            outcome(format!(
+                    "Meeting \"{title}\" started{closed}. I write down what you tell me; I am not listening in. Say \"record\" to capture the microphone. Notes go to {}.",
+                    path.display()
+                ), json!({ "path": path }))
         }
         "note" | "add" => {
             let text = a
@@ -958,21 +964,10 @@ pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 None,
                 None,
             );
-            let (samples, rate) = kratos_voice::audio::record_seconds(secs as f32, e.ctx.config.voice.input_device.as_deref())
+            let stop = stop_watch(e);
+            let (samples, rate) = kratos_voice::audio::record_seconds(secs as f32, e.ctx.config.voice.input_device.as_deref(), &stop)
                 .map_err(KratosError::Backend)?;
-            std::fs::create_dir_all(&notes_dir)?;
-            let path = notes_dir.join(format!("recording-{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-            std::fs::write(&path, kratos_voice::dsp::encode_wav(&samples, rate))?;
-            let mut summary = format!("Recorded {secs:.0} seconds to {}.", path.display());
-            let mut data = json!({ "path": path, "rate": rate });
-            match transcribe(e, &path) {
-                Ok(text) => {
-                    summary.push_str(&format!(" Transcript: {}", truncate(&text, 400)));
-                    data["transcript"] = json!(text);
-                }
-                Err(err) => data["transcript_error"] = json!(err.to_string()),
-            }
-            outcome(summary, data)
+            file_recording(e, &notes_dir, &samples, rate, stop())
         }
         "transcribe" => {
             let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
@@ -984,6 +979,39 @@ pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
         }
         other => Err(unknown_op("meeting_scribe", other, "start | note | stop | record | transcribe")),
     }
+}
+
+/// Save a recording, transcribe it when a Whisper server is set up, and put
+/// both into the meeting that is running.
+fn file_recording(e: &CapabilityEngine, dir: &Path, samples: &[f32], rate: u32, stopped: bool) -> Result<CapabilityOutcome> {
+    if samples.is_empty() {
+        return Err(KratosError::Denied("stopped before anything was recorded".into()));
+    }
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("recording-{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::write(&path, kratos_voice::dsp::encode_wav(samples, rate))?;
+    let secs = samples.len() as f32 / rate.max(1) as f32;
+    let mut summary = format!("{} {secs:.0} seconds to {}.", if stopped { "Stopped; saved" } else { "Recorded" }, path.display());
+    let mut data = json!({ "path": path, "rate": rate, "seconds": secs, "stopped": stopped });
+    // A stop means stop: nothing is uploaded afterwards.
+    let text = if stopped { Err(KratosError::Denied("you stopped it".into())) } else { transcribe(e, &path) };
+    let notes = e.meeting.lock().ok().and_then(|g| g.as_ref().map(|m| m.path.clone()));
+    if let Some(notes) = &notes {
+        let body = text.as_deref().map(str::to_string).unwrap_or_else(|err| format!("(no transcript: {err})"));
+        append_line(notes, &format!("\n## Recording ({})\n\n{body}\n", path.display()))?;
+        summary.push_str(" It is in the meeting notes.");
+    }
+    match text {
+        Ok(text) => {
+            summary.push_str(&format!(" Transcript: {}", truncate(&text, 400)));
+            data["transcript"] = json!(text);
+        }
+        Err(err) => {
+            summary.push_str(&format!(" There is no transcript: {err}."));
+            data["transcript_error"] = json!(err.to_string());
+        }
+    }
+    outcome(summary, data)
 }
 
 fn transcribe(e: &CapabilityEngine, path: &Path) -> Result<String> {
@@ -1201,6 +1229,15 @@ pub fn detect_project(root: &Path) -> Option<(&'static str, [&'static str; 3])> 
     }
 }
 
+/// `npm run lint --if-present` succeeds without doing anything when there is no
+/// such script; that must not be reported as "passed".
+fn missing_npm_script(root: &Path, kind: &str, cmd: &str) -> Option<String> {
+    let script = cmd.strip_prefix("npm run ").filter(|_| kind == "node")?.split_whitespace().next()?;
+    let package = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let package: Value = serde_json::from_str(package.trim_start_matches('\u{feff}')).ok()?;
+    package["scripts"].get(script).is_none().then(|| script.to_string())
+}
+
 fn failure_lines(output: &str) -> Vec<String> {
     output
         .lines()
@@ -1241,6 +1278,14 @@ pub fn dev_agent(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
         "lint" | "check" => cmds[2],
         other => return Err(unknown_op("dev_agent", other, "detect | test | build | lint")),
     };
+    if let Some(script) = missing_npm_script(&root, kind, cmd) {
+        return Ok(CapabilityOutcome {
+            ok: false,
+            summary: format!("Nothing ran: {} has no `{script}` script in package.json.", root.display()),
+            data: json!({ "kind": kind, "command": cmd, "ok": false, "missing_script": script }),
+            needs_confirmation: false,
+        });
+    }
     // Build and test scripts run the project's own code: the first run in a
     // project needs one local confirmation, after which it is trusted.
     let trusted = e.ctx.memory.kv_get(&trust_key(&root)).ok().flatten().is_some();
@@ -1411,16 +1456,45 @@ pub(crate) fn workspace_roots(cfg: &KratosConfig, config_path: &Path) -> Vec<Pat
     roots
 }
 
-/// Repositories under the project roots, most recently touched first.
+/// Folders the owner asked KRATOS to remember as projects.
+const REMEMBERED_PROJECTS: &str = "workspace:projects";
+const MAX_REMEMBERED: usize = 50;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RememberedProject {
+    path: PathBuf,
+    note: String,
+    at: u64,
+}
+
+fn remembered_projects(e: &CapabilityEngine) -> Vec<RememberedProject> {
+    e.ctx.memory.kv_get(REMEMBERED_PROJECTS).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    files::is_inside(a, b) && files::is_inside(b, a)
+}
+
+/// Repositories under the project roots and remembered projects, most
+/// recently touched first.
 fn recent_repos(e: &CapabilityEngine, limit: usize) -> Vec<(u64, PathBuf)> {
-    let mut dated: Vec<(u64, PathBuf)> = find_repos(&e.paths.projects, 3)
+    let remembered: Vec<RememberedProject> = remembered_projects(e).into_iter().filter(|p| p.path.is_dir()).collect();
+    let mut folders = find_repos(&e.paths.projects, 3);
+    for p in &remembered {
+        if !folders.iter().any(|f| same_folder(&files::real_path(f).unwrap_or_else(|_| f.clone()), &p.path)) {
+            folders.push(p.path.clone());
+        }
+    }
+    let mut dated: Vec<(u64, PathBuf)> = folders
         .into_iter()
         .map(|r| {
             let t = std::fs::metadata(r.join(".git").join("index"))
                 .or_else(|_| std::fs::metadata(&r))
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            (t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), r)
+            let touched = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let named = remembered.iter().find(|p| same_folder(&p.path, &r)).map_or(0, |p| p.at);
+            (touched.max(named), r)
         })
         .collect();
     dated.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -1517,7 +1591,7 @@ pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             outcome(format!("{} branch(es): {}.", list.len(), list.iter().take(8).cloned().collect::<Vec<_>>().join(", ")), json!(list))
         }
         "scan" => {
-            let repos: Vec<PathBuf> = recent_repos(e, 30).into_iter().map(|(_, p)| p).collect();
+            let repos: Vec<PathBuf> = recent_repos(e, 30).into_iter().map(|(_, p)| p).filter(|p| p.join(".git").exists()).collect();
             let rows = repo_statuses(&repos);
             let dirty: Vec<String> = rows
                 .iter()
@@ -1570,30 +1644,62 @@ pub fn workspace_recall(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutc
                 let name = top.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 return outcome(format!("Reopening {name} where you left off."), json!({ "path": top }));
             }
-            let names: Vec<String> =
-                dated.iter().take(5).map(|(_, p)| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
+            let top: Vec<PathBuf> = dated.iter().take(5).map(|(_, p)| p.clone()).collect();
+            let repos: Vec<PathBuf> = top.iter().filter(|p| p.join(".git").exists()).cloned().collect();
+            let states = repo_statuses(&repos);
+            let lines: Vec<String> = top
+                .iter()
+                .map(|p| {
+                    let state = states.iter().find(|s| s["path"].as_str() == p.to_str());
+                    match state {
+                        Some(s) if s["dirty"].as_u64() > Some(0) => {
+                            format!("{} ({}, {} uncommitted)", file_name_of(p), s["branch"].as_str().unwrap_or("?"), s["dirty"])
+                        }
+                        Some(s) => format!("{} ({}, clean)", file_name_of(p), s["branch"].as_str().unwrap_or("?")),
+                        None => file_name_of(p),
+                    }
+                })
+                .collect();
             outcome(
-                if names.is_empty() {
-                    "I couldn't find recent projects in your workspace folders.".to_string()
+                if lines.is_empty() {
+                    "I couldn't find recent projects in your workspace folders. Tell me one: \"remember project D:\\code\\app\"."
+                        .to_string()
                 } else {
-                    format!("Most recent projects: {}.", names.join(", "))
+                    format!("Most recent projects: {}.", lines.join(", "))
                 },
-                json!({ "projects": dated.iter().map(|(t, p)| json!({"path": p, "modified": t})).collect::<Vec<_>>(), "notes": notes }),
+                json!({
+                    "projects": dated.iter().map(|(t, p)| json!({"path": p, "modified": t})).collect::<Vec<_>>(),
+                    "states": states,
+                    "remembered": remembered_projects(e),
+                    "notes": notes,
+                }),
             )
         }
         "remember" | "save" => {
-            let path = a.req_any(&["path", "project"])?;
+            let asked = a.req_any(&["path", "project"])?;
             let note = a.any_str(&["note", "text"]).unwrap_or_default();
-            let content = if note.is_empty() { format!("project {path}") } else { format!("project {path}: {note}") };
+            if !e.mind.mode().stores() {
+                return outcome(format!("Memory is off, so I won't keep {asked}."), json!({ "id": Value::Null }));
+            }
+            // A full path, or just the name of a project I already see.
+            let folder = files::real_path(&expand(&asked)).ok().filter(|p| p.is_dir()).or_else(|| {
+                recent_repos(e, usize::MAX).into_iter().map(|(_, p)| p).find(|p| file_name_of(p).eq_ignore_ascii_case(asked.trim()))
+            });
+            let Some(folder) = folder else {
+                return Err(KratosError::Denied(format!("{asked} is not a folder I can find; give its full path")));
+            };
+            let mut projects = remembered_projects(e);
+            projects.retain(|p| !same_folder(&p.path, &folder));
+            projects.insert(0, RememberedProject { path: folder.clone(), note: note.clone(), at: kratos_core::unix_secs() as u64 });
+            projects.truncate(MAX_REMEMBERED);
+            e.ctx.memory.kv_set(REMEMBERED_PROJECTS, &json!(projects)).map_err(mem_err)?;
+            let shown = folder.display();
+            let content = if note.is_empty() { format!("project {shown}") } else { format!("project {shown}: {note}") };
             let report = e
                 .mind
                 .remember(kratos_memory::NewMemory::new(content).kind("project").source("assistant").importance(0.7))
                 .map_err(mem_err)?;
-            let id = report.map(|r| r.id);
-            outcome(
-                if id.is_some() { format!("I'll remember {path}.") } else { format!("Memory is off, so I won't keep {path}.") },
-                json!({ "id": id }),
-            )
+            outcome(format!("I'll remember {shown}."), json!({ "id": report.map(|r| r.id), "path": folder }))
         }
         other => Err(unknown_op("workspace_recall", other, "recent | remember | continue")),
     }
@@ -2241,7 +2347,7 @@ mod tests {
         let (dir, e, m) = mock_engine();
         let proj = dir.path().join("app");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("package.json"), "{}").unwrap();
+        std::fs::write(proj.join("package.json"), r#"{"scripts": {"test": "x", "build": "y"}}"#).unwrap();
         let held = e.invoke("dev_agent", &json!({"op": "test", "path": proj.to_string_lossy()}));
         assert!(held.needs_confirmation, "{}", held.summary);
         assert!(!m.called("run_shell"));
@@ -2252,6 +2358,9 @@ mod tests {
         let second = e.invoke("dev_agent", &json!({"op": "build", "path": proj.to_string_lossy()}));
         assert!(second.ok, "{}", second.summary);
         assert_eq!(m.calls_of("run_shell").len(), 2, "trusted projects run straight away");
+        let lint = e.invoke("dev_agent", &json!({"op": "lint", "path": proj.to_string_lossy()}));
+        assert!(!lint.ok && lint.summary.contains("Nothing ran"), "{}", lint.summary);
+        assert_eq!(m.calls_of("run_shell").len(), 2, "no script, no \"passed\"");
     }
 
     #[test]
@@ -2528,5 +2637,39 @@ mod tests {
         assert_eq!(files::trash_size(&e.data_dir.join("trash")).0, 1);
         assert!(e.invoke_confirmed("file_controller", &json!({"op": "empty_trash"})).ok);
         assert_eq!(files::trash_size(&e.data_dir.join("trash")).0, 0);
+    }
+
+    #[test]
+    fn a_recording_lands_in_the_open_meeting_and_a_missing_transcript_is_said() {
+        let (dir, e, _m) = mock_engine();
+        let start = e.invoke("meeting_scribe", &json!({"op": "start", "title": "Review"}));
+        assert!(start.summary.contains("not listening"), "{}", start.summary);
+        let notes = start.data["path"].as_str().unwrap().to_string();
+        let second = vec![0.1_f32; 16_000];
+        let out = file_recording(&e, dir.path(), &second, 16_000, false).unwrap();
+        assert!(out.summary.contains("Recorded 1 seconds") && out.summary.contains("no transcript"), "{}", out.summary);
+        let wav = out.data["path"].as_str().unwrap();
+        assert!(Path::new(wav).is_file());
+        assert!(std::fs::read_to_string(&notes).unwrap().contains(wav));
+        let cut = file_recording(&e, dir.path(), &second, 16_000, true).unwrap();
+        assert!(cut.summary.starts_with("Stopped; saved"), "{}", cut.summary);
+        assert!(file_recording(&e, dir.path(), &[], 16_000, true).is_err());
+    }
+
+    #[test]
+    fn a_remembered_project_is_what_continue_opens() {
+        let (dir, e, m) = mock_engine();
+        let app = dir.path().join("elsewhere").join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        assert!(!e.invoke("workspace_recall", &json!({"op": "continue"})).ok);
+        let kept = e.invoke("workspace_recall", &json!({"op": "remember", "path": app.to_string_lossy()}));
+        assert!(kept.ok, "{}", kept.summary);
+        let recent = e.invoke("workspace_recall", &json!({"op": "recent"}));
+        assert!(recent.summary.contains("app"), "{}", recent.summary);
+        let resumed = e.invoke("workspace_recall", &json!({"op": "continue"}));
+        assert!(resumed.ok && resumed.summary.contains("app"), "{}", resumed.summary);
+        assert!(m.calls_of("open_target")[0]["args"][0].as_str().unwrap().ends_with("app"));
+        let gone = e.invoke("workspace_recall", &json!({"op": "remember", "path": dir.path().join("nope").to_string_lossy()}));
+        assert!(!gone.ok, "{}", gone.summary);
     }
 }

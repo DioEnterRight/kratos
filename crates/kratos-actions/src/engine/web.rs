@@ -674,28 +674,53 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-pub(crate) fn relay_poll(e: &CapabilityEngine) -> Result<Vec<(String, String, String)>> {
-    let (token, _) = telegram_creds(e)?;
-    let offset = e.ctx.memory.kv_get("relay:offset").ok().flatten().and_then(|v| v.as_i64());
-    let v = network::telegram_poll(&token, offset)?;
-    let allowed = &e.ctx.config.alerts.allowed_telegram_users;
-    let mut out = Vec::new();
-    let mut max_id = offset.unwrap_or(0) - 1;
-    for u in v["updates"].as_array().cloned().unwrap_or_default() {
-        let update_id = u["update_id"].as_i64().unwrap_or(0);
-        max_id = max_id.max(update_id);
+/// Older than this, a relayed command was meant for a moment that has passed.
+const RELAY_FRESH_SECS: i64 = 120;
+
+/// `(chat, user, text)` of one relayed command.
+type RelayMessage = (String, String, String);
+
+/// Commands from allow-listed users, split into fresh ones and ones that
+/// waited while KRATOS was off, plus the newest update id.
+fn sort_relay(updates: &[Value], allowed: &[String], now: i64) -> (Vec<RelayMessage>, Vec<RelayMessage>, Option<i64>) {
+    let (mut fresh, mut late) = (Vec::new(), Vec::new());
+    for u in updates {
         let user = u["user_id"].as_str().unwrap_or("").to_string();
         let username = u["username"].as_str().unwrap_or("").to_string();
         let text = u["text"].as_str().unwrap_or("").trim().to_string();
         let chat_id = u["chat_id"].as_str().unwrap_or("").to_string();
-        if relay_allowed(allowed, &user, &username) && relay_private_chat(&chat_id, &user) && !text.is_empty() {
-            out.push((chat_id, if username.is_empty() { user } else { username }, truncate(&text, 2000)));
+        if !relay_allowed(allowed, &user, &username) || !relay_private_chat(&chat_id, &user) || text.is_empty() {
+            continue;
         }
+        let waited = u["date"].as_i64().is_some_and(|sent| now - sent > RELAY_FRESH_SECS);
+        let message = (chat_id, if username.is_empty() { user } else { username }, truncate(&text, 2000));
+        let pile = if waited { &mut late } else { &mut fresh };
+        pile.push(message);
     }
-    if max_id >= 0 {
-        let _ = e.ctx.memory.kv_set("relay:offset", &json!(max_id + 1));
+    (fresh, late, updates.iter().filter_map(|u| u["update_id"].as_i64()).max())
+}
+
+pub(crate) fn relay_poll(e: &CapabilityEngine) -> Result<Vec<RelayMessage>> {
+    let (token, _) = telegram_creds(e)?;
+    let offset = e.ctx.memory.kv_get("relay:offset").ok().flatten().and_then(|v| v.as_i64());
+    let v = network::telegram_poll(&token, offset)?;
+    let updates = v["updates"].as_array().cloned().unwrap_or_default();
+    let (fresh, late, newest) = sort_relay(&updates, &e.ctx.config.alerts.allowed_telegram_users, kratos_core::unix_secs());
+    if let Some(id) = newest {
+        let _ = e.ctx.memory.kv_set("relay:offset", &json!(id + 1));
     }
-    Ok(out)
+    for (chat, user, text) in late {
+        let note = format!("\"{}\" came in while I was off, so I did not run it. Send it again if you still want it.", truncate(&text, 80));
+        e.ctx.bus.feed(
+            kratos_core::FeedKind::Info,
+            "Telegram relay",
+            format!("Skipped an old command from {user}: {}", truncate(&text, 80)),
+            None,
+            None,
+        );
+        let _ = network::telegram_send(&token, &chat, &note);
+    }
+    Ok(fresh)
 }
 
 pub(crate) fn relay_reply(e: &CapabilityEngine, chat_id: &str, text: &str) -> Result<()> {
@@ -733,10 +758,23 @@ pub fn relay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             outcome("Omni relay stopped.", json!({ "enabled": false }))
         }
         "poll" | "check" => {
-            let msgs = relay_poll(e)?;
+            if e.relay_enabled() {
+                return outcome("The relay is listening: commands run as they arrive.", json!({ "enabled": true }));
+            }
+            // Only a look: the offset stays, so nothing is used up.
+            let (token, _) = telegram_creds(e)?;
+            let offset = e.ctx.memory.kv_get("relay:offset").ok().flatten().and_then(|v| v.as_i64());
+            let v = network::telegram_poll(&token, offset)?;
+            let updates = v["updates"].as_array().cloned().unwrap_or_default();
+            let now = kratos_core::unix_secs();
+            let (fresh, late, _) = sort_relay(&updates, &e.ctx.config.alerts.allowed_telegram_users, now);
+            let row = |(c, u, t): &RelayMessage| json!({"chat": c, "user": u, "text": t});
             outcome(
-                format!("{} pending relay command(s).", msgs.len()),
-                json!(msgs.iter().map(|(c, u, t)| json!({"chat": c, "user": u, "text": t})).collect::<Vec<_>>()),
+                format!(
+                    "{} relay command(s) waiting. None of them ran: the relay is off, and what waits longer than two minutes is not run later.",
+                    fresh.len() + late.len()
+                ),
+                json!(fresh.iter().chain(&late).map(row).collect::<Vec<_>>()),
             )
         }
         other => Err(unknown_op("omni_telepathy", other, "status | poll | enable | disable")),
@@ -784,7 +822,7 @@ pub fn watchtower(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 urls.push(url.clone());
             }
             e.ctx.memory.kv_set(key, &json!(urls)).map_err(|x| KratosError::Other(x.to_string()))?;
-            outcome(format!("Watching {url}."), json!(urls))
+            outcome(format!("Saved {url}. I look at it when you ask me to check your sites; I don't watch it by myself."), json!(urls))
         }
         "remove" | "unwatch" => {
             let url = a.req("url")?;
@@ -794,7 +832,7 @@ pub fn watchtower(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             urls.retain(|u| u != &url && u != &normalized);
             e.ctx.memory.kv_set(key, &json!(urls)).map_err(|x| KratosError::Other(x.to_string()))?;
             outcome(
-                if urls.len() < before { format!("Stopped watching {url}.") } else { format!("{url} wasn't on the watchlist.") },
+                if urls.len() < before { format!("Removed {url} from the list.") } else { format!("{url} wasn't on the watchlist.") },
                 json!(urls),
             )
         }
@@ -802,7 +840,7 @@ pub fn watchtower(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             let urls = saved();
             outcome(
                 format!(
-                    "{} watched endpoint(s){}",
+                    "{} saved endpoint(s){}",
                     urls.len(),
                     if urls.is_empty() { ".".to_string() } else { format!(": {}.", urls.join(", ")) }
                 ),
@@ -841,9 +879,10 @@ pub fn flights(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             let ret = a.any_str(&["return_date", "return"]).unwrap_or_default();
             let adults = a.u64("adults").unwrap_or(1).clamp(1, 9);
             let q = format!(
-                "flights from {from} to {to}{}{}",
+                "flights from {from} to {to}{}{}{}",
                 if date.is_empty() { String::new() } else { format!(" on {date}") },
-                if ret.is_empty() { String::new() } else { format!(" returning {ret}") }
+                if ret.is_empty() { String::new() } else { format!(" returning {ret}") },
+                if adults == 1 { String::new() } else { format!(" for {adults} adults") }
             );
             let google = format!("https://www.google.com/travel/flights?q={}", network::encode_query(&q));
             let skyscanner = format!(
@@ -1150,6 +1189,15 @@ mod tests {
         assert!(probe.summary.starts_with("0 of 1 endpoints healthy"), "{}", probe.summary);
         let removed = e.invoke("cloud_watchtower", &json!({"op": "remove", "url": "example.com"}));
         assert_eq!(removed.data, json!([]));
+    }
+
+    #[test]
+    fn commands_that_waited_while_the_pc_was_off_do_not_run() {
+        let msg = |id: i64, user: &str, sent: i64| json!({"update_id": id, "chat_id": user, "user_id": user, "username": null, "text": "lock the pc", "date": sent});
+        let updates = [msg(7, "42", 1_000), msg(8, "42", 9_990), msg(9, "13", 9_990)];
+        let (fresh, late, newest) = sort_relay(&updates, &["42".to_string()], 10_000);
+        assert_eq!((fresh.len(), late.len(), newest), (1, 1, Some(9)));
+        assert_eq!(sort_relay(&[], &[], 0).2, None);
     }
 
     #[test]

@@ -293,7 +293,7 @@ fn strip_tags(s: &str) -> String {
 
 pub fn network_audit(url: Option<&str>) -> Result<Value> {
     let mut out = json!({});
-    let table = listening_sockets();
+    let table = listening_sockets()?;
     out["listening"] = json!(table.clone());
     out["listening_count"] = json!(table.len());
     if let Some(url) = url.filter(|u| !u.is_empty()) {
@@ -316,7 +316,7 @@ pub fn network_audit(url: Option<&str>) -> Result<Value> {
     Ok(out)
 }
 
-pub fn listening_sockets() -> Vec<Value> {
+pub fn listening_sockets() -> Result<Vec<Value>> {
     #[cfg(target_os = "linux")]
     {
         let mut rows = Vec::new();
@@ -333,32 +333,44 @@ pub fn listening_sockets() -> Vec<Value> {
         }
         rows.sort_by_key(|r| r["port"].as_u64().unwrap_or(0));
         rows.dedup_by(|a, b| a["proto"] == b["proto"] && a["port"] == b["port"] && a["address"] == b["address"]);
-        rows
+        Ok(rows)
     }
     #[cfg(target_os = "windows")]
     {
         let mut cmd = std::process::Command::new("netstat");
-        cmd.args(["-ano", "-p", "TCP"]);
+        cmd.arg("-ano");
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
-        let Ok(output) = cmd.output() else { return Vec::new() };
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut rows = Vec::new();
-        for line in text.lines() {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 5 && cols[0].eq_ignore_ascii_case("TCP") && cols[3].eq_ignore_ascii_case("LISTENING") {
-                let (addr, port) = split_host_port(cols[1]);
-                rows.push(
-                    json!({"proto": "tcp", "address": addr, "port": port, "pid": cols[4].parse::<u32>().unwrap_or(0), "state": "listen"}),
-                );
-            }
+        let output = cmd.output().map_err(|e| KratosError::Backend(format!("cannot read the socket table: {e}")))?;
+        if !output.status.success() {
+            return Err(KratosError::Backend("Windows did not return its socket table".into()));
         }
-        rows
+        Ok(parse_netstat(&String::from_utf8_lossy(&output.stdout)))
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        Vec::new()
+        Err(KratosError::NotConfigured("no socket table on this system".into()))
     }
+}
+
+/// Listening TCP sockets (IPv4 and IPv6) in `netstat -ano` output. The state
+/// column is translated on localised Windows, so a listener is told by its
+/// remote end: address and port 0.
+#[cfg(any(target_os = "windows", test))]
+fn parse_netstat(text: &str) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 || !cols[0].eq_ignore_ascii_case("TCP") || !matches!(cols[2], "0.0.0.0:0" | "[::]:0") {
+            continue;
+        }
+        let (addr, port) = split_host_port(cols[1]);
+        let pid = cols.last().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
+        let proto = if addr.starts_with('[') { "tcp6" } else { "tcp" };
+        rows.push(json!({"proto": proto, "address": addr, "port": port, "pid": pid, "state": "listen"}));
+    }
+    rows.sort_by_key(|r| r["port"].as_u64().unwrap_or(0));
+    rows
 }
 
 #[cfg(target_os = "linux")]
@@ -429,14 +441,16 @@ pub fn scan_lan(subnet: Option<&str>, ports: &[u16], timeout_ms: u64, max_hosts:
                 let mut host = 1usize + worker;
                 while host <= host_count {
                     let ip = Ipv4Addr::from(base_num + host as u32);
-                    let mut open = Vec::new();
+                    let (mut open, mut refused) = (Vec::new(), false);
                     for &port in ports {
                         let addr = SocketAddr::new(IpAddr::V4(ip), port);
-                        if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-                            open.push(port);
+                        match TcpStream::connect_timeout(&addr, timeout) {
+                            Ok(_) => open.push(port),
+                            // Something is there to say no. (All of 127.x is this PC.)
+                            Err(e) => refused |= e.kind() == std::io::ErrorKind::ConnectionRefused && !ip.is_loopback(),
                         }
                     }
-                    if !open.is_empty() {
+                    if refused || !open.is_empty() {
                         if let Ok(mut guard) = found.lock() {
                             guard.push(json!({"ip": ip.to_string(), "open_ports": open}));
                         }
@@ -446,27 +460,60 @@ pub fn scan_lan(subnet: Option<&str>, ports: &[u16], timeout_ms: u64, max_hosts:
             });
         }
     });
-    let mut hosts = found.into_inner().unwrap_or_default();
-    hosts.sort_by_key(|h| h["ip"].as_str().unwrap_or("").to_string());
-    Ok(
-        json!({"subnet": format!("{base}/24"), "hosts_scanned": host_count, "ports": ports, "hosts": hosts, "host_count": hosts.len(), "arp": arp_table()}),
-    )
+    // Phones, TVs and most smart devices keep every port closed and silent, but
+    // the sweep made Windows ask each address for its hardware address.
+    let hosts = merge_neighbours(found.into_inner().unwrap_or_default(), &neighbours(), base);
+    Ok(json!({"subnet": format!("{base}/24"), "hosts_scanned": host_count, "ports": ports, "hosts": hosts, "host_count": hosts.len()}))
 }
 
-pub(crate) fn arp_table() -> Vec<String> {
+/// Probed hosts plus everything in the neighbour table on the same /24, by address.
+fn merge_neighbours(hosts: Vec<Value>, neighbours: &[(Ipv4Addr, String)], base: Ipv4Addr) -> Vec<Value> {
+    let mut all = std::collections::BTreeMap::new();
+    for h in hosts {
+        if let Some(ip) = h["ip"].as_str().and_then(|ip| ip.parse::<Ipv4Addr>().ok()) {
+            all.insert(ip, h);
+        }
+    }
+    for (ip, mac) in neighbours.iter().filter(|(ip, _)| ip.octets()[..3] == base.octets()[..3]) {
+        let row = all.entry(*ip).or_insert_with(|| json!({"ip": ip.to_string(), "open_ports": []}));
+        row["mac"] = json!(mac);
+    }
+    all.into_values().collect()
+}
+
+/// Devices in this PC's neighbour (ARP) table.
+pub fn neighbours() -> Vec<(Ipv4Addr, String)> {
     #[cfg(target_os = "linux")]
     if let Ok(text) = std::fs::read_to_string("/proc/net/arp") {
-        return text
-            .lines()
-            .skip(1)
-            .filter(|l| !l.contains("00:00:00:00:00:00"))
-            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-            .collect();
+        return parse_neighbours(&text);
     }
     let command = if cfg!(target_os = "windows") { "arp -a" } else { "arp -an" };
-    crate::host::run_shell_portable(command, None, Duration::from_secs(4))
-        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).take(80).map(str::to_string).collect())
-        .unwrap_or_default()
+    crate::host::run_shell_portable(command, None, Duration::from_secs(4)).map(|s| parse_neighbours(&s)).unwrap_or_default()
+}
+
+/// Address and hardware address of every line that has both, without
+/// broadcast, multicast and unanswered entries. Works on localised output.
+fn parse_neighbours(text: &str) -> Vec<(Ipv4Addr, String)> {
+    let mac_of = |word: &str| {
+        let mac = word.replace('-', ":").to_ascii_lowercase();
+        let parts: Vec<&str> = mac.split(':').collect();
+        let real = parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()));
+        // the lowest bit of the first byte marks group addresses
+        let group = u8::from_str_radix(parts[0], 16).is_ok_and(|b| b & 1 == 1);
+        (real && !group && mac != "00:00:00:00:00:00").then_some(mac)
+    };
+    let mut rows: Vec<(Ipv4Addr, String)> = text
+        .lines()
+        .filter_map(|line| {
+            let words = || line.split_whitespace().map(|w| w.trim_matches(['(', ')']));
+            let ip = words().find_map(|w| w.parse::<Ipv4Addr>().ok())?;
+            let mac = words().find_map(mac_of)?;
+            (!ip.is_multicast() && !ip.is_broadcast()).then_some((ip, mac))
+        })
+        .collect();
+    rows.sort();
+    rows.dedup_by_key(|r| r.0);
+    rows
 }
 
 pub fn airspace(hooks: &dyn PlatformHooks) -> Result<Value> {
@@ -576,6 +623,35 @@ pub fn telegram_send(token: &str, chat_id: &str, text: &str) -> Result<Value> {
     Ok(json!({"sent": true, "message_id": v["result"]["message_id"]}))
 }
 
+/// Send a PNG with a caption.
+pub fn telegram_photo(token: &str, chat_id: &str, caption: &str, png: Vec<u8>) -> Result<Value> {
+    if token.is_empty() || chat_id.is_empty() {
+        return Err(KratosError::NotConfigured("set KRATOS_TELEGRAM_BOT_TOKEN and KRATOS_TELEGRAM_CHAT_ID".into()));
+    }
+    let part = reqwest::blocking::multipart::Part::bytes(png)
+        .file_name("sentry.png")
+        .mime_str("image/png")
+        .map_err(|e| KratosError::Other(e.to_string()))?;
+    let form = reqwest::blocking::multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .text("caption", truncate(caption, 900))
+        .part("photo", part);
+    let v: Value = client(Duration::from_secs(30))?
+        .post(public(&format!("https://api.telegram.org/bot{token}/sendPhoto")))
+        .multipart(form)
+        .send()
+        .and_then(|r| r.json())
+        // reqwest errors print their URL, and this URL carries the bot token.
+        .map_err(|e| KratosError::Backend(format!("Telegram picture failed: {}", e.without_url())))?;
+    if v["ok"].as_bool() != Some(true) {
+        return Err(KratosError::Backend(format!(
+            "Telegram rejected the picture: {}",
+            v["description"].as_str().unwrap_or("unknown error")
+        )));
+    }
+    Ok(json!({"sent": true, "message_id": v["result"]["message_id"]}))
+}
+
 pub fn telegram_poll(token: &str, offset: Option<i64>) -> Result<Value> {
     if token.is_empty() {
         return Err(KratosError::NotConfigured("Telegram bot token is not configured".into()));
@@ -600,6 +676,7 @@ pub fn telegram_poll(token: &str, offset: Option<i64>) -> Result<Value> {
                     let m = &u["message"];
                     json!({
                         "update_id": u["update_id"],
+                        "date": m["date"],
                         "chat_id": m["chat"]["id"].to_string().trim_matches('"'),
                         "user_id": m["from"]["id"].to_string().trim_matches('"'),
                         "username": m["from"]["username"],
@@ -823,5 +900,27 @@ mod tests {
         let out = scan_lan(Some("127.0.0"), &[port], 120, 2).unwrap();
         assert_eq!(out["host_count"], 1);
         assert_eq!(out["hosts"][0]["ip"], "127.0.0.1");
+    }
+
+    #[test]
+    fn listeners_are_found_on_a_localised_windows_and_over_ipv6() {
+        let text = "\nAktive Verbindungen\n\n  Proto  Lokale Adresse  Remoteadresse  Status  PID\n  TCP    0.0.0.0:135    0.0.0.0:0    ABH\u{d6}REN    1234\n  TCP    [::]:445    [::]:0    ABH\u{d6}REN    4\n  TCP    10.0.0.5:50000    1.2.3.4:443    HERGESTELLT    77\n  UDP    0.0.0.0:53    *:*    9\n";
+        let rows = parse_netstat(text);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0]["port"].as_u64(), rows[0]["pid"].as_u64()), (Some(135), Some(1234)));
+        assert_eq!(rows[1]["proto"], "tcp6");
+    }
+
+    #[test]
+    fn silent_devices_count_through_the_neighbour_table() {
+        let text = "Interface: 192.168.1.5 --- 0x7\n  Internet Address      Physical Address      Type\n  192.168.1.1           aa-bb-cc-00-11-22     dynamic\n  192.168.1.40          a2-00-00-00-00-01     dynamic\n  192.168.1.255         ff-ff-ff-ff-ff-ff     static\n  224.0.0.22            01-00-5e-00-00-16     static\n  10.0.0.9              aa-bb-cc-00-11-33     dynamic\n";
+        let seen = parse_neighbours(text);
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        let probed = vec![json!({"ip": "192.168.1.1", "open_ports": [80]}), json!({"ip": "192.168.1.9", "open_ports": []})];
+        let all = merge_neighbours(probed, &seen, Ipv4Addr::new(192, 168, 1, 0));
+        let ips: Vec<&str> = all.iter().filter_map(|h| h["ip"].as_str()).collect();
+        assert_eq!(ips, ["192.168.1.1", "192.168.1.9", "192.168.1.40"]);
+        assert_eq!(all[0]["mac"], "aa:bb:cc:00:11:22");
+        assert_eq!(parse_neighbours("? (192.168.1.7) at aa:bb:cc:00:11:44 [ether] on eth0").len(), 1);
     }
 }

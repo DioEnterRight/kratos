@@ -786,6 +786,8 @@ impl KratosRuntime {
 
     /// Start the HUD session workers and the boot sequence.
     pub fn start(self: &Arc<Self>, commands: Receiver<HudCommand>, opts: StartOptions) {
+        // an overdrive the last run could not end (crash, power cut)
+        self.engine.restore_power_plan();
         let (jobs_tx, jobs_rx) = channel::<Job>();
         self.spawn("dispatch", move |rt| rt.dispatch_loop(commands, jobs_tx));
         self.spawn("agent", move |rt| rt.agent_loop(jobs_rx));
@@ -1354,6 +1356,7 @@ impl KratosRuntime {
             voice.send(VoiceCommand::Shutdown);
         }
         self.agent.engine.connectors().shutdown();
+        self.engine.restore_power_plan();
         tracing::info!("runtime shutting down");
     }
 
@@ -1925,7 +1928,7 @@ impl VitalsSentinel {
             ))
         } else if self.hot_memory >= self.samples_needed {
             Some(format!(
-                "Memory pressure: {:.0}% in use for {} seconds. Closing a heavy app or a working-set trim will help.",
+                "Memory pressure: {:.0}% in use for {} seconds. Closing a heavy app will help.",
                 memory * 100.0,
                 Self::WINDOW.as_secs()
             ))

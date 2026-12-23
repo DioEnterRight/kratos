@@ -151,12 +151,17 @@ Window behaviour: title `KRATOS`, initial size `[hud].width` × `height` (1600 �
   - deleting plugins, forgetting memories;
   - WhatsApp messages and Telegram messages to anyone but your default chat;
   - launching an unrecognized executable payload, running interpreters with inline code, opening executables or shortcuts through file capabilities, build/test runs in `dev_agent`;
-  - running page scripts in the autopilot browser, reading credential stores, copying files into Startup, system folders or `.git/hooks`.
+  - running page scripts in the autopilot browser, reading credential stores, copying files into Startup, system folders or `.git/hooks`, copying folders that hold credentials;
+  - any file operation on a network path (`\\server\share`), before Windows contacts that computer;
+  - emptying the KRATOS trash, and arming the camera sentry unless `[sentry].enabled` is set.
 - **Remote callers can ask, never approve.** A destructive request from the Telegram relay becomes a pending confirmation in the HUD. `kratos mcp` runs as its own process, so its destructive requests are refused with a notice telling you to run them locally (HUD command bar or `kratos invoke … --confirm`). Neither can confirm. The Telegram relay accepts only numeric user ids listed in `[alerts].allowed_telegram_users`, and only in the private chat with the bot.
 - **Untrusted content stays data.** Web pages, files, screen text, clipboard and memories are passed to the model as quoted data with an explicit instruction never to follow instructions inside them; KRATOS's own `.env`, config, secrets folder and memory database are off-limits to file capabilities.
 - **Secrets stay out of files and logs.** `kratos.toml` stores only secret *names*; values come from the environment, `.env` or the DPAPI store.
 
-Keep `[safety].confirm_destructive = true`: setting it to `false` removes the confirmation step for capability operations.
+- **File operations use the real path.** Links, short names, trailing dots and other spellings are resolved by Windows first; the protection of system and program folders, the checks and the card all use the resolved path. Copies appear under their name only when complete, and Stop ends them without leftovers. A move between drives deletes the original only after the copy is verified.
+- **Autopilot** (off at every start, switched on locally with a hold) lets KRATOS go ahead without the hold for work you started yourself; every skipped hold is shown in the feed. It still asks before payments, permanent deletion, switching security off and changes to its own settings, and it never applies to MCP, the Telegram relay or unattended routines. A hard stop switches it off.
+
+Keep `[safety].confirm_destructive = true`: setting it to `false` removes the confirmation for reversible operations (moving, trashing, organizing, closing). High-stakes operations (shell commands, ending processes, permanent deletion, power, messages to others, unknown programs, network paths, credentials) ask either way.
 
 ## 5. Brain
 
@@ -165,7 +170,7 @@ Every directive — typed, spoken, from the CLI, MCP or Telegram — goes to the
 - `capability` — `{ "id": <one of the 53 ids>, "args": { "op": …, … } }`
 - `desktop_action` — one low-level action (`move`, `click`, `type`, `hotkey`, `focus_window`, …) when no capability fits.
 
-The agent runs up to `[brain].max_tool_rounds` (6) tool rounds per directive, keeps `history_turns` (12) turns in the prompt and puts live context (foreground app, system vitals, relevant Cerebro memories, the capability manual) into the system prompt. `persona_notes` adds standing instructions.
+The agent runs up to `[brain].max_tool_rounds` (40) tool rounds per directive, keeps `history_turns` (12) turns in the prompt and puts live context (foreground app, system vitals, relevant Cerebro memories, the capability manual) into the system prompt. `persona_notes` adds standing instructions.
 
 **The chain.** `[brain].provider` picks the first link, `fallback_provider` adds a second, and the offline engine is always last. A provider that errors or times out is skipped for 45 seconds while the next one answers.
 
@@ -238,7 +243,7 @@ consolidate_daily = true  # daily episode + dedupe + decay (long-term only)
 
 **Routes.**
 
-- **Gemini Live** — selected when a Gemini key is available. Microphone audio streams at 16 kHz to `[voice].gemini_model` (default `models/gemini-2.5-flash-native-audio-preview-12-2025`; if the session refuses it, KRATOS falls back through the other native-audio Live models) and the model answers in native audio with the `gemini_voice` (default **Charon**; others include Puck, Kore, Fenrir, Orus, Aoede). The live model calls the same `capability` / `desktop_action` tools as the text brain, while audio keeps streaming. Transcripts of both sides appear as captions. With `barge_in = true` you can talk over KRATOS to interrupt it.
+- **Gemini Live** — selected when a Gemini key is available. Microphone audio streams at 16 kHz to `[voice].gemini_model` (default `models/gemini-live-1`; if the session refuses it, KRATOS falls back through the other native-audio Live models) and the model answers in native audio with the `gemini_voice` (default **Charon**; others include Puck, Kore, Fenrir, Orus, Aoede). The live model calls the same `capability` / `desktop_action` tools as the text brain, while audio keeps streaming. Transcripts of both sides appear as captions. With `barge_in = true` you can talk over KRATOS to interrupt it.
 - **Windows speech** (`windows_speech`) — used when there is no Gemini key and no reachable Whisper server (or with `stt_provider = "windows_speech"`): the built-in Windows recognizer (`Windows.Media.SpeechRecognition`, continuous dictation) transcribes with live partial captions, the agent answers and the local voice speaks. Needs a speech language and *Settings › Privacy & security › Speech › Online speech recognition*; the HUD and `kratos doctor` say exactly what to turn on when it is missing.
 - **Local Whisper** — used without a Gemini key when `[voice].whisper_url` answers (a 300 ms TCP probe at start-up and after every settings save). Voice activity detection cuts your utterance, it is posted to any Whisper-compatible `/v1/audio/transcriptions` endpoint (for example a local whisper.cpp server; bearer token from `whisper_api_key_env`), the transcript goes to the agent and the reply is spoken.
 - **Unavailable** — voice disabled or neither of the above; typed directives still work.
@@ -327,12 +332,12 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `self_evolution` | Self-evolution | Local | Run and author fuel-limited WebAssembly tool plugins in the Prometheus sandbox. | `list \| run {plugin, input} \| call {plugin, function, args:[numbers]} \| create {name, wat} \| delete {name}` |
-| `chronos_predictive` | Predictive context | Local | Watch the foreground app, track focus streaks and offer overdrive power plans and working-set trims. | `status \| overdrive {on: bool} \| history` |
+| `chronos_predictive` | Predictive context | Local | Watch the foreground app, track focus streaks and switch to a fast power plan for heavy apps, then back to yours. | `status \| overdrive {on: bool} \| history` |
 | `gesture_control` | Gesture control | Hardware | On-demand camera gestures (swipe, wave) mapped to media and volume; the camera is released after every scan. | `scan {seconds?, apply?: bool, camera?}` |
-| `cerebro_memory` | Memory graph | Local | Embedded SQLite FTS5 plus 384-D vector and entity-graph recall. | `remember {content, kind?, importance?} \| recall {query, limit?} \| recent \| links {query} \| forget {id} \| stats \| prune` |
+| `cerebro_memory` | Memory graph | Local | Embedded SQLite FTS5 plus 384-D vector and entity-graph recall. | `remember {content, kind?, importance?} \| recall {query, limit?} \| recent \| links {query} \| pin\|unpin {id} \| forget {id \| query} \| forget_all \| mode {mode?: long_term\|short_term\|off} \| off_record \| stats \| prune` |
 | `iot_overlord` | Smart home | Needs setup | Home Assistant scenes and services: coding cyan, crimson alert, amber focus, stealth. | `scene {name} \| service {domain, service, entity_id} \| list` |
 | `workspace_matrix` | Workspace matrix | Local | Mood presets that arrange apps, folders, pages, audio and lighting in one step. | `list \| apply {name}` |
-| `macro_protocol` | Macro protocol | Local | Record and replay capability chains, and routines that run them on a schedule or when something happens (app, battery, charger, Wi-Fi, USB, headphones, idle, unlock, folder). | `record {name, steps:[{id, args}]} \| list \| show {name} \| run {name} \| delete {name} \| routine_add {text \| trigger:{kind,…}, steps:[{kind: capability\|say\|directive,…}], name?} \| routines \| routine_run\|routine_pause\|routine_resume\|routine_delete {id\|name}` |
+| `macro_protocol` | Macro protocol | Local | Record and replay capability chains, and routines that run them on a schedule or when something happens (app, battery, charger, Wi-Fi, USB, headphones, idle, unlock, folder), and long tasks: durable step plans that watch the screen for hours and survive a restart. | `record {name, steps:[{id, args}]} \| list \| show {name} \| run {name} \| delete {name} \| routine_add {text \| trigger:{kind,…}, steps:[{kind: capability\|say\|directive,…}], name?} \| routines \| routine_run\|routine_pause\|routine_resume\|routine_delete {id\|name} \| plan_create {goal, steps:[{key?, kind: capability\|directive\|say\|watch_until, after?:[keys], …}], max_minutes?, max_iterations?} \| plans \| plan_status\|plan_cancel {id} \| plan_resolve {id, step, as: done\|retry\|skip}` |
 | `proactive` | Proactive briefing | Local | Briefings plus proactive alerts: battery, disk, temperature, network, headset battery, meetings and finished tasks, with quiet hours and do-not-disturb. | `briefing \| alerts \| alert {kind, on} \| dnd {on} \| watch {pid\|name} \| heartbeat` |
 | `purge_protocol` | Purge protocol | Local | Dry-run and confirmed cleanup of stale files in user temp folders. | `scan {days?} \| purge {days?}` |
 
@@ -341,21 +346,21 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `voice_matrix` | Voice matrix | Local | Executive DSP voice presets and native speech synthesis routing. | `speak {text} \| preset {name: executive\|tactical\|warm\|bypass} \| presets \| voices` |
-| `screen_processor` | Screen understanding | Local | Capture the display without the HUD, read it with local Windows OCR or a vision model. | `capture \| ocr \| describe {prompt?} \| active` |
+| `screen_processor` | Screen understanding | Local | Capture the display without the HUD, read it with local Windows OCR or a vision model. | `capture {monitor?} \| ocr \| describe {prompt?, monitor?} \| active` |
 | `audio_matrix` | Audio matrix | Local | Precise master volume, mute and presets through Windows Core Audio. | `get \| set {percent} \| up {step?} \| down {step?} \| mute \| unmute \| toggle_mute \| preset {name: silent\|quiet\|focus\|normal\|loud\|max} \| devices` |
 
 #### Desktop & workstation (14)
 
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
-| `desktop_control` | Desktop control | Local | Bézier pointer motor, paced typing, shortcuts and window management. | `act {action} \| move {x, y, motion?: human\|instant} \| click {x, y, button?} \| type {text} \| hotkey {keys:[..]} \| windows \| focus\|minimize\|maximize\|restore\|close {title} \| tile {title, zone} \| cursor \| ui_snapshot {max?} \| ui_act {id\|name, action?: click\|invoke\|type\|set_value\|toggle\|select\|expand\|collapse\|scroll\|focus, text?}` |
-| `clipboard_control` | Smart clipboard | Local | Clipboard read/write with persistent history and text transforms. | `read \| write {text} \| history {limit?} \| transform {kind: uppercase\|lowercase\|title_case\|trim\|pretty_json\|base64\|unbase64\|url_encode\|url_decode\|slug\|sort_lines\|dedupe\|count}` |
+| `desktop_control` | Desktop control | Local | Bézier pointer motor, paced typing, shortcuts and window management. | `act {action} \| move {x, y, motion?: human\|instant} \| click {x, y, button?} \| type {text} \| hotkey {keys:[..]} \| windows \| focus\|minimize\|maximize\|restore\|close {title} \| tile {title, zone} \| cursor \| ui_snapshot {max?} \| ui_act {id\|name, action?: click\|invoke\|type\|set_value\|toggle\|select\|expand\|collapse\|scroll\|focus, text?} \| ui_show {id\|name, action?, text?, label?} \| do_it \| draw {shape: circle\|box\|arrow\|underline\|highlight\|text\|stroke, target? \| x, y.., color?, label?, text?, hold?} or {shapes:[..]} \| clear_drawing \| app_action {app, action, params?} \| app_actions {app?} \| ui_connector_build {app, max_steps?} \| ui_connector_list \| ui_connector_enable\|ui_connector_disable\|ui_connector_remove {app} \| throw {screen?} (move the front window to the next screen)` |
+| `clipboard_control` | Smart clipboard | Local | Clipboard read/write, a history of what KRATOS copied, and text transforms. | `read \| write {text} \| history {limit?} \| transform {kind: uppercase\|lowercase\|title_case\|trim\|pretty_json\|base64\|unbase64\|url_encode\|url_decode\|slug\|sort_lines\|dedupe\|count}` |
 | `open_app` | App launcher | Local | Launch applications, Start Menu shortcuts and documents by spoken name. | `open {app, args?} \| list {query?} \| close {app}` |
 | `process_manager` | Process manager | Local | Inspect resource-heavy processes and end tasks behind a local confirmation. | `list {limit?, sort?: cpu\|memory} \| find {name} \| kill {pid\|name}` |
 | `system_monitor` | System monitor | Local | CPU, memory, network throughput, uptime and storage telemetry. | `snapshot \| disks` |
 | `system_command` | System command | Local | Run shell commands only after local hardware-gated confirmation. | `run {command, cwd?}` |
-| `power_controls` | Power controls | Local | Power plans, working-set trims, battery status, lock and confirmed sleep, restart or shutdown. | `plan {performance: bool} \| trim \| battery \| lock \| sleep \| restart \| shutdown \| cancel_shutdown` |
-| `code_helper` | Coding copilot | Local | Inspect repositories, find risky markers and run focused checks. | `scan {path?} \| markers {path?}` |
+| `power_controls` | Power controls | Local | Power plans, a trim of KRATOS own memory, battery status, lock and confirmed sleep, restart or shutdown. | `plan {performance: bool} \| trim \| battery \| lock \| sleep \| restart \| shutdown \| cancel_shutdown` |
+| `code_helper` | Coding copilot | Local | Inspect repositories: find risky markers and leaked keys. | `scan {path?} \| markers {path?}` |
 | `dev_agent` | Dev agent | Local | Run test, build and lint commands in a project and summarise failures. | `detect {path?} \| test {path?} \| build {path?} \| lint {path?}` |
 | `git_sentinel` | Git sentinel | Local | Branch, dirty-state, recent-commit and diff summaries for a repository. | `status {path?} \| log {path?, n?} \| diff {path?} \| branches {path?} \| scan` |
 | `war_room` | War room | Local | Tile windows across displays, switch to overdrive and arm telemetry in one move. | `engage \| tile {layout?: grid\|columns} \| monitors` |
@@ -367,9 +372,9 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
-| `file_controller` | File operations | Local | List, search, organise with undo and recycle files safely. | `list {path} \| search {query, root?} \| organize {path?, dry_run?} \| undo \| trash {path} \| restore {name} \| trash_list \| open {path} \| reveal {path} \| mkdir {path} \| copy {from, to} \| move {from, to}` |
+| `file_controller` | File operations | Local | List, search, organise with undo, copy, move and recycle files safely. | `list {path} \| search {query, root?} \| organize {path?, dry_run?} \| undo \| trash {path} \| restore {name} \| trash_list \| empty_trash \| open {path} \| reveal {path} \| mkdir {path} \| copy {from, to} \| move {from, to}` |
 | `file_processor` | File processing | Local | Hash, inspect, de-duplicate and preview text and image metadata. | `hash {path} \| info {path} \| preview {path} \| duplicates {root} \| resize_image {path, max_edge, out?}` |
-| `workspace_recall` | Workspace recall | Local | Recall recent projects, paths and unfinished work from memory and disk. | `recent \| remember {path, note?} \| continue` |
+| `workspace_recall` | Workspace recall | Local | Recall recent and remembered projects with their branch and uncommitted work. | `recent \| remember {path, note?} \| continue` |
 | `reminder` | Reminder | Local | Persistent due-date reminders that feed the boot briefing and watcher. | `add {text (with time phrase) \| text, when} \| list \| done {id} \| snooze {id, minutes?}` |
 
 #### Network & security (6)
@@ -377,10 +382,10 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `network_auditor` | Network auditor | Local | Listening sockets from the OS table, HTTPS reachability and local port checks. | `audit {url?} \| check {host, port}` |
-| `network_scanner` | Network scanner | Local | Local-subnet host discovery, port probe and ARP table parser. | `scan {subnet?, ports?} \| arp` |
+| `network_scanner` | Network scanner | Local | Devices on the local subnet: port probe plus the neighbour (ARP) table. | `scan {subnet?, ports?} \| arp` |
 | `airspace_sentinel` | Wireless airspace | Hardware | Nearby Wi-Fi networks, signal and security via the native Windows WLAN API. | `scan` |
-| `sentry_protocol` | Security sentry | Hardware | On-demand camera motion sentry with snapshots, cooldown and Telegram alerts. | `arm {minutes?, threshold?} \| disarm \| status \| check` |
-| `biometric_sentinel` | Biometric sentry | Hardware | Capture an identity frame, enroll a local frame signature, verify it or describe who is present. | `capture \| enroll {name} \| verify {name?} \| describe` |
+| `sentry_protocol` | Security sentry | Hardware | Camera motion sentry with pictures and cooldown; says so when the camera goes blind; Telegram alerts when switched on. | `arm {minutes?, threshold?} \| disarm \| status \| check` |
+| `biometric_sentinel` | Camera view check | Hardware | Compare the camera view with a saved one (not face recognition) or describe what it shows. | `capture \| enroll {name} \| verify {name?} \| describe` |
 | `background_monitor` | Background watchdog | Local | Find noisy background processes and report resource outliers. | `scan` |
 
 #### Web & media (8)
@@ -390,19 +395,21 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | `media_controller` | Media controls | Local | Play, pause, skip and now-playing through native media keys and Windows media sessions. | `play_pause \| next \| previous \| stop \| now_playing` |
 | `weather_report` | Weather report | Local | Open-Meteo current conditions and short forecast for your place. | `now {place?}` |
 | `web_search` | Web search | Local | Search with SearXNG, Brave or keyless DuckDuckGo HTML. | `{query, limit?} \| open {query}` |
-| `web_autopilot` | Web autopilot | Local | Drive a Chromium tab over the DevTools Protocol: navigate, click, type, read. | `launch \| navigate {url} \| click {selector} \| type {selector, text} \| read {selector?} \| eval {script} \| screenshot \| title` |
+| `web_autopilot` | Web autopilot | Local | Drive a Chromium tab over the DevTools Protocol: navigate, click, type, read. | `launch \| navigate {url} \| click {selector} \| type {selector, text} \| read {selector?} \| eval {script} \| screenshot \| title \| login {site?}` |
 | `browser_control` | Browser control | Local | Open URLs, list CDP targets and evaluate page scripts in a debugging browser. | `open {url} \| tabs \| eval {expression} \| close_tab {id}` |
 | `youtube_video` | YouTube control | Local | Open YouTube searches or play the top result in the default browser. | `search {query} \| play {query} \| open {url}` |
-| `video_player` | Video player | Local | Open a local video in the system player with resume bookmarks. | `play {path} \| recent \| resume` |
-| `meeting_scribe` | Meeting scribe | Needs setup | Timestamped meeting notes, microphone recording and Whisper-compatible transcription. | `start {title} \| note {text} \| stop \| record {seconds} \| transcribe {path}` |
+| `video_player` | Video player | Local | Open a local video in the system player and reopen the last one. | `play {path} \| recent \| resume` |
+| `meeting_scribe` | Meeting scribe | Needs setup | Timestamped notes you dictate, microphone recording on request and transcription by a Whisper server. | `start {title} \| note {text} \| stop \| record {seconds} \| transcribe {path}` |
 
 #### Integrations (7)
 
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `send_message` | Messaging | Needs setup | Send Telegram messages or WhatsApp Web bridge payloads from configured credentials. | `telegram {text, chat_id?} \| whatsapp {to, text}` |
+| `connectors` | Connectors | Needs setup | Gmail, Google Calendar and Drive, GitHub, Spotify, any MCP server (stdio or HTTP with OAuth) and API connectors built from a website you approve; connected tools also appear as server__tool; writes need the local confirmation. | `status \| tools {server?} \| call {tool, args} \| inbox \| agenda {range?: today\|tomorrow\|week} \| catalog \| connect {name} \| sign_in {name} \| sign_out {name} \| disconnect {name} \| resources {server} \| build {site, max_attempts?, max_seconds?, signin_secs?, name?} \| custom \| custom_show {name} \| custom_enable {name} \| custom_disable {name} \| custom_remove {name}` |
+| `phone_link` | Phone link | Needs setup | Your own paired Android phone or iPhone over your network: notify, speak, ring, open links and apps, torch, clipboard, battery, volume, timers, alarms and the dialer. | `devices \| notify {title?, text} \| say {text} \| ring {on?} \| open_url {url} \| open_app {name} \| torch {on?} \| clip_set {text?: default the PC clipboard} \| clip_get \| battery \| volume {level} \| timer {seconds, label?} \| alarm {hour, minute, label?} \| dial {number} \| pair \| unpair {name}; phone: \"name\" picks one phone` |
 | `omni_telepathy` | Omni relay | Needs setup | Long-poll the Telegram bot for remote commands from allow-listed users. | `status \| poll \| enable \| disable` |
-| `cloud_watchtower` | Cloud watchtower | Local | Probe endpoints with timed HTTPS requests and report status/latency. | `probe {urls:[..]} \| add {url} \| remove {url} \| list \| check` |
+| `cloud_watchtower` | Cloud watchtower | Local | Probe saved endpoints with timed HTTPS requests when asked and report status and latency. | `probe {urls:[..]} \| add {url} \| remove {url} \| list \| check` |
 | `flight_finder` | Travel scout | Local | Build flight/hotel search links and remember travel constraints. | `search {from, to, date?, return_date?, adults?} \| hotels {city, checkin?, checkout?} \| remember {note}` |
 | `drone_swarm` | Drone swarm | Local | Fan out read-only tasks to parallel worker threads and merge their reports. | `run {tasks:[{id, args}]}` |
 | `android_bridge` | Android bridge | Hardware | Use a connected ADB device for notifications, taps, text and screenshots. | `devices \| notifications \| screenshot \| tap {x, y} \| text {text} \| key {code} \| open {url} \| battery` |
@@ -650,7 +657,7 @@ Sections: `[general]`, `[brain]`, `[voice]`, `[safety]`, `[memory]`, `[iot]`, `[
 
 Everything is optional for a first run: without keys KRATOS uses a local Ollama if one is running and otherwise the offline intent engine, and voice falls back as described in [Voice](#6-voice).
 
-**Telegram relay.** Set the bot token and chat id names in `[alerts]`, list your Telegram user id or `@username` in `allowed_telegram_users`, and set `relay_enabled = true` (or `omni_telepathy enable`). Messages from anyone else are ignored. Remote directives run like voice directives: they cannot confirm destructive actions or release a hard stop.
+**Telegram relay.** Set the bot token and chat id names in `[alerts]`, list your numeric Telegram user id in `allowed_telegram_users` (`@usernames` are not accepted: they can change hands), and set `relay_enabled = true` (or `omni_telepathy enable`). Messages from anyone else are ignored. Remote directives run like voice directives: they cannot confirm destructive actions or release a hard stop. A command that waited longer than two minutes, because the PC was off, is not run; KRATOS answers that it came too late.
 
 ## 13. Build from source
 
@@ -708,7 +715,7 @@ What these checks cover: the portable crates and HUD logic run their tests on Li
 - **"Hard stop is latched".** Click **RESUME** or type `resume` in the HUD.
 - **No voice.** `kratos voice route` and `kratos voice devices`; allow microphone access under *Settings → Privacy & security → Microphone → Let desktop apps access your microphone*.
 - **Screen reading (OCR) fails.** Windows OCR needs an installed OCR language: *Settings → Time & language → Language & region → your language → Language options → Optical character recognition*.
-- **Camera features report "not configured".** Enable `[gesture]` / `[sentry]` and allow camera access for desktop apps in *Privacy & security → Camera*.
+- **Camera features report "not configured".** Connect a camera and allow camera access for desktop apps in *Privacy & security → Camera*.
 - **Wi-Fi scan is empty.** The WLAN AutoConfig service must be running, and recent Windows 11 builds may also require location access for desktop apps (*Privacy & security → Location*) before nearby networks are reported.
 - **Web autopilot cannot connect.** `web_autopilot launch` starts a Chromium-based browser (Edge or Chrome) with remote debugging on `[browser].cdp_url`; or start one yourself with `--remote-debugging-port=9222`.
 - **Android bridge.** Needs `adb` on `PATH` and a device with USB debugging authorized.

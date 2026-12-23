@@ -276,8 +276,6 @@ overdrive_apps = [
     "blender.exe",
     "afterfx.exe",
     "premiere.exe",
-    "rustc.exe",
-    "cargo.exe",
     "unity.exe",
     "unrealeditor.exe",
 ]
@@ -315,7 +313,8 @@ frame_interval_ms = 66
 volume_step = 6
 
 [sentry]
-# Allow the camera motion sentry (`sentry_protocol arm`).
+# Standing permission for the camera motion sentry (`sentry_protocol arm`).
+# Without it, every arming needs the local confirmation.
 enabled = false
 # Camera index (0 = first camera).
 camera_index = 0
@@ -323,7 +322,7 @@ camera_index = 0
 motion_threshold = 0.08
 # Seconds between consecutive motion alerts.
 cooldown_secs = 45
-# Send a Telegram alert with a snapshot when motion is detected.
+# Also send alerts (movement with its picture, a blind camera) to your Telegram.
 alert_on_motion = false
 
 # ---------------------------------------------------------------------------

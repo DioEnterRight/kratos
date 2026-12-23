@@ -393,8 +393,6 @@ impl Default for ChronosConfig {
                 "blender.exe".into(),
                 "afterfx.exe".into(),
                 "premiere.exe".into(),
-                "rustc.exe".into(),
-                "cargo.exe".into(),
                 "unity.exe".into(),
                 "unrealeditor.exe".into(),
             ],
