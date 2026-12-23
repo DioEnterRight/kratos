@@ -137,9 +137,8 @@ fn context() -> Ctx {
   c.sealed = clamp(u.lock.x, 0.0, 1.0);
   c.unlock = clamp(u.lock.y, 0.0, 1.0);
   c.directive = clamp(u.lock.z, 0.0, 1.0);
-  // keep the alarm distinct when the accent itself is alarm-coloured: amber-white
-  let same_hue = smoothstep(0.9, 0.985, dot(normalize(u.color_a.rgb + vec3<f32>(1e-4)), normalize(u.color_alert.rgb + vec3<f32>(1e-4))));
-  c.alert = mix(u.color_alert.rgb, vec3<f32>(1.0, 0.09, 0.03), same_hue);
+  // the theme picks an alert that differs from the accent (yellow on a red orb)
+  c.alert = u.color_alert.rgb;
   let base_a = mix(u.color_a.rgb, SEALED_A, c.sealed);
   let base_b = mix(u.color_b.rgb, SEALED_B, c.sealed);
   c.acc = mix(base_a, c.alert, c.halt * 0.9);
@@ -339,7 +338,7 @@ fn thought(c: Ctx, r: f32, a: f32) -> vec3<f32> {
 fn flow(c: Ctx, q: vec2<f32>, r: f32, a: f32) -> vec3<f32> {
   let amount = c.exec * (1.0 - c.halt) * (1.0 - c.sealed);
   let x = r / c.rr;
-  if (amount < 0.01 || x < 0.57 || x > 1.24) {
+  if (amount < 0.01 || x < 0.57 || x > 1.36) {
     return vec3<f32>(0.0);
   }
   let off = wrap_pi(a - m.aim.x);
