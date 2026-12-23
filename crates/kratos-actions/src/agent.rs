@@ -587,7 +587,9 @@ impl Agent {
         let correction = intent::is_correction(text);
         if correction && matches!(self.turn.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
             self.corrected.store(true, Ordering::SeqCst);
+            // this withdraws a pending confirmation too, so its card goes as well
             self.engine.ctx.gate.cancel_run();
+            self.engine.ctx.bus.confirm(None);
             let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
         }
         correction

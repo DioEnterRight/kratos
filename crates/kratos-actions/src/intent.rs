@@ -1164,15 +1164,20 @@ pub fn is_go_ahead(text: &str) -> bool {
 }
 
 /// "No, use Edge instead": the owner changes the target of what was just asked.
-/// A bare "no" (which answers a confirmation) is not one.
+/// A bare "no" (which answers a confirmation), "nahi, theek hai" (it is fine
+/// as it is) and a question that ends in "instead?" are not.
 pub fn is_correction(text: &str) -> bool {
     const OPENINGS: &[&str] =
         &["no use ", "no open ", "no do ", "no i meant ", "i meant ", "no not ", "not that ", "actually use ", "actually open ", "nahi "];
+    const FINE: &[&str] = &["nahi theek", "nahi thik", "nahi rehne do", "nahi chhodo", "nahi shukriya"];
     let t: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     let t = t.strip_prefix("kratos ").unwrap_or(&t);
     let words = t.split(' ').count();
-    words >= 2 && (OPENINGS.iter().any(|o| t.starts_with(o)) || (words <= 12 && t.ends_with(" instead")))
+    let asks = text.trim_end().ends_with('?');
+    words >= 2
+        && !FINE.iter().any(|f| t.starts_with(f))
+        && (OPENINGS.iter().any(|o| t.starts_with(o)) || (words <= 12 && !asks && t.ends_with(" instead")))
 }
 
 /// "Show me how", "guide me": the owner wants to do it with their own hands.
@@ -1523,12 +1528,21 @@ mod tests {
 mod correction_tests {
     #[test]
     fn corrections_are_told_apart_from_answers() {
-        for yes in ["No, use Edge instead", "actually use notepad", "KRATOS, open the other one instead.", "I meant the second file"] {
+        for yes in [
+            "No, use Edge instead",
+            "actually use notepad",
+            "KRATOS, open the other one instead.",
+            "I meant the second file",
+            "nahi, Edge kholo",
+        ] {
             assert!(super::is_correction(yes), "{yes}");
         }
         for no in
             ["no", "no thanks", "instead", "use edge", "what did you do instead of the thing I asked you about earlier this morning then"]
         {
+            assert!(!super::is_correction(no), "{no}");
+        }
+        for no in ["nahi, theek hai", "nahi rehne do", "why did you use Edge instead?"] {
             assert!(!super::is_correction(no), "{no}");
         }
     }
