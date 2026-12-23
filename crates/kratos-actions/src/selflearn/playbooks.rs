@@ -36,8 +36,28 @@ const FRONT: Duration = Duration::from_millis(1500);
 
 /// Arguments whose text is the shape of a command, never the user's own words.
 const SHAPE: &[&str] = &[
-    "op", "operation", "action", "verb", "type", "app", "mode", "kind", "preset", "direction", "role", "zone", "key", "keys", "motion",
-    "button", "page", "radio", "scope", "sort", "state", "unit",
+    "op",
+    "operation",
+    "action",
+    "verb",
+    "type",
+    "app",
+    "mode",
+    "kind",
+    "preset",
+    "direction",
+    "role",
+    "zone",
+    "key",
+    "keys",
+    "motion",
+    "button",
+    "page",
+    "radio",
+    "scope",
+    "sort",
+    "state",
+    "unit",
 ];
 /// Arguments that name a control on screen.
 const NAMES: &[&str] = &["name", "element", "target", "label"];
@@ -160,7 +180,15 @@ fn about_history(cap: &str, args: &Value) -> bool {
     cap == "macro_protocol"
         && matches!(
             Args(args).op("").as_str(),
-            "playbooks" | "playbook_run" | "playbook_reject" | "playbook_delete" | "receipt" | "changes" | "rewind" | "history_clear" | "list"
+            "playbooks"
+                | "playbook_run"
+                | "playbook_reject"
+                | "playbook_delete"
+                | "receipt"
+                | "changes"
+                | "rewind"
+                | "history_clear"
+                | "list"
         )
 }
 
@@ -201,14 +229,7 @@ pub(crate) fn front_before(e: &CapabilityEngine, cap: &str, args: &Value) -> Str
 }
 
 /// One finished call of the current request.
-pub(crate) fn note(
-    e: &CapabilityEngine,
-    cap: &str,
-    args: &Value,
-    out: &CapabilityOutcome,
-    changes: &[(String, Change)],
-    front: String,
-) {
+pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &CapabilityOutcome, changes: &[(String, Change)], front: String) {
     if !e.mind.mode().stores() || about_history(cap, args) || !own_turn(e) {
         return;
     }
@@ -320,9 +341,7 @@ impl Slots {
             Value::Array(items) => items.iter().map(|v| self.take(cap, seen, key, v)).collect::<Option<Vec<_>>>().map(Value::Array),
             Value::String(s) if s.is_empty() => Some(args.clone()),
             // audio presets are a fixed list
-            Value::String(s) if SHAPE.contains(&key) || (key == "name" && cap == "audio_matrix") => {
-                plain_shape(s).then(|| args.clone())
-            }
+            Value::String(s) if SHAPE.contains(&key) || (key == "name" && cap == "audio_matrix") => plain_shape(s).then(|| args.clone()),
             Value::String(s) => self.slot(s).or_else(|| {
                 let control = seen && cap == "desktop_control" && NAMES.contains(&key) && plain_shape(s);
                 control.then(|| args.clone())
@@ -337,9 +356,8 @@ impl Slots {
 /// The pattern stands on words of its own: two of them outside the slots, one
 /// between any two slots, and none that points at something else.
 fn anchored(goal: &str) -> bool {
-    let words = |t: &str| -> Vec<String> {
-        t.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() > 1).map(str::to_string).collect()
-    };
+    let words =
+        |t: &str| -> Vec<String> { t.split(|c: char| !c.is_alphabetic()).filter(|w| w.chars().count() > 1).map(str::to_string).collect() };
     let parts: Vec<Vec<String>> = goal.split('{').map(|p| words(p.split_once('}').map_or(p, |(_, rest)| rest))).collect();
     if parts.iter().flatten().any(|w| DEICTIC.contains(&w.as_str())) {
         return false;
@@ -368,7 +386,10 @@ fn build(run: &Pending) -> Option<Playbook> {
     let mut scars = Vec::new();
     for (i, failed) in run.ran.iter().enumerate().filter(|(_, r)| !r.ok) {
         let fix = run.ran[i + 1..].iter().find(|r| r.ok && r.id == failed.id)?;
-        scars.push(sanitize(&format!("tried {}, it did nothing; {} worked", describe(&failed.id, &failed.args), describe(&fix.id, &fix.args)), 120));
+        scars.push(sanitize(
+            &format!("tried {}, it did nothing; {} worked", describe(&failed.id, &failed.args), describe(&fix.id, &fix.args)),
+            120,
+        ));
     }
     scars.truncate(3);
     // the same cleaning as the request it will be compared with
@@ -610,7 +631,9 @@ fn replay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     let Some(book) = load(&e.mind).into_iter().find(|b| b.id == id) else {
         return Err(KratosError::Denied("there is no such playbook".into()));
     };
-    let Some(mut slots) = bind(&book.goal, &asked) else { return Err(KratosError::Denied("that playbook does not fit this request".into())) };
+    let Some(mut slots) = bind(&book.goal, &asked) else {
+        return Err(KratosError::Denied("that playbook does not fit this request".into()));
+    };
     let since = e.guard.stop_generation();
     {
         let (task, said) = e.signature.task_now();

@@ -49,7 +49,15 @@ fn unnamed_private_text_secrets_coordinates_and_unchecked_runs_are_not_saved() {
     let clicked = json!({ "op": "click", "x": 1, "y": 2 });
     assert_eq!(take("click", "desktop_control", true, clicked), None);
     let mut run = Pending { asked: "do two things".into(), ..Pending::default() };
-    let step = Ran { id: "audio_matrix".into(), args: json!({ "op": "set" }), ok: true, checked: false, changed: true, seen: false, front: String::new() };
+    let step = Ran {
+        id: "audio_matrix".into(),
+        args: json!({ "op": "set" }),
+        ok: true,
+        checked: false,
+        changed: true,
+        seen: false,
+        front: String::new(),
+    };
     run.ran = vec![step.clone(), step];
     assert!(build(&run).is_none(), "unchecked");
     assert!(books(&e).is_empty(), "{:?}", books(&e));
@@ -225,27 +233,29 @@ fn a_stop_ends_a_replay_without_a_strike() {
 
 #[test]
 fn a_stopped_held_or_cut_short_run_is_never_saved() {
-    let (d, e) = engine();
-    let file = d.path().join("old.txt");
-    std::fs::write(&file, "x").expect("write");
-    let spoilers: [&dyn Fn(); 3] = [
-        &|| {
+    let spoilers: [fn(&CapabilityEngine, &std::path::Path); 4] = [
+        |_, _| {},
+        |e, _| {
             e.guard.stopped();
         },
-        &|| {
+        |e, file| {
             assert!(e.invoke("file_controller", &json!({ "op": "trash", "path": file.to_string_lossy() })).needs_confirmation);
             e.ctx.gate.cancel_local(None);
         },
-        &|| discard(&e),
+        |e, _| discard(e),
     ];
-    for spoil in spoilers {
+    for (i, spoil) in spoilers.into_iter().enumerate() {
+        let (d, e) = engine();
+        let file = d.path().join("old.txt");
+        std::fs::write(&file, "x").expect("write");
         ask(&e, "quiet mode and copy standup", 20);
-        spoil();
+        spoil(&e, &file);
         flush(&e);
         next(&e, "z");
-        assert!(books(&e).is_empty(), "{:?}", books(&e));
+        assert_eq!(books(&e).len(), usize::from(i == 0), "spoiler {i}");
     }
     // what was saved during the turn goes too
+    let (_d, e) = engine();
     ask(&e, "quiet mode and copy standup", 20);
     flush(&e);
     assert_eq!(books(&e).len(), 1);
@@ -274,7 +284,12 @@ fn text_is_a_shape_a_checked_control_or_a_slot() {
     let chat = json!({ "op": "ui_act", "name": "Rahul" });
     assert_eq!(take("open the chat with rahul", "desktop_control", true, chat.clone()).expect("slot")["name"], "{0}");
     assert_eq!(take("open the chat with rahuls", "desktop_control", false, chat), None);
-    for private in [json!({ "script": "alert(1)" }), json!({ "nickname": "Bo" }), json!({ "number": 9876543210u64 }), json!({ "app": "C:\\Users\\me\\a.exe" })] {
+    for private in [
+        json!({ "script": "alert(1)" }),
+        json!({ "nickname": "Bo" }),
+        json!({ "number": 9876543210u64 }),
+        json!({ "app": "C:\\Users\\me\\a.exe" }),
+    ] {
         assert_eq!(take("do the thing", "web_autopilot", true, private.clone()), None, "{private}");
     }
 }

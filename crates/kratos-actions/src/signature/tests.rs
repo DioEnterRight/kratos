@@ -353,3 +353,33 @@ fn a_file_that_would_not_move_back_can_be_tried_again() {
     assert_eq!(undo(&e), "Undone: a.txt is back where it was.");
     assert!(from.exists());
 }
+
+#[test]
+fn an_undo_never_lowers_my_confirmations_and_does_not_block_the_next_one() {
+    let (_d, e, w) = rig();
+    e.signature.begin_task("volume");
+    run(&e, "audio_matrix", json!({ "op": "set", "percent": 90 }));
+    let off = Change::Setting { key: "autopilot".into(), before: json!(true), after: json!(false) };
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), 99, "autopilot off".into(), off));
+    let said = undo(&e);
+    assert!(said.contains("ask me directly"), "{said}");
+    assert!(!e.ctx.gate.autopilot() && e.ctx.gate.pending().is_none());
+    assert_eq!(undo(&e), "Undone: volume back to 40%.");
+    assert_eq!(w.state().volume.0, 40);
+}
+
+#[test]
+fn closing_by_pointing_is_listed_and_only_a_launch_counts_as_one() {
+    use super::rewind::{capture, commit, Pre};
+    let (_d, e, w) = rig();
+    assert!(matches!(capture(&e, "desktop_control", &json!({ "op": "this", "verb": "close" })), Some(Pre::Kept(_))));
+    assert!(matches!(capture(&e, "desktop_control", &json!({ "op": "throw" })), Some(Pre::Windows(_))));
+    // a window that appears while another capability tiles is not its launch
+    w.add(window(5, "notepad.exe", "notes", 0, 0, 600, 600));
+    let args = json!({ "app": "notepad" });
+    let out = kratos_core::CapabilityOutcome { ok: true, summary: "Tiled.".into(), data: json!({}), needs_confirmation: false };
+    let lines = commit(&e, "war_room", Pre::Windows(Vec::new()), &args, &out);
+    assert!(!lines.iter().any(|(_, c)| matches!(c, Change::Opened { .. })));
+    let lines = commit(&e, "open_app", Pre::Windows(Vec::new()), &args, &out);
+    assert!(lines.iter().any(|(_, c)| matches!(c, Change::Opened { .. })));
+}

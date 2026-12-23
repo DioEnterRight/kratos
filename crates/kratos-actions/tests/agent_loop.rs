@@ -354,3 +354,34 @@ fn a_typed_reply_that_is_only_reasoning_is_not_shown_logged_or_called_done() {
     let turns = agent.engine.ctx.memory.recent_turns(4).unwrap();
     assert!(turns.iter().all(|t| !t.content.contains("Verifying") && !t.content.contains("null trace")), "{turns:?}");
 }
+
+/// Holds the alerts, reads the timers, then says it is done.
+struct Preparing(Mutex<u32>);
+
+impl Brain for Preparing {
+    fn label(&self) -> String {
+        "preparing".into()
+    }
+    fn chat(&self, _messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        let mut n = self.0.lock().unwrap();
+        *n += 1;
+        match *n {
+            1 => calls(vec![cap("computer_settings", json!({"op": "dnd", "on": true}))]),
+            2 => calls(vec![cap("quick_timer", json!({"op": "list"}))]),
+            _ => text("Everything is ready, sir."),
+        }
+    }
+}
+
+#[test]
+fn a_finished_task_becomes_a_playbook_and_one_cut_short_by_the_budget_does_not() {
+    for (rounds, saved) in [(8, 1), (2, 0)] {
+        let brain = Arc::new(Preparing(Mutex::new(0)));
+        let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = rounds);
+        let reply = agent.handle("prepare everything for the recording session", Source::Hud);
+        assert_eq!(reply.actions.len(), 2, "{:?}", reply.actions);
+        kratos_actions::selflearn::playbooks::flush(&agent.engine);
+        let known = agent.engine.invoke("macro_protocol", &json!({"op": "playbooks"}));
+        assert_eq!(known.data["playbooks"].as_array().map(Vec::len), Some(saved), "{rounds} rounds: {}", known.summary);
+    }
+}
