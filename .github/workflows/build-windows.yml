@@ -143,7 +143,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "kratos capabilities --json failed (exit $LASTEXITCODE)" }
           $caps = ($capsRaw -join "`n") | ConvertFrom-Json
           $count = @($caps).Count
-          if ($count -ne 52) { throw "expected 52 capabilities, got $count" }
+          if ($count -ne 53) { throw "expected 53 capabilities, got $count" }
           Write-Host "capabilities: $count"
 
           & $com cursor restore

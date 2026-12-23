@@ -35,6 +35,8 @@ pub enum Origin {
     Relay,
     /// An MCP client.
     Mcp,
+    /// A paired phone: remote, so never the local user.
+    Phone,
     /// A routine's step (it may have fired on external content).
     Routine,
     /// Nobody set an origin for this call (background threads, direct calls).
@@ -54,6 +56,7 @@ impl Origin {
             Origin::Cli => "cli",
             Origin::Relay => "relay",
             Origin::Mcp => "mcp",
+            Origin::Phone => "phone",
             Origin::Routine => "routine",
             Origin::Unknown => "unknown",
         }
@@ -512,7 +515,7 @@ mod tests {
         for origin in [Origin::Hud, Origin::Cli] {
             assert_eq!(decide(true, origin, "process_manager", &json!({"op": "kill", "pid": 4}), "End process 4", ""), Decision::Skip);
         }
-        for origin in [Origin::Mcp, Origin::Relay, Origin::Routine, Origin::Unknown] {
+        for origin in [Origin::Mcp, Origin::Relay, Origin::Routine, Origin::Phone, Origin::Unknown] {
             assert_eq!(
                 decide(true, origin, "process_manager", &json!({"op": "kill"}), "End process 4", ""),
                 Decision::Ask(None),
@@ -602,6 +605,7 @@ mod tests {
         assert_eq!(current(), Origin::Unknown);
         assert!(Origin::Voice.is_local_user() && Origin::Hud.is_local_user() && Origin::Cli.is_local_user());
         assert!(!Origin::Mcp.is_local_user() && !Origin::Relay.is_local_user() && !Origin::Routine.is_local_user());
+        assert!(!Origin::Phone.is_local_user());
     }
 
     #[test]

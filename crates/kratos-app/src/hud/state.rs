@@ -398,6 +398,7 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         | KratosEvent::Connectors { .. }
         | KratosEvent::Memory { .. }
         | KratosEvent::Routines { .. }
+        | KratosEvent::Phone { .. }
         | KratosEvent::Wake { .. }
         | KratosEvent::Sense { .. } => 0xF,
         // the ghost cursor and marks overlays consume these before the HUD state does
@@ -1286,6 +1287,8 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
+            // drawn once the PHONE sheet lands
+            KratosEvent::Phone { .. } => {}
             KratosEvent::Routines { view } => {
                 if self.settings.routines.apply(*view) {
                     if !self.settings.open {
