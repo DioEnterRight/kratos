@@ -53,8 +53,21 @@ pub(crate) fn cloak(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
     let mut hidden = Hidden { windows: visible.iter().map(Win::bare).collect(), ..Hidden::default() };
     store(e, &hidden)?;
 
-    hidden.windows =
-        visible.into_iter().filter(|w| world::place(hooks, w.id, None, Some(WinState::Minimized)).is_ok()).map(|w| w.bare()).collect();
+    let since = e.guard.stop_generation();
+    let mut done = Vec::new();
+    for w in &visible {
+        if super::stopped(e, since) {
+            break;
+        }
+        if world::place(hooks, w.id, None, Some(WinState::Minimized)).is_ok() {
+            done.push(w.bare());
+        }
+    }
+    hidden.windows = done;
+    if super::stopped(e, since) {
+        store(e, &hidden)?;
+        return Err(KratosError::Denied("stopped partly cloaked; say \"uncloak\" to bring it back".into()));
+    }
     if muted(e) == Some(false) {
         hidden.muted = hooks.set_mute(Some(true)).is_ok();
     }
@@ -90,7 +103,11 @@ pub(crate) fn uncloak(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
     let mut restored = 0;
     let mut failed = 0;
     // back to front, so the stacking order comes out as it was
+    let since = e.guard.stop_generation();
     for old in hidden.windows.iter().rev() {
+        if super::stopped(e, since) {
+            return Err(KratosError::Denied("stopped; say \"uncloak\" again to finish".into()));
+        }
         // closed meanwhile, or brought back by you: leave it
         let Some(w) = now.iter().find(|w| w.is(old)).filter(|w| w.state == WinState::Minimized) else { continue };
         match world::place(hooks, w.id, None, Some(old.state)) {

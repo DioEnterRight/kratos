@@ -47,6 +47,37 @@ pub(crate) fn is_read(args: &Value) -> bool {
     )
 }
 
+/// Capabilities whose result line is KRATOS's own words about what it did.
+const OWN_WORDS: &[&str] = &[
+    "audio_matrix",
+    "computer_settings",
+    "media_controller",
+    "open_app",
+    "war_room",
+    "workspace_matrix",
+    "quick_timer",
+    "power_controls",
+    "kratos_settings",
+];
+const FILE_ACTS: &[&str] =
+    &["move", "rename", "copy", "trash", "delete", "mkdir", "create", "organize", "undo", "undo_organize", "restore"];
+
+/// The line kept and spoken for a result. Anything that may quote the screen,
+/// the clipboard, a file, a command or a service gets a fixed one.
+pub(crate) fn line(cap: &str, args: &Value, summary: &str) -> String {
+    let op = Args(args).op("");
+    let own = match cap {
+        "desktop_control" => matches!(op.as_str(), "minimize" | "maximize" | "restore" | "focus" | "close" | "tile" | "move"),
+        "file_controller" => FILE_ACTS.contains(&op.as_str()),
+        _ => OWN_WORDS.contains(&cap) && !is_read(args),
+    };
+    if own {
+        return crate::truncate(&redact_secrets(summary), 160);
+    }
+    let name = crate::registry::find(cap).map_or(cap, |c| c.name);
+    format!("{name}: {}", if op.is_empty() { "done" } else { op.as_str() }.replace('_', " "))
+}
+
 /// Questions about the past are not part of it.
 fn is_about_history(cap: &str, args: &Value) -> bool {
     cap == "macro_protocol" && matches!(Args(args).op("").as_str(), "receipt" | "changes" | "history_clear" | "rewind")
@@ -93,7 +124,7 @@ pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &Capabili
         return;
     }
     let (task, asked) = e.signature.task_now();
-    let what = crate::truncate(&redact_secrets(&out.summary), 160);
+    let what = line(cap, args, &out.summary);
     let change = lines.first().map(|(_, c)| c);
     let step = ReceiptStep {
         what,

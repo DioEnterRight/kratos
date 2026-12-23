@@ -134,6 +134,12 @@ impl Signature {
     }
 }
 
+/// A Stop (said, typed or Esc Esc) since `since`, or a latched one: checked
+/// before every step and wait of a long operation.
+pub(crate) fn stopped(e: &CapabilityEngine, since: u64) -> bool {
+    e.guard.stop_generation() != since || e.ctx.gate.mode() == kratos_core::SafetyMode::Stopped
+}
+
 /// What the engine read before running a call.
 pub(crate) struct Mark {
     cap: String,
@@ -153,7 +159,7 @@ pub(crate) fn after(e: &CapabilityEngine, mark: Mark, args: &Value, out: &Capabi
     }
     // the call may have just switched rewind off
     let pre = mark.pre.filter(|_| out.ok && e.signature.rewind_on.load(Ordering::Relaxed));
-    let lines = pre.map(|pre| rewind::commit(e, pre, args, out)).unwrap_or_default();
+    let lines = pre.map(|pre| rewind::commit(e, &mark.cap, pre, args, out)).unwrap_or_default();
     crate::selflearn::playbooks::note(e, &mark.cap, args, out, &lines);
     if e.signature.receipts_on.load(Ordering::Relaxed) {
         receipts::note(e, &mark.cap, args, out, &lines);
@@ -211,10 +217,15 @@ fn say_undo(e: &CapabilityEngine, scope: Scope) -> Result<CapabilityOutcome> {
 /// `file_controller undo`: the latest organise, from the journal or, for one
 /// made before this journal existed, from the organise file itself.
 pub(crate) fn undo_organize(e: &CapabilityEngine, legacy: &Path) -> Result<CapabilityOutcome> {
-    let journalled = with_journal(e, |j| !j.select(Scope::Organize, kratos_core::unix_ms()).is_empty());
+    let moves = crate::files::organize_moves(legacy);
+    // the journal stands for this organise only if it recorded the same moves
+    let journalled = e.signature.rewind_on.load(Ordering::Relaxed) && with_journal(e, |j| j.covers(&moves, kratos_core::unix_ms()));
     if journalled {
         let out = say_undo(e, Scope::Organize)?;
-        let _ = std::fs::remove_file(legacy);
+        // the organise file goes only once everything is back
+        if moves.iter().all(|(from, to)| from.exists() && !to.exists()) {
+            let _ = std::fs::remove_file(legacy);
+        }
         return Ok(out);
     }
     let v = crate::files::undo_organize(legacy)?;
@@ -262,8 +273,6 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
         "playbooks" | "playbook_run" | "playbook_reject" | "playbook_delete" => crate::selflearn::playbooks::run(e, a),
         "receipt" => receipts::run(e),
         "rewind" => {
-            // taking a run back is a rejection of how it was done
-            crate::selflearn::playbooks::reject(e);
             let n = a.u64("n").unwrap_or(1).max(1);
             let scope = match a.str("scope").as_deref() {
                 Some("minutes") => Scope::Minutes(n),
@@ -275,6 +284,17 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
                     return Err(KratosError::Denied(format!("unknown rewind scope `{other}` (last, minutes, steps, all, organize)")))
                 }
             };
+            let local = kratos_core::autopilot::current().is_local_user();
+            let closes =
+                e.signature.rewind_on.load(Ordering::Relaxed) && with_journal(e, |j| j.closes_windows(scope, kratos_core::unix_ms()));
+            if !local || closes || scope == Scope::All {
+                let summary = if closes { "Undo changes and close the windows I opened" } else { "Undo my earlier changes" };
+                if let Some(p) = e.confirm_always(confirmed, cap, a.0, summary.into(), "It changes several things at once.".into()) {
+                    return Ok(p);
+                }
+            }
+            // taking a run back is a rejection of how it was done
+            crate::selflearn::playbooks::reject(e);
             say_undo(e, scope)
         }
         "changes" => {
@@ -290,6 +310,14 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
             outcome(said, json!({ "changes": list }))
         }
         "history_clear" => {
+            // a held card runs without an origin: the hold itself was local
+            if !confirmed && !kratos_core::autopilot::current().is_local_user() {
+                return Err(KratosError::Denied("only you, at this PC, can clear history".into()));
+            }
+            let summary = "Clear what KRATOS remembers doing".to_string();
+            if let Some(p) = e.confirm_always(confirmed, cap, a.0, summary, "Nothing in it can be undone or recalled afterwards.".into()) {
+                return Ok(p);
+            }
             with_journal(e, |j| j.entries.clear());
             lock(&e.signature.clips).clear();
             e.signature.ears.clear();

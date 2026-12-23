@@ -243,14 +243,18 @@ fn open(e: &CapabilityEngine, name: &str, tidy: bool, wait: Duration) -> Result<
     pair(&desk.items, &before, &mut found);
     let mut missing = Vec::new();
     let mut waiting = Vec::new();
+    let since = e.guard.stop_generation();
     for (i, item) in desk.items.iter().enumerate().filter(|(i, _)| found[*i].is_none()) {
+        if super::stopped(e, since) {
+            break;
+        }
         match launch(e, item) {
             Ok(()) => waiting.push(i),
             Err(why) => missing.push(why),
         }
     }
     let deadline = Instant::now() + wait;
-    while waiting.iter().any(|&i| found[i].is_none()) {
+    while waiting.iter().any(|&i| found[i].is_none()) && !super::stopped(e, since) {
         // only brand-new windows can answer a launch
         let fresh: Vec<Win> = world::windows(hooks, true)?.into_iter().filter(|w| !before.iter().any(|b| b.is(w))).collect();
         pair(&desk.items, &fresh, &mut found);
@@ -276,6 +280,9 @@ fn open(e: &CapabilityEngine, name: &str, tidy: bool, wait: Duration) -> Result<
     let mut moved_screens = false;
     // back to front, so the stacking order comes out as saved
     for (item, window) in desk.items.iter().zip(&found).rev() {
+        if super::stopped(e, since) {
+            break;
+        }
         let Some(window) = window else { continue };
         let Some((monitor, elsewhere)) = screen_for(item.screen, &monitors) else { continue };
         moved_screens |= elsewhere;
@@ -293,6 +300,9 @@ fn open(e: &CapabilityEngine, name: &str, tidy: bool, wait: Duration) -> Result<
     if tidy {
         let keep: Vec<u64> = found.iter().flatten().map(|w| w.id).collect();
         for w in before.iter().filter(|w| !keep.contains(&w.id) && w.state != WinState::Minimized) {
+            if super::stopped(e, since) {
+                break;
+            }
             if w.unsaved() {
                 unsaved += 1;
             } else {
@@ -304,6 +314,9 @@ fn open(e: &CapabilityEngine, name: &str, tidy: bool, wait: Duration) -> Result<
     store.launched = found.iter().flatten().filter(|w| !before.iter().any(|b| b.is(w))).map(Win::bare).collect();
     store.before = before.iter().map(Win::bare).collect();
     save_store(e, &store)?;
+    if super::stopped(e, since) {
+        return Err(KratosError::Denied(format!("stopped with the {name} desk partly up; \"take me back\" undoes it")));
+    }
 
     let mut said = format!("The {name} desk is up: {placed} windows placed.");
     if !missing.is_empty() {
@@ -325,12 +338,19 @@ fn back(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
     }
     let hooks = e.ctx.hooks.as_ref();
     let now = world::windows(hooks, false)?;
+    let since = e.guard.stop_generation();
     for w in store.launched.iter().filter_map(|l| now.iter().find(|w| w.is(l))).filter(|w| !w.unsaved()) {
+        if super::stopped(e, since) {
+            return Err(KratosError::Denied("stopped; say \"take me back\" again to finish".into()));
+        }
         let _ = world::place(hooks, w.id, None, Some(WinState::Minimized));
     }
     let mut restored = 0;
     let mut gone = 0;
     for old in store.before.iter().rev() {
+        if super::stopped(e, since) {
+            return Err(KratosError::Denied("stopped; say \"take me back\" again to finish".into()));
+        }
         let Some(w) = now.iter().find(|w| w.is(old)) else {
             gone += 1;
             continue;

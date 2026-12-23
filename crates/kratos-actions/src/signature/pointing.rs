@@ -144,8 +144,10 @@ impl Ears {
             self.armed.store(false, Ordering::Relaxed);
             return;
         }
-        // 60 samples a second are plenty
-        if trail.samples.back().is_some_and(|(t, _)| now.saturating_duration_since(*t) < Duration::from_millis(16)) {
+        // 60 samples a second are plenty: the newest is provisional until it is
+        // that far from the one before it
+        let n = trail.samples.len();
+        if n >= 2 && trail.samples[n - 1].0.saturating_duration_since(trail.samples[n - 2].0) < Duration::from_millis(16) {
             trail.samples.pop_back();
         }
         trail.samples.push_back((now, p));
@@ -425,6 +427,24 @@ fn other_screen(e: &CapabilityEngine, window: &Win) -> Option<Point> {
     (next.index != here).then(|| world::centre(next.work))
 }
 
+/// Double-click the thing named `name` at `(x, y)`, if it is still there in
+/// the same window. A name that destroys, sends or pays gets the card first.
+fn press(e: &CapabilityEngine, confirmed: bool, (x, y): Point, name: &str, window: (u64, u64)) -> Result<CapabilityOutcome> {
+    let now = look(e, (x, y)).filter(|s| !s.password && !s.own && s.name == name);
+    let Some(spot) = now.filter(|s| s.window.as_ref().is_some_and(|w| (w.id, u64::from(w.pid)) == window)) else {
+        return denied("what was there has changed; point at it again");
+    };
+    if let Some(reason) = crate::uia::destructive_label(name) {
+        let card = json!({ "op": "this", "verb": "open", "x": x, "y": y, "name": name, "id": window.0, "pid": window.1 });
+        let summary = format!("Press {}", describe(&spot));
+        if let Some(p) = e.confirm_always(confirmed, "desktop_control", &card, summary, reason) {
+            return Ok(p);
+        }
+    }
+    let args = json!({ "op": "double_click", "x": x, "y": y, "target": name });
+    Ok(if confirmed { e.invoke_confirmed("desktop_control", &args) } else { e.invoke("desktop_control", &args) })
+}
+
 /// `desktop_control {op: "this", verb, ..}`: act on what was pointed at.
 pub(crate) fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let verb = match a.op("") {
@@ -433,6 +453,14 @@ pub(crate) fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
         op => op,
     }
     .to_lowercase();
+    // a confirmed press carries the spot and the name it was asked about
+    if verb == "open" {
+        if let (Some(x), Some(y), Some(name), Some(id), Some(pid)) =
+            (a.0["x"].as_i64(), a.0["y"].as_i64(), a.str("name"), a.u64("id"), a.u64("pid"))
+        {
+            return press(e, confirmed, (x as i32, y as i32), &name, (id, pid));
+        }
+    }
     // a confirmed close carries the window it was asked about
     if let Some(id) = a.u64("id") {
         let pid = a.u64("pid");
@@ -468,10 +496,11 @@ pub(crate) fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
             if !spot.path.is_empty() {
                 return call(e, "file_controller", json!({ "op": "open", "path": spot.path }));
             }
-            if spot.name.is_empty() || spot.password {
-                return denied("there is nothing there I can open");
+            let window = spot.window.as_ref().map(|w| (w.id, u64::from(w.pid)));
+            match window {
+                Some(window) if !spot.name.is_empty() && !spot.password => press(e, confirmed, (spot.x, spot.y), &spot.name, window),
+                _ => denied("there is nothing there I can open"),
             }
-            call(e, "desktop_control", json!({ "op": "double_click", "x": spot.x, "y": spot.y, "target": spot.name }))
         }
         "copy" => {
             let text = [&spot.path, &spot.url, &spot.name].into_iter().find(|s| !s.is_empty());
@@ -562,7 +591,12 @@ pub(crate) fn grounding(e: &CapabilityEngine, text: &str) -> Option<String> {
             Pointed::Nothing => {}
         }
     }
-    (!lines.is_empty()).then(|| format!("[What the user was pointing at. {}]", lines.join("; ")))
+    if lines.is_empty() {
+        return None;
+    }
+    // names, titles and links come off the screen: fenced, on one line
+    let seen = lines.join("; ").split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(format!("[What the user was pointing at] {}", kratos_connectors::safety::wrap_untrusted("screen", &seen, None)))
 }
 
 #[cfg(test)]

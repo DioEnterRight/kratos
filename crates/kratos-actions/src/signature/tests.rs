@@ -3,7 +3,7 @@ use super::testworld::{rig, window};
 use super::with_journal;
 use super::world::WinState;
 use crate::engine::CapabilityEngine;
-use kratos_core::autopilot::SETTINGS_TOOL;
+use kratos_core::autopilot::{enter, Origin, SETTINGS_TOOL};
 use kratos_core::Rect;
 use serde_json::{json, Value};
 
@@ -265,4 +265,91 @@ fn switches_stop_the_journal_and_clearing_forgets() {
     run(&e, "audio_matrix", json!({ "op": "set", "percent": 30 }));
     assert_eq!(entries(&e), 0);
     assert!(undo(&e).starts_with("Rewind is switched off"));
+}
+
+/// Latch a Stop, as Esc Esc or "stop" does.
+fn halt(e: &CapabilityEngine) {
+    e.ctx.gate.hard_stop();
+}
+
+#[test]
+fn a_stop_ends_rewind_cloak_and_uncloak_before_the_next_step() {
+    let (_d, e, w) = rig();
+    w.add(window(1, "notepad.exe", "notes", 0, 0, 600, 600));
+    e.signature.begin_task("volume");
+    run(&e, "audio_matrix", json!({ "op": "set", "percent": 90 }));
+    halt(&e);
+    let report = with_journal(&e, |j| super::rewind::undo(&e, j, Scope::Last, kratos_core::unix_ms()));
+    assert!(report.say().contains("stopped"), "{}", report.say());
+    assert_eq!(w.state().volume.0, 90, "nothing ran after the stop");
+    assert!(with_journal(&e, |j| !j.entries[0].settled), "it can still be undone");
+    assert!(super::cloak::cloak(&e).is_err());
+    assert_eq!(w.win(1).state, WinState::Normal);
+}
+
+#[test]
+fn rewinding_a_lot_closing_windows_or_from_outside_asks_first() {
+    let (_d, e, w) = rig();
+    let asks = |args: Value| {
+        let out = e.invoke("macro_protocol", &args);
+        e.ctx.gate.cancel_local(None);
+        out.needs_confirmation
+    };
+    e.signature.begin_task("volume");
+    run(&e, "audio_matrix", json!({ "op": "set", "percent": 90 }));
+    assert!(asks(json!({ "op": "rewind", "scope": "all" })));
+    {
+        let _o = enter(Origin::Mcp);
+        assert!(asks(json!({ "op": "rewind" })));
+    }
+    assert_eq!(w.state().volume.0, 90);
+    w.state().launches.push(("zzapp".into(), window(0, "zzapp.exe", "Zz", 0, 0, 400, 300)));
+    e.signature.begin_task("open zzapp");
+    run(&e, "open_app", json!({ "op": "open", "app": "zzapp" }));
+    assert!(asks(json!({ "op": "rewind" })), "it would close a window");
+    assert!(w.state().closed.is_empty());
+}
+
+#[test]
+fn undo_organize_keeps_the_organise_file_until_everything_is_back() {
+    let (d, e, _w) = rig();
+    let legacy = d.path().join("undo.json");
+    let file = |name: &str| d.path().join(name);
+    let organise = |from: &str| {
+        std::fs::create_dir_all(file("Docs")).expect("dir");
+        std::fs::write(file("Docs").join(from), "x").expect("write");
+        json!({ "from": file(from), "to": file("Docs").join(from) })
+    };
+    let (a, b) = (organise("a.txt"), organise("b.txt"));
+    std::fs::write(&legacy, json!({ "created_at": 0, "moves": [a, b] }).to_string()).expect("write");
+    assert_eq!(crate::files::organize_moves(&legacy).len(), 2);
+
+    // the journal knows another organise only: it must not stand in for this one
+    let moved = |name: &str| super::rewind::Moved { from: file(name), to: file("Docs").join(name), print: None };
+    let journal = |moves| Change::Files { moves, organize: true };
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), 1, "other".into(), journal(vec![moved("z.txt")])));
+    assert!(with_journal(&e, |j| !j.covers(&crate::files::organize_moves(&legacy), kratos_core::unix_ms())));
+
+    // it knows this one, but one file cannot go back
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), 2, "this".into(), journal(vec![moved("a.txt"), moved("b.txt")])));
+    std::fs::write(file("b.txt"), "mine").expect("write");
+    super::undo_organize(&e, &legacy).expect("runs");
+    assert!(file("a.txt").exists() && file("Docs").join("b.txt").exists());
+    assert!(legacy.exists(), "the record of what is still away stays");
+}
+
+#[test]
+fn a_file_that_would_not_move_back_can_be_tried_again() {
+    let (d, e, _w) = rig();
+    let (from, to) = (d.path().join("gone").join("a.txt"), d.path().join("a.txt"));
+    std::fs::write(&to, "x").expect("write");
+    // a file sits where the folder has to be made
+    std::fs::write(d.path().join("gone"), "in the way").expect("write");
+    let moves = vec![super::rewind::Moved { from: from.clone(), to, print: None }];
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), 1, "move".into(), Change::Files { moves, organize: false }));
+    let said = undo(&e);
+    assert!(said.contains("couldn't move a.txt back"), "{said}");
+    std::fs::remove_file(d.path().join("gone")).expect("remove");
+    assert_eq!(undo(&e), "Undone: a.txt is back where it was.");
+    assert!(from.exists());
 }

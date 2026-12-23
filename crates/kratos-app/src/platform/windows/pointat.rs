@@ -191,17 +191,21 @@ fn file_in(folder: &Path, name: &str) -> Option<PathBuf> {
         return None;
     }
     let exact = folder.join(name);
-    if exact.exists() {
-        return Some(exact);
-    }
     let mut hits = std::fs::read_dir(folder)
         .ok()?
         .flatten()
         .take(5000)
         .map(|e| e.path())
         .filter(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case(name)));
-    let first = hits.next()?;
-    hits.next().is_none().then_some(first)
+    let first = hits.next();
+    let second = hits.next();
+    // "report" next to "report.pdf" with extensions hidden: do not guess
+    match (exact.exists(), first, second) {
+        (true, None, _) => Some(exact),
+        (true, Some(only), None) if only == exact => Some(exact),
+        (false, Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 fn describe(x: i32, y: i32) -> Result<Spot> {
@@ -303,5 +307,10 @@ mod tests {
         std::fs::write(dir.path().join("report.txt"), b"x").expect("write");
         assert_eq!(file_in(dir.path(), "report"), None, "two candidates: do not guess");
         assert_eq!(file_in(dir.path(), "..\\report"), None);
+        assert_eq!(file_in(dir.path(), "report.pdf"), Some(dir.path().join("report.pdf")), "the whole name is exact");
+        std::fs::write(dir.path().join("notes"), b"x").expect("write");
+        assert_eq!(file_in(dir.path(), "notes"), Some(dir.path().join("notes")));
+        std::fs::write(dir.path().join("notes.md"), b"x").expect("write");
+        assert_eq!(file_in(dir.path(), "notes"), None, "either could be the one shown");
     }
 }

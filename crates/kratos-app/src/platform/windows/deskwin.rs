@@ -134,6 +134,17 @@ fn show(hwnd: HWND, command: i32) {
     unsafe { ShowWindowAsync(hwnd, command) };
 }
 
+/// The show command is asynchronous: wait briefly and read the state back.
+fn settled(done: impl Fn() -> bool, what: &str) -> Result<()> {
+    for _ in 0..25 {
+        if done() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(KratosError::Denied(format!("Windows did not {what} that window")))
+}
+
 pub(super) fn place(arg: &Value) -> Result<Value> {
     let hwnd = target(arg)?;
     let rect: Option<Rect> = arg.get("rect").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose()?;
@@ -168,8 +179,16 @@ pub(super) fn place(arg: &Value) -> Result<Value> {
         }
     }
     match state {
-        Some(WinState::Minimized) => show(hwnd, SW_SHOWMINNOACTIVE),
-        Some(WinState::Maximized) => show(hwnd, SW_MAXIMIZE),
+        Some(WinState::Minimized) => {
+            show(hwnd, SW_SHOWMINNOACTIVE);
+            // SAFETY: state query on a window handle.
+            settled(|| unsafe { IsIconic(hwnd) } != 0, "minimise")?;
+        }
+        Some(WinState::Maximized) => {
+            show(hwnd, SW_MAXIMIZE);
+            // SAFETY: state query on a window handle.
+            settled(|| unsafe { IsZoomed(hwnd) } != 0, "maximise")?;
+        }
         _ => {}
     }
     Ok(json!({ "ok": true }))

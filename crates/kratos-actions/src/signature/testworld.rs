@@ -96,6 +96,8 @@ impl World {
 
 /// An engine on a fresh scripted desktop.
 pub fn rig() -> (tempfile::TempDir, Arc<CapabilityEngine>, Arc<World>) {
+    // the tests speak as the owner at this PC; a test of others enters its own origin
+    std::mem::forget(kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice));
     let world = World::new();
     let (dir, engine) = engine_with(world.clone());
     (dir, Arc::new(engine), world)

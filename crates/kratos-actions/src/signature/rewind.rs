@@ -164,6 +164,25 @@ impl Journal {
         self.entries.drain(..extra);
     }
 
+    /// Undoing `scope` would close windows KRATOS opened.
+    pub(crate) fn closes_windows(&self, scope: Scope, now_ms: u64) -> bool {
+        let ids = self.select(scope, now_ms);
+        self.entries.iter().any(|x| ids.contains(&x.id) && matches!(x.change, Change::Opened { .. }))
+    }
+
+    /// The organise it would undo is the one that made exactly these moves
+    /// (an empty list: there is no organise file to disagree).
+    pub(crate) fn covers(&self, moves: &[(PathBuf, PathBuf)], now_ms: u64) -> bool {
+        let ids = self.select(Scope::Organize, now_ms);
+        self.entries.iter().filter(|x| ids.contains(&x.id)).any(|x| match &x.change {
+            Change::Files { moves: mine, .. } => {
+                moves.is_empty()
+                    || (mine.len() == moves.len() && moves.iter().all(|(f, t)| mine.iter().any(|m| &m.from == f && &m.to == t)))
+            }
+            _ => false,
+        })
+    }
+
     /// Ids to undo, newest first.
     pub fn select(&self, scope: Scope, now_ms: u64) -> Vec<u64> {
         let open = self.entries.iter().rev().filter(|e| !e.settled);
@@ -287,6 +306,9 @@ pub(crate) fn capture(e: &CapabilityEngine, cap: &str, args: &Value) -> Option<P
             "minimize" | "maximize" | "restore" | "tile" | "snap" => windows(),
             "this" if matches!(a.str("verb").as_deref(), Some("move" | "minimize" | "maximize" | "restore")) => windows(),
             "close" => Some(Pre::Kept("a closed window can't be brought back as it was; open the app again")),
+            "this" if a.str("verb").as_deref() == Some("close") => {
+                Some(Pre::Kept("a closed window can't be brought back as it was; open the app again"))
+            }
             "type" | "write" | "key" | "press" | "hotkey" | "shortcut" | "click" | "double_click" | "right_click" | "middle_click"
             | "ui_act" | "ui_click" | "do_it" | "do_shown" | "app_action" | "app" | "app_type" | "act" => Some(Pre::Kept(INPUT_WHY)),
             _ => None,
@@ -301,6 +323,14 @@ pub(crate) fn capture(e: &CapabilityEngine, cap: &str, args: &Value) -> Option<P
         },
         "system_command" => Some(Pre::Kept("a command that already ran can't be taken back")),
         "send_message" => Some(Pre::Kept("a sent message can't be recalled from here")),
+        "connectors" if matches!(a.op("").as_str(), "call" | "run" | "invoke") => {
+            let tool = a.str("tool").or_else(|| a.str("name")).unwrap_or_default();
+            e.connectors
+                .tools()
+                .iter()
+                .any(|t| t.name == tool && t.write)
+                .then_some(Pre::Kept("what a connector sent can't be recalled from here"))
+        }
         "process_manager" if a.op("list") == "kill" => Some(Pre::Kept("an ended process can't be restored")),
         "power_controls" if matches!(a.op("").as_str(), "sleep" | "restart" | "shutdown" | "lock" | "plan") => {
             Some(Pre::Kept("power actions have no undo"))
@@ -369,12 +399,12 @@ fn layout_line(windows: &[(Win, Win)]) -> String {
 }
 
 /// Turn what was captured and what happened into journal lines.
-pub(crate) fn commit(e: &CapabilityEngine, pre: Pre, args: &Value, out: &CapabilityOutcome) -> Vec<(String, Change)> {
+pub(crate) fn commit(e: &CapabilityEngine, cap: &str, pre: Pre, args: &Value, out: &CapabilityOutcome) -> Vec<(String, Change)> {
     let a = Args(args);
     let data = &out.data;
     let path_in = |key: &str| data.get(key).and_then(Value::as_str).map(PathBuf::from);
     let one = |what: String, change: Change| vec![(what, change)];
-    let kept = |why: &str| one(redact_secrets(&out.summary), Change::Kept { why: why.to_string() });
+    let kept = |why: &str| one(super::receipts::line(cap, args, &out.summary), Change::Kept { why: why.to_string() });
     match pre {
         Pre::Files => match a.op("list").as_str() {
             "move" | "rename" => match (path_in("from"), path_in("to")) {
@@ -444,7 +474,7 @@ pub(crate) fn commit(e: &CapabilityEngine, pre: Pre, args: &Value, out: &Capabil
             }
             None => Vec::new(),
         },
-        Pre::Windows(before) if a.op("") != "desk_open" && a.op("") != "desk_back" && is_launch(&a) => {
+        Pre::Windows(before) if cap == "open_app" && is_launch(&a) => {
             let wanted = a.any_str(&["app", "name", "target", "path"]).or_else(|| a.query()).unwrap_or_default();
             let fresh: Vec<Win> = world::windows(e.ctx.hooks.as_ref(), false)
                 .unwrap_or_default()
@@ -652,10 +682,14 @@ fn discard(e: &CapabilityEngine, path: &Path) -> Result<&'static str, String> {
     Ok("the KRATOS trash")
 }
 
-fn undo_files(moves: &[Moved]) -> Undone {
+fn undo_files(e: &CapabilityEngine, moves: &[Moved], since: u64) -> Undone {
     let mut back = 0;
     let mut left = Vec::new();
+    let mut failed = false;
     for m in moves.iter().rev() {
+        if super::stopped(e, since) {
+            return Undone::Failed(format!("stopped with {back} of {} moved back", moves.len()));
+        }
         let name = file_name(&m.from);
         if !m.to.exists() {
             left.push(format!("{name} is no longer where I put it"));
@@ -667,9 +701,16 @@ fn undo_files(moves: &[Moved]) -> Undone {
             let parent_ok = m.from.parent().is_none_or(|p| std::fs::create_dir_all(p).is_ok());
             match parent_ok.then(|| files::move_path(&m.to, &m.from)) {
                 Some(Ok(())) => back += 1,
-                _ => left.push(format!("I couldn't move {name} back")),
+                _ => {
+                    failed = true;
+                    left.push(format!("I couldn't move {name} back"));
+                }
             }
         }
+    }
+    if failed {
+        // the entry stays, so the rest can be tried again
+        return Undone::Failed(format!("{back} moved back; {}", short_list(&left)));
     }
     match (back, left.len()) {
         (0, _) => Undone::Left(short_list(&left)),
@@ -776,11 +817,11 @@ fn result_of<T, E: std::fmt::Display>(r: std::result::Result<T, E>, done: String
     }
 }
 
-fn undo_one(e: &CapabilityEngine, entry: &Entry) -> Undone {
+fn undo_one(e: &CapabilityEngine, entry: &Entry, stop_gen: u64) -> Undone {
     let hooks = e.ctx.hooks.as_ref();
     let since = |what: &str| Undone::Left(format!("you changed {what} since"));
     match &entry.change {
-        Change::Files { moves, .. } => undo_files(moves),
+        Change::Files { moves, .. } => undo_files(e, moves, stop_gen),
         Change::Made { items } => undo_made(e, items),
         Change::Layout { windows } => undo_layout(e, windows),
         Change::Opened { windows } => undo_opened(e, windows),
@@ -851,7 +892,7 @@ fn undo_one(e: &CapabilityEngine, entry: &Entry) -> Undone {
             if out.ok {
                 Undone::Done(format!("{what} back to {}", plain(before)))
             } else if out.needs_confirmation {
-                Undone::Done(format!("{what} needs your hold on screen to go back"))
+                Undone::Failed(format!("{what} waits for your hold on screen"))
             } else {
                 Undone::Failed(out.summary)
             }
@@ -876,9 +917,17 @@ fn undo_one(e: &CapabilityEngine, entry: &Entry) -> Undone {
 /// the attempt failed outright.
 pub(crate) fn undo(e: &CapabilityEngine, journal: &mut Journal, scope: Scope, now_ms: u64) -> Report {
     let mut report = Report::default();
+    let since = e.guard.stop_generation();
     for id in journal.select(scope, now_ms) {
+        if super::stopped(e, since) {
+            report.results.push(Undone::Failed("stopped before the rest".into()));
+            break;
+        }
         let Some(at) = journal.entries.iter().position(|x| x.id == id) else { continue };
-        let result = undo_one(e, &journal.entries[at]);
+        let result = undo_one(e, &journal.entries[at], since);
+        if let (Undone::Failed(_), Change::Files { moves, .. }) = (&result, &mut journal.entries[at].change) {
+            moves.retain(|m| m.to.exists() && !m.from.exists());
+        }
         journal.entries[at].settled = !matches!(result, Undone::Failed(_));
         report.results.push(result);
     }

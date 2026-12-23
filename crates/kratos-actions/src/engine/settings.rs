@@ -330,6 +330,19 @@ impl CapabilityEngine {
                 }
                 "rewind_history" | "receipts" | "pointer_trail" => {
                     let on = bool_of(value).ok_or_else(|| KratosError::Denied(format!("`{key}` takes on or off")))?;
+                    // switching the record of what was done off is the owner's call alone
+                    if !on && key != "pointer_trail" {
+                        // a held card runs without an origin: the hold itself was local
+                        if !confirmed && !autopilot::current().is_local_user() {
+                            return Err(KratosError::Denied(format!("only you, at this PC, can turn {key} off")));
+                        }
+                        let card = json!({ "op": "set", "key": key, "value": false });
+                        let summary = format!("Turn {} off", key.replace('_', " "));
+                        let reason = "What I do from then on can't be undone or shown.".to_string();
+                        if let Some(p) = self.confirm_always(confirmed, kratos_core::autopilot::SETTINGS_TOOL, &card, summary, reason) {
+                            return Ok(p);
+                        }
+                    }
                     said.push(self.history_switch(&key, on)?);
                     data.insert(key.clone(), json!(on));
                 }
