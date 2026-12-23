@@ -1182,23 +1182,31 @@ pub fn is_correction(text: &str) -> bool {
 
 /// "Show me how", "guide me": the owner wants to do it with their own hands.
 pub fn is_guide_request(text: &str) -> bool {
+    // Whole words only: "open the guide menu" and "show me how much" ask for
+    // something else, and a wrong match would hold all input for minutes.
     const PHRASES: &[&str] = &[
-        "show me how",
-        "show me where",
-        "show me which",
-        "show me what to",
-        "show me first",
-        "just show me",
-        "guide me",
-        "walk me through",
-        "teach me how",
-        "dikhao kaise",
-        "karke dikhao",
+        " show me how to ",
+        " show me how i ",
+        " show me how you ",
+        " show me how it is done ",
+        " show me how it s done ",
+        " show me where to ",
+        " show me what to ",
+        " guide me ",
+        " walk me through ",
+        " teach me how ",
+        " dikhao kaise ",
+        " karke dikhao ",
     ];
-    const PARTS: &[&str] = &[" button", " menu", " option", " setting", " tab", " icon", " field"];
-    let raw = text.to_lowercase();
+    const ENDINGS: &[&str] = &[" show me how ", " show me where ", " show me which one ", " show me first ", " just show me "];
+    const PARTS: &[&str] = &["button", "menu", "option", "setting", "tab", "icon", "field"];
+    let raw: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let raw = format!(" {} ", raw.split_whitespace().collect::<Vec<_>>().join(" "));
     let t = clean(text);
-    t == "show me" || PHRASES.iter().any(|p| raw.contains(p)) || (t.starts_with("show me ") && PARTS.iter().any(|n| t.contains(n)))
+    t == "show me"
+        || PHRASES.iter().any(|p| raw.contains(p))
+        || ENDINGS.iter().any(|p| raw.ends_with(p))
+        || (t.starts_with("show me ") && t.split(' ').any(|word| PARTS.contains(&word)))
 }
 
 /// Words that hand a shown task back to KRATOS: "do it", "you do it", or a
@@ -1212,7 +1220,9 @@ pub fn ends_guide(text: &str) -> bool {
     }
     let t = clean(text);
     matches!(t.as_str(), "do it" | "do it for me" | "do it now" | "you do it" | "do it yourself" | "tum kar do" | "kar do")
-        || ["open ", "launch ", "close ", "click ", "type ", "press ", "play "].iter().any(|v| t.starts_with(v))
+        || ["open ", "launch ", "close ", "click ", "type ", "press ", "play ", "write ", "send ", "create ", "scroll ", "save ", "select "]
+            .iter()
+            .any(|v| t.starts_with(v))
 }
 
 /// True when the intent is a direct, low-ambiguity command that is safe to
@@ -1241,14 +1251,30 @@ mod tests {
 
     #[test]
     fn guide_requests_and_their_end_are_told_apart() {
-        for ask in ["Show me how to export", "hey kratos, guide me", "show me the save button", "walk me through it", "just show me"] {
+        for ask in [
+            "Show me how to export",
+            "hey kratos, guide me",
+            "show me the save button",
+            "show me where the save button is",
+            "show me where to click",
+            "walk me through it",
+            "just show me",
+        ] {
             assert!(is_guide_request(ask), "{ask}");
             assert!(!ends_guide(ask), "{ask}");
         }
-        for other in ["show me my downloads", "what is the next step", "open notepad"] {
+        for other in [
+            "show me my downloads",
+            "show me where my downloads are",
+            "show me how much space is left",
+            "just show me the weather",
+            "open the guide menu",
+            "what is the next step",
+            "open notepad",
+        ] {
             assert!(!is_guide_request(other), "{other}");
         }
-        for release in ["do it", "can you do it", "you do it", "open notepad", "click save"] {
+        for release in ["do it", "can you do it", "you do it", "open notepad", "click save", "write hello there"] {
             assert!(ends_guide(release), "{release}");
         }
         assert!(!ends_guide("what is the next step"));

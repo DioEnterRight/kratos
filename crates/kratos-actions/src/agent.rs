@@ -77,6 +77,9 @@ const HARD_TOOL_ROUNDS: u32 = 96;
 /// Rounds in a row that change nothing before the model is told to try another
 /// way, and as many again before the run ends.
 const STALL_ROUNDS: u32 = 2;
+/// How every note KRATOS writes into the conversation begins (they are sent
+/// in the user role, but they are not the owner's words).
+pub(crate) const NOTE_PREFIX: &str = "(KRATOS system note";
 const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing. Do not repeat them. Try a different route: \
 another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
 other route, say plainly what is blocking you.)";
@@ -1367,6 +1370,8 @@ How you work:\n\
             }
             let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
+                // a Stop ended the model call: that is not a brain failure
+                Err(_) if !gate.run_allowed(epoch) => return self.fenced_text(&address, last_text),
                 Err(err) => {
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
                     job.task.status = TaskStatus::Stuck;

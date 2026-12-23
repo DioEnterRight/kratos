@@ -1235,6 +1235,8 @@ impl Brain for GeminiRest {
         let (mut waited, mut retried_content, mut signed) = (false, false, false);
         let Some(mut model) = self.ready_model() else { return Err(self.exhausted()) };
         for _ in 0..6 + 2 * self.alternates.len() {
+            // no further request for a turn that was stopped meanwhile
+            kratos_core::fence::check()?;
             let body = self.body(&model, &system, &contents, tools, max_output, thinking);
             let (status, headers, text) = self.post(&model, &body)?;
             if !(200..300).contains(&status) {
@@ -1408,6 +1410,10 @@ impl OfflineBrain {
     }
 }
 
+/// The offline engine did not understand and nothing else is set up. When a
+/// model is set up but cannot answer, the chain says that instead.
+const NO_BRAIN: &str = "No brain. Add key in Settings. Try \"open spotify\" or \"system status\".";
+
 impl Brain for OfflineBrain {
     fn label(&self) -> String {
         "offline · intent engine".into()
@@ -1439,7 +1445,7 @@ impl Brain for OfflineBrain {
             Intent::Stop => ("Stopped.".to_string(), Vec::new()),
             Intent::Feedback => ("Noted.".to_string(), Vec::new()),
             Intent::Resume => (format!("Controls released, {}.", self.ctx.address), Vec::new()),
-            Intent::None => ("No brain. Add key in Settings. Try \"open spotify\" or \"system status\".".to_string(), Vec::new()),
+            Intent::None => (NO_BRAIN.to_string(), Vec::new()),
         };
         Ok(BrainReply { text, tool_calls, provider: self.label(), raw: None, latency_ms: started.elapsed().as_secs_f32() * 1000.0 })
     }
@@ -1550,7 +1556,9 @@ impl FallbackBrain {
 
     /// The expert's answer to a hard agent turn, when one is set and well.
     fn ask_expert(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Option<BrainReply> {
-        if tools.is_empty() || !is_hard(messages) {
+        use kratos_core::autopilot::{current, Origin};
+        // The owner's own turns only: a routine or an MCP client never spends it.
+        if tools.is_empty() || matches!(current(), Origin::Mcp | Origin::Routine) || !is_hard(messages) {
             return None;
         }
         let expert = self.expert.read().ok()?.clone()?;
@@ -1578,10 +1586,20 @@ impl FallbackBrain {
     /// The offline engine is answering because a quota is used up: put that in
     /// front of the first spoken answer, once.
     fn tell_quota_once(&self, reply: &mut BrainReply) {
+        // A key is set: "add key" would send the owner looking for the wrong fault.
+        let unanswered = reply.text == NO_BRAIN && self.chain().len() > 1;
+        if unanswered {
+            reply.text.clear();
+        }
         let now = Instant::now();
         let soonest = self.quota_until.lock().ok().and_then(|q| q.iter().flatten().filter(|t| **t > now).min().copied());
-        let Some(until) = soonest else { return };
-        if !self.quota_told.swap(true, Ordering::Relaxed) {
+        let Some(until) = soonest else {
+            if unanswered {
+                reply.text = "I can't reach a language model right now. Basic commands still work.".into();
+            }
+            return;
+        };
+        if !self.quota_told.swap(true, Ordering::Relaxed) || unanswered {
             let left = until - now;
             let what =
                 if left >= Duration::from_secs(3600) { "Today's Gemini limit is used up." } else { "The Gemini limit is used up for now." };
@@ -1711,16 +1729,29 @@ impl Brain for FallbackBrain {
     }
 }
 
+/// Model calls per turn the expert may take: it can be a paid model.
+const EXPERT_ROUNDS: usize = 3;
+/// Tool steps after which a turn counts as hard whatever was asked.
+const HARD_STEPS: usize = 8;
+
 /// Is the turn in flight one worth the strong model: the owner asked for care,
-/// wrote a long brief, or the task has already taken many tool steps.
+/// wrote a long brief, or the task has already taken many tool steps. Only the
+/// owner's words count, not the notes KRATOS adds, and only for the first
+/// [`EXPERT_ROUNDS`] model calls after the turn became hard.
 fn is_hard(messages: &[ChatMessage]) -> bool {
     const ASKS: &[&str] =
         &["think hard", "think deeply", "think carefully", "strong model", "expert model", "deep dive", "step by step", "soch samajh"];
     const WORK: &[&str] = &["analyze ", "analyse ", "debug ", "refactor ", "research ", "investigate "];
-    let Some(at) = messages.iter().rposition(|m| m.role == Role::User) else { return false };
+    let note = |m: &ChatMessage| m.content == kratos_core::announce::NUDGE || m.content.starts_with(crate::agent::NOTE_PREFIX);
+    let Some(at) = messages.iter().rposition(|m| m.role == Role::User && !note(m)) else { return false };
     let text = messages[at].content.to_lowercase();
-    let steps = messages[at + 1..].iter().filter(|m| m.role == Role::Tool).count();
-    steps >= 8 || text.chars().count() > 400 || ASKS.iter().chain(WORK).any(|w| text.contains(w))
+    let mut since = &messages[at + 1..];
+    if text.chars().count() <= 400 && !ASKS.iter().chain(WORK).any(|w| text.contains(w)) {
+        let mut steps = since.iter().enumerate().filter(|(_, m)| m.role == Role::Tool);
+        let Some((nth, _)) = steps.nth(HARD_STEPS - 1) else { return false };
+        since = &since[nth + 1..];
+    }
+    since.iter().filter(|m| m.role == Role::Assistant).count() < EXPERT_ROUNDS
 }
 
 /// `brain.expert_model` as `(provider, model)`: "provider:model", or a bare
@@ -2149,6 +2180,87 @@ mod tests {
         b.provider = "ollama".into();
         b.expert_model = "qwen3.5:9b".into();
         assert_eq!(expert_choice(&b), Some(("ollama".into(), "qwen3.5:9b".into())));
+    }
+
+    #[test]
+    fn the_expert_takes_a_few_calls_of_a_hard_turn_and_only_the_owners_words_count() {
+        let said = |text: &str| ChatMessage { role: Role::Assistant, content: text.into(), ..Default::default() };
+        let done = || ChatMessage { role: Role::Tool, content: "{}".into(), ..Default::default() };
+        let mut asked = vec![ChatMessage::user("think hard about this")];
+        for _ in 0..EXPERT_ROUNDS {
+            assert!(is_hard(&asked));
+            asked.extend([said("step"), done(), ChatMessage::user(kratos_core::announce::NUDGE)]);
+        }
+        assert!(!is_hard(&asked), "the cap holds through notes");
+
+        let mut long = vec![ChatMessage::user("tidy my desktop")];
+        for _ in 0..HARD_STEPS {
+            assert!(!is_hard(&long));
+            long.extend([said("step"), done()]);
+        }
+        for _ in 0..EXPERT_ROUNDS {
+            assert!(is_hard(&long));
+            long.extend([said("step"), done()]);
+        }
+        assert!(!is_hard(&long));
+        let note = format!("{}: research another way)", crate::agent::NOTE_PREFIX);
+        assert!(!is_hard(&[ChatMessage::user("open notepad"), ChatMessage::user(&note)]));
+    }
+
+    #[test]
+    fn a_routine_never_spends_the_expert() {
+        struct Named(&'static str);
+        impl Brain for Named {
+            fn label(&self) -> String {
+                self.0.into()
+            }
+            fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+                Ok(BrainReply { text: self.0.into(), tool_calls: vec![], provider: self.0.into(), raw: None, latency_ms: 0.0 })
+            }
+        }
+        let brain = FallbackBrain::new(vec![Arc::new(Named("usual"))]);
+        brain.set_expert(Some(Arc::new(Named("strong"))));
+        let tools = [ToolSpec { name: "t".into(), description: String::new(), parameters: json!({}) }];
+        let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Routine);
+        assert_eq!(brain.chat(&[ChatMessage::user("think hard")], &tools).unwrap().provider, "usual");
+    }
+
+    #[test]
+    fn a_set_up_model_that_cannot_answer_is_never_called_a_missing_key() {
+        struct Failing(&'static str);
+        impl Brain for Failing {
+            fn label(&self) -> String {
+                "gemini · m".into()
+            }
+            fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+                Err(KratosError::Backend(self.0.into()))
+            }
+        }
+        let tools = [ToolSpec { name: "t".into(), description: String::new(), parameters: json!({}) }];
+        let ask = |brain: &FallbackBrain| brain.chat(&[ChatMessage::user("why is the sky blue")], &tools).unwrap().text;
+        let offline = || Arc::new(OfflineBrain::new(IntentContext::default()));
+
+        let quota =
+            FallbackBrain::new(vec![Arc::new(Failing("the Gemini limit is used up, back in about 5 h (retry after 18000s)")), offline()]);
+        for _ in 0..2 {
+            let text = ask(&quota);
+            assert!(text.contains("limit is used up") && text.contains("5 h") && !text.contains("Add key"), "{text}");
+        }
+        let down = FallbackBrain::new(vec![Arc::new(Failing("network unreachable")), offline()]);
+        let text = ask(&down);
+        assert!(text.contains("can't reach") && !text.contains("Add key"), "{text}");
+        assert_eq!(ask(&FallbackBrain::new(vec![offline()])), NO_BRAIN, "no model set up: the key is the fault");
+    }
+
+    #[test]
+    fn a_stopped_turn_sends_no_further_request() {
+        let gate = Arc::new(kratos_core::SafetyGate::default());
+        let epoch = gate.begin_run().unwrap();
+        let _fence = kratos_core::fence::arm(&gate, epoch);
+        gate.cancel_run();
+        let brain = GeminiRest::new("m", "k".into(), &BrainConfig::default()).with_base_url("http://127.0.0.1:9");
+        let err = brain.chat(&[ChatMessage::user("hi")], &[]).unwrap_err();
+        assert!(matches!(err, KratosError::Denied(_)), "{err}");
     }
 
     #[test]
