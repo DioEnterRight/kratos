@@ -133,7 +133,7 @@ pub enum Action {
     Media {
         action: MediaAction,
     },
-    /// Run one of the 52 native capabilities. The capability engine decides
+    /// Run one of the 53 native capabilities. The capability engine decides
     /// whether a specific invocation is destructive and needs confirmation.
     Capability {
         id: String,

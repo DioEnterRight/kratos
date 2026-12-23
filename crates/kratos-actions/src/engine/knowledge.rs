@@ -286,6 +286,9 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                     json!({ "mode": mode.as_str() }),
                 );
             };
+            if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
+                return Err(KratosError::Denied("a phone cannot change my settings; change the memory mode on this PC".into()));
+            }
             let mode = MemoryMode::parse(&raw)
                 .ok_or_else(|| KratosError::Denied(format!("unknown memory mode `{raw}` (long_term | short_term | off)")))?;
             let line = mp::switch_mode(m, &e.ctx.config_path, mode).map_err(KratosError::Other)?;

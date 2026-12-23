@@ -375,7 +375,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "capabilities_list",
             title: "List capabilities",
-            description: "List the 52 native KRATOS capabilities with group, setup state and operations (`usage`). Optional filters narrow the list.",
+            description: "List the 53 native KRATOS capabilities with group, setup state and operations (`usage`). Optional filters narrow the list.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -414,7 +414,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "capability_invoke",
             title: "Invoke capability",
-            description: "Run one of the 52 native capabilities (ids and operations: capabilities_list or the kratos://manual resource). Destructive operations return needs_confirmation=true and execute only after the user confirms locally in the KRATOS HUD.",
+            description: "Run one of the 53 native capabilities (ids and operations: capabilities_list or the kratos://manual resource). Destructive operations return needs_confirmation=true and execute only after the user confirms locally in the KRATOS HUD.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -624,7 +624,7 @@ pub fn call<B: DesktopBridge + ?Sized>(bridge: &B, name: &str, arguments: Value)
                 } else {
                     format!(" Closest: {}.", closest.iter().take(5).cloned().collect::<Vec<_>>().join(", "))
                 };
-                return Ok(invalid(name, format!("unknown capability `{id}`.{hint} Call capabilities_list for all 52 ids.")));
+                return Ok(invalid(name, format!("unknown capability `{id}`.{hint} Call capabilities_list for all 53 ids.")));
             }
         }
     }
@@ -877,7 +877,7 @@ mod tests {
 
     #[test]
     fn capability_filters_work() {
-        assert_eq!(capability_list(None, None, None).len(), 52);
+        assert_eq!(capability_list(None, None, None).len(), 53);
         let desktop = capability_list(Some("desktop"), None, None);
         assert!(!desktop.is_empty() && desktop.iter().all(|c| c["group"] == "desktop"));
         let clip = capability_list(None, None, Some("CLIPBOARD"));
