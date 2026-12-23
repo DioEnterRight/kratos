@@ -1022,16 +1022,21 @@ impl GeminiRest {
     }
 
     /// Every model is cooling down: say what is true about the shortest wait.
+    /// A model that is only overloaded for a minute is not a used-up quota.
     fn exhausted(&self) -> KratosError {
-        let limited: Vec<String> = {
+        let soonest = {
             let cooling = self.cooling.lock().unwrap_or_else(|p| p.into_inner());
-            cooling.iter().filter(|c| c.2).map(|c| c.0.clone()).collect()
+            let now = Instant::now();
+            let waits = cooling.iter().map(|(_, until, quota)| (until.saturating_duration_since(now), *quota));
+            waits.filter(|(wait, quota)| *quota || *wait <= OVERLOADED_PAUSE).min()
         };
-        let Some(wait) = limited.iter().filter_map(|m| self.cooling_for(m)).min() else {
+        let Some((wait, quota)) = soonest else {
             return KratosError::Backend("Gemini has no configured model available right now".into());
         };
         let secs = wait.as_secs().max(1);
-        KratosError::Backend(if wait >= QUOTA_WAIT {
+        KratosError::Backend(if !quota {
+            format!("Gemini is busy (HTTP 503); retry after {secs}s")
+        } else if wait >= QUOTA_WAIT {
             format!("the Gemini {QUOTA_USED_UP}, back in about {} (retry after {secs}s)", coarse_wait(wait))
         } else {
             format!("Gemini is rate limited (HTTP 429); retry after {secs}s")

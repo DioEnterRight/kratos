@@ -539,3 +539,17 @@ fn an_overloaded_model_hands_the_turn_to_the_next() {
     let brain = gemini(&server, "gemini-3.8-flash").with_alternates(&["gemini-3.6-flash"]);
     assert_eq!(brain.chat(&convo(), &tools()).unwrap().provider, "gemini · gemini-3.6-flash");
 }
+
+#[test]
+fn a_busy_model_beside_a_used_up_one_is_not_reported_as_a_day_quota() {
+    let busy = || {
+        Reply::json(503, json!({ "error": { "code": 503, "message": "This model is currently experiencing high demand." } }))
+            .header("retry-after", "0")
+    };
+    let daily =
+        Reply::json(429, json!({ "error": { "code": 429, "message": "Quota exceeded: GenerateRequestsPerDayPerProjectPerModel" } }));
+    let server = MockServer::start(vec![busy(), busy(), daily]);
+    let brain = gemini(&server, "gemini-3.8-flash").with_alternates(&["gemini-3.6-flash"]);
+    let err = brain.chat(&convo(), &tools()).unwrap_err().to_string();
+    assert!(err.contains("Gemini is busy") && !err.contains("used up"), "{err}");
+}
