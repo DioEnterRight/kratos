@@ -4,214 +4,259 @@ import UIKit
 
 struct PairSheet: View {
     @Environment(AppModel.self) private var model
-    @State private var pasted = ""
-    @State private var error: String?
 
     var body: some View {
         NavigationStack {
             Group {
                 if let p = model.link.pendingPairing {
-                    // A second link must not inherit the first one's progress or error.
+                    // A second link must not inherit what was read or scrolled for the first.
                     ConfirmPairView(link: p).id(p.id)
                 } else {
-                    scanner
+                    ScanView()
                 }
             }
             .background(Theme.background.ignoresSafeArea())
             .navigationTitle("Pair a PC")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.showPair = false } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.cancelPairing() } } }
         }
         .preferredColorScheme(.dark)
+        // While pairing runs, Cancel is the way out: it takes effect at once, a swipe only after its animation.
+        .interactiveDismissDisabled(model.pairBusy)
     }
+}
 
-    private var scanner: some View {
+/// Scan the code, or paste its link when there is no camera to use.
+private struct ScanView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var camera = CameraState.starting
+    @State private var pasted = ""
+    @State private var error: String?
+
+    var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                Text("On your PC, open KRATOS settings, choose Phone and show the code. Then point this camera at it.")
+                Text("On your PC, open KRATOS settings, choose Phone and show the code.")
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                QRScannerView { code in
-                    if !model.handle(pasted: code) { error = "That is not a KRATOS pairing code." }
-                }
-                .frame(height: 280)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.card, style: .continuous))
-                .overlay {
-                    ViewfinderCorners()
-                        .stroke(model.settings.accent.color, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-                        .frame(width: 184, height: 184)
-                        .allowsHitTesting(false)
-                }
-                .accessibilityLabel("Camera, looking for the pairing code")
+                finder
                 TextField("Pairing link", text: $pasted, prompt: Text("Or paste the pairing link").foregroundStyle(Theme.placeholder))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                     .submitLabel(.go)
                     .onSubmit(usePasted)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 48)
-                    .background(Theme.field, in: RoundedRectangle(cornerRadius: Theme.control, style: .continuous))
+                    .padding(.horizontal, 20)
+                    .frame(minHeight: 56)
+                    .background(Theme.field, in: Capsule())
                 Button("Use link", action: usePasted)
                     .buttonStyle(QuietButtonStyle(fill: true))
                     .disabled(pasted.isEmpty)
-                if let error { Text(error).font(.footnote).foregroundStyle(.orange).multilineTextAlignment(.center) }
+                if let error { Text(error).font(.footnote).foregroundStyle(Theme.attention).multilineTextAlignment(.center) }
             }
             .padding(Theme.margin)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onAppear(perform: check)
+        // Back from Settings, where the camera may have been allowed.
+        .onChange(of: scenePhase) { _, phase in if phase == .active { check() } }
+    }
+
+    @ViewBuilder private var finder: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.card, style: .continuous)
+        switch camera {
+        case .starting, .running:
+            ZStack {
+                Color(white: 0.08)
+                if camera == .running {
+                    QRScannerView { code in
+                        if !model.handle(pasted: code) { error = "That is not a KRATOS pairing code." }
+                    } onFail: { camera = .missing }
+                }
+                ViewfinderCorners()
+                    .stroke(model.settings.accent.color, style: StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+                    .frame(width: 184, height: 184)
+                    .allowsHitTesting(false)
+            }
+            .frame(height: 280)
+            .clipShape(shape)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Camera, looking for the pairing code")
+        case .denied:
+            notice("Camera access is off", "Allow it in Settings to scan the code, or paste the pairing link below.") {
+                Button("Open Settings") {
+                    if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) }
+                }
+                .buttonStyle(QuietButtonStyle())
+                .padding(.top, 4)
+            }
+        case .missing:
+            notice("No camera to use", "Paste the pairing link below instead.") { EmptyView() }
+        }
+    }
+
+    private func notice<Extra: View>(_ title: String, _ text: String, @ViewBuilder extra: () -> Extra) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: "camera.fill").font(.system(size: 32)).foregroundStyle(.secondary).padding(.bottom, 4).accessibilityHidden(true)
+            Text(title).font(.headline)
+            Text(text).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            extra()
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, minHeight: 280)
+        .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.card, style: .continuous))
+    }
+
+    private func check() {
+        #if DEBUG
+        if model.demo {
+            camera = model.demoScene == .denied ? .denied : .starting
+            return
+        }
+        #endif
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            if camera != .missing { camera = .running }
+        case .notDetermined:
+            Task { camera = await AVCaptureDevice.requestAccess(for: .video) ? .running : .denied }
+        default:
+            camera = .denied
+        }
     }
 
     private func usePasted() {
         guard !pasted.isEmpty else { return }
-        error = model.handle(pasted: pasted) ? nil : "That link is not a KRATOS pairing link. Copy it again on the PC."
+        error = model.handle(pasted: pasted) ? nil : "That is not a KRATOS pairing link. Copy it again on the PC."
     }
 }
+
+private enum CameraState { case starting, running, denied, missing }
 
 /// Shown for every pairing source (QR, pasted link, deep link). Nothing happens until the user confirms.
 struct ConfirmPairView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
     let link: PairingLink
-    @State private var busy = false
-    @State private var error: String?
-    @State private var pairing: Task<Void, Never>?
+    @State private var readToEnd = false
+
+    private static let abilities = [
+        ("bell", "Show notifications and read messages aloud"),
+        ("timer", "Ring, set timers and alarms"),
+        ("flashlight.on.fill", "Use the torch and read the battery level"),
+        ("phone", "Start calls (you press Call)"),
+        ("doc.on.clipboard", "Open links and use the clipboard. These start switched off."),
+    ]
+
+    /// The same address and name as the PC this phone already knows.
+    private var again: Bool {
+        guard let pc = model.link.pc else { return false }
+        return pc.name == link.name && !Set(pc.hosts).isDisjoint(with: link.hosts)
+    }
+
+    /// At large text the warning and the list do not fit one screen, so they are scrolled through first.
+    private var canPair: Bool { readToEnd || typeSize < .xxLarge }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 56, weight: .light))
-                    .foregroundStyle(model.settings.accent.color)
-                    .padding(.top, 32)
-                    .accessibilityHidden(true)
-                Text("Pair with \(link.name)?")
-                    .font(.title2.weight(.semibold))
-                    .multilineTextAlignment(.center)
-                    .accessibilityAddTraits(.isHeader)
-                // Above the fold, also in large text.
-                if let old = model.link.pc {
-                    Text("This replaces the pairing with \(old.name).")
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
-                        .multilineTextAlignment(.center)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    Label {
+                        Text("Only continue if this is your PC").font(.headline)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                    }
+                    .foregroundStyle(Theme.attention)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(link.name).font(.title.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                        Text(link.hosts.joined(separator: ", ")).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    if again {
+                        Text("You are already paired with this PC. Pairing again renews the link.").font(.subheadline)
+                    } else if let old = model.link.pc {
+                        Text("This replaces the pairing with \(old.name).").font(.subheadline).foregroundStyle(Theme.attention)
+                    }
+                    Card {
+                        Text("Your phone will be able to:").font(.headline)
+                        ForEach(Self.abilities, id: \.1) { symbol, text in
+                            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                                Image(systemName: symbol)
+                                    .font(.subheadline)
+                                    .foregroundStyle(model.settings.accent.color)
+                                    .frame(width: 24)
+                                    .accessibilityHidden(true)
+                                Text(text).font(.subheadline)
+                            }
+                        }
+                        Text("You can switch each one off.").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Text("From here you can ask your PC, see its screen and stop it. You can unpair at any time.")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    point("bubble.left.and.text.bubble.right", "This iPhone can ask the PC, see its screen and share the clipboard.")
-                    point("iphone", "The PC can do a few safe things here, like a timer or the torch. You can switch each one off.")
-                    point("lock", "Only continue if this is your own PC and you just asked for the code.")
-                }
-                Text((link.hosts.count == 1 ? "Address " : "Addresses ") + link.hosts.joined(separator: ", "))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                if let error { Text(error).font(.subheadline).foregroundStyle(.orange).multilineTextAlignment(.center) }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 28)
+                .onGeometryChange(for: Bool.self) { proxy in
+                    // The scroll view's visible bounds, seen from the text: has its end come into view?
+                    guard let seen = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
+                    return seen.maxY >= proxy.size.height - 40
+                } action: { if $0 { readToEnd = true } }
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 16)
-        }
-        .safeAreaInset(edge: .bottom) {
-            Button {
-                pairing = Task { await pair() }
-            } label: {
-                HStack(spacing: 8) {
-                    if busy { ProgressView().tint(.black) }
-                    Text(busy ? "Pairing" : "Pair")
+            VStack(spacing: 8) {
+                if let error = model.pairError {
+                    Text(error).font(.subheadline).foregroundStyle(Theme.attention).multilineTextAlignment(.center)
+                } else if !canPair {
+                    Text("Scroll to the end to continue").font(.footnote).foregroundStyle(.secondary)
                 }
+                Button { model.pair(link) } label: {
+                    HStack(spacing: 8) {
+                        if model.pairBusy { ProgressView() }
+                        Text(model.pairBusy ? "Pairing" : "Pair")
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle(accent: model.settings.accent.color, fill: true))
+                .disabled(model.pairBusy || !canPair)
+                .accessibilityIdentifier("confirmPair")
             }
-            .buttonStyle(PrimaryButtonStyle(accent: model.settings.accent.color, fill: true))
-            .disabled(busy)
-            .accessibilityIdentifier("confirmPair")
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 20)
             .padding(.vertical, 12)
-            .background(Theme.background)
+            .bottomBar()
         }
-        // Cancel, a swipe down or a newer link: nothing may be paired behind the user's back.
-        .onDisappear { pairing?.cancel() }
-    }
-
-    private func point(_ symbol: String, _ text: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Image(systemName: symbol)
-                .font(.body)
-                .frame(width: 28)
-                .foregroundStyle(model.settings.accent.color)
-                .accessibilityHidden(true)
-            Text(text).font(.subheadline)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func pair() async {
-        busy = true
-        error = nil
-        let haptic = UINotificationFeedbackGenerator()
-        do {
-            try await model.link.pair(link)
-            haptic.notificationOccurred(.success)
-            model.showPair = false
-        } catch is CancellationError {
-        } catch let failure as LinkError where failure != .timeout && failure != .closed {
-            haptic.notificationOccurred(.error)
-            error = failure.errorDescription
-        } catch {
-            haptic.notificationOccurred(.error)
-            self.error = "Could not reach the PC. Check both are on the same Wi-Fi, KRATOS may use the local network, and the code is still showing."
-        }
-        busy = false
     }
 }
 
 struct QRScannerView: UIViewControllerRepresentable {
     var onCode: (String) -> Void
+    var onFail: () -> Void
 
     func makeUIViewController(context: Context) -> ScannerController {
         let c = ScannerController()
         c.onCode = onCode
+        c.onFail = onFail
         return c
     }
 
-    func updateUIViewController(_ c: ScannerController, context: Context) { c.onCode = onCode }
+    func updateUIViewController(_ c: ScannerController, context: Context) {
+        c.onCode = onCode
+        c.onFail = onFail
+    }
 }
 
+/// Runs only once camera access is allowed.
 final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCode: (String) -> Void = { _ in }
+    var onFail: () -> Void = {}
     private let session = AVCaptureSession()
     private var preview: AVCaptureVideoPreviewLayer?
-    private let label = UILabel()
     private var fired = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = UIColor(white: 0.08, alpha: 1)
-        label.textColor = .secondaryLabel
-        label.font = .preferredFont(forTextStyle: .subheadline)
-        label.numberOfLines = 0
-        label.textAlignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            label.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-            label.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-        ])
-        guard !ProcessInfo.processInfo.arguments.contains("-demo") else { label.text = "Camera"; return }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized: configure()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { ok in
-                DispatchQueue.main.async { ok ? self.configure() : self.deny() }
-            }
-        default: deny()
-        }
-    }
-
-    private func deny() { label.text = "Camera access is off. Allow it in Settings, or paste the link below." }
-
-    private func configure() {
         guard let dev = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: dev),
-              session.canAddInput(input) else { label.text = "No camera available. Paste the link below."; return }
+              session.canAddInput(input) else { return fail() }
         session.addInput(input)
         let out = AVCaptureMetadataOutput()
-        guard session.canAddOutput(out) else { return }
+        guard session.canAddOutput(out) else { return fail() }
         session.addOutput(out)
         out.setMetadataObjectsDelegate(self, queue: .main)
         out.metadataObjectTypes = [.qr]
@@ -219,9 +264,11 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         p.videoGravity = .resizeAspectFill
         view.layer.insertSublayer(p, at: 0)
         preview = p
-        label.isHidden = true
         DispatchQueue.global(qos: .userInitiated).async { [session] in session.startRunning() }
     }
+
+    /// Not during the update that created this controller.
+    private func fail() { DispatchQueue.main.async { self.onFail() } }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()

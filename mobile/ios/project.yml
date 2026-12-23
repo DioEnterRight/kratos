@@ -32,7 +32,8 @@ targets:
         UILaunchScreen: {}
         UIUserInterfaceStyle: Dark
         UIRequiresFullScreen: false
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Portrait everywhere; the PC screen viewer alone may turn (AppDelegate).
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         CFBundleURLTypes:

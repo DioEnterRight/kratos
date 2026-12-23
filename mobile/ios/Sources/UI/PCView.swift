@@ -6,69 +6,80 @@ struct PCView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
     @State private var ask = ""
-    @State private var screen: UIImage?
-    @State private var screenBusy = false
-    @State private var screenError: String?
-    @State private var showScreen = false
+    @State private var quote: Quote?
+    @State private var focused = false
+    @State private var pictureBusy = false
+    @State private var pictureError: String?
+    @State private var showViewer = false
     @State private var note: String?
-    @State private var stopNote: String?
-    @State private var stops = 0
-    @State private var pressing = false
     @State private var confirmHard = false
-    @FocusState private var focused: Bool
 
     private var link: LinkManager { model.link }
     private var connected: Bool { link.status == .connected }
     private var accent: Color { model.settings.accent.color }
+    /// A task of the PC, or an answer this iPhone waits for from it.
+    private var running: Bool { connected && (link.state?.running == true || model.assistant.waitsForPC) }
 
     var body: some View {
         NavigationStack {
             Group {
-                if link.pc == nil {
-                    empty
-                } else {
-                    content
-                }
+                if link.pc == nil { unpaired } else { content }
             }
             .background(Theme.background.ignoresSafeArea())
-            .navigationTitle("PC")
+            .navigationTitle("Your PC")
+            // At large text the title gives its room to what needs the user.
+            .navigationBarTitleDisplayMode(typeSize.isAccessibilitySize || link.pc == nil ? .inline : .large)
         }
-        .onAppear { if model.demo, link.pc != nil, screen == nil { screen = Self.demoScreen() } }
-        .alert("Hard stop the PC?", isPresented: $confirmHard) {
-            Button("Hard stop", role: .destructive) { hardStop() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Everything KRATOS is doing on the PC stops and stays stopped. Only someone at the PC can start it again.")
-        }
-        .fullScreenCover(isPresented: $showScreen) {
-            if let screen { ScreenViewer(image: screen) }
+        .hardStopAlert($confirmHard) { link.hardStop() }
+        .fullScreenCover(isPresented: $showViewer) { ScreenViewer() }
+        .onChange(of: link.pc) {
+            // Another PC, or none: nothing of the last one stays on screen.
+            showViewer = false
+            pictureError = nil
+            note = nil
+            model.assistant.pcReply = nil
         }
         .onChange(of: scenePhase) { _, phase in
-            // Nothing from the PC is kept once KRATOS leaves the screen.
-            if phase == .background {
-                showScreen = false
-                if !model.demo { screen = nil }
-            }
+            if phase == .background, !model.demo { showViewer = false }
         }
+        #if DEBUG
+        .onAppear { if model.demoScene == .viewer { showViewer = true } }
+        #endif
     }
 
-    private var empty: some View {
-        ContentUnavailableView {
-            Label("No PC paired", systemImage: "desktopcomputer")
-        } description: {
-            Text("Pair once to ask your PC from here, see its screen and move the clipboard. KRATOS works on this iPhone without it.")
-        } actions: {
-            Button("Pair a PC") { model.showPair = true }
-                .buttonStyle(PrimaryButtonStyle(accent: accent))
+    private var unpaired: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                OrbView(phase: .offline, accent: accent, frozen: model.frozenOrb)
+                    .frame(width: 220, height: 220)
+                    .accessibilityHidden(true)
+                Text("Pair your PC")
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text("Ask it from here, see its screen and share the clipboard. KRATOS works on this iPhone without it.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                if let why = link.lastError {
+                    Text(why).font(.footnote).foregroundStyle(Theme.attention).multilineTextAlignment(.center)
+                }
+                Button("Pair a PC") { model.showPair = true }
+                    .buttonStyle(PrimaryButtonStyle(accent: accent))
+                    .padding(.top, 12)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(Theme.margin)
         }
+        .scrollBounceBehavior(.basedOnSize)
     }
 
     private var content: some View {
         ScrollView {
             VStack(spacing: 12) {
+                if connected, let pending = link.state?.pending { approvalCard(pending) }
                 statusCard
                 if connected {
-                    if let s = link.state { stateCard(s) }
                     askCard
                     screenCard
                     clipCard
@@ -76,209 +87,145 @@ struct PCView: View {
                 }
             }
             .padding(.horizontal, Theme.margin)
-            .padding(.vertical, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 28)
         }
         .scrollDismissesKeyboard(.interactively)
+        // Stays reachable above the keyboard too.
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if connected, !focused { stopBar }
+            if running {
+                StopBar(hold: { confirmHard = true }) { model.assistant.stop() }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.snappy(duration: 0.25), value: running)
     }
 
-    // MARK: status
+    // MARK: approval and status
+
+    private func approvalCard(_ pending: String) -> some View {
+        Card(outline: Theme.attention) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Needs your OK", systemImage: "hand.raised.fill")
+                    .font(.headline)
+                    .foregroundStyle(Theme.attention)
+                Text(pending).font(.body)
+                Text("Approve on your PC").font(.subheadline).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .accessibilityIdentifier("approval")
+    }
 
     private var statusCard: some View {
         Card {
-            HStack(spacing: 12) {
-                Circle().fill(statusColor).frame(width: 12, height: 12).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(link.pc?.name ?? "PC").font(.headline)
-                    Text(statusText).font(.subheadline).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(word).font(.title2.weight(.semibold)).contentTransition(.opacity)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Circle().fill(statusColor).frame(width: 8, height: 8).alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
+                    Text(link.pc?.name ?? "PC").font(.subheadline).foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .accessibilityElement(children: .combine)
-            if !connected {
-                Button("Reconnect") { link.nudge(force: true) }
+            if connected, let s = link.state {
+                if s.halted {
+                    Text("Hard stop is on. Release it on the PC.").font(.subheadline).foregroundStyle(Theme.danger)
+                }
+                metrics(s)
+            } else if case .offline(let why) = link.status {
+                Text(why).font(.subheadline).foregroundStyle(.secondary)
+                Button("Try again") { link.nudge(force: true) }
                     .buttonStyle(QuietButtonStyle(fill: true))
+                    .accessibilityIdentifier("retry")
                 Text("iPhone pauses the link while KRATOS is in the background. It reconnects when you come back.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
 
+    private var word: String {
+        switch link.status {
+        case .connected: return link.state?.word ?? "Ready"
+        case .connecting: return "Connecting"
+        default: return "Offline"
+        }
+    }
+
     private var statusColor: Color {
         switch link.status {
-        case .connected: return .green
-        case .connecting: return .orange
-        default: return .red
+        case .connected: return Theme.success
+        case .connecting: return Theme.attention
+        default: return Theme.danger
         }
     }
 
-    private var statusText: String {
-        switch link.status {
-        case .connected: return "Linked over your network"
-        case .connecting: return "Connecting"
-        case .offline(let why): return why
-        case .unpaired: return "Not paired"
-        }
-    }
-
-    // MARK: state
-
-    static func activity(_ mode: String) -> String {
-        switch mode {
-        case "idle": return "Ready"
-        case "executing": return "Working"
-        case "halted": return "Stopped"
-        default: return mode.capitalized
-        }
-    }
-
-    /// The PC sends an internal brain name; show something a person would say.
-    static func modelName(_ brain: String) -> String {
-        let b = brain.lowercased()
-        if b.contains("gemini") { return "Gemini" }
-        if b.contains("claude") { return "Claude" }
-        if b.contains("gpt") || b.contains("openai") { return "OpenAI" }
-        if b.contains("ollama") || b.contains("llama") || b.contains("local") { return "runs on the PC" }
-        return brain
-    }
-
-    private func stateCard(_ s: PCState) -> some View {
-        Card {
-            let layout = typeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-                : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
-            layout {
-                stat("Activity", s.halted ? "Stopped" : Self.activity(s.mode))
-                stat("CPU", "\(s.cpu)%")
-                stat("Memory", "\(s.ram)%")
-            }
-            if !s.brain.isEmpty {
-                Text("Model: \(Self.modelName(s.brain))").font(.footnote).foregroundStyle(.secondary)
-            }
-            if s.halted {
-                Label("Hard stop is on. Release it at the PC.", systemImage: "hand.raised.fill")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(.red)
-            }
-            if let pending = s.pending {
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Needs your OK at the PC", systemImage: "exclamationmark.shield.fill")
-                        .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
-                    Text(pending).font(.body)
+    @ViewBuilder private func metrics(_ s: PCState) -> some View {
+        let values: [(String, Int)] = [("CPU", s.cpu), ("Memory", s.ram)] + (s.battery.map { [("Battery", $0)] } ?? [])
+        if typeSize.isAccessibilitySize {
+            VStack(spacing: 4) {
+                ForEach(values, id: \.0) { name, value in
+                    HStack {
+                        Text(name).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(value)%").monospacedDigit().fontWeight(.semibold)
+                    }
+                    .font(.subheadline)
+                    .accessibilityElement(children: .combine)
                 }
-                .accessibilityElement(children: .combine)
+            }
+        } else {
+            HStack(spacing: 16) {
+                ForEach(values, id: \.0) { name, value in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(name).font(.footnote).foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            Text("\(value)%").font(.footnote.weight(.semibold).monospacedDigit())
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        Capsule().fill(Theme.field)
+                            .overlay(alignment: .leading) {
+                                GeometryReader { geo in
+                                    Capsule().fill(accent)
+                                        .frame(width: max(4, geo.size.width * CGFloat(min(max(value, 0), 100)) / 100))
+                                }
+                            }
+                            .frame(height: 4)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(name)
+                    .accessibilityValue("\(value) percent")
+                }
             }
         }
-    }
-
-    private func stat(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.footnote).foregroundStyle(.secondary)
-            Text(value).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 
     // MARK: ask
 
     private var askCard: some View {
-        Card {
-            Text("Ask the PC").font(.headline)
-            HStack(spacing: 8) {
-                TextField("Ask the PC", text: $ask, prompt: Text("Open Chrome").foregroundStyle(Theme.placeholder))
-                    .focused($focused)
-                    .submitLabel(.send)
-                    .onSubmit(sendAsk)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 48)
-                    .background(Theme.field, in: Capsule())
-                Button(action: sendAsk) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.black)
-                        .frame(width: 48, height: 48)
-                        .background(accent, in: Circle())
-                }
-                .buttonStyle(PressStyle())
-                .opacity(canAsk ? 1 : 0.4)
-                .disabled(!canAsk)
-                .accessibilityLabel("Send to PC")
-            }
-            if model.assistant.busy {
-                HStack(spacing: 8) {
-                    ProgressView()
-                    Text("Working").font(.subheadline).foregroundStyle(.secondary)
-                }
-            } else if let reply = model.assistant.pcReply {
+        VStack(alignment: .leading, spacing: 12) {
+            AskBox(text: $ask, quote: $quote, focused: $focused, prompt: "Ask your PC", accent: accent, alwaysShowsSend: true, send: sendAsk)
+            if let reply = model.assistant.pcReply, !model.assistant.waitsForPC {
                 Text(reply.text)
                     .font(.body)
-                    .foregroundStyle(reply.isError ? Color.orange : Color.primary)
+                    .lineSpacing(3)
+                    .foregroundStyle(reply.isError ? Theme.attention : Color.primary)
                     .textSelection(.enabled)
+                    .padding(.horizontal, 4)
             }
         }
+        .padding(.vertical, 4)
     }
-
-    private var canAsk: Bool { connected && !ask.trimmingCharacters(in: .whitespaces).isEmpty }
 
     private func sendAsk() {
-        guard canAsk else { return }
-        let text = ask
+        let text = ask.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard connected, !text.isEmpty else { return }
+        let about = quote
         ask = ""
+        quote = nil
         focused = false
-        Task { await model.assistant.submit(text, to: .pc) }
-    }
-
-    // MARK: stop
-
-    private var stopBar: some View {
-        VStack(spacing: 4) {
-            Label("Stop", systemImage: "stop.fill")
-                .font(.headline)
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, minHeight: 52)
-                .background(Theme.danger, in: Capsule())
-                .scaleEffect(pressing ? 0.97 : 1)
-                .animation(.snappy(duration: 0.18), value: pressing)
-                .contentShape(Capsule())
-                .onTapGesture { stop() }
-                .onLongPressGesture(minimumDuration: 0.8, perform: { confirmHard = true }, onPressingChanged: { pressing = $0 })
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Stop")
-                .accessibilityHint("Stops the running task on the PC")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { stop() }
-                .accessibilityAction(named: "Hard stop") { confirmHard = true }
-            Text(stopNote ?? "Hold for a hard stop")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, Theme.margin)
-        .padding(.top, 8)
-        .padding(.bottom, 4)
-        .background(Theme.background)
-        .sensoryFeedback(.warning, trigger: stops)
-    }
-
-    private func stop() {
-        stops += 1
-        show(stopNote: link.cancel() ? "Stop sent" : "Not sent. The PC is not connected.")
-    }
-
-    private func hardStop() {
-        stops += 1
-        show(stopNote: link.hardStop() ? "Hard stop sent" : "Not sent. The PC is not connected.")
-    }
-
-    private func show(stopNote text: String) {
-        stopNote = text
-        UIAccessibility.post(notification: .announcement, argument: text)
-        Task {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            if stopNote == text { stopNote = nil }
-        }
+        Task { await model.assistant.submit(text, to: .pc, quote: about) }
     }
 
     // MARK: screen
@@ -288,49 +235,55 @@ struct PCView: View {
             HStack {
                 Text("PC screen").font(.headline)
                 Spacer()
-                if screenBusy {
-                    ProgressView()
-                } else if screen != nil {
-                    Button { Task { await refreshScreen() } } label: {
-                        Image(systemName: "arrow.clockwise").font(.body.weight(.semibold)).frame(width: 44, height: 44)
+                if pictureBusy {
+                    ProgressView().frame(width: 44, height: 28)
+                } else if link.picture != nil {
+                    Button { Task { await refresh() } } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(accent)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(PressStyle())
+                    .padding(.vertical, -8)
                     .accessibilityLabel("Refresh")
                 }
             }
-            if let screen, scenePhase != .active {
-                // The app switcher takes its picture now: show none of the PC.
-                RoundedRectangle(cornerRadius: Theme.control, style: .continuous)
-                    .fill(Theme.field)
-                    .aspectRatio(screen.size, contentMode: .fit)
-            } else if let screen {
-                Button { showScreen = true } label: {
-                    Image(uiImage: screen)
+            if let picture = link.picture {
+                Button { showViewer = true } label: {
+                    Image(uiImage: picture)
                         .resizable()
                         .scaledToFit()
+                        // The app switcher takes its picture while inactive: show none of the PC.
+                        .opacity(scenePhase == .active ? 1 : 0)
+                        .background(Theme.field)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.control, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("PC screen")
                 .accessibilityHint("Opens full screen")
             } else if link.state?.screen == false {
-                Text("The PC screen is off or locked.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Screen viewing is off. Allow it on the PC, under Phone in its settings.")
+                    .font(.subheadline).foregroundStyle(.secondary)
             } else {
-                Button("Show what's on the PC") { Task { await refreshScreen() } }
+                Button("Show the screen") { Task { await refresh() } }
                     .buttonStyle(QuietButtonStyle(fill: true))
+                    .disabled(pictureBusy)
             }
-            if let error = screenError { Text(error).font(.footnote).foregroundStyle(.orange) }
+            if let pictureError { Text(pictureError).font(.footnote).foregroundStyle(Theme.attention) }
         }
     }
 
-    private func refreshScreen() async {
-        guard connected, !screenBusy else { return }
-        screenBusy = true
-        screenError = nil
-        defer { screenBusy = false }
+    private func refresh() async {
+        guard connected, !pictureBusy else { return }
+        pictureBusy = true
+        pictureError = nil
+        defer { pictureBusy = false }
         do {
-            screen = try await link.screen()
+            try await link.refreshPicture()
         } catch {
-            screenError = (error as? LinkError)?.errorDescription ?? "Could not get the screen. Try again."
+            pictureError = (error as? LinkError)?.errorDescription ?? "Could not get the screen. Try again."
         }
     }
 
@@ -397,83 +350,21 @@ struct PCView: View {
             }
         }
     }
-
-    /// Stand-in picture for screenshot runs (-demo); the app never shows it otherwise.
-    static func demoScreen() -> UIImage {
-        let size = CGSize(width: 640, height: 360)
-        return UIGraphicsImageRenderer(size: size).image { context in
-            UIColor(red: 0.07, green: 0.10, blue: 0.16, alpha: 1).setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            func window(_ rect: CGRect) {
-                UIColor(white: 0.17, alpha: 1).setFill()
-                UIBezierPath(roundedRect: rect, cornerRadius: 8).fill()
-                UIColor(white: 0.24, alpha: 1).setFill()
-                UIBezierPath(roundedRect: CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: 24),
-                             byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 8, height: 8)).fill()
-                UIColor(white: 0.45, alpha: 1).setFill()
-                for row in 0..<Int((rect.height - 48) / 20) {
-                    let width = rect.width - 32 - CGFloat((row * 47) % 90)
-                    UIBezierPath(roundedRect: CGRect(x: rect.minX + 16, y: rect.minY + 40 + CGFloat(row) * 20, width: width, height: 8),
-                                 cornerRadius: 4).fill()
-                }
-            }
-            window(CGRect(x: 40, y: 32, width: 340, height: 240))
-            window(CGRect(x: 300, y: 80, width: 300, height: 232))
-            UIColor(white: 0.12, alpha: 1).setFill()
-            context.fill(CGRect(x: 0, y: 332, width: 640, height: 28))
-            UIColor(white: 0.55, alpha: 1).setFill()
-            for i in 0..<5 { UIBezierPath(roundedRect: CGRect(x: 260 + i * 28, y: 338, width: 16, height: 16), cornerRadius: 4).fill() }
-        }
-    }
 }
 
-/// The PC screen, full size, with pinch to zoom.
-struct ScreenViewer: View {
-    let image: UIImage
-    @Environment(\.dismiss) private var dismiss
-
-    @Environment(\.scenePhase) private var scenePhase
+/// Stop at the bottom of a screen while something runs on the PC.
+struct StopBar: View {
+    let hold: () -> Void
+    let stop: () -> Void
 
     var body: some View {
-        NavigationStack {
-            ZoomableImage(image: image)
-                .opacity(scenePhase == .active ? 1 : 0)
-                .ignoresSafeArea(edges: .bottom)
-                .background(Color.black.ignoresSafeArea())
-                .navigationTitle("PC screen")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        VStack(spacing: 6) {
+            StopButton(fill: true, hold: hold, stop: stop)
+            Text("Hold for a hard stop").font(.footnote).foregroundStyle(.secondary)
         }
-        .preferredColorScheme(.dark)
-    }
-}
-
-struct ZoomableImage: UIViewRepresentable {
-    let image: UIImage
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
-        scroll.minimumZoomScale = 1
-        scroll.maximumZoomScale = 6
-        scroll.delegate = context.coordinator
-        let view = UIImageView(image: image)
-        view.contentMode = .scaleAspectFit
-        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.isAccessibilityElement = true
-        view.accessibilityLabel = "PC screen"
-        scroll.addSubview(view)
-        context.coordinator.view = view
-        return scroll
-    }
-
-    func updateUIView(_ scroll: UIScrollView, context: Context) {
-        context.coordinator.view?.image = image
-    }
-
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        weak var view: UIImageView?
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? { view }
+        .padding(.horizontal, Theme.margin)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .bottomBar()
     }
 }

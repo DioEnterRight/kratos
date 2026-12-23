@@ -6,107 +6,141 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var input = ""
-    @FocusState private var focused: Bool
+    @State private var quote: Quote?
+    @State private var focused = false
+    @State private var confirmHard = false
 
-    private static let examples = ["What time is it", "18% of 2400", "Timer 5 minutes", "Torch on"]
+    private static let phoneIdeas = ["What time is it", "18% of 2400", "5 minute timer", "Torch on"]
+    private static let pcIdeas = ["What is on my screen?", "Open Chrome", "Mute the volume"]
 
     private var accent: Color { model.settings.accent.color }
-    private var empty: Bool { model.assistant.messages.isEmpty }
-    private var trimmed: String { input.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private var phase: OrbPhase {
-        if model.voice.listening { return .listening }
-        if model.assistant.busy { return .thinking }
-        if model.voice.speaking { return .speaking }
-        return .idle
-    }
+    private var messages: [ChatMessage] { model.assistant.messages }
+    private var toPC: Bool { model.link.pc != nil && model.assistant.target == .pc }
+    private var linked: Bool { model.link.status == .connected }
+    /// With a conversation, or while typing, the header is one line and the words get the room.
+    private var collapsed: Bool { focused || messages.contains { $0.role == .assistant } }
 
     var body: some View {
-        @Bindable var assistant = model.assistant
-        NavigationStack {
-            GeometryReader { geo in
-                VStack(spacing: 0) {
-                    hero(height: orbHeight(geo.size.height))
-                    transcript
-                }
-                .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: focused)
-                .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: empty)
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                header(room: geo.size.height)
+                transcript
             }
-            .background(Theme.background.ignoresSafeArea())
-            .safeAreaInset(edge: .bottom, spacing: 0) { composer(target: $assistant.target) }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    Text("KRATOS")
-                        .font(.footnote.weight(.semibold))
-                        .tracking(4)
-                        .foregroundStyle(.secondary)
-                        .accessibilityAddTraits(.isHeader)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if !empty {
-                        Button {
-                            model.assistant.clear()
-                        } label: {
+            .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: collapsed)
+        }
+        .background(Theme.background.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        .hardStopAlert($confirmHard) { model.link.hardStop() }
+        .sensoryFeedback(trigger: messages.count) { _, _ -> SensoryFeedback? in
+            guard let last = messages.last, last.role == .assistant else { return nil }
+            return last.isError ? .warning : .success
+        }
+        #if DEBUG
+        .onAppear {
+            if model.demoScene == .quote, quote == nil {
+                quote = Quote("Your parcel could not be delivered. Reply with your card number to book a new date.")
+            }
+        }
+        #endif
+    }
+
+    // MARK: header
+
+    private func header(room: CGFloat) -> some View {
+        let phase = model.phase
+        // The halo needs air around the sphere, so the frame is larger than what reads as the orb.
+        let size: CGFloat = collapsed ? 72 : min(room * (typeSize.isAccessibilitySize ? 0.34 : 0.56), 340)
+        let layout = collapsed ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 0))
+        return VStack(spacing: 0) {
+            if !collapsed {
+                Text("KRATOS")
+                    .font(.footnote.weight(.semibold))
+                    .tracking(4)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 12)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            layout {
+                OrbView(phase: phase, accent: accent, frozen: model.frozenOrb, meter: model.voice.meter)
+                    .frame(width: size, height: size)
+                    .padding(collapsed ? -8 : -size * 0.04)
+                    .contentShape(Circle())
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityHint(phase.running ? "Stops" : "Starts or stops listening")
+                    // The orb is the biggest button: it stops what runs, or listens like the microphone.
+                    .onTapGesture { if phase.running { stop() } else { toggleListening() } }
+                words(phase)
+                if collapsed {
+                    Spacer(minLength: 4)
+                    if !messages.isEmpty {
+                        Button { model.assistant.clear() } label: {
                             Image(systemName: "square.and.pencil")
+                                .font(.system(size: 19, weight: .medium))
+                                .foregroundStyle(accent)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
-                        .accessibilityLabel("New conversation")
+                        .buttonStyle(PressStyle())
+                        .accessibilityLabel("New chat")
                     }
                 }
             }
+            .padding(.leading, collapsed ? 12 : Theme.margin)
+            .padding(.trailing, collapsed ? 8 : Theme.margin)
         }
-        .sensoryFeedback(trigger: model.assistant.messages.count) { _, _ -> SensoryFeedback? in
-            guard let last = model.assistant.messages.last, last.role == .assistant else { return nil }
-            return last.isError ? .warning : .success
-        }
+        .frame(maxWidth: .infinity)
     }
 
-    // MARK: hero
-
-    private func orbHeight(_ available: CGFloat) -> CGFloat {
-        if focused || typeSize.isAccessibilitySize { return min(available * 0.24, 112) }
-        return min(available * (empty ? 0.44 : 0.30), empty ? 264 : 176)
-    }
-
-    private func hero(height: CGFloat) -> some View {
-        VStack(spacing: 4) {
-            OrbView(phase: phase, accent: accent, frozen: model.frozenOrb, meter: model.voice.meter)
-                .frame(height: height)
-                .frame(maxWidth: .infinity)
-                .contentShape(Circle())
-                .accessibilityAddTraits(.isButton)
-                .accessibilityHint("Starts or stops listening")
-                .onTapGesture {
-                    // The orb is the biggest button: it hushes, or listens like the microphone.
-                    if model.voice.speaking { model.voice.stopSpeaking() } else { toggleListening() }
+    @ViewBuilder private func words(_ phase: OrbPhase) -> some View {
+        let word = toPC && linked && !model.voice.listening && model.link.state?.pending != nil ? "Needs your OK" : phase.label
+        if collapsed {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(word).font(.headline)
+                    Text(statusLine).font(.subheadline).foregroundStyle(.secondary)
                 }
-            Text(phase.label)
-                .font(.title2.weight(.semibold))
-                .contentTransition(.opacity)
-                .animation(.easeOut(duration: 0.18), value: phase.label)
-            if let line = statusLine {
-                Text(line)
+                .fixedSize()
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(word).font(.headline).fixedSize()
+                    if !typeSize.isAccessibilitySize {
+                        Text(statusLine).font(.subheadline).foregroundStyle(.secondary).truncationMode(.middle)
+                    }
+                }
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+        } else {
+            VStack(spacing: 6) {
+                Text(word)
+                    .font(.title.weight(.semibold))
+                    .contentTransition(.opacity)
+                    .animation(.easeOut(duration: 0.18), value: word)
+                Text(statusLine)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                    .truncationMode(.head)
+                    .truncationMode(model.voice.listening ? .head : .middle)
+                if case .offline = model.link.status {
+                    Button("Try again") { model.link.nudge(force: true) }
+                        .buttonStyle(QuietButtonStyle())
+                        .padding(.top, 6)
+                }
             }
         }
-        .padding(.horizontal, Theme.margin)
-        .padding(.bottom, 8)
     }
 
-    /// What is being heard, otherwise how the PC link stands.
-    private var statusLine: String? {
+    /// What is being heard, otherwise where questions can go.
+    private var statusLine: String {
         if model.voice.listening {
-            return model.voice.partial.isEmpty ? "Speak now" : model.voice.partial
+            // With a conversation the words appear in it as they are heard.
+            return model.voice.partial.isEmpty || collapsed ? "Go ahead" : model.voice.partial
         }
-        guard let pc = model.link.pc else { return nil }
+        guard let pc = model.link.pc else { return "This iPhone only" }
         switch model.link.status {
-        case .connected: return "Linked to \(pc.name)"
+        case .connected: return model.link.state?.halted == true ? "Hard stop is on. Release it on the PC." : "Linked to \(pc.name)"
         case .connecting: return "Connecting to \(pc.name)"
-        default: return "\(pc.name) is offline"
+        default: return "\(pc.name) is not reachable"
         }
     }
 
@@ -115,20 +149,25 @@ struct HomeView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                if empty {
-                    suggestions
+                if messages.isEmpty {
+                    ideas
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 16) {
-                        ForEach(model.assistant.messages) { m in
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        ForEach(messages) { m in
                             MessageRow(message: m).id(m.id)
+                        }
+                        if model.voice.listening, !model.voice.partial.isEmpty {
+                            MessageRow(message: ChatMessage(role: .user, text: model.voice.partial)).id("live")
                         }
                     }
                     .padding(.horizontal, Theme.margin)
-                    .padding(.vertical, 12)
+                    .padding(.top, 16)
+                    .padding(.bottom, 28)
                 }
             }
+            .scrollBounceBehavior(.basedOnSize)
             .scrollDismissesKeyboard(.interactively)
-            // Text fades out under the orb instead of being cut by a hard edge.
+            // Text fades out under the header instead of being cut by a hard edge.
             .mask {
                 VStack(spacing: 0) {
                     LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 16)
@@ -136,41 +175,38 @@ struct HomeView: View {
                 }
             }
             .onAppear {
-                if let last = model.assistant.messages.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                if let last = messages.last { proxy.scrollTo(last.id, anchor: .top) }
             }
-            .onChange(of: model.assistant.messages.count) {
-                guard let last = model.assistant.messages.last else { return }
-                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { proxy.scrollTo(last.id, anchor: .bottom) }
+            .onChange(of: model.voice.partial) { _, words in
+                if !words.isEmpty { proxy.scrollTo("live", anchor: .bottom) }
+            }
+            .onChange(of: messages.count) {
+                guard let last = messages.last else { return }
+                // From its first line, so a long answer is read from the start.
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { proxy.scrollTo(last.id, anchor: .top) }
             }
         }
     }
 
-    private var suggestions: some View {
-        VStack(spacing: 12) {
-            Text("Try one of these. No key or PC needed.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            let columns = typeSize.isAccessibilitySize
-                ? [GridItem(.flexible())]
-                : [GridItem(.flexible(), spacing: 8), GridItem(.flexible())]
-            LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(Self.examples, id: \.self) { example in
-                    Button(example) { Task { await model.assistant.submit(example, to: .phone) } }
-                        .buttonStyle(QuietButtonStyle(fill: true))
-                }
+    private var ideas: some View {
+        ChipFlow {
+            ForEach(toPC ? Self.pcIdeas : Self.phoneIdeas, id: \.self) { idea in
+                Button(idea) { Task { await model.assistant.submit(idea) } }
+                    .buttonStyle(QuietButtonStyle())
             }
         }
         .padding(.horizontal, Theme.margin)
-        .padding(.top, 16)
+        .padding(.top, 24)
+        .padding(.bottom, 28)
     }
 
     // MARK: composer
 
-    private func composer(target: Binding<Target>) -> some View {
-        VStack(spacing: 8) {
+    private var composer: some View {
+        @Bindable var assistant = model.assistant
+        return VStack(spacing: 8) {
             if let failure = model.voice.failure {
-                Text(failure).font(.footnote).foregroundStyle(.orange)
+                Text(failure).font(.footnote).foregroundStyle(Theme.attention)
             }
             if model.voice.permission == .denied {
                 Button("Allow the microphone and speech in Settings") {
@@ -179,46 +215,30 @@ struct HomeView: View {
                 .font(.footnote.weight(.semibold))
                 .frame(minHeight: 44)
             }
-            if model.assistant.busy {
-                Button {
-                    model.assistant.stop()
-                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
-                } label: {
-                    Label("Stop", systemImage: "stop.fill")
-                }
-                .buttonStyle(QuietButtonStyle(fill: false))
-                .accessibilityIdentifier("stop")
-            }
             if model.link.pc != nil {
-                TargetSwitch(target: target)
+                TargetSwitch(target: $assistant.target)
             }
-            HStack(spacing: 8) {
-                TextField("Message", text: $input, prompt: Text(model.link.pc != nil && model.assistant.target == .pc ? "Ask the PC" : "Ask anything")
-                    .foregroundStyle(Theme.placeholder))
-                    .focused($focused)
-                    .submitLabel(.send)
-                    .onSubmit(send)
-                    .padding(.horizontal, 20)
-                    .frame(minHeight: 56)
-                    .background(Theme.field, in: Capsule())
-                    .contentShape(Capsule())
-                    .onTapGesture { focused = true }
-                actionButton
+            HStack(alignment: .bottom, spacing: 8) {
+                AskBox(text: $input, quote: $quote, focused: $focused, prompt: toPC ? "Ask your PC" : "Ask anything", accent: accent, send: send)
+                if model.phase.running {
+                    StopButton(hold: linked ? { confirmHard = true } : nil, stop: stop)
+                        .transition(.opacity)
+                } else if model.voice.listening || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    micButton
+                        .transition(.opacity)
+                }
             }
+            .animation(.snappy(duration: 0.18), value: model.phase.running)
         }
         .padding(.horizontal, Theme.margin)
         .padding(.vertical, 8)
-        .background(Theme.background)
+        .bottomBar()
     }
 
-    /// Microphone, or send while there is text, or stop while listening.
-    private var actionButton: some View {
+    private var micButton: some View {
         let listening = model.voice.listening
-        let sends = !listening && !trimmed.isEmpty
-        return Button {
-            if sends { send() } else { toggleListening() }
-        } label: {
-            Image(systemName: listening ? "stop.fill" : (sends ? "arrow.up" : "mic.fill"))
+        return Button(action: toggleListening) {
+            Image(systemName: listening ? "checkmark" : "mic.fill")
                 .contentTransition(.symbolEffect(.replace))
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundStyle(.black)
@@ -227,7 +247,7 @@ struct HomeView: View {
         }
         .buttonStyle(PressStyle())
         .sensoryFeedback(.impact(weight: .medium), trigger: listening)
-        .accessibilityLabel(listening ? "Stop listening" : (sends ? "Send" : "Speak"))
+        .accessibilityLabel(listening ? "Done speaking" : "Speak")
         .accessibilityIdentifier("mic")
     }
 
@@ -237,19 +257,26 @@ struct HomeView: View {
             return
         }
         focused = false
+        model.assistant.resume()
         Task {
             await model.voice.start(localeID: model.settings.language.localeID) { text in
-                Task { await model.assistant.submit(text) }
+                let about = quote
+                quote = nil
+                Task { await model.assistant.submit(text, quote: about) }
             }
         }
     }
 
     private func send() {
-        guard !trimmed.isEmpty else { return }
-        let text = trimmed
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let about = quote
         input = ""
-        Task { await model.assistant.submit(text) }
+        quote = nil
+        Task { await model.assistant.submit(text, quote: about) }
     }
+
+    private func stop() { model.assistant.stop() }
 }
 
 /// "This iPhone / PC" with 44 pt targets.
@@ -266,20 +293,23 @@ struct TargetSwitch: View {
                     Text(option.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(on ? Color.primary : Color.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(on ? Color.white.opacity(0.12) : Color.clear, in: Capsule())
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(on ? Color.white.opacity(0.14) : Color.clear, in: Capsule())
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Send to \(option.title)")
                 .accessibilityAddTraits(on ? .isSelected : [])
             }
         }
-        .padding(4)
-        .background(Theme.surface, in: Capsule())
+        .padding(.horizontal, 4)
+        .background(Color(white: 0.09), in: Capsule())
         .sensoryFeedback(.selection, trigger: target)
     }
 }
 
+/// The user's words dim and to the right, KRATOS bright and across the page.
 struct MessageRow: View {
     let message: ChatMessage
 
@@ -288,11 +318,19 @@ struct MessageRow: View {
             if message.role == .user {
                 HStack {
                     Spacer(minLength: 48)
-                    Text(message.text)
-                        .font(.body)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Theme.field, in: RoundedRectangle(cornerRadius: Theme.card, style: .continuous))
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let quote = message.quote {
+                            HStack(spacing: 8) {
+                                Capsule().fill(Theme.placeholder).frame(width: 2)
+                                Text(quote).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text(message.text).font(.body).foregroundStyle(Theme.dim)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.card, style: .continuous))
                 }
             } else {
                 VStack(alignment: .leading, spacing: 4) {
@@ -303,7 +341,8 @@ struct MessageRow: View {
                     }
                     Text(message.text)
                         .font(.body)
-                        .foregroundStyle(message.isError ? Color.orange : Color.primary)
+                        .lineSpacing(3)
+                        .foregroundStyle(message.isError ? Theme.attention : Color.primary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }

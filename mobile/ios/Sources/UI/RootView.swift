@@ -8,7 +8,7 @@ struct RootView: View {
         @Bindable var m = model
         TabView(selection: $m.tab) {
             HomeView()
-                .tabItem { Label("Home", systemImage: "circle.hexagongrid.fill") }
+                .tabItem { Label("Home", systemImage: "house.fill") }
                 .tag(AppTab.home)
             PCView()
                 .tabItem { Label("PC", systemImage: "desktopcomputer") }
@@ -30,7 +30,7 @@ struct RootView: View {
                 .padding(.top, 8)
             }
         }
-        .sheet(isPresented: $m.showPair, onDismiss: { model.link.pendingPairing = nil }) {
+        .sheet(isPresented: $m.showPair, onDismiss: { model.pairingClosed() }) {
             PairSheet().tint(model.settings.accent.color)
         }
         .onOpenURL { model.handle(url: $0) }

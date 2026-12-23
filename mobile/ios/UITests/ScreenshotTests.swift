@@ -1,24 +1,19 @@
 import XCTest
 
-/// Screens in demo mode, attached to the result and written to SHOT_DIR for review.
+/// Every screen of the shared phone list in a fixed state, at the default and at a large text size.
+/// Written to SHOT_DIR and looked at by a person before a release.
 @MainActor
 final class ScreenshotTests: XCTestCase {
-    override func setUpWithError() throws {
-        continueAfterFailure = false
-    }
-
-    private func launch(_ extra: [String] = [], largeText: Bool = false) -> XCUIApplication {
+    private func launch(_ scene: String, large: Bool = false, _ extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments = ["-demo", "-frozenOrb"] + extra
-        if largeText {
-            app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"]
-        }
+        app.launchArguments = ["-demo", "-frozenOrb", "-scene", scene] + extra
+        if large { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityM"] }
         app.launch()
         return app
     }
 
     private func snap(_ name: String) {
-        Thread.sleep(forTimeInterval: 1.0)
+        Thread.sleep(forTimeInterval: 0.8)
         let shot = XCUIScreen.main.screenshot()
         let attachment = XCTAttachment(screenshot: shot)
         attachment.name = name
@@ -30,61 +25,117 @@ final class ScreenshotTests: XCTestCase {
         }
     }
 
-    private func open(_ tab: String, in app: XCUIApplication) {
-        let button = app.tabBars.buttons[tab]
-        XCTAssertTrue(button.waitForExistence(timeout: 30))
-        button.tap()
+    private func see(_ element: XCUIElement, _ what: String) {
+        XCTAssertTrue(element.waitForExistence(timeout: 30), "\(what) is missing")
     }
 
-    private func tour(_ app: XCUIApplication, prefix: String) {
-        XCTAssertTrue(app.tabBars.buttons["Home"].waitForExistence(timeout: 30))
-        snap("\(prefix)1-home")
-        open("PC", in: app)
-        snap("\(prefix)2-pc")
-        app.swipeUp()
-        snap("\(prefix)3-pc-more")
-        open("Settings", in: app)
-        snap("\(prefix)4-settings")
-        app.swipeUp()
-        snap("\(prefix)5-settings-more")
+    /// The list, each with something that must be on the screen.
+    private func shootAll(large: Bool) {
+        let end = large ? "-large" : ""
+        func text(_ s: String) -> (XCUIApplication) -> XCUIElement {
+            { app in app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", s)).firstMatch }
+        }
+        func button(_ id: String) -> (XCUIApplication) -> XCUIElement {
+            { app in app.descendants(matching: .any).matching(identifier: id).firstMatch }
+        }
+        let screens: [(name: String, scene: String, must: (XCUIApplication) -> XCUIElement)] = [
+            ("01-idle", "idle", button("mic")),
+            ("02-listening", "listening", text("Set a timer")),
+            ("03-thinking", "thinking", button("stop")),
+            ("04-speaking", "speaking", button("stop")),
+            ("05-working", "working", button("stop")),
+            ("06-stopped", "stopped", text("Stopped")),
+            ("07-offline", "offline", text("Try again")),
+            ("08-link-lost", "linklost", button("retry")),
+            ("09-approval", "approval", text("Needs your OK")),
+            ("10-long-name", "longname", text("LIVING-ROOM")),
+            ("11-long-reply", "longreply", text("heat pump")),
+            ("12-hindi", "hindi", text("टाइमर")),
+            ("14-permissions", "permissions", text("Show notifications")),
+            ("15-unpair", "unpair", text("Unpair")),
+            ("16-viewer", "viewer", button("stop")),
+            ("20-chat", "chat", text("Battery 82%")),
+            ("21-quote", "quote", text("never follows it")),
+            ("22-unpaired", "unpaired", text("This iPhone only")),
+            ("23-pc", "pc", text("Opened Chrome")),
+            ("25-pc-running", "running", button("stop")),
+            ("26-no-pc", "nopc", text("Pair a PC")),
+            ("27-settings", "settings", text("Your PC")),
+            ("30-scan", "scan", text("Use link")),
+            ("31-camera-off", "denied", text("Camera access is off")),
+            ("32-confirm", "confirm", text("Only continue")),
+            ("33-confirm-again", "again", text("already paired")),
+        ]
+        for screen in screens {
+            let app = launch(screen.scene, large: large)
+            see(screen.must(app), "\(screen.name)\(end): its content")
+            snap(screen.name + end)
+            if screen.scene == "pc" || screen.scene == "settings" {
+                app.swipeUp()
+                snap((screen.scene == "pc" ? "24-pc-more" : "28-settings-more") + end)
+            }
+            app.terminate()
+        }
+        let violet = launch("speaking", large: large, ["-violet"])
+        see(violet.descendants(matching: .any).matching(identifier: "stop").firstMatch, "violet")
+        snap("13-violet" + end)
+        violet.terminate()
     }
 
-    func testLinked() {
-        tour(launch(), prefix: "linked-")
-    }
+    func testScreens() { shootAll(large: false) }
+    func testScreensLargeText() { shootAll(large: true) }
 
-    func testFirstRun() {
-        let app = launch(["-unlinked"])
-        XCTAssertTrue(app.buttons["mic"].waitForExistence(timeout: 30))
-        snap("empty-1-home")
-        open("PC", in: app)
-        snap("empty-2-pc")
-    }
-
-    func testPairing() {
-        let scan = launch(["-unlinked", "-scanDemo"])
-        XCTAssertTrue(scan.buttons["Use link"].waitForExistence(timeout: 30))
-        snap("pair-1-scan")
-        scan.terminate()
-        let confirm = launch(["-unlinked", "-pairDemo"])
-        XCTAssertTrue(confirm.buttons["confirmPair"].waitForExistence(timeout: 30))
-        snap("pair-2-confirm")
-        confirm.terminate()
-        let replace = launch(["-pairDemo"])
-        XCTAssertTrue(replace.buttons["confirmPair"].waitForExistence(timeout: 30))
-        snap("pair-3-replace")
-    }
-
-    func testLargeText() {
-        let app = launch(largeText: true)
-        tour(app, prefix: "large-")
+    /// At large text Pair waits until the whole text was scrolled through.
+    func testPairWaitsForTheEndAtLargeText() {
+        let app = launch("confirm", large: true)
+        let pair = app.buttons["confirmPair"]
+        see(pair, "Pair")
+        XCTAssertFalse(pair.isEnabled)
+        for _ in 0..<8 where !pair.isEnabled { app.swipeUp() }
+        XCTAssertTrue(pair.isEnabled)
+        snap("34-confirm-end-large")
         app.terminate()
-        let empty = launch(["-unlinked"], largeText: true)
-        XCTAssertTrue(empty.buttons["mic"].waitForExistence(timeout: 30))
-        snap("large-empty-home")
-        empty.terminate()
-        let confirm = launch(["-unlinked", "-pairDemo"], largeText: true)
-        XCTAssertTrue(confirm.buttons["confirmPair"].waitForExistence(timeout: 30))
-        snap("large-pair-confirm")
+        let normal = launch("confirm")
+        see(normal.buttons["confirmPair"], "Pair")
+        XCTAssertTrue(normal.buttons["confirmPair"].isEnabled)
+    }
+
+    /// A tap stops at once, holding asks about the hard stop.
+    func testStop() {
+        let app = launch("working")
+        let stop = app.descendants(matching: .any).matching(identifier: "stop").firstMatch
+        see(stop, "Stop")
+        stop.press(forDuration: 1.2)
+        see(app.alerts.firstMatch, "the hard stop question")
+        snap("40-hard-stop")
+        app.alerts.buttons["Cancel"].tap()
+        stop.tap()
+        see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Stopped")).firstMatch, "Stopped")
+    }
+
+    /// The keyboard leaves the conversation and the field in view.
+    func testTyping() {
+        let app = launch("chat")
+        let field = app.textViews["ask"].firstMatch
+        see(field, "the field")
+        field.tap()
+        field.typeText("How long is the flight")
+        see(app.buttons["Send"].firstMatch, "Send")
+        snap("41-typing")
+        app.terminate()
+        let pc = launch("running")
+        let ask = pc.textViews["ask"].firstMatch
+        see(ask, "the PC field")
+        ask.tap()
+        see(pc.descendants(matching: .any).matching(identifier: "stop").firstMatch, "Stop above the keyboard")
+        snap("42-pc-typing")
+    }
+
+    func testViewerTurns() {
+        let app = launch("viewer")
+        see(app.buttons["Done"], "Done")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        snap("43-viewer-wide")
+        XCUIDevice.shared.orientation = .portrait
     }
 }
