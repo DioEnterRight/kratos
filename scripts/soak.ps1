@@ -236,6 +236,14 @@ try {
             $before = Get-Picture
             Add-Action $cycle "draws after: $way" (Wait-For { (Get-Picture) -ne $before } 5)
             if ($cycle -le 3) { Save-Screen "cycle$cycle-open" }
+            if ($cycle -eq 3) {
+                # Before anything is typed: a typed 'settings' would summon the HUD and hide a broken close.
+                [void][Soak]::Close()
+                Add-Action $cycle 'close right after a second launch' (Wait-For { -not [Soak]::Visible() })
+                Start-Process -FilePath $Exe -ArgumentList 'run' -Wait
+                Add-Action $cycle "open: $way" (Wait-For { [Soak]::Front() })
+                Start-Sleep -Seconds 1
+            }
         }
 
         Send-Line 'what time is it'
