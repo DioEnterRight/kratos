@@ -235,7 +235,7 @@ fn ensure_cdp(e: &CapabilityEngine) -> Result<String> {
         .next()
         .ok_or_else(|| KratosError::NotConfigured("no Edge, Chrome or Brave installation found for web autopilot".into()))?;
     let profile = e.subdir("browser-profile")?;
-    let mut cmd = std::process::Command::new(&exe);
+    let mut cmd = kratos_connectors::rights::command(&exe);
     cmd.arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile.display()))
         .arg("--no-first-run")

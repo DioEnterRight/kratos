@@ -8,6 +8,7 @@
 
 use crate::telemetry::Telemetry;
 use base64::Engine as _;
+use kratos_connectors::rights;
 use kratos_core::{Action, KratosError, MediaAction, MonitorInfo, Observation, Result, WindowInfo};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -298,11 +299,11 @@ pub fn open_detached(target: &str, args: &[String]) -> Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let is_exe = Path::new(target).extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"));
         let mut c = if Path::new(target).exists() && is_exe {
-            Command::new(target)
+            rights::command(target)
         } else {
             // url.dll's protocol handler opens URLs, documents and folders
             // without cmd.exe metacharacter parsing.
-            let mut c = Command::new("rundll32.exe");
+            let mut c = rights::command("rundll32.exe");
             c.arg("url.dll,FileProtocolHandler").arg(target);
             c
         };
@@ -334,7 +335,7 @@ pub fn run_shell_portable(command: &str, cwd: Option<&str>, timeout: Duration) -
         return Err(KratosError::Denied("empty command".into()));
     }
     let mut cmd = if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
+        let mut c = rights::command("cmd");
         c.args(["/D", "/S", "/C", command]);
         #[cfg(target_os = "windows")]
         {
@@ -562,7 +563,7 @@ pub fn run_captured(cmd: Command, timeout: Duration) -> Result<String> {
 /// Run a program under the same supervision as [`run_captured`] and return
 /// its raw stdout (an `adb exec-out screencap` PNG), at most `max` bytes.
 pub fn run_program_bytes(program: &str, args: &[&str], timeout: Duration, max: usize) -> Result<Vec<u8>> {
-    let mut cmd = Command::new(program);
+    let mut cmd = rights::command(program);
     cmd.args(args);
     #[cfg(target_os = "windows")]
     {
@@ -617,7 +618,7 @@ fn supervise(mut cmd: Command, timeout: Duration, keep: (usize, usize)) -> Resul
 
 /// Run a program directly (no shell) and capture its output.
 pub fn run_program(program: &str, args: &[&str], cwd: Option<&Path>, timeout: Duration) -> Result<String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = rights::command(program);
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);

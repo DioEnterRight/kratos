@@ -313,6 +313,28 @@ pub(crate) fn probe<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Capabilities that read, move or write files their arguments (or a stored
+/// routine) name. They run with the user's normal rights: full access is for
+/// clicking into administrator windows, not for files the user may not change.
+const FILE_WORK: [&str; 10] = [
+    "file_controller",
+    "file_processor",
+    "code_helper",
+    "dev_agent",
+    "git_sentinel",
+    "workspace_recall",
+    "workspace_matrix",
+    "meeting_scribe",
+    "purge_protocol",
+    "self_evolution",
+];
+
+/// Run `f` the way [`FILE_WORK`] runs.
+pub(crate) fn file_work<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    kratos_connectors::rights::as_normal(f)
+        .map_err(|e| KratosError::Denied(format!("file work needs normal rights and Windows did not give them: {e}")))?
+}
+
 /// True when an outcome is a probe-mode "would need confirmation" marker.
 pub(crate) fn is_probe_pending(out: &CapabilityOutcome) -> bool {
     out.needs_confirmation && out.data.get("probe").and_then(Value::as_bool) == Some(true)
@@ -660,6 +682,13 @@ impl CapabilityEngine {
     }
 
     fn dispatch(&self, id: &str, args: &Value, confirmed: bool) -> Result<CapabilityOutcome> {
+        if FILE_WORK.contains(&id) {
+            return file_work(|| self.dispatch_as_is(id, args, confirmed));
+        }
+        self.dispatch_as_is(id, args, confirmed)
+    }
+
+    fn dispatch_as_is(&self, id: &str, args: &Value, confirmed: bool) -> Result<CapabilityOutcome> {
         let a = Args(args);
         match id {
             "self_evolution" => autonomy::self_evolution(self, &a, confirmed),
@@ -922,6 +951,13 @@ mod tests {
         for cap in crate::registry::CAPABILITIES {
             let out = e.invoke(cap.id, &json!({"op": "__probe__"}));
             assert!(!out.summary.contains("has no handler"), "{} is not wired: {}", cap.id, out.summary);
+        }
+    }
+
+    #[test]
+    fn file_work_names_real_capabilities() {
+        for id in FILE_WORK {
+            assert!(crate::registry::CAPABILITIES.iter().any(|c| c.id == id), "{id}");
         }
     }
 
