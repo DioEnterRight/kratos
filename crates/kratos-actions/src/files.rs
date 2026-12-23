@@ -1,14 +1,15 @@
 use crate::host::{truncate, PlatformHooks};
-use kratos_core::{KratosError, Result};
+use kratos_core::{KratosError, Result, SafetyMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const SKIP_DIRS: &[&str] = &["node_modules", ".git", "target", "dist", "build", ".next", ".venv", "__pycache__", "AppData"];
+/// Folders a search does not enter (build output, caches, application data).
+pub const SKIP_DIRS: &[&str] = &["node_modules", ".git", "target", "dist", "build", ".next", ".venv", "__pycache__", "AppData"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalMove {
@@ -22,104 +23,263 @@ pub struct UndoJournal {
     pub created_at: u64,
 }
 
-pub fn list_dir(path: &Path, limit: usize) -> Result<serde_json::Value> {
-    let meta = fs::metadata(path).map_err(|e| KratosError::Denied(format!("cannot open {}: {e}", path.display())))?;
-    if !meta.is_dir() {
-        return Err(KratosError::Denied(format!("{} is not a directory", path.display())));
-    }
-    let mut entries = Vec::new();
-    for entry in fs::read_dir(path).map_err(|e| KratosError::Denied(format!("cannot read {}: {e}", path.display())))?.flatten().take(limit)
-    {
-        let m = entry.metadata().ok();
-        entries.push(serde_json::json!({
-            "name": entry.file_name().to_string_lossy(),
-            "path": entry.path().to_string_lossy(),
-            "directory": m.as_ref().is_some_and(|m| m.is_dir()),
-            "size": m.as_ref().map(|m| m.len()).unwrap_or(0),
-            "modified": m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()),
-        }));
-    }
-    Ok(serde_json::json!({"path": path.to_string_lossy(), "entries": entries, "truncated": entries.len() >= limit}))
+// ---------------------------------------------------------------------------
+// Where a path really is
+// ---------------------------------------------------------------------------
+
+/// Whether `path` is written as a network location (`\\server\share`, WebDAV
+/// included). Purely textual: it never touches the server, because merely
+/// looking at a UNC path makes Windows sign in to it.
+pub fn is_network(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', "\\");
+    text.starts_with("\\\\") && !text.starts_with("\\\\?\\") && !text.starts_with("\\\\.\\")
 }
 
-pub fn find_files(root: &Path, query: &str, limit: usize) -> Result<Vec<String>> {
-    if !root.is_dir() {
-        return Err(KratosError::Denied(format!("search root does not exist: {}", root.display())));
+#[cfg(windows)]
+fn check_share(server: &str, share: &str, shown: &str) -> Result<()> {
+    let host = server.split('@').next().unwrap_or(server).trim_matches(['[', ']']).to_ascii_lowercase();
+    let this_pc = std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase();
+    let own_name = !this_pc.is_empty() && (host == this_pc || host.starts_with(&format!("{this_pc}.")));
+    if own_name || host == "localhost" || host.starts_with("127.") || matches!(host.as_str(), "::1" | "0.0.0.0" | "0--1.ipv6-literal.net") {
+        return Err(KratosError::Denied(format!("{shown} is this PC seen through the network; name the folder on its drive instead")));
     }
-    let needle = query.trim().to_lowercase();
-    let max_depth = 7usize;
-    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
-    let mut out = Vec::new();
-    let mut visited = 0usize;
-    while let Some((dir, depth)) = queue.pop_front() {
-        let Ok(read) = fs::read_dir(&dir) else { continue };
-        for entry in read.flatten() {
-            visited += 1;
-            if visited > 60_000 || out.len() >= limit {
-                return Ok(out);
+    if share.ends_with('$') {
+        return Err(KratosError::Denied(format!("{shown} is an administrative share; I don't work through those")));
+    }
+    Ok(())
+}
+
+/// The path Windows would open for this text, without touching the disk:
+/// `/` and `..` resolved, trailing dots and spaces dropped (Windows ignores
+/// them). Spellings that reach something else than a file or folder by its
+/// plain name (device paths, streams, drive-relative paths) are refused.
+#[cfg(windows)]
+fn plain_path(path: &Path) -> Result<PathBuf> {
+    let shown = path.display().to_string();
+    let deny = |why: &str| KratosError::Denied(format!("{shown} {why}"));
+    let text = path.to_str().ok_or_else(|| deny("is not readable text"))?.replace('/', "\\");
+    if text.starts_with("\\\\?") || text.starts_with("\\\\.") || text.starts_with("\\??") {
+        return Err(deny("is a device path; write it as C:\\folder\\file"));
+    }
+    let (root, rest) = if let Some(unc) = text.strip_prefix("\\\\") {
+        let mut parts = unc.splitn(3, '\\');
+        let (server, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if server.is_empty() || share.is_empty() {
+            return Err(deny("does not name a shared folder"));
+        }
+        check_share(server, share, &shown)?;
+        (format!("\\\\{server}\\{share}\\"), parts.next().unwrap_or("").to_string())
+    } else {
+        let b = text.as_bytes();
+        if !(b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+            return Err(deny("is not a full path"));
+        }
+        if b.len() > 2 && b[2] != b'\\' {
+            return Err(deny("depends on the current folder of that drive; write the full path"));
+        }
+        (format!("{}:\\", text[..1].to_ascii_uppercase()), text[2..].to_string())
+    };
+    let mut names: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                names.pop();
+                continue;
             }
-            let name = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            if is_dir {
-                if depth < max_depth && !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
-                    queue.push_back((path, depth + 1));
+            _ => {}
+        }
+        let name = part.trim_end_matches(['.', ' ']);
+        if name.is_empty() || name.chars().any(|c| c < ' ' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+            return Err(deny("is not a valid Windows path"));
+        }
+        if name.contains(':') {
+            return Err(deny("points at a hidden stream inside a file"));
+        }
+        let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_numeric()));
+        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT") {
+            return Err(deny("is a reserved device name"));
+        }
+        names.push(name);
+    }
+    Ok(PathBuf::from(format!("{root}{}", names.join("\\"))))
+}
+
+#[cfg(not(windows))]
+fn plain_path(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(KratosError::Denied(format!("{} is not a full path", path.display())));
+    }
+    Ok(lexical_normalize(path))
+}
+
+/// `\\?\C:\x` → `C:\x`, `\\?\UNC\server\share` → `\\server\share`.
+fn without_verbatim(path: PathBuf) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|t| t.strip_prefix("\\\\?\\")) else { return path };
+    if let Some(unc) = rest.strip_prefix("UNC\\") {
+        PathBuf::from(format!("\\\\{unc}"))
+    } else if rest.as_bytes().get(1) == Some(&b':') {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+/// Where `path` really is: links, junctions, short 8.3 names, mapped and
+/// substituted drives resolved by Windows itself (the final path of the opened
+/// folder), with the true upper and lower case. Parts that do not exist yet
+/// are appended to the nearest folder that does. Every guard and every
+/// operation must use this path, never the text a caller sent.
+pub fn real_path(path: &Path) -> Result<PathBuf> {
+    let plain = plain_path(path)?;
+    let mut at = plain.clone();
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(&at) {
+            Ok(real) => {
+                let mut real = without_verbatim(real);
+                #[cfg(windows)]
+                {
+                    let text = real.to_string_lossy().to_string();
+                    if let Some(unc) = text.strip_prefix("\\\\").filter(|_| is_network(&real)) {
+                        let mut parts = unc.split('\\');
+                        check_share(parts.next().unwrap_or(""), parts.next().unwrap_or(""), &text)?;
+                    }
                 }
-            } else if needle.is_empty() || name.to_lowercase().contains(&needle) {
-                out.push(path.to_string_lossy().to_string());
+                real.extend(missing.iter().rev());
+                return Ok(real);
             }
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+                if fs::symlink_metadata(&at).is_ok() {
+                    return Err(KratosError::Denied(format!("{} is a link to something that is not there", at.display())));
+                }
+                match at.file_name().map(|n| n.to_os_string()) {
+                    Some(name) => missing.push(name),
+                    None => return Err(KratosError::Denied(format!("{} is not available", at.display()))),
+                }
+                at.pop();
+            }
+            // Some virtual drives cannot tell final paths (ERROR_INVALID_FUNCTION); they hold no links either.
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(1) => return Ok(plain),
+            Err(e) => return Err(KratosError::Denied(format!("cannot tell where {} really is: {e}", plain.display()))),
         }
     }
-    Ok(out)
+}
+
+/// The cleaned-up text of a path, checked but not looked up on disk or
+/// network: for showing a network path before the owner agreed to go there.
+pub fn spelled_out(path: &Path) -> Result<PathBuf> {
+    plain_path(path)
+}
+
+/// Whether following `asked` ended on another computer although it does not
+/// say so: a link to a share. A drive letter the owner mapped is their own.
+pub fn leaves_this_pc(asked: &Path, real: &Path) -> bool {
+    if !is_network(real) || is_network(asked) {
+        return is_network(real);
+    }
+    let drive = asked.ancestors().last().unwrap_or(asked);
+    !real_path(drive).is_ok_and(|d| is_network(&d))
+}
+
+/// [`real_path`] of the entry itself: a link stays the link, so moving or
+/// trashing one never touches what it points to.
+pub fn real_entry(path: &Path) -> Result<PathBuf> {
+    let plain = plain_path(path)?;
+    let link = fs::symlink_metadata(&plain).is_ok_and(|m| m.file_type().is_symlink());
+    match (link, plain.parent(), plain.file_name()) {
+        (true, Some(parent), Some(name)) => Ok(real_path(parent)?.join(name)),
+        _ => real_path(&plain),
+    }
+}
+
+/// Whether `path` is `root` or lies below it. Both must be resolved paths.
+pub fn is_inside(path: &Path, root: &Path) -> bool {
+    fn key(c: Component) -> String {
+        let text = c.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text.into_owned()
+        }
+    }
+    let mut parts = path.components().map(key);
+    root.components().next().is_some() && root.components().map(key).all(|r| parts.next().as_ref() == Some(&r))
+}
+
+/// The folders no automated request may change, as real paths.
+struct ProtectedRoots {
+    home: Option<PathBuf>,
+    temp: Option<PathBuf>,
+    system: Vec<PathBuf>,
+}
+
+impl ProtectedRoots {
+    fn of_this_pc() -> Self {
+        let home = crate::host::home_dir();
+        let mut system: Vec<PathBuf> =
+            ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "APPDATA", "LOCALAPPDATA"]
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .collect();
+        system.push(home.join("AppData"));
+        if cfg!(unix) {
+            system.extend(
+                ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr", "/var", "/opt", "/snap"]
+                    .iter()
+                    .map(PathBuf::from),
+            );
+        }
+        Self {
+            home: real_path(&home).ok(),
+            temp: real_path(&std::env::temp_dir()).ok(),
+            system: system.iter().filter_map(|p| real_path(p).ok()).collect(),
+        }
+    }
+
+    fn reason(&self, real: &Path) -> Option<String> {
+        let shown = real.display();
+        if real.parent().is_none() {
+            return Some(format!("{shown} is a drive or filesystem root"));
+        }
+        if let Some(home) = &self.home {
+            if is_inside(real, home) && is_inside(home, real) {
+                return Some(format!("{shown} is your home folder itself; name a folder inside it"));
+            }
+        }
+        if self.home.iter().chain(&self.system).any(|root| is_inside(root, real)) {
+            return Some(format!("{shown} holds Windows, your programs or your whole profile"));
+        }
+        // The temp folder is scratch space: files inside it are always fair game.
+        let scratch = |t: &PathBuf| is_inside(real, t) && !is_inside(t, real) && !self.system.iter().any(|root| is_inside(root, t));
+        if self.temp.as_ref().is_some_and(scratch) {
+            return None;
+        }
+        self.system.iter().any(|root| is_inside(real, root)).then(|| format!("{shown} is inside a protected system or program location"))
+    }
 }
 
 /// Why `path` must never be organised, trashed, moved or overwritten by an
 /// automated request: operating-system folders, program folders, drive roots
-/// and the home folder itself. User folders below home are fair game.
+/// and the home folder itself. User folders below home are fair game. The path
+/// is resolved first; one that cannot be resolved is refused too.
 pub fn protected_path_reason(path: &Path) -> Option<String> {
-    let resolved = lexical_normalize(path);
-    let path = resolved.as_path();
-    let shown = path.display().to_string();
-    let normalized = shown.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-    if normalized.is_empty() || path.parent().is_none() || (normalized.len() == 2 && normalized.ends_with(':')) {
-        return Some(format!("{shown} is a drive or filesystem root"));
+    match real_path(path) {
+        Ok(real) => protected_reason(&real),
+        Err(KratosError::Denied(why)) => Some(why),
+        Err(e) => Some(e.to_string()),
     }
-    let home = crate::host::home_dir();
-    let home_norm = home.display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-    if !home_norm.is_empty() && normalized == home_norm {
-        return Some(format!("{shown} is your home folder itself; name a folder inside it"));
-    }
-    // The temp folder is scratch space: files inside it are always fair game.
-    let temp = std::env::temp_dir().display().to_string().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-    if !temp.is_empty() && normalized.starts_with(&format!("{temp}\\")) {
-        return None;
-    }
-    let mut roots: Vec<String> = Vec::new();
-    for var in ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"] {
-        if let Some(v) = std::env::var_os(var) {
-            roots.push(v.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase());
-        }
-    }
-    if !home_norm.is_empty() {
-        roots.push(format!("{home_norm}\\appdata"));
-    }
-    if cfg!(unix) {
-        for sys in ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr", "/var", "/opt", "/snap"] {
-            roots.push(sys.replace('/', "\\"));
-        }
-    }
-    for root in roots.iter().filter(|r| !r.is_empty()) {
-        if normalized == *root || normalized.starts_with(&format!("{root}\\")) {
-            return Some(format!("{shown} is inside a protected system or program location"));
-        }
-    }
-    None
 }
 
-/// Resolve `.` and `..` without touching the filesystem, so
-/// `Temp\..\..\Roaming` cannot pass a prefix check meant for `Temp`.
+/// [`protected_path_reason`] for a path that is already resolved.
+pub fn protected_reason(real: &Path) -> Option<String> {
+    ProtectedRoots::of_this_pc().reason(real)
+}
+
+/// Resolve `.` and `..` without touching the filesystem.
 pub fn lexical_normalize(path: &Path) -> PathBuf {
-    use std::path::Component;
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
@@ -135,75 +295,521 @@ pub fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// Rename, falling back to copy-and-delete when source and destination are on
-/// different volumes. Never overwrites `to`.
-pub fn move_path(from: &Path, to: &Path) -> Result<()> {
-    if to.exists() {
-        return Err(KratosError::Denied(format!("{} already exists; I never overwrite", to.display())));
+// ---------------------------------------------------------------------------
+// Listing and searching
+// ---------------------------------------------------------------------------
+
+/// A folder, or a link or junction to one (told without following it).
+fn is_folder(kind: &fs::FileType) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        kind.is_dir() || kind.is_symlink_dir()
     }
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            let meta = fs::symlink_metadata(from).map_err(|e| KratosError::Denied(format!("cannot read {}: {e}", from.display())))?;
+    #[cfg(not(windows))]
+    kind.is_dir()
+}
+
+/// Every entry is counted; only the first `limit` are returned as rows.
+pub fn list_dir(path: &Path, limit: usize) -> Result<serde_json::Value> {
+    let meta = fs::metadata(path).map_err(|e| KratosError::Denied(format!("cannot open {}: {e}", path.display())))?;
+    if !meta.is_dir() {
+        return Err(KratosError::Denied(format!("{} is not a directory", path.display())));
+    }
+    let (mut entries, mut files, mut folders, mut unreadable) = (Vec::new(), 0usize, 0usize, 0usize);
+    for entry in fs::read_dir(path).map_err(|e| KratosError::Denied(format!("cannot read {}: {e}", path.display())))? {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
+        let directory = entry.file_type().is_ok_and(|t| is_folder(&t));
+        if directory {
+            folders += 1;
+        } else {
+            files += 1;
+        }
+        if entries.len() >= limit {
+            continue;
+        }
+        let m = entry.metadata().ok();
+        entries.push(serde_json::json!({
+            "name": entry.file_name().to_string_lossy(),
+            "path": entry.path().to_string_lossy(),
+            "directory": directory,
+            "size": m.as_ref().map(|m| m.len()).unwrap_or(0),
+            "modified": m.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+        }));
+    }
+    Ok(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "truncated": files + folders > entries.len(),
+        "entries": entries,
+        "files": files,
+        "folders": folders,
+        "unreadable": unreadable,
+    }))
+}
+
+/// What a search found, and how far it looked.
+#[derive(Debug, Default)]
+pub struct SearchReport {
+    pub hits: Vec<String>,
+    pub visited: usize,
+    /// It stopped early or left folders out: "not found" is not proven.
+    pub partial: bool,
+}
+
+const SEARCH_DEPTH: usize = 7;
+const SEARCH_ENTRIES: usize = 60_000;
+
+/// Files and folders below `root` whose name contains `query`.
+pub fn find_files(root: &Path, query: &str, limit: usize) -> Result<SearchReport> {
+    search_tree(root, query, limit, SEARCH_ENTRIES)
+}
+
+fn search_tree(root: &Path, query: &str, limit: usize, max_entries: usize) -> Result<SearchReport> {
+    if !root.is_dir() {
+        return Err(KratosError::Denied(format!("search root does not exist: {}", root.display())));
+    }
+    let needle = query.trim().to_lowercase();
+    let mut queue = VecDeque::from([(root.to_path_buf(), 0usize)]);
+    let mut out = SearchReport::default();
+    while let Some((dir, depth)) = queue.pop_front() {
+        let Ok(read) = fs::read_dir(&dir) else {
+            out.partial = true;
+            continue;
+        };
+        for entry in read.flatten() {
+            if out.visited >= max_entries || out.hits.len() >= limit {
+                out.partial = true;
+                return Ok(out);
+            }
+            out.visited += 1;
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if (!is_dir && needle.is_empty()) || (!needle.is_empty() && name.to_lowercase().contains(&needle)) {
+                out.hits.push(entry.path().to_string_lossy().to_string());
+            }
+            if is_dir && !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
+                if depth < SEARCH_DEPTH {
+                    queue.push_back((entry.path(), depth + 1));
+                } else {
+                    out.partial = true;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Copy and move
+// ---------------------------------------------------------------------------
+
+/// Asked between files and inside large ones; `true` ends the work.
+pub type StopCheck<'a> = &'a dyn Fn() -> bool;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CopyLimits {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+pub const COPY_LIMITS: CopyLimits = CopyLimits { files: 20_000, bytes: 20 * 1024 * 1024 * 1024 };
+const MOVE_LIMITS: CopyLimits = CopyLimits { files: 50_000, bytes: 64 * 1024 * 1024 * 1024 };
+
+/// Whether a Stop arrived for the work this thread is armed for. Taking the
+/// mouse back pauses clicking and typing; it does not abandon a file copy.
+pub fn stopped_here() -> bool {
+    kratos_core::fence::armed_epoch().is_some_and(|(gate, epoch)| match gate.mode() {
+        SafetyMode::Stopped => true,
+        SafetyMode::PausedPhysical | SafetyMode::AwaitingConfirmation => false,
+        _ => gate.epoch() != epoch,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TreeFile {
+    rel: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// Everything below a file or folder, listed before anything is written.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Tree {
+    dirs: Vec<PathBuf>,
+    files: Vec<TreeFile>,
+    links: Vec<PathBuf>,
+}
+
+impl Tree {
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.len).sum()
+    }
+
+    /// Relative paths of the files and folders inside.
+    pub fn entries(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|f| f.rel.as_path()).chain(self.dirs.iter().map(PathBuf::as_path))
+    }
+}
+
+/// `base` itself for an empty `rel` (joining it would add a separator).
+fn at(base: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(rel)
+    }
+}
+
+fn stopped_error(from: &Path) -> KratosError {
+    KratosError::Denied(format!("stopped by you; {} is untouched and the unfinished copy was removed", from.display()))
+}
+
+/// List `from` completely. One unreadable entry is an error: a copy that
+/// silently leaves something out is not a copy.
+pub fn scan_tree(from: &Path, limits: CopyLimits, stop: StopCheck) -> Result<Tree> {
+    let unreadable = |p: &Path, e: io::Error| KratosError::Denied(format!("cannot read {}: {e}; nothing was changed", p.display()));
+    let meta = fs::symlink_metadata(from).map_err(|e| unreadable(from, e))?;
+    let mut tree = Tree::default();
+    if meta.is_file() {
+        tree.files.push(TreeFile { rel: PathBuf::new(), len: meta.len(), modified: meta.modified().ok() });
+    } else if !meta.is_dir() {
+        return Err(KratosError::Denied(format!("{} is not a regular file or folder", from.display())));
+    }
+    let mut bytes = if meta.is_file() { meta.len() } else { 0 };
+    let mut todo: Vec<PathBuf> = if meta.is_dir() { vec![PathBuf::new()] } else { Vec::new() };
+    while let Some(rel) = todo.pop() {
+        let dir = at(from, &rel);
+        for entry in fs::read_dir(&dir).map_err(|e| unreadable(&dir, e))? {
+            if stop() {
+                return Err(KratosError::Denied(format!("stopped by you; {} is untouched", from.display())));
+            }
+            let entry = entry.map_err(|e| unreadable(&dir, e))?;
+            let meta = entry.metadata().map_err(|e| unreadable(&entry.path(), e))?;
+            let rel = rel.join(entry.file_name());
             if meta.is_dir() {
-                copy_recursive(from, to, 50_000, 64 * 1024 * 1024 * 1024)?;
-                fs::remove_dir_all(from)
-                    .map_err(|e| KratosError::Backend(format!("copied to {} but could not remove the original: {e}", to.display())))?;
-                Ok(())
+                tree.dirs.push(rel.clone());
+                todo.push(rel);
             } else if meta.is_file() {
-                fs::copy(from, to)
-                    .map_err(|e| KratosError::Backend(format!("cannot move {} ({rename_err}; copy failed: {e})", from.display())))?;
-                fs::remove_file(from)
-                    .map_err(|e| KratosError::Backend(format!("copied to {} but could not remove the original: {e}", to.display())))?;
-                Ok(())
+                bytes += meta.len();
+                tree.files.push(TreeFile { rel, len: meta.len(), modified: meta.modified().ok() });
             } else {
-                Err(KratosError::Backend(format!("cannot move {}: {rename_err}", from.display())))
+                tree.links.push(rel);
+            }
+            if tree.files.len() > limits.files || tree.dirs.len() > limits.files || bytes > limits.bytes {
+                return Err(KratosError::Denied(format!(
+                    "{} holds more than {} files or {} GB; nothing was changed",
+                    from.display(),
+                    limits.files,
+                    limits.bytes >> 30
+                )));
+            }
+        }
+    }
+    tree.dirs.sort();
+    tree.links.sort();
+    tree.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    if bytes > limits.bytes {
+        return Err(KratosError::Denied(format!("{} is larger than {} GB; nothing was changed", from.display(), limits.bytes >> 30)));
+    }
+    Ok(tree)
+}
+
+#[cfg(windows)]
+mod native {
+    use super::StopCheck;
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{ERROR_REQUEST_ABORTED, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, MoveFileExW, COPY_FILE_FAIL_IF_EXISTS, PROGRESS_CANCEL, PROGRESS_CONTINUE};
+
+    /// A resolved path as a verbatim, NUL-terminated wide string: no length
+    /// limit, and Windows takes every name literally.
+    fn wide(path: &Path) -> Vec<u16> {
+        let text = path.as_os_str().encode_wide().collect::<Vec<u16>>();
+        let sep = u16::from(b'\\');
+        let prefix = if text.starts_with(&[sep, sep, u16::from(b'?')]) {
+            ""
+        } else if text.starts_with(&[sep, sep]) {
+            "\\\\?\\UNC"
+        } else {
+            "\\\\?\\"
+        };
+        let body = if prefix.ends_with("UNC") { &text[1..] } else { &text[..] };
+        prefix.encode_utf16().chain(body.iter().map(|&c| if c == u16::from(b'/') { sep } else { c })).chain([0]).collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe extern "system" fn progress(
+        _total: i64,
+        _done: i64,
+        _stream_total: i64,
+        _stream_done: i64,
+        _stream: u32,
+        _reason: u32,
+        _source: HANDLE,
+        _destination: HANDLE,
+        data: *const c_void,
+    ) -> u32 {
+        // SAFETY: `data` is the `&StopCheck` that `copy` keeps alive for the
+        // whole call; Windows calls back on the same thread.
+        let stop = unsafe { &*data.cast::<StopCheck>() };
+        if stop() {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
+    }
+
+    /// Copy one file with its attributes, times and streams. `Ok(false)` when
+    /// `stop` ended it (Windows removes the partial file).
+    pub fn copy(from: &Path, to: &Path, stop: StopCheck) -> io::Result<bool> {
+        let (src, dst) = (wide(from), wide(to));
+        let data = (&raw const stop).cast::<c_void>();
+        // SAFETY: both strings are NUL-terminated and outlive the call, as does `stop`.
+        let ok = unsafe { CopyFileExW(src.as_ptr(), dst.as_ptr(), Some(progress), data, std::ptr::null_mut(), COPY_FILE_FAIL_IF_EXISTS) };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_REQUEST_ABORTED as i32) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Rename on one volume; fails instead of replacing an existing `to`.
+    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        let (src, dst) = (wide(from), wide(to));
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod native {
+    use super::StopCheck;
+    use std::io;
+    use std::path::Path;
+
+    pub fn copy(from: &Path, to: &Path, stop: StopCheck) -> io::Result<bool> {
+        if stop() {
+            return Ok(false);
+        }
+        std::fs::copy(from, to).map(|_| !stop())
+    }
+
+    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        if std::fs::symlink_metadata(to).is_ok() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        std::fs::rename(from, to)
+    }
+}
+
+/// Delete a file, link or folder tree KRATOS itself created or set aside.
+/// Links are removed, never followed.
+fn remove_tree(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+    }
+    #[cfg(windows)]
+    {
+        let mut p = meta.permissions();
+        if p.readonly() {
+            // Windows only: this clears the read-only attribute, it grants nobody anything.
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            fs::set_permissions(path, p)?;
+        }
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            remove_tree(&entry?.path())?;
+        }
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// A hidden, unused name next to `path` for unfinished work.
+fn sibling(path: &Path, tag: &str) -> PathBuf {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    path.with_file_name(format!(".kratos-{tag}-{}-{stamp}", std::process::id()))
+}
+
+/// Windows error 5, 32 or 33: another program holds the file open.
+fn in_use(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Rename, waiting out virus scanners and indexers that hold fresh files for a moment.
+fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
+    for _ in 0..20 {
+        match native::rename(from, to) {
+            Err(e) if in_use(&e) => std::thread::sleep(Duration::from_millis(100)),
+            other => return other,
+        }
+    }
+    native::rename(from, to)
+}
+
+/// A finished copy under a temporary name. Dropped before [`Staged::publish`],
+/// it disappears: a failed or stopped copy leaves nothing behind.
+struct Staged {
+    path: PathBuf,
+    published: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.published {
+            if let Err(e) = remove_tree(&self.path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!("unfinished copy {} could not be removed: {e}", self.path.display());
+                }
             }
         }
     }
 }
 
-/// Copy a file or a whole folder tree without overwriting anything. Symbolic
-/// links are skipped, and the copy stops at `max_files` / `max_bytes`.
-pub fn copy_recursive(from: &Path, to: &Path, max_files: usize, max_bytes: u64) -> Result<u64> {
-    if to.exists() {
-        return Err(KratosError::Denied(format!("{} already exists; I never overwrite", to.display())));
-    }
-    let meta = fs::symlink_metadata(from).map_err(|e| KratosError::Denied(format!("cannot read {}: {e}", from.display())))?;
-    if meta.is_file() {
+impl Staged {
+    fn copy(from: &Path, tree: &Tree, to: &Path, stop: StopCheck) -> Result<Self> {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
-        return Ok(fs::copy(from, to)?);
-    }
-    if !meta.is_dir() {
-        return Err(KratosError::Denied(format!("{} is not a regular file or folder", from.display())));
-    }
-    if to.starts_with(from) {
-        return Err(KratosError::Denied("cannot copy a folder into itself".into()));
-    }
-    let (mut files, mut bytes) = (0usize, 0u64);
-    let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
-    while let Some((src, dst)) = stack.pop() {
-        fs::create_dir_all(&dst)?;
-        for entry in fs::read_dir(&src)?.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let target = dst.join(entry.file_name());
-            if ft.is_dir() {
-                stack.push((entry.path(), target));
-            } else if ft.is_file() {
-                files += 1;
-                bytes += fs::copy(entry.path(), &target)?;
-                if files > max_files || bytes > max_bytes {
-                    return Err(KratosError::Denied(format!(
-                        "copy stopped after {files} files ({} MB): the folder is larger than the safety limit",
-                        bytes / 1_048_576
-                    )));
-                }
+        let staged = Self { path: sibling(to, "copy"), published: false };
+        let failed = |p: &Path, e: io::Error| {
+            KratosError::Backend(format!(
+                "copying {} failed: {e}; the unfinished copy was removed and the original is untouched",
+                p.display()
+            ))
+        };
+        if !tree.files.iter().any(|f| f.rel.as_os_str().is_empty()) {
+            fs::create_dir(&staged.path).map_err(|e| failed(to, e))?;
+        }
+        for dir in &tree.dirs {
+            fs::create_dir(staged.path.join(dir)).map_err(|e| failed(dir, e))?;
+        }
+        for file in &tree.files {
+            let (src, dst) = (at(from, &file.rel), at(&staged.path, &file.rel));
+            if stop() || !native::copy(&src, &dst, stop).map_err(|e| failed(&src, e))? {
+                return Err(stopped_error(from));
+            }
+            let written = fs::metadata(&dst).map_err(|e| failed(&src, e))?.len();
+            if written != file.len {
+                return Err(failed(&src, io::Error::other("the file changed while it was being copied")));
             }
         }
+        Ok(staged)
     }
-    Ok(bytes)
+
+    fn publish(mut self, to: &Path) -> io::Result<()> {
+        rename_patiently(&self.path, to)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+fn refuse_existing(to: &Path) -> Result<()> {
+    match fs::symlink_metadata(to) {
+        Ok(_) => Err(KratosError::Denied(format!("{} already exists; I never overwrite", to.display()))),
+        Err(_) => Ok(()),
+    }
+}
+
+/// What a copy did.
+#[derive(Debug, Serialize)]
+pub struct CopyReport {
+    pub files: usize,
+    pub bytes: u64,
+    /// Links inside the folder; they are not followed and not copied.
+    pub links_skipped: Vec<String>,
+}
+
+/// Copy a file or a whole folder tree without overwriting anything. The source
+/// is listed completely first; the copy appears under its real name only when
+/// every file has arrived. `stop` ends it at any point and leaves nothing.
+pub fn copy_tree(from: &Path, to: &Path, limits: CopyLimits, stop: StopCheck) -> Result<CopyReport> {
+    let (from, to) = (real_path(from)?, real_path(to)?);
+    refuse_existing(&to)?;
+    if is_inside(&to, &from) {
+        return Err(KratosError::Denied("cannot copy a folder into itself".into()));
+    }
+    let tree = scan_tree(&from, limits, stop)?;
+    let staged = Staged::copy(&from, &tree, &to, stop)?;
+    staged.publish(&to).map_err(|e| KratosError::Backend(format!("cannot create {}: {e}; nothing was changed", to.display())))?;
+    let links_skipped = tree.links.iter().map(|l| l.display().to_string()).collect();
+    Ok(CopyReport { files: tree.files.len(), bytes: tree.bytes(), links_skipped })
+}
+
+/// [`move_path_with`], stopped by the fence this thread is armed with.
+pub fn move_path(from: &Path, to: &Path) -> Result<()> {
+    move_path_with(from, to, &stopped_here)
+}
+
+/// Rename, or copy-verify-delete when source and destination are on different
+/// volumes. Never overwrites `to`; when it fails, the source is where it was.
+pub fn move_path_with(from: &Path, to: &Path, stop: StopCheck) -> Result<()> {
+    let (from, to) = (real_entry(from)?, real_path(to)?);
+    refuse_existing(&to)?;
+    if is_inside(&to, &from) {
+        return Err(KratosError::Denied("cannot move a folder into itself".into()));
+    }
+    match native::rename(&from, &to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => move_across(&from, &to, stop),
+        Err(e) if in_use(&e) => Err(KratosError::Backend(format!(
+            "{} cannot be moved: it, or a file in it, is open in another program or protected ({e}); nothing was changed",
+            from.display()
+        ))),
+        Err(e) => Err(KratosError::Backend(format!("cannot move {}: {e}; nothing was changed", from.display()))),
+    }
+}
+
+/// Move between volumes. The original is deleted only after a complete copy
+/// stands at `to` and a second look proved that the original had not changed.
+fn move_across(from: &Path, to: &Path, stop: StopCheck) -> Result<()> {
+    let tree = scan_tree(from, MOVE_LIMITS, stop)?;
+    if let Some(link) = tree.links.first() {
+        return Err(KratosError::Denied(format!(
+            "{} holds {} link(s) that cannot move to another drive (first: {}); nothing was changed",
+            from.display(),
+            tree.links.len(),
+            link.display()
+        )));
+    }
+    let staged = Staged::copy(from, &tree, to, stop)?;
+    // Renaming fails while any program has a file in it open, so nothing is ever half deleted.
+    let aside = sibling(from, "moved");
+    rename_patiently(from, &aside)
+        .map_err(|e| KratosError::Backend(format!("{} is in use by another program ({e}); nothing was moved", from.display())))?;
+    let put_back = |why: String| match rename_patiently(&aside, from) {
+        Ok(()) => KratosError::Backend(format!("{why}; nothing was moved")),
+        Err(e) => KratosError::Backend(format!("{why}; the original is now at {} ({e})", aside.display())),
+    };
+    match scan_tree(&aside, MOVE_LIMITS, &|| false) {
+        Ok(now) if now == tree => {}
+        Ok(_) => return Err(put_back(format!("{} changed while I was copying it", from.display()))),
+        Err(e) => return Err(put_back(e.to_string())),
+    }
+    if let Err(e) = staged.publish(to) {
+        return Err(put_back(format!("cannot create {}: {e}", to.display())));
+    }
+    remove_tree(&aside).map_err(|e| {
+        KratosError::Backend(format!("everything is at {}, but part of the original is left at {}: {e}", to.display(), aside.display()))
+    })
 }
 
 /// Files the organiser leaves alone: shell metadata and launch shortcuts.
@@ -241,28 +847,50 @@ fn category(ext: &str) -> &'static str {
     }
 }
 
+/// Read the undo journal, if there is one.
+fn read_journal(journal: &Path) -> Result<Option<UndoJournal>> {
+    if !journal.is_file() {
+        return Ok(None);
+    }
+    serde_json::from_slice(&fs::read(journal)?).map(Some).map_err(|e| KratosError::Other(format!("bad organize journal: {e}")))
+}
+
+fn write_journal(journal: &Path, moves: &[JournalMove]) -> Result<()> {
+    if let Some(parent) = journal.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let record = UndoJournal { moves: moves.to_vec(), created_at: now_secs() };
+    let fresh = journal.with_extension("json.new");
+    fs::write(&fresh, serde_json::to_vec_pretty(&record)?)?;
+    Ok(fs::rename(&fresh, journal)?)
+}
+
 /// Move loose files in `dir` into category folders. Nothing is overwritten and
-/// every move is written to `journal` first so `undo_organize` can reverse it.
+/// the whole plan is written to `journal` before the first move, so
+/// `undo_organize` can reverse a run that was stopped or interrupted.
 /// `dry_run` only reports what would move.
-pub fn organize(dir: &Path, journal: &Path, dry_run: bool, max_files: usize) -> Result<serde_json::Value> {
+pub fn organize(dir: &Path, journal: &Path, dry_run: bool, max_files: usize, stop: StopCheck) -> Result<serde_json::Value> {
     if !dir.is_dir() {
         return Err(KratosError::Denied(format!("organize target is not a directory: {}", dir.display())));
     }
     let mut planned = Vec::<JournalMove>::new();
+    let mut taken = HashSet::new();
+    let mut loose = 0usize;
     for entry in fs::read_dir(dir).map_err(|e| KratosError::Denied(format!("cannot read {}: {e}", dir.display())))?.flatten() {
-        if planned.len() >= max_files {
-            break;
-        }
         let name = entry.file_name().to_string_lossy().to_string();
         let Ok(ft) = entry.file_type() else { continue };
         if !ft.is_file() || organizer_skips(&name, &entry.path()) {
+            continue;
+        }
+        loose += 1;
+        if planned.len() >= max_files {
             continue;
         }
         let ext = entry.path().extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         let folder = category(&ext);
         let mut dest = dir.join(folder).join(&name);
         let mut n = 2;
-        while dest.exists() {
+        while dest.exists() || taken.contains(&dest.to_string_lossy().to_lowercase()) {
             let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
             let suffix = Path::new(&name).extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
             dest = dir.join(folder).join(format!("{stem} ({n}){suffix}"));
@@ -271,112 +899,173 @@ pub fn organize(dir: &Path, journal: &Path, dry_run: bool, max_files: usize) -> 
                 break;
             }
         }
+        taken.insert(dest.to_string_lossy().to_lowercase());
         planned.push(JournalMove { from: entry.path().to_string_lossy().to_string(), to: dest.to_string_lossy().to_string() });
     }
 
     if dry_run {
-        return Ok(serde_json::json!({"dry_run": true, "moves": planned, "count": planned.len()}));
+        return Ok(serde_json::json!({"dry_run": true, "moves": planned, "count": planned.len(), "loose": loose}));
     }
 
-    if let Some(parent) = journal.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut moved = Vec::new();
+    let previous = read_journal(journal).ok().flatten();
+    write_journal(journal, &planned)?;
+    let (mut moved, mut failed, mut stopped) = (Vec::new(), Vec::new(), false);
     for m in planned {
-        let from = PathBuf::from(&m.from);
-        let to = PathBuf::from(&m.to);
-        if to.exists() {
-            continue;
+        if stop() {
+            stopped = true;
+            break;
         }
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if fs::rename(&from, &to).is_ok() {
-            moved.push(m);
+        let (from, to) = (PathBuf::from(&m.from), PathBuf::from(&m.to));
+        let made = to.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| native::rename(&from, &to));
+        match made {
+            Ok(()) => moved.push(m),
+            Err(e) => failed.push(serde_json::json!({
+                "path": m.from,
+                "why": if in_use(&e) { "open in another program or protected".to_string() } else { e.to_string() },
+            })),
         }
     }
-    let record = UndoJournal { moves: moved.clone(), created_at: now_secs() };
-    fs::write(journal, serde_json::to_vec_pretty(&record)?)?;
-    Ok(serde_json::json!({"dry_run": false, "moves": moved, "count": moved.len(), "journal": journal.to_string_lossy()}))
+    match previous {
+        // Nothing moved: the last real run stays undoable.
+        Some(old) if moved.is_empty() => write_journal(journal, &old.moves)?,
+        _ => write_journal(journal, &moved)?,
+    }
+    Ok(serde_json::json!({
+        "dry_run": false,
+        "count": moved.len(),
+        "left": loose - moved.len(),
+        "moves": moved,
+        "failed": failed,
+        "stopped": stopped,
+        "journal": journal.to_string_lossy(),
+    }))
 }
 
 pub fn undo_organize(journal: &Path) -> Result<serde_json::Value> {
-    if !journal.is_file() {
+    let Some(record) = read_journal(journal)? else {
         return Ok(serde_json::json!({"restored": 0, "message": "No organize journal to undo."}));
-    }
-    let record: UndoJournal =
-        serde_json::from_slice(&fs::read(journal)?).map_err(|e| KratosError::Other(format!("bad organize journal: {e}")))?;
-    let mut restored = 0usize;
-    let mut skipped = Vec::new();
-    for m in record.moves.iter().rev() {
-        let from = PathBuf::from(&m.from);
-        let to = PathBuf::from(&m.to);
-        if to.exists() && !from.exists() && fs::rename(&to, &from).is_ok() {
+    };
+    let (mut restored, mut kept) = (0usize, Vec::new());
+    for m in record.moves.into_iter().rev() {
+        let (from, to) = (PathBuf::from(&m.from), PathBuf::from(&m.to));
+        if from.exists() && !to.exists() {
+            // Planned, but the run ended before this file moved.
+            continue;
+        }
+        if native::rename(&to, &from).is_ok() {
             restored += 1;
         } else {
-            skipped.push(m.to.clone());
+            kept.push(m);
         }
     }
-    if skipped.is_empty() {
+    kept.reverse();
+    if kept.is_empty() {
         let _ = fs::remove_file(journal);
     } else {
-        let remaining =
-            UndoJournal { moves: record.moves.into_iter().filter(|m| skipped.contains(&m.to)).collect(), created_at: now_secs() };
-        fs::write(journal, serde_json::to_vec_pretty(&remaining)?)?;
+        write_journal(journal, &kept)?;
     }
+    let skipped: Vec<&String> = kept.iter().map(|m| &m.to).collect();
     Ok(serde_json::json!({"restored": restored, "skipped": skipped}))
 }
+
+// ---------------------------------------------------------------------------
+// The Kratos trash
+// ---------------------------------------------------------------------------
 
 /// Recoverable delete: moves a file or empty directory into Kratos's own trash
 /// folder and appends a manifest line. Permanent deletion is never done here.
 pub fn move_to_trash(path: &Path, trash_root: &Path) -> Result<String> {
+    let path = &real_entry(path)?;
     let meta = fs::symlink_metadata(path).map_err(|e| KratosError::Denied(format!("cannot inspect {}: {e}", path.display())))?;
-    if meta.is_dir() && fs::read_dir(path).map(|mut d| d.next().is_some()).unwrap_or(false) {
+    if meta.is_dir() && fs::read_dir(path).map_or(true, |mut d| d.next().is_some()) {
         return Err(KratosError::Denied("refusing to trash a non-empty directory; list its contents explicitly".into()));
     }
     fs::create_dir_all(trash_root)?;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "item".into());
-    let stamp = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let dest = trash_root.join(format!("{stamp}-{name}"));
-    move_path(path, &dest)?;
-    let manifest = trash_root.join("manifest.jsonl");
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(&manifest)?;
+    // First the manifest line, then the move: an item without a line could not be restored.
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(trash_root.join("manifest.jsonl"))?;
     writeln!(f, "{}", serde_json::json!({"from": path.to_string_lossy(), "to": dest.to_string_lossy(), "at": now_secs()}))?;
+    drop(f);
+    move_path(path, &dest)?;
     Ok(format!("Moved {} to Kratos trash ({})", path.display(), dest.display()))
 }
 
-pub fn restore_from_trash(dest_name: &str, trash_root: &Path) -> Result<String> {
+/// Trash entries that still exist, newest first.
+fn trash_entries(trash_root: &Path) -> Result<Vec<serde_json::Value>> {
     let manifest = trash_root.join("manifest.jsonl");
-    let text = fs::read_to_string(&manifest).map_err(|e| KratosError::Denied(format!("trash manifest unavailable: {e}")))?;
-    for line in text.lines().rev() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
-        let to = v["to"].as_str().unwrap_or("");
-        if Path::new(to).file_name().and_then(|n| n.to_str()) == Some(dest_name) {
-            let from = v["from"].as_str().unwrap_or("");
-            if from.is_empty() || !Path::new(to).exists() {
-                continue;
-            }
-            if Path::new(from).exists() {
-                return Err(KratosError::Denied(format!("original path already exists: {from}")));
-            }
-            if let Some(parent) = Path::new(from).parent() {
-                fs::create_dir_all(parent)?;
-            }
-            move_path(Path::new(to), Path::new(from))?;
-            return Ok(format!("Restored {from}"));
-        }
+    let text = match fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(KratosError::Denied(format!("trash manifest unavailable: {e}"))),
+    };
+    Ok(text
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["to"].as_str().is_some_and(|p| fs::symlink_metadata(p).is_ok()))
+        .collect())
+}
+
+/// Put an item back. `name` is its trash name or simply the name it had; of
+/// several with the same name the newest comes back.
+pub fn restore_from_trash(name: &str, trash_root: &Path) -> Result<String> {
+    let entries = trash_entries(trash_root)?;
+    let named = |key: &str| {
+        entries.iter().find(|v| {
+            let file = v[key].as_str().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().to_lowercase());
+            file.as_deref() == Some(name.to_lowercase().as_str())
+        })
+    };
+    let Some(entry) = named("to").or_else(|| named("from")) else {
+        return Err(KratosError::Denied(format!("nothing called {name} is in the Kratos trash")));
+    };
+    let (Some(from), Some(to)) = (entry["from"].as_str(), entry["to"].as_str()) else {
+        return Err(KratosError::Denied("that trash entry is damaged".into()));
+    };
+    if fs::symlink_metadata(from).is_ok() {
+        return Err(KratosError::Denied(format!("original path already exists: {from}")));
     }
-    Err(KratosError::Denied("matching trash entry not found".into()))
+    if let Some(parent) = Path::new(from).parent() {
+        fs::create_dir_all(parent)?;
+    }
+    move_path(Path::new(to), Path::new(from))?;
+    Ok(format!("Restored {from}"))
 }
 
 pub fn trash_list(trash_root: &Path, limit: usize) -> Vec<serde_json::Value> {
-    let Ok(text) = fs::read_to_string(trash_root.join("manifest.jsonl")) else { return Vec::new() };
-    text.lines()
-        .rev()
-        .take(limit)
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["to"].as_str().is_some_and(|p| Path::new(p).exists()))
-        .collect()
+    let mut entries = trash_entries(trash_root).unwrap_or_default();
+    entries.truncate(limit);
+    entries
+}
+
+/// Items and bytes in the Kratos trash.
+pub fn trash_size(trash_root: &Path) -> (usize, u64) {
+    let entries = trash_entries(trash_root).unwrap_or_default();
+    let bytes = entries.iter().filter_map(|v| fs::symlink_metadata(v["to"].as_str()?).ok()).map(|m| m.len()).sum();
+    (entries.len(), bytes)
+}
+
+/// Delete what is in the Kratos trash for good. Only entries of the manifest
+/// inside `trash_root` are touched. Returns how many went and how many stayed.
+pub fn empty_trash(trash_root: &Path) -> Result<(usize, usize)> {
+    let (mut gone, mut kept) = (0usize, Vec::new());
+    for entry in trash_entries(trash_root)? {
+        let path = PathBuf::from(entry["to"].as_str().unwrap_or(""));
+        if path.parent() == Some(trash_root) && remove_tree(&path).is_ok() {
+            gone += 1;
+        } else {
+            kept.push(entry.to_string());
+        }
+    }
+    kept.reverse();
+    let mut text = kept.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    fs::write(trash_root.join("manifest.jsonl"), text)?;
+    Ok((gone, kept.len()))
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -545,10 +1234,10 @@ mod tests {
         fs::create_dir_all(desk.join("Images")).unwrap();
         fs::write(desk.join("Images/photo.png"), b"existing").unwrap();
         let journal = dir.path().join("journal.json");
-        let dry = organize(&desk, &journal, true, 100).unwrap();
+        let dry = organize(&desk, &journal, true, 100, GO).unwrap();
         assert_eq!(dry["count"], 2);
         assert!(!journal.exists());
-        let done = organize(&desk, &journal, false, 100).unwrap();
+        let done = organize(&desk, &journal, false, 100, GO).unwrap();
         assert_eq!(done["count"], 2);
         assert!(desk.join("Images/photo (2).png").exists());
         assert!(desk.join("Documents/notes.md").exists());
@@ -594,7 +1283,323 @@ mod tests {
         fs::write(dir.path().join("src/engine.rs"), "").unwrap();
         fs::write(dir.path().join("node_modules/engine.rs"), "").unwrap();
         let hits = find_files(dir.path(), "engine", 20).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].contains("src"));
+        assert_eq!(hits.hits.len(), 1);
+        assert!(hits.hits[0].contains("src"));
+    }
+
+    const GO: StopCheck = &|| false;
+
+    /// A second spelling of `dir` through a junction (Windows, no rights
+    /// needed) or a symbolic link.
+    fn link_to(dir: &Path, link: &Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/D", "/C", "mklink", "/J"]).arg(link).arg(dir).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir, link).unwrap();
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".kratos-"))
+            .collect()
+    }
+
+    #[test]
+    fn links_resolve_to_the_real_place_and_dangling_ones_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        let link = dir.path().join("link");
+        link_to(&real, &link);
+        let want = real_path(&real).unwrap();
+        assert_eq!(real_path(&link.join("sub").join("new.txt")).unwrap(), want.join("sub").join("new.txt"));
+        assert_eq!(real_path(&link).unwrap(), want);
+        assert_eq!(real_entry(&link).unwrap(), real_path(dir.path()).unwrap().join("link"), "the link itself");
+        assert_eq!(real_path(&real.join("sub").join("..").join("x")).unwrap(), want.join("x"));
+        fs::remove_dir_all(&real).unwrap();
+        assert!(real_path(&link).is_err(), "a link to nothing would be written through");
+        assert!(real_path(Path::new("notes.txt")).is_err(), "relative paths depend on the process folder");
+    }
+
+    #[test]
+    fn protection_sees_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real_path(dir.path()).unwrap();
+        fs::create_dir_all(base.join("home").join("work")).unwrap();
+        fs::create_dir_all(base.join("system").join("deep")).unwrap();
+        link_to(&base.join("system"), &base.join("home").join("work").join("innocent"));
+        let roots = ProtectedRoots { home: Some(base.join("home")), temp: None, system: vec![base.join("system")] };
+        let reason = |p: PathBuf| roots.reason(&real_path(&p).unwrap());
+        assert!(reason(base.join("home").join("work")).is_none());
+        assert!(reason(base.join("home").join("work").join("innocent").join("deep").join("x.dll")).is_some());
+        assert!(reason(base.join("home")).unwrap().contains("home folder itself"));
+        assert!(reason(base.clone()).is_some(), "a parent of a protected folder is protected too");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_of_one_place_are_one_path() {
+        let p = |t: &str| plain_path(Path::new(t));
+        assert_eq!(p("c:/Users/me/AppData./Roaming /x.vbs.").unwrap(), PathBuf::from("C:\\Users\\me\\AppData\\Roaming\\x.vbs"));
+        assert_eq!(p("C:\\a\\..\\..\\b\\.\\c").unwrap(), PathBuf::from("C:\\b\\c"));
+        assert_eq!(p("//nas/share/a/../b").unwrap(), PathBuf::from("\\\\nas\\share\\b"));
+        for refused in [
+            "\\\\?\\C:\\Windows\\x",
+            "\\\\.\\C:\\Windows\\x",
+            "\\\\localhost\\C$\\Windows",
+            "\\\\127.0.0.1\\Users\\me",
+            "\\\\nas\\C$\\x",
+            "\\\\nas",
+            "C:notes.txt",
+            "notes.txt",
+            "C:\\a.txt:hidden.exe",
+            "C:\\a\\...\\b",
+            "C:\\a\\NUL",
+            "C:\\a\\com1.txt",
+            "C:\\a\\b?.txt",
+        ] {
+            assert!(p(refused).is_err(), "{refused}");
+        }
+        assert!(is_network(Path::new("//nas/share")) && is_network(Path::new("\\\\nas@SSL\\DavWWWRoot")));
+        assert!(!is_network(Path::new("C:\\x")));
+        let windows = std::env::var("SystemRoot").unwrap();
+        for spelled in [format!("{windows}.\\Temp2"), format!("{}/x", windows.to_uppercase()), format!("{windows}\\System32\\..\\x")] {
+            assert!(protected_path_reason(Path::new(&spelled)).is_some(), "{spelled}");
+        }
+        assert!(protected_path_reason(&crate::host::home_dir().join("AppData.").join("Roaming").join("x")).is_some());
+        assert!(protected_path_reason(Path::new("C:\\")).is_some());
+    }
+
+    #[test]
+    fn a_folder_is_never_copied_into_itself_however_it_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("Work");
+        fs::create_dir_all(work.join("sub")).unwrap();
+        fs::write(work.join("a.txt"), "a").unwrap();
+        let alias = dir.path().join("alias");
+        link_to(&work, &alias);
+        let mut targets = vec![work.join("backup"), alias.join("backup")];
+        if cfg!(windows) {
+            targets.push(PathBuf::from(work.join("backup").to_string_lossy().to_lowercase()));
+        }
+        for to in targets {
+            let err = copy_tree(&work, &to, COPY_LIMITS, GO).unwrap_err().to_string();
+            assert!(err.contains("into itself"), "{err}");
+            assert!(move_path(&work, &to).is_err());
+            assert!(!work.join("backup").exists());
+        }
+    }
+
+    #[test]
+    fn a_copy_is_complete_or_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::create_dir_all(src.join("sub")).unwrap();
+        for i in 0..5 {
+            fs::write(src.join("sub").join(format!("{i}.txt")), vec![b'x'; 1000]).unwrap();
+        }
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        link_to(&elsewhere, &src.join("shortcut"));
+
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 12
+        };
+        let to = dir.path().join("dst");
+        let err = copy_tree(&src, &to, COPY_LIMITS, &stop).unwrap_err().to_string();
+        assert!(err.contains("stopped by you"), "{err}");
+        assert!(!to.exists() && leftovers(dir.path()).is_empty(), "nothing half done stays behind");
+
+        let small = CopyLimits { files: 3, bytes: u64::MAX };
+        assert!(copy_tree(&src, &to, small, GO).is_err());
+        assert!(!to.exists() && leftovers(dir.path()).is_empty());
+
+        let done = copy_tree(&src, &to, COPY_LIMITS, GO).unwrap();
+        assert_eq!((done.files, done.bytes), (5, 5000));
+        assert_eq!(done.links_skipped, vec!["shortcut".to_string()], "left out, and said so");
+        assert!(to.join("empty").is_dir() && to.join("sub").join("4.txt").is_file());
+        assert!(leftovers(dir.path()).is_empty());
+        assert!(copy_tree(&src, &to, COPY_LIMITS, GO).unwrap_err().to_string().contains("never overwrite"));
+    }
+
+    #[test]
+    fn a_move_between_drives_keeps_the_original_until_the_copy_stands() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real_path(dir.path()).unwrap();
+        let (src, to) = (base.join("src"), base.join("dst"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub").join("a.txt"), "a").unwrap();
+        let mut p = fs::metadata(src.join("sub").join("a.txt")).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(src.join("sub").join("a.txt"), p).unwrap();
+
+        assert!(move_across(&src, &to, &|| true).is_err());
+        assert!(src.join("sub").join("a.txt").exists() && !to.exists(), "a stop changes nothing");
+
+        link_to(&base, &src.join("link"));
+        let err = move_across(&src, &to, GO).unwrap_err().to_string();
+        assert!(err.contains("link"), "{err}");
+        assert!(src.join("link").exists() && !to.exists());
+        fs::remove_dir(src.join("link")).or_else(|_| fs::remove_file(src.join("link"))).unwrap();
+
+        move_across(&src, &to, GO).unwrap();
+        assert!(!src.exists() && leftovers(&base).is_empty());
+        assert_eq!(fs::read_to_string(to.join("sub").join("a.txt")).unwrap(), "a");
+        // one file
+        let (one, two) = (base.join("one.txt"), base.join("two.txt"));
+        fs::write(&one, "1").unwrap();
+        move_across(&one, &two, GO).unwrap();
+        assert!(!one.exists() && fs::read_to_string(&two).unwrap() == "1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_move_with_an_open_file_changes_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = real_path(dir.path()).unwrap();
+        let (src, to) = (base.join("src"), base.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(src.join("open.docx"), "b").unwrap();
+        // FILE_SHARE_READ only: how Office holds a document
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(src.join("open.docx")).unwrap();
+        for result in [move_path(&src, &to), move_across(&src, &to, GO)] {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("another program"), "{err}");
+            assert!(src.join("a.txt").exists() && src.join("open.docx").exists() && !to.exists());
+            assert!(leftovers(&base).is_empty());
+        }
+        drop(held);
+        move_path(&src, &to).unwrap();
+        assert!(to.join("open.docx").exists());
+    }
+
+    #[test]
+    fn a_stop_reaches_a_thread_that_is_armed_and_a_mouse_move_does_not() {
+        use kratos_core::{fence, SafetyGate};
+        let gate = std::sync::Arc::new(SafetyGate::default());
+        assert!(!stopped_here());
+        let epoch = gate.begin_run().unwrap();
+        let _fence = fence::arm(&gate, epoch);
+        assert!(!stopped_here());
+        gate.on_physical_activity();
+        assert!(!stopped_here(), "the owner may use the mouse while files copy");
+        gate.cancel_run();
+        assert!(stopped_here());
+    }
+
+    #[test]
+    fn an_interrupted_organize_can_be_undone_and_failures_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let desk = dir.path().join("Desktop");
+        fs::create_dir_all(&desk).unwrap();
+        for n in ["a.png", "b.png", "c.png"] {
+            fs::write(desk.join(n), n).unwrap();
+        }
+        let journal = dir.path().join("journal.json");
+        let polls = std::cell::Cell::new(0);
+        let stop_after_one = || {
+            polls.set(polls.get() + 1);
+            // the plan is on disk before the first file moves
+            assert_eq!(read_journal(&journal).unwrap().unwrap().moves.len(), 3);
+            polls.get() > 1
+        };
+        let cut = organize(&desk, &journal, false, 100, &stop_after_one).unwrap();
+        assert_eq!((cut["count"].as_u64(), cut["left"].as_u64()), (Some(1), Some(2)), "{cut}");
+        assert_eq!(cut["stopped"], true);
+        assert_eq!(undo_organize(&journal).unwrap()["restored"], 1);
+
+        // killed after the plan was written: undo restores what moved and ignores the rest
+        let plan: Vec<JournalMove> = ["a.png", "b.png"]
+            .iter()
+            .map(|n| JournalMove {
+                from: desk.join(n).to_string_lossy().to_string(),
+                to: desk.join("Images").join(n).to_string_lossy().to_string(),
+            })
+            .collect();
+        write_journal(&journal, &plan).unwrap();
+        fs::rename(desk.join("a.png"), desk.join("Images").join("a.png")).unwrap();
+        let undo = undo_organize(&journal).unwrap();
+        assert_eq!(undo["restored"], 1);
+        assert_eq!(undo["skipped"].as_array().unwrap().len(), 0, "{undo}");
+        assert!(desk.join("a.png").exists() && !journal.exists());
+
+        // a file where the category folder should be: named, not swallowed
+        fs::remove_dir_all(desk.join("Images")).unwrap();
+        fs::write(desk.join("Images"), "a file in the way").unwrap();
+        let blocked = organize(&desk, &journal, false, 100, GO).unwrap();
+        assert_eq!(blocked["failed"].as_array().unwrap().len(), 3, "{blocked}");
+        assert!(desk.join("a.png").exists());
+    }
+
+    #[test]
+    fn a_listing_counts_everything_it_does_not_show() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..7 {
+            fs::write(dir.path().join(format!("{i}.txt")), "").unwrap();
+        }
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        let v = list_dir(dir.path(), 3).unwrap();
+        assert_eq!((v["files"].as_u64(), v["folders"].as_u64()), (Some(7), Some(1)));
+        assert_eq!(v["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(v["truncated"], true);
+        assert_eq!(list_dir(dir.path(), 8).unwrap()["truncated"], false);
+    }
+
+    #[test]
+    fn a_search_finds_folders_and_admits_when_it_stopped_early() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("Tax 2025")).unwrap();
+        for i in 0..20 {
+            fs::write(dir.path().join(format!("{i}.txt")), "").unwrap();
+        }
+        let found = find_files(dir.path(), "tax", 10).unwrap();
+        assert_eq!(found.hits.len(), 1);
+        assert!(!found.partial);
+        let cut = search_tree(dir.path(), "nothing like it", 10, 5).unwrap();
+        assert!(cut.partial && cut.hits.is_empty() && cut.visited == 5);
+    }
+
+    #[test]
+    fn trash_restores_by_the_name_it_had_and_can_be_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real_path(dir.path()).unwrap();
+        let trash = base.join("trash");
+        let file = base.join("Passport.pdf");
+        for text in ["old", "new"] {
+            fs::write(&file, text).unwrap();
+            move_to_trash(&file, &trash).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        restore_from_trash("passport.pdf", &trash).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new", "the newest one comes back");
+        assert_eq!(trash_size(&trash), (1, 3));
+        assert_eq!(empty_trash(&trash).unwrap(), (1, 0));
+        assert!(trash_list(&trash, 10).is_empty());
+        assert!(restore_from_trash("passport.pdf", &trash).is_err());
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn trashing_a_link_leaves_its_target_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("keep.txt"), "x").unwrap();
+        let link = dir.path().join("link");
+        link_to(&real, &link);
+        move_to_trash(&link, &dir.path().join("trash")).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(real.join("keep.txt").exists());
     }
 }
