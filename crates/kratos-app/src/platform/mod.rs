@@ -822,6 +822,27 @@ pub fn global_stop_active() -> bool {
     }
 }
 
+/// Whether the hard stop is shared between the KRATOS processes of this
+/// session: one line for `kratos doctor`.
+pub fn stop_check() -> kratos_core::HealthCheck {
+    #[cfg(all(not(test), target_os = "windows"))]
+    let shared = windows::stop_is_shared().map_err(|e| e.to_string());
+    #[cfg(any(test, not(target_os = "windows")))]
+    let shared = Ok(());
+    describe_stop(shared)
+}
+
+fn describe_stop(shared: std::result::Result<(), String>) -> kratos_core::HealthCheck {
+    match shared {
+        Ok(()) => kratos_core::HealthCheck::ok("stop_link", "Hard stop", "reaches every KRATOS process"),
+        Err(e) => kratos_core::HealthCheck::warn(
+            "stop_link",
+            "Hard stop",
+            format!("does not reach the other KRATOS processes ({e}). Quit every KRATOS and start it again."),
+        ),
+    }
+}
+
 // ===== m2-orb: KRATOS cursor theme + orb overlay window helpers (additive block) =====
 // Windows implementation: `windows/cursor.rs` (declared here so the block is
 // self-contained); its portable bitmap helpers are tested on every OS.
@@ -1203,6 +1224,14 @@ mod tests {
         let info = hooks.system_control("host_info", &Value::Null).unwrap();
         assert_eq!(info["os"], std::env::consts::OS);
         assert!(!hooks.platform_checks().is_empty());
+    }
+
+    #[test]
+    fn a_stop_that_is_not_shared_shows_in_the_doctor() {
+        assert!(matches!(stop_check().level, kratos_core::HealthLevel::Ok));
+        let check = describe_stop(Err("access denied".into()));
+        assert!(matches!(check.level, kratos_core::HealthLevel::Warn));
+        assert!(check.detail.contains("access denied") && check.detail.contains("start it again"), "{}", check.detail);
     }
 
     #[test]

@@ -92,6 +92,15 @@ pub fn as_normal<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
     Ok(f())
 }
 
+/// Like [`as_normal`], also while [`lower_children`] is not in force: what a
+/// normal program of this user can do. For tests.
+#[doc(hidden)]
+#[cfg(windows)]
+pub fn as_normal_program<R>(f: impl FnOnce() -> R) -> std::io::Result<R> {
+    let _lowered = imp::Lowered::enter()?;
+    Ok(f())
+}
+
 /// How this process relates to User Account Control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Elevation {

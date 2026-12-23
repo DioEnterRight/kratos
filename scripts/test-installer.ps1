@@ -68,6 +68,14 @@ function Run([string]$file, [string]$arguments, [int]$seconds = 60) {
 }
 function Full-Access([string]$action) { Run $exe "full-access $action" }
 function Full-Access-Task { Get-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -ErrorAction SilentlyContinue }
+function Uninstall([string]$log, [string[]]$extra = @()) {
+    $uninstaller = Join-Path $app 'unins000.exe'
+    Assert (Test-Path $uninstaller) 'uninstaller present'
+    # unins000.exe continues in a temporary copy of itself, so wait for the result, not the process.
+    Start-Process -FilePath $uninstaller -ArgumentList (@('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$LogDir\$log`"") + $extra) -Wait
+    $deadline = (Get-Date).AddSeconds(90)
+    while (((Test-Path $app) -or (Test-Path $arpKey)) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+}
 function Installed-Processes {
     @(Get-Process kratos, kratos.com -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$app\", 'OrdinalIgnoreCase') })
 }
@@ -90,6 +98,11 @@ Write-Host "  kratos.com doctor exit $LASTEXITCODE (informational on a bare runn
 New-Item -ItemType Directory -Force -Path $data | Out-Null
 $sentinel = Join-Path $data 'installer-test-sentinel.txt'
 Set-Content -Path $sentinel -Value 'owner data'
+# What `file_controller trash` leaves behind: the user's own file and the list of original places.
+$trash = Join-Path $data 'trash'
+New-Item -ItemType Directory -Force -Path $trash | Out-Null
+Set-Content -Path (Join-Path $trash '20261223-letter.txt') -Value 'dear reader'
+Set-Content -Path (Join-Path $trash 'manifest.jsonl') -Value '{}'
 
 Write-Host '== programs started with normal rights'
 $echo = Run $exe '--normal-rights cmd.exe /D /C "echo to-stdout& echo to-stderr 1>&2& exit 5"'
@@ -157,6 +170,10 @@ for ($i = 0; $i -lt 60 -and -not $elevated; $i++) {
 Assert ($launch.Code -eq 0) "the normal launch ends: $($launch.Code) $($launch.Err)"
 if ($elevated) {
     Write-Host "  ok: the protected copy runs (pid $($elevated.Id))"
+    # A double-click while it runs must not start a second, normal KRATOS beside it.
+    $second = Run $exe "--normal-rights `"$exe`" run --minimized"
+    Assert ($second.Code -eq 0) "a second launch ends: $($second.Code) $($second.Err)"
+    Assert (@(Installed-Processes).Count -eq 0) 'no normal KRATOS runs beside the elevated one'
     $elevated | Stop-Process -Force
     $elevated.WaitForExit(10000) | Out-Null
 } else {
@@ -212,12 +229,7 @@ Assert (-not (Full-Access-Task)) 'and removes the entry instead of running as ad
 
 Write-Host '== uninstall (while running, with full access on)'
 Assert ((Full-Access 'on').Code -eq 0) 'full access on'
-$uninstaller = Join-Path $app 'unins000.exe'
-Assert (Test-Path $uninstaller) 'uninstaller present'
-# unins000.exe continues in a temporary copy of itself, so wait for the result, not the process.
-Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$LogDir\uninstall.log`"" -Wait
-$deadline = (Get-Date).AddSeconds(90)
-while (((Test-Path $app) -or (Test-Path $arpKey)) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+Uninstall 'uninstall.log'
 $left = if (Test-Path $app) { (Get-ChildItem -Recurse -Force $app | ForEach-Object FullName) -join ', ' } else { '' }
 Assert (-not (Test-Path $app)) "install folder removed $left"
 Assert (-not (Test-Path $arpKey)) 'Apps list entry removed'
@@ -227,6 +239,16 @@ Assert ($null -eq (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).Krato
 Assert ($null -eq (Full-Access-Task)) 'full access task removed'
 Assert (-not (Test-Path $vault)) 'protected copy removed'
 Assert (@(Installed-Processes).Count -eq 0) 'no process left'
-Assert (Test-Path $sentinel) "user data kept: $data"
+Assert ((Test-Path $sentinel) -and (Test-Path (Join-Path $trash '20261223-letter.txt'))) "user data kept: $data"
+
+Write-Host '== uninstall together with the data'
+Assert ((Invoke-Setup $Upgrade 'reinstall.log') -eq 0) 'installed again'
+Uninstall 'uninstall-data.log' @('/DELETEDATA')
+$deadline = (Get-Date).AddSeconds(30)
+while ((Test-Path $data) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
+$left = if (Test-Path $data) { (Get-ChildItem -Recurse -Force $data | ForEach-Object FullName) -join ', ' } else { '' }
+Assert (-not (Test-Path $data)) "KRATOS data removed $left"
+$rescued = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Files deleted with KRATOS'
+Assert ((Get-Content (Join-Path $rescued '20261223-letter.txt')) -eq 'dear reader') 'files deleted with KRATOS were moved to the desktop, not destroyed'
 Write-Host 'installer: install, upgrade and uninstall passed'
 exit 0

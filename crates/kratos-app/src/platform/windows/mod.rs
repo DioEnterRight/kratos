@@ -48,7 +48,7 @@ pub use shell::shell_open;
 pub use system::{activate_existing_hud, claim_hud_instance, exclude_from_capture, message_box, set_startup};
 // test builds keep the stop latch per thread (platform::TEST_STOP)
 #[cfg(not(test))]
-pub use system::{global_stop_active, set_global_stop};
+pub use system::{global_stop_active, set_global_stop, stop_is_shared};
 pub use winwatch::watch_window;
 
 use crate::platform::logic::{keys, layout, power as power_logic};

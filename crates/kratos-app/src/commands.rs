@@ -242,6 +242,7 @@ fn doctor_cmd(cfg: &KratosConfig, config_path: &Path, json: bool) -> Result<Exit
     // One line per connector: reachable, tool count, auth state (servers are probed once).
     let vault = kratos_actions::engine::connector_host(secrets.clone(), std::sync::Arc::new(platform::NativeHooks::new()));
     report.checks.push(crate::fullaccess::doctor_check());
+    report.checks.push(platform::stop_check());
     doctor::add_connector_checks(&mut report, kratos_connectors::Hub::new(vault, &cfg.connectors).doctor_lines(true));
     if json {
         out!("{}", serde_json::to_string_pretty(&report)?);
