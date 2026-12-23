@@ -383,3 +383,14 @@ fn closing_by_pointing_is_listed_and_only_a_launch_counts_as_one() {
     let lines = commit(&e, "open_app", Pre::Windows(Vec::new()), &args, &out);
     assert!(lines.iter().any(|(_, c)| matches!(c, Change::Opened { .. })));
 }
+
+#[test]
+fn a_setting_that_waits_for_the_hold_is_not_called_undone() {
+    let (_d, e, _w) = rig();
+    let on = Change::Setting { key: "receipts".into(), before: json!(false), after: json!(true) };
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), 1, "receipts on".into(), on));
+    let said = undo(&e);
+    assert!(said.contains("waits for your hold") && !said.starts_with("Undone"), "{said}");
+    assert!(e.ctx.gate.pending().is_some() && e.signature.history().receipts);
+    assert!(with_journal(&e, |j| !j.entries[0].settled), "it can be asked for again");
+}

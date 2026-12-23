@@ -71,3 +71,14 @@ fn uncloak_works_after_a_restart_and_undo_reaches_it() {
     assert_eq!(undone.summary, "Undone: uncloaked, 2 windows back.");
     assert!(!is_cloaked(&e));
 }
+
+#[test]
+fn a_stop_ends_uncloak_and_it_can_be_finished_later() {
+    let (_d, e, w) = busy();
+    run(&e, "cloak");
+    e.ctx.gate.hard_stop();
+    assert!(uncloak(&e).is_err());
+    assert!(w.state().windows.iter().all(|x| x.state == WinState::Minimized));
+    e.ctx.gate.clear_stop_locally();
+    assert_eq!(run(&e, "uncloak"), "Uncloaked: 2 windows back.");
+}

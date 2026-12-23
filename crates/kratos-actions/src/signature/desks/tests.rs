@@ -130,3 +130,39 @@ fn places_are_fractions_so_a_new_resolution_keeps_the_layout() {
     let r = rect_on(&wild, &small);
     assert!(r.x >= 0 && r.y >= 0 && r.width <= 1280 && r.height <= 680, "{r:?}");
 }
+
+#[test]
+fn a_stop_ends_the_wait_for_windows_and_places_nothing() {
+    let (_d, e, w) = physics();
+    run(&e, json!({ "op": "desk_save", "name": "physics" }));
+    // the browser is gone and never comes back; the editor was moved
+    w.state().windows.retain(|x| x.id == 1);
+    let moved = Rect { x: 10, y: 20, width: 500, height: 400 };
+    w.state().windows[0].rect = moved;
+    let stopper = e.clone();
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        stopper.guard.stopped();
+    });
+    let started = Instant::now();
+    let said = open(&e, "physics", true, Duration::from_secs(20)).expect_err("stopped").to_string();
+    stop.join().expect("thread");
+    assert!(said.contains("stopped"), "{said}");
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(w.win(1).rect, moved);
+}
+
+#[test]
+fn a_stop_ends_take_me_back_and_it_can_be_finished_later() {
+    let (_d, e, w) = physics();
+    run(&e, json!({ "op": "desk_save", "name": "physics" }));
+    w.state().windows[0].rect = Rect { x: 10, y: 20, width: 500, height: 400 };
+    open_now(&e, "physics", false);
+    let placed = w.win(1).rect;
+    e.ctx.gate.hard_stop();
+    assert!(back(&e).is_err());
+    assert_eq!(w.win(1).rect, placed, "nothing moved after the stop");
+    e.ctx.gate.clear_stop_locally();
+    run(&e, json!({ "op": "desk_back" }));
+    assert_eq!(w.win(1).rect, Rect { x: 10, y: 20, width: 500, height: 400 });
+}

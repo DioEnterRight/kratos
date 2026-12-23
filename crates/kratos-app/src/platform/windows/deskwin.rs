@@ -254,3 +254,15 @@ mod probe {
         println!("element kind {} window {} named {}", spot["kind"], !spot["window"].is_null(), spot["name"].as_str() != Some(""));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_did_not_change_is_not_called_changed() {
+        assert!(settled(|| true, "minimise").is_ok());
+        let said = settled(|| false, "minimise").expect_err("never settles").to_string();
+        assert!(said.contains("did not minimise"), "{said}");
+    }
+}

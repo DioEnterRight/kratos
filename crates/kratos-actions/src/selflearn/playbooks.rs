@@ -192,9 +192,20 @@ fn about_history(cap: &str, args: &Value) -> bool {
         )
 }
 
+/// Looking something up on the way changes nothing, so it leaves no hole.
+fn only_looks(cap: &str, args: &Value) -> bool {
+    let recalls = cap == "cerebro_memory" && matches!(Args(args).op("").as_str(), "recall" | "recent" | "links" | "stats");
+    recalls || crate::signature::receipts::is_read(args)
+}
+
+/// Stopped, or the user took the mouse or keyboard over, since `since`.
+fn interrupted(e: &CapabilityEngine, since: u64) -> bool {
+    stopped(e, since) || kratos_core::fence::check().is_err()
+}
+
 /// A step that cannot be part of any recipe.
 fn unrepeatable(cap: &str, args: &Value) -> bool {
-    (NEVER.contains(&cap) && !crate::signature::receipts::is_read(args))
+    (NEVER.contains(&cap) && !only_looks(cap, args))
         || (cap == "desktop_control" && matches!(Args(args).op("").as_str(), "this" | "do_it" | "do_shown"))
 }
 
@@ -618,7 +629,7 @@ fn in_front(e: &CapabilityEngine, app: &str, since: u64) -> bool {
         if !app.is_empty() && front_app(e) == app {
             return true;
         }
-        if app.is_empty() || stopped(e, since) || Instant::now() >= deadline {
+        if app.is_empty() || interrupted(e, since) || Instant::now() >= deadline {
             return false;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -657,7 +668,7 @@ fn replay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
         Err(KratosError::Denied(format!("{why} {so_far}")))
     };
     for (i, step) in book.steps.iter().enumerate() {
-        if stopped(e, since) {
+        if interrupted(e, since) {
             return ended(&done, "stopped before the next saved step.".into());
         }
         if needs_front(&step.id, &step.args) && !in_front(e, &step.app, since) {
@@ -679,7 +690,7 @@ fn replay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
         }
         if !out.ok || out.data.get("verified").and_then(Value::as_bool) == Some(false) {
             // a Stop or a takeover is no fault of the playbook
-            if !stopped(e, since) && !crate::engine::is_captcha_pause(&out) {
+            if !interrupted(e, since) && !crate::engine::is_captcha_pause(&out) {
                 strike(&e.mind, id);
             }
             return ended(&done, format!("the saved steps stopped at `{}`: {}", step.id, out.summary));

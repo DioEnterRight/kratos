@@ -271,6 +271,10 @@ fn a_step_that_can_never_be_repeated_spoils_the_run() {
     next(&e, "z");
     assert!(books(&e).is_empty(), "a recipe with a hole in it");
     assert!(unrepeatable("power_controls", &json!({ "op": "lock" })));
+
+    // looking a fact up on the way leaves no hole
+    assert!(!unrepeatable("cerebro_memory", &json!({ "op": "recall", "query": "x" })));
+    assert!(unrepeatable("cerebro_memory", &json!({ "op": "remember", "content": "x" })));
 }
 
 #[test]
@@ -347,4 +351,20 @@ fn a_held_step_says_what_is_left() {
     assert!(out.needs_confirmation && out.summary.contains("Not done yet: audio_matrix set"), "{}", out.summary);
     assert!(out.data["left"].as_str().is_some_and(|l| l.contains("audio_matrix set")));
     assert!(serde_json::from_value::<kratos_core::ConfirmView>(out.data).is_ok(), "still the card");
+}
+
+#[test]
+fn a_takeover_ends_a_replay_without_a_strike() {
+    let (_d, e, w) = rig();
+    ask(&e, "quiet mode and copy standup", 20);
+    let call = next(&e, "quiet mode and copy retro").expect("match");
+    w.state().volume = (70, false);
+    let gate = e.ctx.gate.clone();
+    let _fence = kratos_core::fence::arm(&gate, gate.begin_run().expect("run"));
+    // the user grabs the mouse: the run is cancelled, no Stop was said
+    gate.cancel_run();
+    let out = e.invoke("macro_protocol", &call);
+    assert!(!out.ok && out.summary.contains("Nothing was changed yet"), "{}", out.summary);
+    assert_eq!(w.state().volume.0, 70, "a step without input does not run either");
+    assert_eq!(books(&e)[0].strikes, 0);
 }

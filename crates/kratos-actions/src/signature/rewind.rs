@@ -329,7 +329,7 @@ pub(crate) fn capture(e: &CapabilityEngine, cap: &str, args: &Value) -> Option<P
             e.connectors
                 .tools()
                 .iter()
-                .any(|t| t.name == tool && t.write)
+                .any(|t| t.write && (t.name == tool || (t.remote == tool && a.str("server").as_deref() == Some(t.server.as_str()))))
                 .then_some(Pre::Kept("what a connector sent can't be recalled from here"))
         }
         "process_manager" if a.op("list") == "kill" => Some(Pre::Kept("an ended process can't be restored")),
