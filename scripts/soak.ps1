@@ -165,6 +165,18 @@ function Test-HardStop {
     try { return $handle.WaitOne(0) } finally { $handle.Dispose() }
 }
 
+# Typed questions the HUD has answered so far, by its own log.
+function Get-AnswerCount {
+    $count = 0
+    foreach ($log in Get-ChildItem (Join-Path $data 'logs') -Filter 'kratos*.log' -ErrorAction SilentlyContinue) {
+        $stream = [System.IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+        $reader = [System.IO.StreamReader]::new($stream)
+        try { $count += [regex]::Matches($reader.ReadToEnd(), "latency: typed 'what time is it'.*done").Count }
+        finally { $reader.Dispose() }
+    }
+    return $count
+}
+
 # A crashed HUD keeps its process while the crash message is on screen, so look for the report too.
 function Test-Ended { $hud.HasExited -or (Test-Path (Join-Path $data 'logs\crash-*.log')) }
 
@@ -246,7 +258,9 @@ try {
             }
         }
 
+        $answered = Get-AnswerCount
         Send-Line 'what time is it'
+        Add-Action $cycle 'ask' (Wait-For { (Get-AnswerCount) -gt $answered })
         Start-Sleep -Seconds 2
 
         $saved = (Get-Item $env:KRATOS_CONFIG).LastWriteTimeUtc
@@ -262,8 +276,14 @@ try {
             Start-Sleep -Seconds 1
             Send-Line 'halt'
             Add-Action $cycle 'hard stop' (Wait-For { Test-HardStop })
-            & $Com resume | Out-Null
+            Start-Sleep -Seconds 1
+            if ($cycle -eq 3) { Save-Screen 'cycle3-halted' }
+            # In the HUD: `kratos.com resume` only clears the shared latch, the HUD itself would stay
+            # halted and the rest of the session would test a HUD that does nothing.
+            Send-Line 'resume'
             Add-Action $cycle 'resume' (Wait-For { -not (Test-HardStop) })
+            Start-Sleep -Seconds 1
+            if ($cycle -eq 3) { Save-Screen 'cycle3-resumed' }
         }
         Start-Sleep -Seconds 2
         if (Test-Ended) { break }
