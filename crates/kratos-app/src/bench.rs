@@ -607,7 +607,7 @@ mod tests {
         assert!(r.agent.reflex_p50_ms > 0.0 && r.agent.reasoned_p50_ms > 0.0, "{:?}", r.agent);
         let text = render_text(&r);
         assert!(text.contains("120 entries"));
-        assert!(text.contains("52 registered"));
+        assert!(text.contains(&format!("{} registered", kratos_actions::CAPABILITIES.len())));
         assert!(text.contains("offline agent turn"));
         assert!(text.contains("intent parse"));
         assert!(text.contains("fast-path route"));

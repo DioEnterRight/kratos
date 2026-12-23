@@ -1,7 +1,7 @@
 /* ==========================================================================
    KRATOS · hud-extension.js — overlays
    Destructive-action confirmation card (press-and-hold, TTL, trusted input
-   only), toasts, the 52-capability matrix, the shortcuts sheet and the
+   only), toasts, the 53-capability matrix, the shortcuts sheet and the
    Bézier pointer motor behind the holographic ghost cursor. Talks to app.js
    only through window.KRATOS (bus events + small APIs).
    ========================================================================== */
