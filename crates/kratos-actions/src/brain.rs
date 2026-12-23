@@ -1740,6 +1740,35 @@ fn expert_choice(b: &BrainConfig) -> Option<(String, String)> {
     Some((provider, spec.to_string()))
 }
 
+/// The configuration that builds `brain.expert_model` alone. The custom URL and
+/// key of the main provider never travel to a different provider: that one gets
+/// its own default URL, and no key that belongs to somebody else.
+fn expert_config(cfg: &KratosConfig) -> Option<KratosConfig> {
+    let (provider, model) = expert_choice(&cfg.brain)?;
+    let main = cfg.brain.provider.to_ascii_lowercase();
+    let mut only = cfg.clone();
+    if main != provider {
+        // under auto and gemini the base URL is the Ollama one
+        if provider != "ollama" || !matches!(main.as_str(), "auto" | "gemini" | "gemini_live") {
+            only.brain.base_url = if provider == "lmstudio" { "http://127.0.0.1:1234/v1".into() } else { BrainConfig::default().base_url };
+        }
+        let key_is_taken = match main.as_str() {
+            "openai" | "deepseek" | "openrouter" | "groq" => true,
+            "ollama" | "lmstudio" => !is_loopback(&cfg.brain.base_url),
+            _ => false,
+        };
+        if key_is_taken || matches!(provider.as_str(), "ollama" | "lmstudio") {
+            only.brain.api_key_env.clear();
+        }
+    }
+    only.brain.expert_model.clear();
+    only.brain.fallback_provider.clear();
+    only.brain.local_model = true;
+    only.brain.provider = provider;
+    only.brain.model = model;
+    Some(only)
+}
+
 /// Resolve the configured provider into a brain chain ending in the offline
 /// intent engine, so KRATOS always answers.
 pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> {
@@ -1849,14 +1878,7 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
     chain.retain(|brain| seen.insert(brain.label()));
     chain.push(Arc::new(OfflineBrain::new(ctx)));
     let brain = FallbackBrain::new(chain);
-    if let Some((provider, model)) = expert_choice(b) {
-        // the same wiring as a chain that has only this provider and model
-        let mut only = cfg.clone();
-        only.brain.expert_model.clear();
-        only.brain.fallback_provider.clear();
-        only.brain.local_model = true;
-        only.brain.provider = provider;
-        only.brain.model = model;
+    if let Some(only) = expert_config(cfg) {
         let first = build_brain(&only, secrets).chain().first().cloned();
         brain.set_expert(first.filter(|f| !f.label().starts_with("offline")));
     }
@@ -2122,6 +2144,30 @@ mod tests {
         b.provider = "ollama".into();
         b.expert_model = "qwen3.5:9b".into();
         assert_eq!(expert_choice(&b), Some(("ollama".into(), "qwen3.5:9b".into())));
+    }
+
+    #[test]
+    fn an_expert_on_another_provider_never_gets_the_main_url_or_key() {
+        let mut cfg = KratosConfig::default();
+        cfg.brain.provider = "openrouter".into();
+        cfg.brain.base_url = "https://proxy.example/v1".into();
+        cfg.brain.expert_model = "openai:big".into();
+        let only = expert_config(&cfg).unwrap().brain;
+        assert_eq!((only.base_url, only.api_key_env), (BrainConfig::default().base_url, String::new()));
+        cfg.brain.expert_model = "openrouter:big".into();
+        let only = expert_config(&cfg).unwrap().brain;
+        assert_eq!((only.base_url.as_str(), only.api_key_env.as_str()), ("https://proxy.example/v1", "KRATOS_API_KEY"));
+        cfg.brain.provider = "auto".into();
+        cfg.brain.base_url = "http://10.0.0.5:11434/v1".into();
+        cfg.brain.expert_model = "ollama:qwen3.5:9b".into();
+        let only = expert_config(&cfg).unwrap().brain;
+        assert_eq!(only.base_url, "http://10.0.0.5:11434/v1", "auto's URL is the Ollama one");
+        assert_eq!(only.api_key_env, "", "auto never sends the key to Ollama, neither does the expert");
+        cfg.brain.expert_model = "deepseek:big".into();
+        let only = expert_config(&cfg).unwrap().brain;
+        assert_eq!((only.base_url, only.api_key_env.as_str()), (BrainConfig::default().base_url, "KRATOS_API_KEY"));
+        cfg.brain.provider = "ollama".into();
+        assert_eq!(expert_config(&cfg).unwrap().brain.api_key_env, "", "the key of a remote server stays with it");
     }
 
     #[test]
