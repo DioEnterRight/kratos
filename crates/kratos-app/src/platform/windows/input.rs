@@ -260,10 +260,11 @@ pub fn button(button: Button, down: bool) -> Result<()> {
 }
 
 /// Release every key and mouse button Kratos holds. Called by the safety
-/// brakes and by a soft Stop; returns how many were released.
+/// brakes and by a soft Stop; returns how many were released. What Windows
+/// refuses to release stays listed, so the next call tries it again.
 pub fn release_held() -> usize {
-    let held = HELD_BUTTONS.swap(0, Ordering::SeqCst);
-    let held_now: Vec<u16> = std::mem::take(&mut *held_keys());
+    let held = HELD_BUTTONS.load(Ordering::SeqCst);
+    let held_now: Vec<u16> = held_keys().clone();
     let mut released = 0;
     for vk in held_now.into_iter().rev() {
         if key_edge(vk, false).is_ok() {
@@ -273,6 +274,7 @@ pub fn release_held() -> usize {
     for b in [Button::Left, Button::Right, Button::Middle] {
         let (_, up, bit) = button_flags(b);
         if held & bit != 0 && send(&[mouse_input(0, 0, 0, up)]).is_ok() {
+            HELD_BUTTONS.fetch_and(!bit, Ordering::SeqCst);
             released += 1;
         }
     }
