@@ -1392,7 +1392,12 @@ pub fn ends_guide(text: &str) -> bool {
     if matches!(t.as_str(), "do it" | "do it for me" | "do it now" | "you do it" | "do it yourself" | "tum kar do" | "kar do") {
         return true;
     }
-    if matches!(t.as_str(), "go on" | "go slower" | "go again" | "start over" | "start again" | "run me through it") {
+    // "go to the next step", "move on", "start from the beginning": still the guide
+    let about_steps = ["go on", "go slower", "go again", "go back", "move on", "start over", "start again", "start from", "run me through"]
+        .iter()
+        .any(|p| t.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
+        || t.split(' ').any(|word| matches!(word, "step" | "steps"));
+    if about_steps {
         return false;
     }
     let first = t.split(' ').next().unwrap_or("");
@@ -1481,6 +1486,10 @@ mod tests {
             "next",
             "ok done",
             "go on",
+            "go to the next step",
+            "go back",
+            "move on",
+            "start from the beginning",
             "I clicked save",
             "circle the save button",
             "point at the file menu",

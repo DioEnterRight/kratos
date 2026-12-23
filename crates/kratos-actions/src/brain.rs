@@ -1624,8 +1624,9 @@ impl FallbackBrain {
     /// The expert's answer to a hard agent turn, when one is set and well.
     fn ask_expert(&self, messages: &[ChatMessage], tools: &[ToolSpec]) -> Result<Option<BrainReply>> {
         use kratos_core::autopilot::{current, Origin};
-        // The owner's own turns only: a routine or an MCP client never spends it.
-        if tools.is_empty() || matches!(current(), Origin::Mcp | Origin::Routine) || !is_hard(messages) {
+        // The owner's own turns at this PC only: nothing remote and no routine spends it.
+        let elsewhere = matches!(current(), Origin::Mcp | Origin::Routine | Origin::Phone | Origin::Relay);
+        if tools.is_empty() || elsewhere || !is_hard(messages) {
             return Ok(None);
         }
         let Some(expert) = self.expert.read().ok().and_then(|e| e.clone()) else { return Ok(None) };
@@ -2342,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn a_routine_never_spends_the_expert() {
+    fn only_the_owner_at_this_pc_spends_the_expert() {
         struct Named(&'static str);
         impl Brain for Named {
             fn label(&self) -> String {
@@ -2355,8 +2356,18 @@ mod tests {
         let brain = FallbackBrain::new(vec![Arc::new(Named("usual"))]);
         brain.set_expert(Some(Arc::new(Named("strong"))));
         let tools = [ToolSpec { name: "t".into(), description: String::new(), parameters: json!({}) }];
-        let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Routine);
-        assert_eq!(brain.chat(&[ChatMessage::user("think hard")], &tools).unwrap().provider, "usual");
+        use kratos_core::autopilot::{enter, Origin};
+        for (origin, answers) in [
+            (Origin::Voice, "strong"),
+            (Origin::Hud, "strong"),
+            (Origin::Routine, "usual"),
+            (Origin::Mcp, "usual"),
+            (Origin::Phone, "usual"),
+            (Origin::Relay, "usual"),
+        ] {
+            let _origin = enter(origin);
+            assert_eq!(brain.chat(&[ChatMessage::user("think hard")], &tools).unwrap().provider, answers, "{origin:?}");
+        }
     }
 
     #[test]

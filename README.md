@@ -183,7 +183,7 @@ The agent runs up to `[brain].max_tool_rounds` (6) tool rounds per directive, ke
 
 For the cloud providers, a `base_url` other than the Ollama default replaces the official endpoint (useful for proxies and OpenAI-compatible gateways). `[brain].api_key_env` defaults to `KRATOS_API_KEY`.
 
-When a Gemini model is rate limited, overloaded or not served, the next free one answers (each has its own quota); once all are used up KRATOS says so and when full answers are back. `[brain].expert_model` (empty by default, for example `"gemini:gemini-4-carbon"`, a paid model) names a stronger model for hard turns; it takes at most three calls of a turn and never runs for routines or MCP clients.
+When a Gemini model is rate limited, overloaded or not served, the next free one answers (each has its own quota); once all are used up KRATOS says so and when full answers are back. `[brain].expert_model` (empty by default, for example `"gemini:gemini-4-carbon"`, a paid model) names a stronger model for hard turns; it takes at most three calls of a turn and runs only for requests made at this PC, never for routines, phones, relayed messages or MCP clients.
 
 **Vision.** `screen_processor describe` and `biometric_sentinel describe` send an image to the first vision-capable link (Gemini or OpenAI). Without one, screen reading uses local Windows OCR.
 
