@@ -77,9 +77,9 @@ import androidx.compose.ui.unit.dp
 
 /** A short tick under the finger: mic, stop, pairing. */
 @Composable
-fun rememberHaptic(): () -> Unit {
+fun rememberHaptic(): () -> Boolean {
     val view = LocalView.current
-    return remember(view) { { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); Unit } }
+    return remember(view) { { view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) } }
 }
 
 private val edge = Brush.verticalGradient(listOf(K.highlight, K.hairline))

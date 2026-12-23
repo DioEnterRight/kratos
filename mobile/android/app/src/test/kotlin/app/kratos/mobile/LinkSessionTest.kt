@@ -31,12 +31,19 @@ class LinkSessionTest {
     private val server = MockWebServer()
     private val psk = ByteArray(32) { 7 }
 
-    @After fun stop() = server.close()
+    @Volatile private var pcSide: WebSocket? = null
+
+    /** The stand-in lets go of its socket first: the server gives up with an error if one is still being read. */
+    @After fun stop() {
+        pcSide?.cancel()
+        server.close()
+    }
 
     /** Answers the hello properly, then hands the test a sealed sender once the phone has authenticated. */
     private fun pc(hello: ((WebSocket) -> Unit)? = null, linked: (send: (ByteArray) -> Unit) -> Unit = {}) {
         val listener = object : WebSocketListener() {
             private var keys: FrameCipher? = null
+            override fun onOpen(webSocket: WebSocket, response: Response) { pcSide = webSocket }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val m = JSONObject(text)
                 if (m.optString("t") == "hello") {
