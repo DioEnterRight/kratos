@@ -156,6 +156,8 @@ pub struct KratosRuntime {
     last_brain: Mutex<String>,
     /// The HUD's presentation lock and the relock timer.
     lock: Arc<PresentationLock>,
+    /// The paired-phone link (listens only while `[phone]` is on).
+    pub phone: Arc<crate::phone::PhoneLink>,
 }
 
 impl KratosRuntime {
@@ -185,6 +187,7 @@ impl KratosRuntime {
             Duration::from_secs(config.safety.confirm_ttl_secs),
         ));
         let memory = open_memory(&config, &config_path)?;
+        let phone = crate::phone::PhoneLink::new(hooks.clone());
         let pruned = match memory.prune(config.memory.max_entries) {
             Ok(n) => n,
             Err(e) => {
@@ -248,7 +251,9 @@ impl KratosRuntime {
             last_stats: Mutex::new(None),
             last_brain: Mutex::new(String::new()),
             lock,
+            phone,
         });
+        runtime.phone.attach(&runtime);
         // `kratos_settings` saves through the SETTINGS panel's own path
         runtime.engine.set_settings_port(Some(Arc::new(RuntimeSettings(Arc::downgrade(&runtime)))));
         Ok(runtime)
@@ -487,6 +492,7 @@ impl KratosRuntime {
         self.engine.proactive.reconfigure(&cfg);
         self.engine.sense.set_config(cfg.sense.clone());
         self.engine.set_auto_draw(cfg.hud.auto_draw);
+        let phone = cfg.phone.clone();
         self.speak_replies.store(cfg.voice.enabled && cfg.voice.speak_replies, Ordering::SeqCst);
         let cfg = Arc::new(cfg);
         if let Ok(mut live) = self.live_config.lock() {
@@ -516,6 +522,8 @@ impl KratosRuntime {
         if platform::hooks_running() {
             self.arm_push_to_talk();
         }
+        // after the new configuration is live: the link reads it
+        self.phone.apply(&phone);
         self.publish_brain(true);
     }
 
@@ -714,6 +722,17 @@ impl KratosRuntime {
         Some(outcome)
     }
 
+    /// Cut off speech (a Stop from somewhere other than the HUD).
+    pub fn stop_speaking(&self) {
+        self.voice_command(VoiceCommand::Stop, false);
+    }
+
+    /// Counters and the brain label after a turn that did not run on the agent worker.
+    pub fn after_turn(&self) {
+        self.publish_stats(false);
+        self.publish_brain(false);
+    }
+
     /// Re-emit the resting mode after an out-of-band safety step.
     fn settle_mode(&self) {
         let mode = match self.gate.mode() {
@@ -777,6 +796,7 @@ impl KratosRuntime {
         self.spawn("sense", crate::sense::run);
         self.start_safety_listener(true);
         self.boot(opts);
+        self.phone.activate();
     }
 
     /// The kratos.toml this runtime was started from.
@@ -1058,6 +1078,7 @@ impl KratosRuntime {
             }
             HudCommand::WakeReset => self.spawn("wake-reset", |rt| crate::wakeword::reset(&rt)),
             HudCommand::Routines(cmd) => self.spawn("routines", move |rt| crate::proactive::settings_command(&rt, cmd)),
+            HudCommand::Phone(cmd) => self.spawn("phone", move |rt| rt.phone.command(cmd)),
             HudCommand::FullAccess(on) => self.spawn("full-access", move |rt| match crate::fullaccess::switch(on) {
                 Ok((message, restart)) => {
                     rt.bus.toast(ToastLevel::Success, message);
@@ -1328,6 +1349,7 @@ impl KratosRuntime {
             return;
         }
         self.signal.trigger();
+        self.phone.shutdown();
         if let Some(voice) = self.voice() {
             voice.send(VoiceCommand::Shutdown);
         }
@@ -2247,7 +2269,7 @@ mod tests {
         let (rt, _, _) = runtime(dir.path());
         let info = rt.hud_info();
         assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(info.capabilities, 52);
+        assert_eq!(info.capabilities, CAPABILITIES.len());
         assert!(info.brain.contains("offline"), "brain chain: {}", info.brain);
         assert!(info.voice_route.starts_with("disabled"), "voice: {}", info.voice_route);
         assert!(info.plugins >= 3, "Prometheus examples are seeded: {}", info.plugins);
@@ -2575,7 +2597,7 @@ mod tests {
         assert_eq!(decls[6]["parameters"]["properties"]["action"]["enum"].as_array().map(Vec::len), Some(10));
         // Gemini rejects free-form objects: `args` becomes a JSON-encoded string.
         assert_eq!(decls[0]["parameters"]["properties"]["args"]["type"], "string");
-        assert_eq!(decls[0]["parameters"]["properties"]["id"]["enum"].as_array().map(Vec::len), Some(52));
+        assert_eq!(decls[0]["parameters"]["properties"]["id"]["enum"].as_array().map(Vec::len), Some(CAPABILITIES.len()));
         let out = host.tool_call("capability", &json!({ "id": "system_monitor", "args": { "op": "snapshot" } }));
         assert_eq!(out["ok"], true, "{out}");
         assert_eq!(rt.gate.mode(), SafetyMode::Idle, "the tool call's run ended");

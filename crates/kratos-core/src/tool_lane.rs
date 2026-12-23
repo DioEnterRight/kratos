@@ -61,6 +61,7 @@ const READ_ONLY: &[(&str, &[&str])] = &[
     ("flight_finder", &["search", "hotels"]),
     ("android_bridge", &["devices", "notifications", "battery"]),
     ("game_updater", &["scan"]),
+    ("phone_link", &["devices", "battery", "clip_get"]),
     ("purge_protocol", &["scan"]),
     ("system_utility", &["*"]),
     ("kratos_settings", &["get", "list"]),

@@ -1431,6 +1431,7 @@ dependencies = [
  "kratos-core",
  "kratos-mcp",
  "kratos-memory",
+ "kratos-phone",
  "kratos-voice",
  "naga",
  "pollster",
@@ -1518,6 +1519,22 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kratos-phone"
+version = "0.2.5"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "image",
+ "kratos-phone",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]

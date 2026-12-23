@@ -55,7 +55,7 @@ pub fn start(rt: &Arc<KratosRuntime>) -> Option<Sounds> {
     };
     let mapper = Mutex::new(CueMapper::default());
     let (weak, events) = (Arc::downgrade(rt), tx.clone());
-    rt.bus.set_tap(Arc::new(move |event| {
+    let watch = Arc::new(move |event: &KratosEvent| {
         if let (KratosEvent::Mode { mode }, Some(rt)) = (event, weak.upgrade()) {
             rt.engine.sense.observe_mode(*mode);
         }
@@ -63,7 +63,8 @@ pub fn start(rt: &Arc<KratosRuntime>) -> Option<Sounds> {
         if let Some(heard) = heard {
             let _ = events.send(Msg::Event(heard));
         }
-    }));
+    });
+    rt.bus.set_tap("sounds", Some(watch));
     Some(Sounds { tx, thread: Some(thread) })
 }
 

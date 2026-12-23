@@ -413,7 +413,7 @@ fn confirm_from_console(runtime: &KratosRuntime, view: &ConfirmView, allowed: bo
 fn invoke(cfg: KratosConfig, config_path: PathBuf, args: InvokeArgs) -> Result<ExitCode> {
     let value = parse_invoke_args(&args.args)?;
     if registry::find(&args.capability).is_none() {
-        bail!("unknown capability `{}` — run `kratos capabilities` for the 52 ids", args.capability);
+        bail!("unknown capability `{}` — run `kratos capabilities` for the 53 ids", args.capability);
     }
     let runtime = console_runtime(cfg, config_path, EventBus::sink(), false)?;
     let outcome = runtime.engine.invoke(&args.capability, &value);
@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn capability_table_lists_every_capability_with_its_ops() {
         let text = render_capabilities();
-        assert!(text.contains("52 capabilities"));
+        assert!(text.contains(&format!("{} capabilities", kratos_actions::CAPABILITIES.len())));
         for cap in CAPABILITIES {
             assert!(text.contains(cap.id), "{} missing", cap.id);
         }

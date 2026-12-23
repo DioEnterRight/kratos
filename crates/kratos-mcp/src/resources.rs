@@ -45,7 +45,7 @@ pub fn catalog() -> Vec<ResourceSpec> {
             name: "manual",
             title: "Capability manual",
             description:
-                "Markdown manual of all 52 capabilities with operations, setup state and the safety rules MCP clients must follow.",
+                "Markdown manual of all 53 capabilities with operations, setup state and the safety rules MCP clients must follow.",
             mime_type: "text/markdown",
             audience: &["assistant"],
             priority: 0.85,
@@ -54,7 +54,7 @@ pub fn catalog() -> Vec<ResourceSpec> {
             uri: CAPABILITIES_URI,
             name: "capabilities",
             title: "Capability registry",
-            description: "The 52-capability registry as JSON (id, group, setup, usage, triggers).",
+            description: "The 53-capability registry as JSON (id, group, setup, usage, triggers).",
             mime_type: "application/json",
             audience: &["assistant"],
             priority: 0.7,
