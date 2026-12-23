@@ -116,6 +116,8 @@ pub struct Agent {
     turn: Mutex<()>,
     /// The paired phone whose turn holds the lock, so removing it can stop it.
     turn_phone: Mutex<Option<String>>,
+    /// Stops made only to drop a phone's own turn: they spare queued requests.
+    phone_drops: AtomicU64,
     /// `[persona].style`, changeable at runtime from the SETTINGS panel.
     style: Mutex<String>,
     /// The engine's stop generation when the running turn began: a soft
@@ -519,6 +521,7 @@ impl Agent {
             remembered: AtomicBool::new(false),
             turn: Mutex::new(()),
             turn_phone: Mutex::new(None),
+            phone_drops: AtomicU64::new(0),
             style: Mutex::new(kratos_core::persona::normalize(&engine_style).to_string()),
             turn_stops: AtomicU64::new(0),
             live_cfg,
@@ -1115,8 +1118,14 @@ How you work:\n\
     pub fn stop_phone(&self, id: &str) {
         let running = self.turn_phone.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_deref() == Some(id);
         if running {
+            self.phone_drops.fetch_add(1, Ordering::SeqCst);
             self.stop("", Source::Phone);
         }
+    }
+
+    /// Stops somebody asked for, so far.
+    fn asked_stops(&self) -> u64 {
+        self.engine.guard.stop_generation().wrapping_sub(self.phone_drops.load(Ordering::SeqCst))
     }
 
     fn run_turn(&self, text: &str, source: Source, phone: Option<(&str, &dyn Fn() -> bool)>) -> AgentReply {
@@ -1138,11 +1147,16 @@ How you work:\n\
         }
         kratos_core::latency::begin(text);
         kratos_core::latency::mark(kratos_core::latency::Stage::Intent);
+        // a request that waits behind another one dies with any Stop said meanwhile
+        let stops = self.asked_stops();
         let _turn = if matches!(intent, Intent::Halt | Intent::Resume) {
             None
         } else {
             Some(self.turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
         };
+        if _turn.is_some() && self.asked_stops() != stops {
+            return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
+        }
         // named before the check, so a removal cannot slip between the two
         let _owner = phone.map(|(id, _)| Owner::claim(&self.turn_phone, id));
         if phone.is_some_and(|(_, still_paired)| !still_paired()) {

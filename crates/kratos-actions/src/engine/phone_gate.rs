@@ -13,6 +13,7 @@ use super::Args;
 
 pub(crate) const APPROVE_ON_PC: &str = "Approve this on the PC.";
 const SETTINGS: &str = "A phone cannot change my settings. Approve this on the PC.";
+const SENSORS: &str = "A phone cannot use this PC's camera or microphone. Approve this on the PC.";
 const TYPING: &str = "A phone cannot type on this PC. Approve this on the PC.";
 const LATER: &str = "A phone cannot set up work that runs later. Approve this on the PC.";
 const NO_SCREEN: &str = "Phones may not see this screen. Allow it on the PC.";
@@ -26,11 +27,37 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
     let reads_screen = match id {
         "screen_processor" => true,
         "desktop_control" => {
-            matches!(op, "ui_snapshot" | "ui_tree" | "ui_dump" | "ui_show" | "show" | "point" | "app_actions" | "app_list" | "apps")
+            // a miss by `ui_act` names what is on screen, so it reads the screen too
+            matches!(
+                op,
+                "ui_snapshot"
+                    | "ui_tree"
+                    | "ui_dump"
+                    | "ui_act"
+                    | "ui_click"
+                    | "ui_show"
+                    | "show"
+                    | "point"
+                    | "app_actions"
+                    | "app_list"
+                    | "apps"
+                    | "windows"
+                    | "list"
+            )
         }
         "web_autopilot" | "browser_control" | "omni_telepathy" => matches!(op, "screenshot" | "capture" | "screen"),
         _ => false,
     };
+    let senses = match id {
+        "gesture_control" => op != "none",
+        "biometric_sentinel" => true,
+        "sentry_protocol" => !matches!(op, "" | "status" | "disarm" | "stop"),
+        "meeting_scribe" => op == "record",
+        _ => false,
+    };
+    if senses {
+        return Some(SENSORS);
+    }
     if reads_screen && !screen {
         return Some(NO_SCREEN);
     }
@@ -162,6 +189,12 @@ mod tests {
             ("desktop_control", json!({"op": "act", "action": {"type": "type", "text": "x"}})),
             ("desktop_control", json!({"op": "act", "type": "hotkey"})),
             ("desktop_control", json!({"op": "ui_act", "name": "Address", "value": "x"})),
+            ("desktop_control", json!({"op": "ui_act", "name": "Play", "action": "invoke"})),
+            ("desktop_control", json!({"op": "windows"})),
+            ("gesture_control", json!({})),
+            ("biometric_sentinel", json!({"op": "capture"})),
+            ("sentry_protocol", json!({"op": "arm"})),
+            ("meeting_scribe", json!({"op": "record"})),
         ] {
             assert!(said(id, args.clone()).is_some(), "{id} {args}");
         }
@@ -174,7 +207,8 @@ mod tests {
             ("open_app", json!({"name": "notepad"})),
             ("phone_link", json!({"op": "clip_set", "text": "hello"})),
             ("desktop_control", json!({"op": "click", "x": 1, "y": 1})),
-            ("desktop_control", json!({"op": "ui_act", "name": "Play", "action": "invoke"})),
+            ("sentry_protocol", json!({"op": "disarm"})),
+            ("meeting_scribe", json!({"op": "note", "text": "x"})),
         ] {
             assert_eq!(said(id, args.clone()), None, "{id} {args}");
         }

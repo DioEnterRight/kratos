@@ -21,6 +21,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
+/// What a phone hears when only the person at this PC may decide.
+const APPROVE: &str = "Approve this on the PC.";
 /// The vault entry holding every paired phone and its key.
 const DEVICES_SECRET: &str = "KRATOS_PHONE_DEVICES";
 /// How long a phone has to answer a `do`.
@@ -205,8 +207,9 @@ impl PhoneLink {
         *lock(&self.poke) = None;
         *lock(&self.pairing) = None;
         lock(&self.online).clear();
-        // dropped outside every lock: its network thread calls back into this link
-        drop(server);
+        // outside every lock (its network thread calls back into this link), and
+        // explicit: a `do` in flight still holds the server
+        server.stop();
     }
 
     /// Stop for good (the app is closing).
@@ -289,8 +292,16 @@ impl PhoneLink {
 
     fn remove(&self, id: &str) -> Result<bool, String> {
         let removed = match self.server() {
+            // the server tells the host, which stops what this phone started
             Some(server) => server.unpair(id)?,
-            None => self.book.remove(id)?,
+            // the link is off, but a request it began may still run
+            None => {
+                let removed = self.book.remove(id)?;
+                if let Some(rt) = self.rt() {
+                    rt.agent.stop_phone(id);
+                }
+                removed
+            }
         };
         self.publish(false);
         Ok(removed)
@@ -474,7 +485,7 @@ impl Host {
 }
 
 impl LinkHost for Host {
-    fn ask(&self, phone: &Device, text: &str) -> AskReply {
+    fn ask(&self, phone: &Device, text: &str, connected: &dyn Fn() -> bool) -> AskReply {
         let refuse = |text: &str| AskReply { text: text.into(), ok: false };
         let Some(rt) = self.rt.upgrade() else { return refuse("KRATOS is closing.") };
         match rt.safety_word(text) {
@@ -486,12 +497,13 @@ impl LinkHost for Host {
                 Self::stop_task(&rt);
                 return AskReply { text: "Stopped.".into(), ok: true };
             }
-            // the agent refuses a remote resume in its own words
-            Some(SafetyWord::Resume) | None => {}
+            // answered here: nothing urgent may wait for a running turn
+            Some(SafetyWord::Resume) => return refuse(APPROVE),
+            None => {}
         }
         let Some(link) = self.link.upgrade() else { return refuse("KRATOS is closing.") };
         // checked again once the turn is its own: it may have waited behind another
-        let reply = rt.agent.handle_phone(text, &phone.id, &|| link.book.get(&phone.id).is_some());
+        let reply = rt.agent.handle_phone(text, &phone.id, &|| connected() && link.book.get(&phone.id).is_some());
         rt.after_turn();
         let mut said = reply.text;
         if reply.pending.is_some() {
@@ -500,7 +512,7 @@ impl LinkHost for Host {
         AskReply { text: said, ok: !reply.halted && reply.pending.is_none() && !kratos_actions::intent::is_consent(text) }
     }
 
-    fn removed(&self, phone: &Device) {
+    fn gone(&self, phone: &Device) {
         if let Some(rt) = self.rt.upgrade() {
             rt.agent.stop_phone(&phone.id);
         }
@@ -606,7 +618,7 @@ impl PhonePort for Port {
     }
 
     fn send(&self, id: Option<&str>, op: &str, args: Value, cancelled: &dyn Fn() -> bool) -> Result<PhoneAnswer, String> {
-        let server = self.link()?.server().ok_or("the phone link is off; turn it on in the Phone panel")?;
+        let server = self.link()?.server().ok_or("the phone link is off")?;
         let did = server.call(id, op, args, ANSWER, cancelled).map_err(|e| e.to_string())?;
         Ok(PhoneAnswer { ok: did.ok, text: did.text, data: did.data })
     }
@@ -614,8 +626,8 @@ impl PhonePort for Port {
     fn show_pairing(&self) -> String {
         let Ok(link) = self.link() else { return "KRATOS is closing.".into() };
         let said = match link.begin_pairing() {
-            Ok(()) => "Scan the code on screen with KRATOS on your phone.",
-            Err(_) => "Turn the phone link on in the Phone panel, then pair.",
+            Ok(()) => "Pairing is open for five minutes.",
+            Err(_) => "The phone link is off, so I cannot pair yet.",
         };
         link.publish(true);
         said.into()
@@ -632,8 +644,6 @@ mod tests {
     use crate::runtime::testkit::{config, runtime_with, RecordingHooks};
     use kratos_phone::client::Client;
     use kratos_phone::{PcMessage, PhoneMessage};
-
-    const APPROVE: &str = "Approve this on the PC.";
 
     /// A running link on a free loopback port and one paired phone.
     fn linked(dir: &std::path::Path) -> (Arc<KratosRuntime>, Arc<RecordingHooks>, Client, String) {
@@ -734,6 +744,17 @@ mod tests {
         rt.phone.command(PhoneCommand::Enable(false));
         assert!(!rt.phone.view().listening && !reach());
         rt.shutdown();
+    }
+
+    #[test]
+    fn switching_the_link_off_frees_the_port_while_a_call_still_holds_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _phone, _) = linked(dir.path());
+        let held = rt.phone.server().expect("running");
+        let addr = SocketAddr::from(([127, 0, 0, 1], held.addr().port()));
+        rt.phone.shutdown();
+        assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+        drop(held);
     }
 
     #[test]

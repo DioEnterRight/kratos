@@ -204,3 +204,26 @@ fn removing_a_phone_stops_only_its_own_running_turn() {
         assert_eq!(turn.join().unwrap().text, expected, "{removed}");
     }
 }
+
+#[test]
+fn a_stop_drops_the_requests_waiting_behind_the_running_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel();
+    let brain = Arc::new(Held(Mutex::new(asked), Mutex::new(wait)));
+    let engine = common::engine(dir.path(), Arc::new(SafetyGate::default()), |_| {});
+    let agent = Arc::new(Agent::new(engine, Arc::new(FallbackBrain::new(vec![brain]))));
+    let turn = |source| {
+        let agent = agent.clone();
+        std::thread::spawn(move || agent.handle("do the thing we discussed earlier", source).text)
+    };
+    let running = turn(Source::Hud);
+    was_asked.recv().unwrap();
+    let queued = turn(Source::Phone);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    agent.stop("stop", Source::Phone);
+    go.send(()).unwrap();
+    assert_eq!(queued.join().unwrap(), "Stopped.");
+    running.join().unwrap();
+    assert!(was_asked.try_recv().is_err(), "the queued request never reached the model");
+}
