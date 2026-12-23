@@ -741,4 +741,13 @@ mod tests {
         assert_eq!(u.dot_colors[5][3], 1.0);
         assert_eq!(u.dot_colors[6][3], 0.0);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_orb_pipeline_compiles_with_direct3d_12() {
+        let (device, _queue) = crate::hud::gpu::dx12_software_device();
+        for format in [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Bgra8Unorm] {
+            OrbStage::new(&device, format, OutputMode::Premultiplied, 500, (64, 64));
+        }
+    }
 }
