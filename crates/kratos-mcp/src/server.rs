@@ -454,7 +454,7 @@ pub fn server_info(version: ProtocolVersion) -> Value {
     if version.has_icons() {
         info.insert(
             "description".into(),
-            json!("Native Windows 11 desktop assistant: 52 capabilities, Cerebro memory and a hardware safety gate."),
+            json!("Native Windows 11 desktop assistant: 53 capabilities, Cerebro memory and a hardware safety gate."),
         );
         info.insert("websiteUrl".into(), json!("https://github.com/DioEnterRight/kratos"));
         let data = base64::engine::general_purpose::STANDARD.encode(ICON_SVG);

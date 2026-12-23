@@ -37,6 +37,8 @@ pub enum Source {
     Cli,
     Relay,
     Mcp,
+    /// A paired phone's request (remote: it can stop, never resume or approve).
+    Phone,
     /// A routine's directive step (never a local keyboard).
     Routine,
 }
@@ -55,6 +57,7 @@ impl Source {
             Source::Cli => Origin::Cli,
             Source::Relay => Origin::Relay,
             Source::Mcp => Origin::Mcp,
+            Source::Phone => Origin::Phone,
             Source::Routine => Origin::Routine,
         }
     }
@@ -102,6 +105,22 @@ const TOOL_DATA_BUDGET: usize = 3000;
 /// Byte budget for a `ui_snapshot` result (numbered element lines).
 const UI_SNAPSHOT_BUDGET: usize = 9000;
 
+/// Names the phone whose turn is running, until it ends.
+struct Owner<'a>(&'a Mutex<Option<String>>);
+
+impl<'a> Owner<'a> {
+    fn claim(slot: &'a Mutex<Option<String>>, id: &str) -> Self {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.to_string());
+        Self(slot)
+    }
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
 pub struct Agent {
     pub engine: Arc<CapabilityEngine>,
     pub brain: Arc<FallbackBrain>,
@@ -112,6 +131,10 @@ pub struct Agent {
     /// A Cerebro `remember` ran during the current directive.
     remembered: AtomicBool,
     turn: Mutex<()>,
+    /// The paired phone whose turn holds the lock, so removing it can stop it.
+    turn_phone: Mutex<Option<String>>,
+    /// Stops made only to drop a phone's own turn: they spare queued requests.
+    phone_drops: AtomicU64,
     /// `[persona].style`, changeable at runtime from the SETTINGS panel.
     style: Mutex<String>,
     /// The engine's stop generation when the running turn began: a soft
@@ -516,6 +539,8 @@ impl Agent {
             recent_actions: Mutex::new(VecDeque::with_capacity(RECENT_ACTIONS)),
             remembered: AtomicBool::new(false),
             turn: Mutex::new(()),
+            turn_phone: Mutex::new(None),
+            phone_drops: AtomicU64::new(0),
             style: Mutex::new(kratos_core::persona::normalize(&engine_style).to_string()),
             turn_stops: AtomicU64::new(0),
             corrected: AtomicBool::new(false),
@@ -575,7 +600,8 @@ impl Agent {
         }
         bus.feed(FeedKind::Safety, "STOP", format!("{source:?}: turn and pending actions cancelled."), Some(true), None);
         bus.toast(ToastLevel::Info, "Stopped.");
-        if let Ok(mut h) = self.history.lock() {
+        // a removed phone stops without having said anything
+        if let Some(mut h) = self.history.lock().ok().filter(|_| !text.trim().is_empty()) {
             h.push(ChatMessage::user(text.trim()));
             h.push(ChatMessage::assistant("Stopped."));
         }
@@ -1120,6 +1146,30 @@ How you work:\n\
 
     /// Handle one directive end to end.
     pub fn handle(&self, text: &str, source: Source) -> AgentReply {
+        self.run_turn(text, source, None)
+    }
+
+    /// [`Self::handle`] for paired phone `id`. A turn that waited behind
+    /// another one does nothing if the phone was removed meanwhile.
+    pub fn handle_phone(&self, text: &str, id: &str, still_paired: &dyn Fn() -> bool) -> AgentReply {
+        self.run_turn(text, Source::Phone, Some((id, still_paired)))
+    }
+
+    /// Stop the running turn only if phone `id` started it (it was removed).
+    pub fn stop_phone(&self, id: &str) {
+        let running = self.turn_phone.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_deref() == Some(id);
+        if running {
+            self.phone_drops.fetch_add(1, Ordering::SeqCst);
+            self.stop("", Source::Phone);
+        }
+    }
+
+    /// Stops somebody asked for, so far.
+    fn asked_stops(&self) -> u64 {
+        self.engine.guard.stop_generation().wrapping_sub(self.phone_drops.load(Ordering::SeqCst))
+    }
+
+    fn run_turn(&self, text: &str, source: Source, phone: Option<(&str, &dyn Fn() -> bool)>) -> AgentReply {
         let started = Instant::now();
         let text = text.trim();
         let ictx = self.intent_ctx();
@@ -1129,10 +1179,16 @@ How you work:\n\
             return self.stop(text, source);
         }
         // A Stop that lands while this directive is still queued or setting up
-        // cancels it too.
-        let stops_on_entry = self.engine.guard.stop_generation();
+        // cancels it too (a removed phone's own stop does not count here).
+        let stops = self.asked_stops();
         // Every call this directive makes is judged by where it came from.
         let _origin = kratos_core::autopilot::enter(source.origin());
+        // A phone can stop me, never approve, resume or raise what I may do
+        // alone. Refused before it can reach a model or a pending question.
+        if source == Source::Phone && intent != Intent::Halt && (intent == Intent::Resume || intent::is_consent(text)) {
+            let reply = crate::engine::APPROVE_ON_PC.to_string();
+            return self.finish(reply, "local".into(), Vec::new(), None, false, started);
+        }
         kratos_core::latency::begin(text);
         kratos_core::latency::mark(kratos_core::latency::Stage::Intent);
         let correction = matches!(source, Source::Voice | Source::Hud) && self.correct_running(text);
@@ -1144,6 +1200,14 @@ How you work:\n\
         // (this turn's own correction has done its work once it has the lock)
         if _turn.is_some() {
             self.corrected.store(false, Ordering::SeqCst);
+        }
+        if _turn.is_some() && self.asked_stops() != stops {
+            return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
+        }
+        // named before the check, so a removal cannot slip between the two
+        let _owner = phone.map(|(id, _)| Owner::claim(&self.turn_phone, id));
+        if phone.is_some_and(|(_, still_paired)| !still_paired()) {
+            return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
         }
         let bus = self.engine.ctx.bus.clone();
         let gate = self.engine.ctx.gate.clone();
@@ -1212,7 +1276,9 @@ How you work:\n\
         // Every input this turn injects is bound to its epoch: after a Stop,
         // queued or in-flight input from this turn never reaches SendInput.
         let _fence = kratos_core::fence::arm(&gate, epoch);
-        if self.engine.guard.stop_generation() != stops_on_entry {
+        // checked again now that the run exists: a Stop or a removed phone from
+        // before it could not end it
+        if self.asked_stops() != stops || phone.is_some_and(|(_, still_paired)| !still_paired()) {
             gate.end_run();
             return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
         }
@@ -1299,7 +1365,7 @@ How you work:\n\
     }
 
     /// A reply assembled from what actually ran, for when the model gave none.
-    fn fallback_summary(actions: &[Value], address: &str) -> String {
+    pub(crate) fn fallback_summary(actions: &[Value], address: &str) -> String {
         let done: Vec<String> = actions
             .iter()
             .filter(|a| a.get("ok").and_then(Value::as_bool) == Some(true))
@@ -1578,6 +1644,10 @@ How you work:\n\
                 let said = kratos_core::reasoning::clean(&reply.text);
                 if !said.is_empty() {
                     *provider = reply.provider;
+                    // the offline engine only lists what ran, not that work is left
+                    if provider.starts_with("offline") {
+                        return format!("I could not finish that, {address}. {said}");
+                    }
                     return said;
                 }
             }

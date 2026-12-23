@@ -63,7 +63,7 @@ pub struct Capability {
     pub usage: &'static str,
 }
 
-/// The canonical 52-capability suite. `preview/app.js` mirrors this list
+/// The canonical 53-capability suite. `preview/app.js` mirrors this list
 /// exactly (enforced by `preview_registry_is_in_sync`).
 pub const CAPABILITIES: &[Capability] = &[
     Capability { id: "self_evolution", name: "Self-evolution", group: CapabilityGroup::Autonomy, summary: "Run and author fuel-limited WebAssembly tool plugins in the Prometheus sandbox.", setup: SetupState::Local, triggers: &["evolve", "new tool", "prometheus"], usage: "list | run {plugin, input} | call {plugin, function, args:[numbers]} | create {name, wat} | delete {name}" },
@@ -113,14 +113,15 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability { id: "cloud_watchtower", name: "Cloud watchtower", group: CapabilityGroup::Integrations, summary: "Probe endpoints with timed HTTPS requests and report status/latency.", setup: SetupState::Local, triggers: &["watch sites", "uptime", "cloud"], usage: "probe {urls:[..]} | add {url} | remove {url} | list | check" },
     Capability { id: "flight_finder", name: "Travel scout", group: CapabilityGroup::Integrations, summary: "Build flight/hotel search links and remember travel constraints.", setup: SetupState::Local, triggers: &["flights", "travel", "hotel"], usage: "search {from, to, date?, return_date?, adults?} | hotels {city, checkin?, checkout?} | remember {note}" },
     Capability { id: "drone_swarm", name: "Drone swarm", group: CapabilityGroup::Integrations, summary: "Fan out read-only tasks to parallel worker threads and merge their reports.", setup: SetupState::Local, triggers: &["swarm", "parallel research", "drone"], usage: "run {tasks:[{id, args}]}" },
-    Capability { id: "android_bridge", name: "Android bridge", group: CapabilityGroup::Integrations, summary: "Use a connected ADB device for notifications, taps, text and screenshots.", setup: SetupState::Hardware, triggers: &["android", "phone", "adb"], usage: "devices | notifications | screenshot | tap {x, y} | text {text} | key {code} | open {url} | battery" },
+    Capability { id: "android_bridge", name: "Android bridge", group: CapabilityGroup::Integrations, summary: "Use a connected ADB device for notifications, taps, text and screenshots.", setup: SetupState::Hardware, triggers: &["android", "adb"], usage: "devices | notifications | screenshot | tap {x, y} | text {text} | key {code} | open {url} | battery" },
+    Capability { id: "phone_link", name: "Phone link", group: CapabilityGroup::Integrations, summary: "Your own paired Android phone or iPhone over your network: notify, speak, ring, open links and apps, torch, clipboard, battery, volume, timers, alarms and the dialer.", setup: SetupState::NeedsSetup, triggers: &["my phone"], usage: "devices | notify {title?, text} | say {text} | ring {on?} | open_url {url} | open_app {name} | torch {on?} | clip_set {text?: default the PC clipboard} | clip_get | battery | volume {level} | timer {seconds, label?} | alarm {hour, minute, label?} | dial {number} | pair | unpair {name}; phone: \"name\" picks one phone" },
     Capability { id: "game_updater", name: "Game updater", group: CapabilityGroup::Integrations, summary: "Find Steam/Epic clients and installed games and open their update queues.", setup: SetupState::Local, triggers: &["update games", "steam", "game updater"], usage: "scan | update {app?}" },
     Capability { id: "purge_protocol", name: "Purge protocol", group: CapabilityGroup::Autonomy, summary: "Dry-run and confirmed cleanup of stale files in user temp folders.", setup: SetupState::Local, triggers: &["purge", "clean temp", "free space"], usage: "scan {days?} | purge {days?}" },
     Capability { id: "system_utility", name: "System utility", group: CapabilityGroup::Desktop, summary: "Hostname, OS, CPU, disk usage, environment names, locale and PATH diagnostics.", setup: SetupState::Local, triggers: &["hostname", "disk space", "system info"], usage: "info | path_check" },
     Capability { id: "computer_settings", name: "Computer settings", group: CapabilityGroup::Desktop, summary: "Brightness, dark/light mode, Wi-Fi and Bluetooth radios, mic mute, do-not-disturb, and native Settings pages.", setup: SetupState::Local, triggers: &["settings", "brightness", "dark mode", "wifi off", "mute mic", "do not disturb"], usage: "open {page} | list | brightness {percent|direction} | theme {mode: dark|light|toggle} | wifi {on} | bluetooth {on} | mic {mute?} | dnd {on?} | audio_device {name?}" },
 ];
 
-const _: () = assert!(CAPABILITIES.len() == 52);
+const _: () = assert!(CAPABILITIES.len() == 53);
 
 pub fn find(id: &str) -> Option<&'static Capability> {
     CAPABILITIES.iter().find(|c| c.id == id)
@@ -176,10 +177,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn registry_has_exactly_52_unique_capabilities() {
-        assert_eq!(CAPABILITIES.len(), 52);
+    fn registry_has_exactly_53_unique_capabilities() {
+        assert_eq!(CAPABILITIES.len(), 53);
         let ids: BTreeSet<_> = CAPABILITIES.iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 52);
+        assert_eq!(ids.len(), 53);
         for c in CAPABILITIES {
             assert!(!c.summary.is_empty(), "{} needs a summary", c.id);
             assert!(!c.triggers.is_empty(), "{} needs triggers", c.id);
@@ -198,7 +199,7 @@ mod tests {
         for c in CAPABILITIES {
             assert!(!c.usage.trim().is_empty(), "{} needs usage", c.id);
         }
-        assert_eq!(manual().lines().count(), 52);
+        assert_eq!(manual().lines().count(), 53);
     }
 
     /// `preview/app.js` must embed exactly the array `preview_js()` renders.
