@@ -265,6 +265,7 @@ impl Theme {
     }
 
     /// Alert colour (hard stop, failures): distinct from the accent in every theme.
+    #[cfg(test)]
     pub fn alert(&self) -> Rgb {
         self.modes[4].0
     }

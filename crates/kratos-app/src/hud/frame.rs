@@ -174,8 +174,10 @@ pub mod glass_kind {
     /// Circular lens filling `rect`'s inscribed circle.
     pub const LENS: f32 = 1.0;
     /// Ring: inscribed circle with thickness `shape.y` (px).
+    #[cfg(test)]
     pub const RING: f32 = 2.0;
     /// Flat-topped hexagon inscribed in `rect`.
+    #[cfg(test)]
     pub const HEXAGON: f32 = 3.0;
 }
 
