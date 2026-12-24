@@ -215,10 +215,14 @@ The agent runs up to `[brain].max_tool_rounds` (40) tool rounds per directive, k
 | `lmstudio` | set `base_url = "http://127.0.0.1:1234/v1"` | optional `api_key_env` | set `model` to the loaded model |
 | `openai` | `https://api.openai.com/v1` | `api_key_env` or `OPENAI_API_KEY` | `gpt-4o-mini` |
 | `deepseek` | `https://api.deepseek.com/v1` | `api_key_env` | `deepseek-chat` |
-| `openrouter` | `https://openrouter.ai/api/v1` | `api_key_env` | `openai/gpt-4o-mini` |
-| `groq` | `https://api.groq.com/openai/v1` | `api_key_env` | `llama-3.3-70b-versatile` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` or `api_key_env` | `google/gemma-4-31b-it:free` |
+| `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` or `api_key_env` | `qwen/qwen3.8-27b` |
+| `cerebras` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` or `api_key_env` | `qwen-3.8-27b` |
+| `qwen` | Model Studio, Singapore (your workspace, or the shared address) | `DASHSCOPE_API_KEY` or `api_key_env` | `qwen3.7-plus` |
 | `gemini` / `gemini_live` | Gemini REST `generateContent` | `[voice].gemini_key_env` (`GEMINI_API_KEY`) | `gemini-4-hydrogen` |
 | `offline` | none | none | intent engine only |
+
+Groq, Cerebras, OpenRouter and Qwen also join the chain by themselves once their own key is stored: after the chosen provider, in that order, so a used-up limit moves on to the next one. What you ask then goes to that company. With `ollama`, `lmstudio` or `offline` chosen they never join.
 
 For the cloud providers, a `base_url` other than the Ollama default replaces the official endpoint (useful for proxies and OpenAI-compatible gateways). `[brain].api_key_env` defaults to `KRATOS_API_KEY`.
 
@@ -280,6 +284,7 @@ consolidate_daily = true  # daily episode + dedupe + decay (long-term only)
 **Routes.**
 
 - **Gemini Live** — selected when a Gemini key is available. Microphone audio streams at 16 kHz to `[voice].gemini_model` (default `models/gemini-live-duplex-1`, which listens and talks at the same time; when its free sessions of the day are used up, or it refuses, KRATOS goes on with `gemini-live-1`, `gemini-4-live` and the older ones, and tells you only when none is left and when they are back; a former default in `kratos.toml` counts as the default). A session stays open for ten minutes after a turn, so the next one starts at once and saves the daily limit; meanwhile only silence is sent, never microphone audio. The model answers in native audio with the `gemini_voice` (default **Charon**; others include Puck, Kore, Fenrir, Orus, Aoede). The live model calls the same `capability` / `desktop_action` tools as the text brain, while audio keeps streaming. Transcripts of both sides appear as captions. With `barge_in = true` you can talk over KRATOS to interrupt it: it measures how much of its own voice reaches the microphone, so a normal voice is enough with a headset or a quiet speaker, while a loud laptop speaker still needs a louder one (there is no echo cancellation).
+- **Qwen live** — `qwen3.8-omni-flash-realtime` on Alibaba Cloud Model Studio (Singapore), with a `DASHSCOPE_API_KEY` and the workspace id in `[voice].qwen_workspace` (*Settings › Accounts and keys*). It takes over when every Gemini live model is used up or there is no Gemini key, or always with `stt_provider = "qwen_live"`. What you say then goes to Alibaba Cloud.
 - **Windows speech** (`windows_speech`) — used when there is no Gemini key and no reachable Whisper server (or with `stt_provider = "windows_speech"`): the built-in Windows recognizer (`Windows.Media.SpeechRecognition`, continuous dictation) transcribes with live partial captions, the agent answers and the local voice speaks. Needs a speech language and *Settings › Privacy & security › Speech › Online speech recognition*; the HUD and `kratos doctor` say exactly what to turn on when it is missing.
 - **Local Whisper** — used without a Gemini key when `[voice].whisper_url` answers (a 300 ms TCP probe at start-up and after every settings save), or always with `stt_provider = "whisper"`: that choice keeps speech on this PC, so while the server is down KRATOS says it is waiting for it and never switches to a cloud service. Voice activity detection cuts your utterance, it is posted to any Whisper-compatible `/v1/audio/transcriptions` endpoint (for example a local whisper.cpp server; bearer token from `whisper_api_key_env`), the transcript goes to the agent and the reply is spoken.
 - **Unavailable** — voice disabled or neither of the above; typed directives still work.
@@ -684,7 +689,9 @@ Sections: `[general]`, `[brain]`, `[voice]`, `[safety]`, `[memory]`, `[iot]`, `[
 | Secret name (default) | Config key | Used for |
 |---|---|---|
 | `GEMINI_API_KEY` | `[voice].gemini_key_env` | Gemini Live voice, Gemini brain, Gemini TTS, vision |
-| `KRATOS_API_KEY` | `[brain].api_key_env` | OpenAI / DeepSeek / OpenRouter / Groq brain |
+| `KRATOS_API_KEY` | `[brain].api_key_env` | OpenAI / DeepSeek brain (also read for a chosen Groq, Cerebras, OpenRouter or Qwen without its own key) |
+| `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY` | fixed | backup answers from console.groq.com, cloud.cerebras.ai and openrouter.ai |
+| `DASHSCOPE_API_KEY` | fixed (workspace id: `[voice].qwen_workspace`) | Qwen live voice and backup answers, modelstudio.console.alibabacloud.com |
 | `OPENAI_API_KEY` | `[voice].tts_api_key_env` | OpenAI TTS; also the OpenAI brain in `auto` |
 | `WHISPER_API_KEY` | `[voice].whisper_api_key_env` | bearer token for the Whisper endpoint (optional for local servers) |
 | `HOME_ASSISTANT_TOKEN` | `[iot].token_env` | Home Assistant scenes and services |

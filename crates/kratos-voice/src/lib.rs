@@ -13,6 +13,7 @@ pub mod enroll;
 pub mod lanes;
 pub mod link;
 pub mod models;
+pub mod omni;
 pub mod probe;
 pub mod realtime;
 pub mod ring;
@@ -22,6 +23,7 @@ pub mod speech;
 pub mod uplink_lock;
 pub mod wake;
 pub mod wake_enroll;
+mod wire;
 
 pub use audio::{
     play_samples, start_capture, start_streaming_player, CaptureChunk, CaptureHandle, PlaybackHandle, PlaybackTap, StreamingPlayer,

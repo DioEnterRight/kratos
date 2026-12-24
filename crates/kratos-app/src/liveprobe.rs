@@ -131,7 +131,7 @@ pub fn run(cfg: &KratosConfig, secrets: &Secrets, args: ProbeArgs) -> Result<Exi
 /// what does the service answer?
 pub fn check(cfg: &KratosConfig, secrets: &Secrets, model: Option<&str>) -> Result<ExitCode> {
     let settings = VoiceSettings::from_config(cfg, secrets);
-    let keys: Vec<String> = settings.gemini_key.iter().filter(|k| !k.trim().is_empty()).cloned().collect();
+    let keys: Vec<String> = settings.gemini_key.iter().chain(&settings.qwen_key).filter(|k| !k.trim().is_empty()).cloned().collect();
     let shown = move |line: &str| {
         let safe = keys.iter().fold(line.to_string(), |text, key| kratos_voice::realtime::redact_key(&text, key));
         crate::commands::emit(&format!("{safe}\n"));

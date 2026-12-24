@@ -177,10 +177,15 @@ struct SecretSource {
 
 fn secret_sources(cfg: &KratosConfig) -> Vec<SecretSource> {
     let provider = cfg.brain.provider.to_ascii_lowercase();
-    let cloud_brain = matches!(provider.as_str(), "openai" | "deepseek" | "openrouter" | "groq");
+    // the other providers have a key name of their own; `brain_check` says when neither is set
+    let cloud_brain = matches!(provider.as_str(), "openai" | "deepseek");
+    let own = {
+        use kratos_core::config as c;
+        [c::GROQ_KEY, c::CEREBRAS_KEY, c::OPENROUTER_KEY, c::DASHSCOPE_KEY].map(str::to_string)
+    };
     let gemini_brain = matches!(provider.as_str(), "gemini" | "gemini_live");
     let voice_needs_gemini = cfg.voice.enabled && cfg.voice.stt_provider == "gemini_live" && cfg.voice.whisper_url.trim().is_empty();
-    let raw: [(&String, &str, bool, Option<&String>); 9] = [
+    let raw: [(&String, &str, bool, Option<&String>); 13] = [
         (&cfg.brain.api_key_env, "cloud brain API key", cloud_brain, Some(&cfg.brain.api_key_credential)),
         (
             &cfg.voice.gemini_key_env,
@@ -200,6 +205,10 @@ fn secret_sources(cfg: &KratosConfig) -> Vec<SecretSource> {
         ),
         (&cfg.alerts.telegram_chat_id_env, "Telegram chat id", cfg.alerts.relay_enabled, None),
         (&cfg.alerts.whatsapp_api_key_env, "WhatsApp bridge", !cfg.alerts.whatsapp_bridge_url.trim().is_empty(), None),
+        (&own[0], "Groq backup answers", false, None),
+        (&own[1], "Cerebras backup answers", false, None),
+        (&own[2], "OpenRouter backup answers", false, None),
+        (&own[3], "Qwen backup voice and answers", cfg.voice.enabled && cfg.voice.stt_provider == "qwen_live", None),
     ];
     let mut out: Vec<SecretSource> = Vec::new();
     for (name, purpose, needed, credential) in raw {
@@ -320,6 +329,10 @@ fn provider_key_hint(cfg: &KratosConfig) -> String {
     match cfg.brain.provider.to_ascii_lowercase().as_str() {
         "gemini" | "gemini_live" => format!("env {} (or GEMINI_API_KEY)", cfg.voice.gemini_key_env),
         "openai" => format!("env {} (or OPENAI_API_KEY)", cfg.brain.api_key_env),
+        "groq" => format!("env {}", kratos_core::config::GROQ_KEY),
+        "cerebras" => format!("env {}", kratos_core::config::CEREBRAS_KEY),
+        "openrouter" => format!("env {}", kratos_core::config::OPENROUTER_KEY),
+        "qwen" => format!("env {}", kratos_core::config::DASHSCOPE_KEY),
         _ => format!("env {}", cfg.brain.api_key_env),
     }
 }
@@ -362,7 +375,7 @@ fn voice_summary(cfg: &KratosConfig, secrets: &Secrets, env: &Environment) -> (V
     let route = select_route_probed(
         v.enabled,
         &settings.stt_provider,
-        settings.gemini_key.as_deref(),
+        settings.live_key(),
         &settings.live_model,
         &settings.live_voice,
         &url,
@@ -375,6 +388,10 @@ fn voice_summary(cfg: &KratosConfig, secrets: &Secrets, env: &Environment) -> (V
         "the Whisper server at {url} is not reachable (Whisper is an optional self-hosted speech-to-text server; you do not need it)"
     );
     let (route, detail, check) = match route {
+        VoiceRoute::GeminiLive { model, .. } if model == kratos_voice::omni::MODEL => {
+            let detail = format!("Qwen live · voice {} · {model}", kratos_voice::omni::VOICE);
+            ("qwen_live", detail.clone(), HealthCheck::ok("voice", "Voice route", format!("{detail} · {tail}")))
+        }
         VoiceRoute::GeminiLive { model, voice } => {
             let detail = format!("Gemini Live · voice {voice} · {model}");
             ("gemini_live", detail.clone(), HealthCheck::ok("voice", "Voice route", format!("{detail} · {tail}")))
@@ -411,6 +428,12 @@ fn voice_summary(cfg: &KratosConfig, secrets: &Secrets, env: &Environment) -> (V
             };
             ("unavailable", reason, check)
         }
+    };
+    // Qwen was asked for, or half set up: say what is still missing
+    let half = settings.qwen_key.is_some() != !v.qwen_workspace.trim().is_empty();
+    let check = match settings.qwen_missing().filter(|_| v.enabled && (half || v.stt_provider == "qwen_live")) {
+        Some(missing) => HealthCheck::warn("voice", "Voice route", format!("{missing}; {}", check.detail)),
+        None => check,
     };
     let summary = VoiceSummary {
         route: route.to_string(),
@@ -1181,7 +1204,7 @@ lights = true
         assert!(chat.detail.starts_with("set (encrypted store `KRATOS_TG_CHAT`)"), "{}", chat.detail);
         let summary = find(&report, "credentials");
         assert_eq!(summary.level_name(), "Ok");
-        assert!(summary.detail.starts_with("2 of 8 configured sources set: KRATOS_TG_CHAT, KRATOS_TG_TOKEN"), "{}", summary.detail);
+        assert!(summary.detail.starts_with("2 of 12 configured sources set: KRATOS_TG_CHAT, KRATOS_TG_TOKEN"), "{}", summary.detail);
         let all = serde_json::to_string(&report).unwrap() + &render_text(&report);
         assert!(!all.contains("123:abc") && !all.contains("dpapi-secret-value"));
     }

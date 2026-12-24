@@ -1045,6 +1045,7 @@ fn token_len(s: &str) -> Option<usize> {
         "xapp-",
         "hf_",
         "gsk_",
+        "csk-",
         "npm_",
         "AKIA",
         "ASIA",

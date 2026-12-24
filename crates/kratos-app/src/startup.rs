@@ -160,6 +160,7 @@ pub fn doctor_checks(cfg: &KratosConfig, voice_route: &str) -> Vec<HealthCheck> 
     let label = kratos_core::wakeprefs::STT_LABELS[stt.stt_index()].to_ascii_lowercase();
     let detail = format!("{label} ({}) · running route: {voice_route}", cfg.voice.stt_provider);
     let fell_back = (stt.stt_provider == "gemini_live" && !voice_route.contains("gemini"))
+        || (stt.stt_provider == "qwen_live" && !voice_route.contains("qwen"))
         || (stt.stt_provider == "windows_speech" && !voice_route.contains("windows"))
         || (stt.stt_provider == "whisper"
             && !(voice_route.contains("local") || voice_route.contains("whisper") || voice_route.contains("stt")));

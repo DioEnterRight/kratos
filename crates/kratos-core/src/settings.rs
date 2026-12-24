@@ -34,17 +34,25 @@ pub struct KeySlot {
 }
 
 /// The credentials offered by the panel, in display order.
-pub const KEY_SLOTS: [KeySlot; 4] = [
+pub const KEY_SLOTS: [KeySlot; 8] = [
     KeySlot { id: "gemini", label: "GEMINI API KEY", hint: "free at aistudio.google.com/apikey · what you say then goes to Google" },
     KeySlot { id: "openai", label: "OPENAI API KEY", hint: "optional · OpenAI voice and brain" },
+    KeySlot { id: "groq", label: "GROQ API KEY", hint: "optional · fast backup answers · console.groq.com" },
+    KeySlot { id: "cerebras", label: "CEREBRAS API KEY", hint: "optional · fast backup answers · cloud.cerebras.ai" },
+    KeySlot { id: "openrouter", label: "OPENROUTER API KEY", hint: "optional · free backup models · openrouter.ai" },
+    KeySlot { id: "qwen", label: "MODEL STUDIO KEY", hint: "optional · Qwen backup voice · modelstudio.console.alibabacloud.com" },
     KeySlot { id: "brave", label: "BRAVE SEARCH KEY", hint: "optional · web search · brave.com/search/api" },
     KeySlot { id: "home_assistant", label: "HOME ASSISTANT TOKEN", hint: "optional · long-lived token from your HA profile" },
 ];
 
 /// Every credential the Settings panel manages: `(id, label)`, display order.
-pub const ACCOUNT_SLOTS: [(&str, &str); 9] = [
+pub const ACCOUNT_SLOTS: [(&str, &str); 13] = [
     ("gemini", "Gemini key"),
     ("openai", "OpenAI key"),
+    ("groq", "Groq key"),
+    ("cerebras", "Cerebras key"),
+    ("openrouter", "OpenRouter key"),
+    ("qwen", "Model Studio key"),
     ("brave", "Brave Search key"),
     ("home_assistant", "Home Assistant token"),
     ("google_id", "Google client ID"),
@@ -76,6 +84,10 @@ pub fn key_env(cfg: &KratosConfig, id: &str) -> Option<String> {
         "openai" => &cfg.voice.tts_api_key_env,
         "brave" => &cfg.browser.search_api_key_env,
         "home_assistant" => &cfg.iot.token_env,
+        "groq" => return Some(crate::config::GROQ_KEY.into()),
+        "cerebras" => return Some(crate::config::CEREBRAS_KEY.into()),
+        "openrouter" => return Some(crate::config::OPENROUTER_KEY.into()),
+        "qwen" => return Some(crate::config::DASHSCOPE_KEY.into()),
         _ => return None,
     };
     let name = name.trim();
@@ -838,6 +850,7 @@ pub const SETTINGS: &[Setting] = &[
     live("voice.speak_replies", ON),
     live("voice.stt_provider", SettingKind::Choice(&crate::wakeprefs::STT_ROUTES)),
     live("voice.whisper_url", SettingKind::Url { optional: true }),
+    live("voice.qwen_workspace", SettingKind::Text { max: 63 }),
     live("general.wake_word", SettingKind::WakePhrase),
     live("voice.wake_sensitivity", SettingKind::Choice(SENS)),
     live("voice.voice_lock", ON),
@@ -866,6 +879,8 @@ pub const SETTINGS: &[Setting] = &[
             "deepseek",
             "openrouter",
             "groq",
+            "cerebras",
+            "qwen",
             "ollama",
             "lmstudio",
             "offline",
@@ -1564,7 +1579,9 @@ mod tests {
     fn snapshot_reports_names_not_values() {
         let cfg = KratosConfig::default();
         let snap = SettingsSnapshot::from_config(&cfg, |n| n == "GEMINI_API_KEY", "offline", "windows_speech", true, "/k/kratos.toml");
-        assert_eq!(snap.keys.len(), 4);
+        assert_eq!(snap.keys.len(), KEY_SLOTS.len());
+        assert_eq!(snap.key("groq").unwrap().env, "GROQ_API_KEY");
+        assert_eq!(snap.key("qwen").unwrap().env, "DASHSCOPE_API_KEY");
         assert!(snap.key("gemini").unwrap().set);
         assert_eq!(snap.key("gemini").unwrap().env, "GEMINI_API_KEY");
         assert!(!snap.key("brave").unwrap().set);

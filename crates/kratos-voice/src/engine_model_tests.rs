@@ -220,3 +220,117 @@ fn a_finished_turn_keeps_the_session_warm_and_silent() {
     w.check_live(Instant::now() + WARM_SESSION + Duration::from_secs(1));
     assert!(w.live.is_none());
 }
+
+// ----- Qwen ------------------------------------------------------------------
+
+/// A Qwen service that calls one tool for the first sound and then answers.
+fn qwen_service() -> (String, Seen) {
+    let audio = |bytes: &[u8]| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    service(move |at, v| match (at, v["type"].as_str().unwrap_or("")) {
+        (At::Omni, "session.update") => vec![json!({ "type": "session.created" }), json!({ "type": "session.updated" })],
+        (At::Omni, "input_audio_buffer.append") if v["audio"] == audio(&[1, 0, 2, 0]) => vec![
+            json!({ "type": "input_audio_buffer.speech_started" }),
+            json!({ "type": "conversation.item.input_audio_transcription.completed", "transcript": "status report" }),
+            json!({ "type": "response.created" }),
+            json!({ "type": "response.function_call_arguments.done", "call_id": "c1", "name": "capability", "arguments": "{\"id\":\"system_monitor\"}" }),
+            json!({ "type": "response.done" }),
+        ],
+        (At::Omni, "response.create") => vec![
+            json!({ "type": "response.created" }),
+            json!({ "type": "response.audio.delta", "delta": audio(&[1, 2, 3, 4]) }),
+            json!({ "type": "response.audio_transcript.delta", "delta": "All systems nominal." }),
+            json!({ "type": "response.done" }),
+        ],
+        _ => Vec::new(),
+    })
+}
+
+#[test]
+fn qwen_runs_a_tool_and_answers_once_the_result_is_in() {
+    let (endpoint, seen) = qwen_service();
+    let host = Arc::new(MockHost::default());
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let plan = LinkPlan {
+        key: String::new(),
+        qwen: Some(("qwen-test".into(), endpoint.clone())),
+        configured_model: omni::MODEL.into(),
+        skip: realtime::FALLBACK_LIVE_MODELS.iter().map(|m| m.to_string()).collect(),
+        ..live_plan(endpoint)
+    };
+    let link = spawn_live_link(1, plan, host.clone(), tx, Arc::default()).expect("link thread");
+    link.tx.send(LinkIn::Audio(vec![1, 0, 2, 0])).unwrap();
+    link.tx.send(LinkIn::StreamEnd).unwrap();
+    let events = events_until(&rx, |e| matches!(e, LiveOut::TurnComplete | LiveOut::Closed { .. }));
+    link.tx.send(LinkIn::Close).unwrap();
+    assert!(matches!(&events[0], LiveOut::Ready { model, .. } if model == omni::MODEL), "{events:?}");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, LiveOut::Transcript { who: TranscriptSource::User, text } if text.trim() == "status report")));
+    assert!(events.iter().any(|e| matches!(e, LiveOut::ToolFinished { ok: true, .. })));
+    assert!(events.iter().any(|e| matches!(e, LiveOut::Audio { samples, rate: 24_000 } if samples.len() == 2)));
+    assert!(matches!(events.last(), Some(LiveOut::TurnComplete)), "{events:?}");
+    assert_eq!(host.tools.lock().unwrap().as_slice(), [("capability".to_string(), json!({ "id": "system_monitor" }))]);
+    let seen = frames(&seen);
+    let head = seen[0].1["head"].as_str().unwrap_or("");
+    assert!(head.contains("authorization: bearer qwen-test") && !head.lines().next().unwrap_or("").contains("qwen-test"), "{head}");
+    let position = |kind: &str| seen.iter().position(|(_, v)| v["type"] == kind).unwrap_or_else(|| panic!("no {kind}"));
+    let result = position("conversation.item.create");
+    assert_eq!(seen[result].1["item"]["call_id"], "c1");
+    let output: Value = serde_json::from_str(seen[result].1["item"]["output"].as_str().unwrap()).expect("the output is a JSON string");
+    assert_eq!(output["ok"], true);
+    assert!(position("response.create") > result);
+    assert_eq!(seen.iter().filter(|(_, v)| v["type"] == "response.create").count(), 1);
+}
+
+#[test]
+fn qwen_takes_over_when_no_gemini_model_is_left() {
+    let (endpoint, _seen) = qwen_service();
+    let (mut w, msgs, _link, events) = worker_with_link(Arc::new(MockHost::default()));
+    w.close_live();
+    w.route = VoiceRoute::GeminiLive { model: DUPLEX.into(), voice: "Charon".into() };
+    for model in realtime::FALLBACK_LIVE_MODELS {
+        w.s.health.used_up(model, "quota exceeded", chrono::Utc::now());
+    }
+    assert!(!w.model_left());
+    w.s.qwen_key = Some("qwen-test".into());
+    assert!(!w.model_left(), "a key without a workspace is not enough");
+    w.s.qwen_endpoint = endpoint;
+    assert!(w.model_left());
+    w.open_live();
+    run_until(&mut w, &msgs, |w| w.ready_model.is_some());
+    assert_eq!(w.ready_model.as_ref().map(|(m, _)| m.as_str()), Some(omni::MODEL));
+    assert!(!w.listens_only);
+    assert!(!events.try_iter().any(|e| matches!(e, KratosEvent::Caption { .. })), "nobody has to hear about it");
+    // its own limit counts too
+    w.close_live();
+    w.s.health.used_up(omni::MODEL, "insufficient_quota", chrono::Utc::now());
+    assert!(!w.model_left());
+}
+
+#[test]
+fn the_settings_choose_qwen_only_when_it_is_complete() {
+    let mut cfg = KratosConfig::default();
+    let mut secrets = Secrets::default();
+    secrets.insert_for_test("DASHSCOPE_API_KEY", "q-key");
+    let s = VoiceSettings::from_config(&cfg, &secrets);
+    assert!(!matches!(s.route, VoiceRoute::GeminiLive { .. }), "no workspace id");
+    assert!(s.qwen_missing().is_some_and(|m| m.contains("workspace id") && !m.contains("DASHSCOPE")));
+    cfg.voice.qwen_workspace = "llm-test".into();
+    let s = VoiceSettings::from_config(&cfg, &secrets);
+    assert_eq!(s.route_label(), "qwen_live · Tina", "no Gemini key: Qwen is the live voice");
+    assert_eq!(s.live_order(), [omni::MODEL]);
+    let live = s.live_config(omni::MODEL).unwrap();
+    assert_eq!((live.voice.as_str(), live.api_key.as_str()), ("Tina", "q-key"));
+    assert_eq!(live.endpoint_base, "wss://llm-test.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime");
+    secrets.insert_for_test("GEMINI_API_KEY", "g-key");
+    let s = VoiceSettings::from_config(&cfg, &secrets);
+    assert_eq!(s.live_order().first().map(String::as_str), Some(DUPLEX));
+    assert_eq!(s.live_order().last().map(String::as_str), Some(omni::MODEL), "the backup comes last");
+    cfg.voice.stt_provider = "qwen_live".into();
+    let s = VoiceSettings::from_config(&cfg, &secrets);
+    assert_eq!(s.live_order().first().map(String::as_str), Some(omni::MODEL), "chosen");
+    cfg.voice.qwen_workspace.clear();
+    let s = VoiceSettings::from_config(&cfg, &secrets);
+    assert!(s.live_key().is_none(), "what was meant for Qwen never goes to Google instead");
+    assert!(!format!("{s:?}").contains("q-key"));
+}

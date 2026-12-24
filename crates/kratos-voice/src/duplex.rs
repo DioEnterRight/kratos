@@ -15,41 +15,28 @@
 use crate::link::{frame_line, step};
 use crate::models::limit_used_up;
 use crate::realtime::{redact_key, LiveConfig, LiveEvent, TranscriptSource};
+use crate::wire::{base64_of, json_of, Socket, Writer};
 use base64::Engine as _;
-use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
+use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 const GOOGLE_HOST: &str = "generativelanguage.googleapis.com";
 const PATH: &str = "/v1beta/interactions";
 const KEY_HEADER: &str = "x-goog-api-key";
+/// While the microphone is quiet: this much silence, 100 ms, ten times a second
+/// (real time, so the server's end-of-speech clock runs at its normal speed).
+const SILENCE_BYTES: usize = 3_200;
 /// Creating the interaction, and joining it, may take this long each.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(4);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
-/// While the microphone is quiet: this much silence, this often (real time, so
-/// the server's end-of-speech clock runs at its normal speed).
-const SILENCE_EVERY: Duration = Duration::from_millis(100);
-const SILENCE_BYTES: usize = 3_200;
-/// The service takes one picture a second.
-const VIDEO_EVERY: Duration = Duration::from_secs(1);
-
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-fn base64_of(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
 
 // ----- messages --------------------------------------------------------------
 
@@ -305,101 +292,28 @@ fn closed_by(message: &Message) -> Option<Option<String>> {
     Some(Some(format!("duplex: {reason} ({code})")))
 }
 
-fn json_of(message: &Message) -> Option<Value> {
-    match message {
-        Message::Text(text) => serde_json::from_str(text).ok(),
-        Message::Binary(bytes) => serde_json::from_slice(bytes).ok(),
-        _ => None,
-    }
-}
-
-// ----- writing ---------------------------------------------------------------
-
-enum Out {
-    Audio(String),
-    Video(String),
-    Json(String),
-    Ping,
-    Close(oneshot::Sender<()>),
-}
-
-/// Owns the write half: passes everything on, and keeps the audio running with
-/// silence while none comes in.
-async fn write_loop(mut socket: SplitSink<Socket, Message>, mut rx: mpsc::UnboundedReceiver<Out>) {
-    let silence = audio_event(&[0; SILENCE_BYTES]).to_string();
-    let mut silence_at = Instant::now();
-    // the newest picture, until the service takes another one
-    let mut picture: Option<String> = None;
-    let mut picture_at = Instant::now();
-    loop {
-        let message = tokio::select! {
-            biased;
-            out = rx.recv() => match out {
-                Some(Out::Audio(text)) => {
-                    silence_at = Instant::now() + SILENCE_EVERY;
-                    Message::Text(text.into())
-                }
-                Some(Out::Video(text)) => {
-                    picture = Some(text);
-                    continue;
-                }
-                Some(Out::Json(text)) => Message::Text(text.into()),
-                Some(Out::Ping) => Message::Ping(Vec::new().into()),
-                Some(Out::Close(done)) => {
-                    let frame = CloseFrame { code: CloseCode::Normal, reason: "".into() };
-                    let _ = socket.send(Message::Close(Some(frame))).await;
-                    let _ = socket.close().await;
-                    let _ = done.send(());
-                    return;
-                }
-                None => return,
-            },
-            () = tokio::time::sleep_until(picture_at), if picture.is_some() => {
-                picture_at = Instant::now() + VIDEO_EVERY;
-                Message::Text(picture.take().unwrap_or_default().into())
-            }
-            () = tokio::time::sleep_until(silence_at) => {
-                silence_at = Instant::now() + SILENCE_EVERY;
-                Message::Text(silence.clone().into())
-            }
-        };
-        if socket.send(message).await.is_err() {
-            return;
-        }
-    }
-}
-
 /// Write half of an interaction.
 pub struct DuplexSink {
-    tx: mpsc::UnboundedSender<Out>,
-    closed: bool,
+    writer: Writer,
 }
 
 impl DuplexSink {
-    fn push(&mut self, out: Out) -> Result<(), String> {
-        if self.closed || self.tx.send(out).is_err() {
-            self.closed = true;
-            return Err("live voice session is closed".into());
-        }
-        Ok(())
-    }
-
     pub async fn send_json(&mut self, value: Value) -> Result<(), String> {
-        self.push(Out::Json(value.to_string()))
+        self.writer.json(&value)
     }
 
     pub async fn send_audio(&mut self, pcm16le: &[u8], _rate: u32) -> Result<(), String> {
-        self.push(Out::Audio(audio_event(pcm16le).to_string()))
+        self.writer.audio(&audio_event(pcm16le))
     }
 
     /// Show the model the screen. One picture a second at most: of several in
     /// a second the newest is sent.
     pub async fn send_video(&mut self, jpeg: &[u8]) -> Result<(), String> {
-        self.push(Out::Video(video_event(jpeg).to_string()))
+        self.writer.picture(&video_event(jpeg))
     }
 
     pub async fn ping(&mut self) -> Result<(), String> {
-        self.push(Out::Ping)
+        self.writer.ping()
     }
 
     /// Nothing to say: the silence that follows is the end of the utterance.
@@ -416,27 +330,23 @@ impl DuplexSink {
 
     pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)]) -> Result<(), String> {
         for (id, name, response) in responses {
-            self.push(Out::Json(function_result_event(id, name, response).to_string()))?;
+            self.writer.json(&function_result_event(id, name, response))?;
         }
         Ok(())
     }
 
     /// End the interaction for good (it cannot be joined again).
     pub async fn finish(&mut self) -> Result<(), String> {
-        self.push(Out::Json(json!({ "event_type": "interaction.complete" }).to_string()))
+        self.writer.json(&json!({ "event_type": "interaction.complete" }))
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.writer.is_closed()
     }
 
     /// Close the socket. The interaction stays joinable unless it was finished.
     pub async fn close(&mut self) {
-        let (done, closed) = oneshot::channel();
-        if self.push(Out::Close(done)).is_ok() {
-            self.closed = true;
-            let _ = tokio::time::timeout(Duration::from_secs(1), closed).await;
-        }
+        self.writer.close().await
     }
 }
 
@@ -539,13 +449,12 @@ async fn join(cfg: &LiveConfig, url: &str, hello: Value, id: Option<String>) -> 
         .await
         .map_err(|_| "duplex: the service did not answer the connect message".to_string())??;
     let (sink, stream) = socket.split();
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(write_loop(sink, rx));
+    let writer = Writer::spawn(sink, Some(audio_event(&[0; SILENCE_BYTES]).to_string()));
     let mut ready = VecDeque::from([vec![LiveEvent::SetupComplete]]);
     if let Some(handle) = id.or(answered) {
         ready.push_back(vec![LiveEvent::Resumption { handle }]);
     }
-    Ok((DuplexSink { tx, closed: false }, DuplexStream { stream, reader: Reader::default(), ready, closed: false }))
+    Ok((DuplexSink { writer }, DuplexStream { stream, reader: Reader::default(), ready, closed: false }))
 }
 
 /// Start an interaction, or join the one in `cfg.resume` again.
@@ -579,6 +488,8 @@ pub async fn connect_split(cfg: &LiveConfig) -> Result<(DuplexSink, DuplexStream
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
     /// What reached the mock service.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,6 +500,8 @@ pub(crate) mod tests {
         Duplex,
         /// The `BidiGenerateContent` socket.
         Bidi,
+        /// The Model Studio socket (told by its model).
+        Omni,
     }
 
     pub(crate) type Seen = Arc<Mutex<Vec<(At, Value)>>>;
@@ -631,6 +544,8 @@ pub(crate) mod tests {
             At::Create
         } else if head.contains("/v1beta/interactions/live") {
             At::Duplex
+        } else if head.contains("model=qwen") {
+            At::Omni
         } else {
             At::Bidi
         };

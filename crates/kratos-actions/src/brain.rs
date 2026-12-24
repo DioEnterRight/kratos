@@ -19,7 +19,7 @@
 
 use crate::intent::{self, Intent, IntentContext};
 use base64::Engine as _;
-use kratos_core::config::{BrainConfig, KratosConfig};
+use kratos_core::config::{self, BrainConfig, KratosConfig};
 use kratos_core::firsthour::NO_KEY;
 use kratos_core::presence::Issue;
 use kratos_core::{KratosError, Result, Secrets};
@@ -851,8 +851,10 @@ impl Brain for OpenAiCompatible {
 
     fn vision(&self) -> bool {
         let m = self.model.to_lowercase();
-        let cloud_multimodal =
-            !is_loopback(&self.base_url) && ["gpt-4", "gpt-5", "o3", "o4", "vision", "llama-4", "pixtral"].iter().any(|k| m.contains(k));
+        let cloud_multimodal = !is_loopback(&self.base_url)
+            && ["gpt-4", "gpt-5", "o3", "o4", "vision", "llama-4", "pixtral", "gemma-4", "qwen3.8", "qwen-3.8", "qwen3.7"]
+                .iter()
+                .any(|k| m.contains(k));
         cloud_multimodal
             || ["vision", "llava", "vl", "gemma3", "minicpm-v", "moondream", "llama4", "mistral-small3"].iter().any(|k| m.contains(k))
     }
@@ -1955,10 +1957,54 @@ fn is_hard(messages: &[ChatMessage]) -> bool {
     since.iter().filter(|m| m.role == Role::Assistant).count() < EXPERT_ROUNDS
 }
 
+/// A model provider with a key of its own: when the key is stored it answers
+/// after the chosen provider, so a used-up limit moves on to the next one.
+struct Backup {
+    name: &'static str,
+    /// Vault name of its key.
+    key: &'static str,
+    url: &'static str,
+    model: &'static str,
+}
+
+/// Fastest first; all of them have a free tier and take pictures.
+const BACKUPS: [Backup; 4] = [
+    Backup { name: "groq", key: config::GROQ_KEY, url: "https://api.groq.com/openai/v1", model: "qwen/qwen3.8-27b" },
+    Backup { name: "cerebras", key: config::CEREBRAS_KEY, url: "https://api.cerebras.ai/v1", model: "qwen-3.8-27b" },
+    Backup { name: "openrouter", key: config::OPENROUTER_KEY, url: "https://openrouter.ai/api/v1", model: "google/gemma-4-31b-it:free" },
+    // the shared address; a workspace has its own ([`Backup::address`])
+    Backup {
+        name: "qwen",
+        key: config::DASHSCOPE_KEY,
+        url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        model: "qwen3.7-plus",
+    },
+];
+
+impl Backup {
+    fn find(name: &str) -> Option<&'static Backup> {
+        BACKUPS.iter().find(|b| b.name == name)
+    }
+
+    fn address(&self, cfg: &KratosConfig) -> String {
+        let own = config::qwen_host(&cfg.voice.qwen_workspace).filter(|_| self.name == "qwen");
+        own.map_or_else(|| self.url.to_string(), |host| format!("https://{host}/compatible-mode/v1"))
+    }
+
+    fn own_key(&self, secrets: &Secrets) -> Option<String> {
+        secrets.get(self.key).filter(|k| !k.trim().is_empty()).map(str::to_string)
+    }
+}
+
+/// Whether `[brain].api_key_env` belongs to this provider when it is the main one.
+fn uses_brain_key(provider: &str) -> bool {
+    matches!(provider, "openai" | "deepseek") || Backup::find(provider).is_some()
+}
+
 /// `brain.expert_model` as `(provider, model)`: "provider:model", or a bare
 /// model of the configured provider (under `auto`, by the model's family).
 fn expert_choice(b: &BrainConfig) -> Option<(String, String)> {
-    const KNOWN: &[&str] = &["ollama", "lmstudio", "openai", "deepseek", "openrouter", "groq", "gemini"];
+    const KNOWN: &[&str] = &["ollama", "lmstudio", "openai", "deepseek", "openrouter", "groq", "cerebras", "qwen", "gemini"];
     let spec = b.expert_model.trim();
     if spec.is_empty() {
         return None;
@@ -1990,9 +2036,8 @@ fn expert_config(cfg: &KratosConfig) -> Option<KratosConfig> {
             only.brain.base_url = if provider == "lmstudio" { "http://127.0.0.1:1234/v1".into() } else { BrainConfig::default().base_url };
         }
         let key_is_taken = match main.as_str() {
-            "openai" | "deepseek" | "openrouter" | "groq" => true,
             "ollama" | "lmstudio" => !is_loopback(&cfg.brain.base_url),
-            _ => false,
+            other => uses_brain_key(other),
         };
         if key_is_taken || matches!(provider.as_str(), "ollama" | "lmstudio") {
             only.brain.api_key_env.clear();
@@ -2027,7 +2072,8 @@ fn expert_brain(cfg: &KratosConfig, secrets: &Secrets) -> Option<std::result::Re
         }
     }
     let first = build_brain(&only, secrets).chain().first().cloned();
-    if let Some(expert) = first.filter(|f| !f.label().starts_with("offline")) {
+    // without its own key the chain starts with somebody else
+    if let Some(expert) = first.filter(|f| provider != "offline" && f.label().starts_with(&format!("{provider} "))) {
         return Some(Ok(expert));
     }
     let env = only.brain.api_key_env.as_str();
@@ -2036,6 +2082,14 @@ fn expert_brain(cfg: &KratosConfig, secrets: &Secrets) -> Option<std::result::Re
         "gemini" => format!("{} is not set", cfg.voice.gemini_key_env),
         "openai" if env.is_empty() => "OPENAI_API_KEY is not set".to_string(),
         "openai" => format!("neither {env} nor OPENAI_API_KEY is set"),
+        _ if Backup::find(provider).is_some() => {
+            let own = Backup::find(provider).map_or("", |b| b.key);
+            if env.is_empty() {
+                format!("{own} is not set, and [brain].api_key_env belongs to {}", cfg.brain.provider)
+            } else {
+                format!("neither {own} nor {env} is set")
+            }
+        }
         _ if env.is_empty() => format!(
             "{provider} has no key name of its own while [brain].api_key_env belongs to {}; use a model of {0}, of gemini or of openai",
             cfg.brain.provider
@@ -2094,31 +2148,20 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
                 )));
             }
         }
-        "openrouter" => {
-            if let Some(k) = key.clone() {
-                chain.push(Arc::new(OpenAiCompatible::new(
-                    "openrouter",
-                    &pick_url("https://openrouter.ai/api/v1"),
-                    &pick_model("openai/gpt-4o-mini"),
-                    Some(k),
-                    b,
-                )));
-            }
-        }
-        "groq" => {
-            if let Some(k) = key.clone() {
-                chain.push(Arc::new(OpenAiCompatible::new(
-                    "groq",
-                    &pick_url("https://api.groq.com/openai/v1"),
-                    &pick_model("llama-3.3-70b-versatile"),
-                    Some(k),
-                    b,
-                )));
-            }
-        }
         "gemini" | "gemini_live" => {
             if let Some(k) = gemini_key.clone() {
                 chain.push(Arc::new(GeminiRest::new(&pick_model(GEMINI_DEFAULT), k, b).with_alternates(GEMINI_ALTERNATES)));
+            }
+        }
+        other if Backup::find(other).is_some() => {
+            let Some(b2) = Backup::find(other) else { return };
+            // the custom model, address and shared key are the main provider's
+            let main = other == b.provider.to_ascii_lowercase();
+            let shared = key.clone().filter(|_| main || !uses_brain_key(&b.provider.to_ascii_lowercase()));
+            if let Some(k) = b2.own_key(secrets).or(shared) {
+                let (url, model) = (b2.address(cfg), b2.model);
+                let (url, model) = if main { (pick_url(&url), pick_model(model)) } else { (url, model.to_string()) };
+                chain.push(Arc::new(OpenAiCompatible::new(b2.name, &url, &model, Some(k), b)));
             }
         }
         _ => {
@@ -2138,6 +2181,14 @@ pub fn build_brain(cfg: &KratosConfig, secrets: &Secrets) -> Arc<FallbackBrain> 
         }
     };
     push_provider(&b.provider.to_ascii_lowercase(), &mut chain);
+    // Whoever chose this PC only, or no model at all, gets no cloud answers.
+    if !matches!(b.provider.to_ascii_lowercase().as_str(), "offline" | "ollama" | "lmstudio") {
+        for backup in BACKUPS.iter().filter(|x| x.name != b.provider.to_ascii_lowercase()) {
+            if let Some(k) = backup.own_key(secrets) {
+                chain.push(Arc::new(OpenAiCompatible::new(backup.name, &backup.address(cfg), backup.model, Some(k), b)));
+            }
+        }
+    }
     let fallback = b.fallback_provider.to_ascii_lowercase();
     // The default fallback is the local Ollama: only with the local model on.
     let provider = b.provider.to_ascii_lowercase();
@@ -2779,6 +2830,62 @@ mod tests {
         offline.brain.provider = "offline".into();
         offline.brain.fallback_provider = String::new();
         assert_eq!(build_brain(&offline, &Secrets::default()).labels().len(), 1);
+    }
+
+    #[test]
+    fn every_stored_provider_key_adds_a_backup_with_its_own_key_address_and_model() {
+        let mut cfg = KratosConfig::default();
+        let mut secrets = Secrets::default();
+        for name in ["GEMINI_API_KEY", "GROQ_API_KEY", "CEREBRAS_API_KEY", "OPENROUTER_API_KEY", "DASHSCOPE_API_KEY"] {
+            secrets.insert_for_test(name, "k");
+        }
+        let labels = build_brain(&cfg, &secrets).labels();
+        let backups = [
+            "groq · qwen/qwen3.8-27b",
+            "cerebras · qwen-3.8-27b",
+            "openrouter · google/gemma-4-31b-it:free",
+            "qwen · qwen3.7-plus",
+            "offline · intent engine",
+        ];
+        assert!(labels[0].starts_with("gemini"), "{labels:?}");
+        assert_eq!(labels[1..], backups);
+        // the custom model and address belong to the chosen provider only
+        cfg.brain.provider = "cerebras".into();
+        cfg.brain.model = "big".into();
+        cfg.brain.base_url = "https://proxy.example/v1".into();
+        let labels = build_brain(&cfg, &secrets).labels();
+        assert_eq!(labels[..3], ["cerebras · big", "groq · qwen/qwen3.8-27b", "openrouter · google/gemma-4-31b-it:free"]);
+        // the old way: the shared key name
+        let mut shared = Secrets::default();
+        shared.insert_for_test("KRATOS_API_KEY", "k");
+        cfg.brain.provider = "groq".into();
+        assert_eq!(build_brain(&cfg, &shared).labels(), ["groq · big", "offline · intent engine"]);
+        cfg.brain.fallback_provider = "openrouter".into();
+        assert_eq!(build_brain(&cfg, &shared).labels(), ["groq · big", "offline · intent engine"], "groq's key never goes to openrouter");
+        // a local model or none was chosen: nothing goes to the cloud
+        for provider in ["ollama", "offline"] {
+            let mut cfg = KratosConfig::default();
+            cfg.brain.provider = provider.into();
+            assert!(!build_brain(&cfg, &secrets).labels().iter().any(|l| l.starts_with("groq")), "{provider}");
+        }
+        let mut cfg = KratosConfig::default();
+        let qwen = Backup::find("qwen").unwrap();
+        assert!(qwen.address(&cfg).starts_with("https://dashscope-intl.aliyuncs.com/"));
+        cfg.voice.qwen_workspace = "llm-test".into();
+        assert_eq!(qwen.address(&cfg), "https://llm-test.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1");
+        assert_eq!(Backup::find("groq").unwrap().address(&cfg), "https://api.groq.com/openai/v1");
+    }
+
+    #[test]
+    fn an_expert_without_a_key_is_not_replaced_by_a_backup() {
+        let mut cfg = KratosConfig::default();
+        cfg.brain.expert_model = "groq:big".into();
+        let mut secrets = Secrets::default();
+        secrets.insert_for_test("CEREBRAS_API_KEY", "k");
+        let why = expert_status(&cfg, &secrets).unwrap().unwrap_err();
+        assert!(why.contains("GROQ_API_KEY"), "{why}");
+        secrets.insert_for_test("GROQ_API_KEY", "k");
+        assert_eq!(expert_status(&cfg, &secrets).unwrap().unwrap(), "groq · big");
     }
 
     #[test]

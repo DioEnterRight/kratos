@@ -37,6 +37,7 @@ use crate::audio::{self, CaptureHandle, StreamingPlayer};
 use crate::dsp::{self, Downsampler, JarvisFx, VadEvent, VoiceActivityDetector, VoicePreset, REPLY_RATE, STREAM_RATE};
 use crate::link::{self, LiveSink};
 use crate::models::{self, ModelHealth};
+use crate::omni;
 use crate::realtime::{self, LiveConfig, LiveEvent, TranscriptSource, VoiceRoute};
 use crate::speaker::Verdict;
 use crate::spectrum::{SpectrumAnalyzer, FFT_SIZE};
@@ -570,6 +571,9 @@ pub struct VoiceSettings {
     pub strict_devices: bool,
     /// Which live models are used up or keep refusing.
     pub health: Arc<ModelHealth>,
+    /// Model Studio (Qwen): the key and the address of the workspace (empty = no workspace id).
+    pub qwen_key: Option<String>,
+    pub qwen_endpoint: String,
 }
 
 fn redacted(value: &Option<String>) -> &'static str {
@@ -588,6 +592,7 @@ impl std::fmt::Debug for VoiceSettings {
             .field("route", &self.route)
             .field("stt_provider", &self.stt_provider)
             .field("gemini_key", &redacted(&self.gemini_key))
+            .field("qwen_key", &redacted(&self.qwen_key))
             .field("live_model", &self.live_model)
             .field("live_voice", &self.live_voice)
             .field("live_endpoint", &self.live_endpoint)
@@ -664,12 +669,19 @@ impl VoiceSettings {
             }
         }
         let live_voice = if v.gemini_voice.trim().is_empty() { "Charon".to_string() } else { v.gemini_voice.trim().to_string() };
-        let live_model = kratos_core::config::effective_live_model(&v.gemini_model);
-        let route = select_route(v.enabled, &stt, gemini_key.as_deref(), &live_model, &live_voice, &whisper_url);
+        let qwen_key = lookup(&[kratos_core::config::DASHSCOPE_KEY]).filter(|k| !k.trim().is_empty());
+        let qwen_endpoint =
+            kratos_core::config::qwen_host(&v.qwen_workspace).map(|h| format!("wss://{h}/api-ws/v1/realtime")).unwrap_or_default();
+        let no_gemini = gemini_key.as_deref().is_none_or(|k| k.trim().is_empty());
+        let live_model = if stt == "qwen_live" || (no_gemini && qwen_key.is_some() && !qwen_endpoint.is_empty()) {
+            omni::MODEL.to_string()
+        } else {
+            kratos_core::config::effective_live_model(&v.gemini_model)
+        };
         let device = |d: &Option<String>| d.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
-        Self {
+        let mut settings = Self {
             enabled: v.enabled,
-            route,
+            route: VoiceRoute::Unavailable { reason: String::new() },
             stt_provider: stt,
             gemini_key,
             live_model,
@@ -697,7 +709,18 @@ impl VoiceSettings {
             fallback_route: None,
             strict_devices: false,
             health: ModelHealth::of_process(),
-        }
+            qwen_key,
+            qwen_endpoint,
+        };
+        settings.route = select_route(
+            v.enabled,
+            &settings.stt_provider,
+            settings.live_key(),
+            &settings.live_model,
+            &settings.live_voice,
+            &settings.whisper_url,
+        );
+        settings
     }
 }
 
@@ -708,18 +731,63 @@ impl VoiceSettings {
         describe_route(&effective_route(self))
     }
 
+    fn has_gemini(&self) -> bool {
+        self.gemini_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+    }
+
+    /// What Qwen live voice still needs, in plain words. `None`: it is ready.
+    pub fn qwen_missing(&self) -> Option<&'static str> {
+        match (self.qwen_key.is_some(), !self.qwen_endpoint.is_empty()) {
+            (true, true) => None,
+            (true, false) => Some("Qwen needs the workspace id of your Model Studio account ([voice] qwen_workspace)"),
+            (false, true) => Some("Qwen needs a Model Studio key (DASHSCOPE_API_KEY)"),
+            (false, false) => Some("Qwen needs a Model Studio key (DASHSCOPE_API_KEY) and the workspace id ([voice] qwen_workspace)"),
+        }
+    }
+
+    /// The key that opens the live route. With Qwen chosen only its own counts:
+    /// what is said then never goes to Google because something is missing.
+    pub fn live_key(&self) -> Option<&str> {
+        let qwen = self.qwen_key.as_deref().filter(|_| self.qwen_missing().is_none());
+        if self.stt_provider == "qwen_live" {
+            return qwen;
+        }
+        self.gemini_key.as_deref().filter(|k| !k.trim().is_empty()).or(qwen)
+    }
+
+    /// Live models that have a key, in the order of `models`; Qwen comes last
+    /// unless it was chosen.
+    fn with_key(&self, mut models: Vec<String>) -> Vec<String> {
+        if !models.iter().any(|m| m == omni::MODEL) {
+            models.push(omni::MODEL.to_string());
+        }
+        models.retain(|m| match models::protocol(m) {
+            models::Protocol::Omni => self.qwen_missing().is_none(),
+            _ => self.has_gemini(),
+        });
+        models
+    }
+
     /// The live models a session is tried with, best first.
     pub fn live_order(&self) -> Vec<String> {
-        model_order(None, &self.live_model, &[])
+        self.with_key(model_order(None, &self.live_model, &[]))
     }
 
     /// A session with `model`: its key, voice and endpoint. `Err` says what is missing.
     pub fn live_config(&self, model: &str) -> Result<LiveConfig, String> {
-        let key = self.gemini_key.clone().filter(|k| !k.trim().is_empty()).ok_or("no Gemini key is stored")?;
-        let mut cfg = LiveConfig::new(key, model, self.live_voice.clone());
+        let omni = models::protocol(model) == models::Protocol::Omni;
+        if let Some(missing) = self.qwen_missing().filter(|_| omni) {
+            return Err(missing.into());
+        }
+        let key = if omni { self.qwen_key.clone() } else { self.gemini_key.clone().filter(|k| !k.trim().is_empty()) };
+        let mut cfg = LiveConfig::new(key.ok_or("no Gemini key is stored")?, model, self.live_voice.clone());
         cfg.language = self.language.clone();
         cfg.endpoint_base = self.live_endpoint.clone();
         cfg.silence_ms = self.patience_ms;
+        if omni {
+            cfg.voice = omni::VOICE.into();
+            cfg.endpoint_base = self.qwen_endpoint.clone();
+        }
         Ok(cfg)
     }
 
@@ -730,7 +798,7 @@ impl VoiceSettings {
             select_route_probed(
                 self.enabled,
                 &self.stt_provider,
-                self.gemini_key.as_deref(),
+                self.live_key(),
                 &self.live_model,
                 &self.live_voice,
                 &self.whisper_url,
@@ -824,6 +892,7 @@ impl VoiceStatus {
 /// Human-readable route label for the HUD chrome and `kratos voice route`.
 pub fn describe_route(route: &VoiceRoute) -> String {
     match route {
+        VoiceRoute::GeminiLive { model, .. } if models::protocol(model) == models::Protocol::Omni => format!("qwen_live · {}", omni::VOICE),
         VoiceRoute::GeminiLive { voice, .. } => format!("gemini_live · {voice}"),
         VoiceRoute::LocalStt { url } => format!("local_stt · {url}"),
         VoiceRoute::SystemStt { engine } => engine.clone(),
@@ -1681,7 +1750,10 @@ enum LiveOut {
 
 #[derive(Clone)]
 struct LinkPlan {
+    /// The Gemini key (empty: only Qwen has one).
     key: String,
+    /// Key and workspace address of the Qwen model, tried after the others.
+    qwen: Option<(String, String)>,
     configured_model: String,
     preferred_model: Option<String>,
     /// Models the server kept closing mid-task: tried last.
@@ -1831,6 +1903,9 @@ async fn live_link_main(
     let mut last_error = String::from("no live model answered");
     let mut session = None;
     let mut candidates = model_order(plan.preferred_model.as_deref(), &plan.configured_model, &plan.demoted);
+    if plan.qwen.is_some() && !candidates.iter().any(|m| m == omni::MODEL) {
+        candidates.push(omni::MODEL.to_string());
+    }
     candidates.retain(|m| !plan.skip.contains(m));
     if !plan.settle.is_zero() {
         tokio::time::sleep(plan.settle).await;
@@ -1844,11 +1919,17 @@ async fn live_link_main(
         attempts.push((model, None));
     }
     let mut resumed = false;
+    // the service refused the key: its other models would too
+    let mut key_refused = false;
     for (model, handle) in attempts {
         let resuming = handle.is_some();
+        let omni = models::protocol(&model) == models::Protocol::Omni;
+        if key_refused && !omni {
+            continue;
+        }
         // the duplex protocol is young: whatever goes wrong with it, the next model is tried
         let go_on = |error: &str| {
-            models::protocol(&model) == models::Protocol::Duplex
+            models::protocol(&model) != models::Protocol::Bidi
                 || models::limit_used_up(error)
                 || realtime::setup_error_is_model_specific(error)
         };
@@ -1859,6 +1940,11 @@ async fn live_link_main(
         cfg.endpoint_base = plan.endpoint.clone();
         cfg.silence_ms = plan.silence_ms;
         cfg.resume = handle;
+        if let Some((key, endpoint)) = plan.qwen.as_ref().filter(|_| omni) {
+            cfg.api_key.clone_from(key);
+            cfg.endpoint_base.clone_from(endpoint);
+            cfg.voice = omni::VOICE.into();
+        }
 
         let connect = tokio::time::timeout(CONNECT_TIMEOUT, link::connect_split(&cfg));
         tokio::pin!(connect);
@@ -1877,6 +1963,11 @@ async fn live_link_main(
                 last_error = realtime::redact_key(&e, &plan.key);
                 if go_on(&last_error) {
                     send(if resuming { LiveOut::ResumeRefused } else { LiveOut::Fallback { model, error: last_error.clone() } });
+                    continue;
+                }
+                if plan.qwen.is_some() && link_error_is_fatal(&last_error, 0) {
+                    tracing::warn!("voice link: {last_error}");
+                    key_refused = true;
                     continue;
                 }
                 return Err(last_error);
@@ -1919,6 +2010,11 @@ async fn live_link_main(
                 last_error = realtime::redact_key(&e, &plan.key);
                 if go_on(&last_error) {
                     send(if resuming { LiveOut::ResumeRefused } else { LiveOut::Fallback { model, error: last_error.clone() } });
+                    continue;
+                }
+                if plan.qwen.is_some() && link_error_is_fatal(&last_error, 0) {
+                    tracing::warn!("voice link: {last_error}");
+                    key_refused = true;
                     continue;
                 }
                 return Err(last_error);
@@ -4375,15 +4471,17 @@ impl Worker {
 
     fn open_live(&mut self) {
         let VoiceRoute::GeminiLive { model, voice } = self.route.clone() else { return };
-        let Some(key) = self.s.gemini_key.clone().filter(|k| !k.trim().is_empty()) else {
+        if self.s.live_key().is_none() {
             self.report_error("Voice link unavailable", "GEMINI_API_KEY is not set");
             self.stop_listening_now("voice link offline");
             return;
-        };
+        }
         // a task to carry on is told in words: that takes a model that reads
         let told = std::mem::take(&mut self.text_next) || self.task.as_ref().is_some_and(|t| t.lost && t.running());
-        let all = self.session_models(&model);
-        let usable: Vec<String> = all.iter().filter(|m| self.s.health.usable(m, chrono::Utc::now())).cloned().collect();
+        let mut every = self.model_order(&model);
+        every.push(omni::MODEL.to_string());
+        let usable: Vec<String> =
+            self.session_models(&model).iter().filter(|m| self.s.health.usable(m, chrono::Utc::now())).cloned().collect();
         let reads = told && usable.iter().any(|m| models::takes_text(m));
         let Some(first) = usable.iter().find(|m| !reads || models::takes_text(m)) else {
             self.refuse_used_up();
@@ -4394,11 +4492,12 @@ impl Worker {
         self.next_session += 1;
         let id = self.next_session;
         let plan = LinkPlan {
-            key,
+            key: self.s.gemini_key.clone().unwrap_or_default(),
+            qwen: self.s.qwen_key.clone().filter(|_| self.s.qwen_missing().is_none()).map(|k| (k, self.s.qwen_endpoint.clone())),
             configured_model: model,
             preferred_model: self.held_session().map(|(m, _)| m),
             demoted: self.demoted(),
-            skip: all.iter().filter(|m| !usable.contains(m) || (reads && !models::takes_text(m))).cloned().collect(),
+            skip: every.iter().filter(|m| !usable.contains(m) || (reads && !models::takes_text(m))).cloned().collect(),
             settle: if self.listens_only { SESSION_GAP.saturating_sub(gap) } else { Duration::ZERO },
             voice,
             language: self.s.language.clone(),
@@ -4447,9 +4546,13 @@ impl Worker {
         self.strikes.iter().filter(|(_, n)| **n >= 2).map(|(m, _)| m.clone()).collect()
     }
 
+    fn model_order(&self, configured: &str) -> Vec<String> {
+        model_order(self.held_session().as_ref().map(|(m, _)| m.as_str()), configured, &self.demoted())
+    }
+
     /// Every model a session could be opened with, best first.
     fn session_models(&self, configured: &str) -> Vec<String> {
-        model_order(self.held_session().as_ref().map(|(m, _)| m.as_str()), configured, &self.demoted())
+        self.s.with_key(self.model_order(configured))
     }
 
     fn model_left(&self) -> bool {
@@ -5851,6 +5954,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Msg>();
         let plan = LinkPlan {
             key: "test-key".into(),
+            qwen: None,
             configured_model: "bad-model".into(),
             preferred_model: None,
             demoted: Vec::new(),
@@ -6598,6 +6702,7 @@ mod tests {
     pub(super) fn live_plan(endpoint: String) -> LinkPlan {
         LinkPlan {
             key: "test-key".into(),
+            qwen: None,
             configured_model: "test-live-model".into(),
             preferred_model: None,
             demoted: Vec::new(),

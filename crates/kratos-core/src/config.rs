@@ -187,7 +187,7 @@ pub struct VoiceConfig {
     pub enabled: bool,
     pub input_device: Option<String>,
     pub output_device: Option<String>,
-    /// `gemini_live`, `whisper` (any Whisper-compatible HTTP endpoint), `openai_stt`,
+    /// `gemini_live`, `qwen_live`, `whisper` (any Whisper-compatible HTTP endpoint), `openai_stt`,
     /// `windows_speech` (the built-in Windows recognizer) or `auto`.
     pub stt_provider: String,
     /// `gemini_live`, `windows_sapi`, `openai_tts`.
@@ -248,6 +248,10 @@ pub struct VoiceConfig {
     /// Gemini Live end-of-speech silence and the local VAD hangover both
     /// follow it, so mid-sentence pauses are not cut off.
     pub patience_ms: u32,
+    /// The workspace id of your Alibaba Cloud Model Studio account (Singapore).
+    /// With it and `DASHSCOPE_API_KEY`, Qwen is the live voice when no Gemini
+    /// model is left. Not a secret.
+    pub qwen_workspace: String,
 }
 
 /// Shortest pause that may end a spoken turn.
@@ -297,6 +301,7 @@ impl Default for VoiceConfig {
             voice_lock_ptt: false,
             wake_sensitivity: "normal".into(),
             patience_ms: PATIENCE_DEFAULT_MS,
+            qwen_workspace: String::new(),
         }
     }
 }
@@ -688,6 +693,21 @@ pub fn is_retired_live_model(model: &str) -> bool {
     )
 }
 
+/// Vault names of the extra model providers. They are fixed: every provider has
+/// a key of its own, so one company's key never goes to another.
+pub const GROQ_KEY: &str = "GROQ_API_KEY";
+pub const CEREBRAS_KEY: &str = "CEREBRAS_API_KEY";
+pub const OPENROUTER_KEY: &str = "OPENROUTER_API_KEY";
+pub const DASHSCOPE_KEY: &str = "DASHSCOPE_API_KEY";
+
+/// The host of a Model Studio workspace (Singapore). `None`: no workspace id,
+/// or one that could not be part of a host name.
+pub fn qwen_host(workspace: &str) -> Option<String> {
+    let id = workspace.trim();
+    let fits = !id.is_empty() && id.len() <= 63 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    fits.then(|| format!("{id}.ap-southeast-1.maas.aliyuncs.com"))
+}
+
 /// The live model to start with. KRATOS writes its defaults into
 /// `kratos.toml`, so a value that was the default of an earlier release says
 /// nothing about what the owner wants: it follows the default. Any other name
@@ -927,6 +947,10 @@ impl KratosConfig {
             self.alerts.telegram_bot_token_credential.clone(),
             self.alerts.whatsapp_api_key_env.clone(),
             self.browser.search_api_key_env.clone(),
+            GROQ_KEY.into(),
+            CEREBRAS_KEY.into(),
+            OPENROUTER_KEY.into(),
+            DASHSCOPE_KEY.into(),
         ];
         names.retain(|n| !n.trim().is_empty());
         names.sort();
@@ -972,7 +996,20 @@ impl KratosConfig {
             )));
         }
         let provider = self.brain.provider.to_ascii_lowercase();
-        let known = ["auto", "ollama", "openai", "deepseek", "gemini_live", "gemini", "offline", "lmstudio", "openrouter", "groq"];
+        let known = [
+            "auto",
+            "ollama",
+            "openai",
+            "deepseek",
+            "gemini_live",
+            "gemini",
+            "offline",
+            "lmstudio",
+            "openrouter",
+            "groq",
+            "cerebras",
+            "qwen",
+        ];
         if !known.contains(&provider.as_str()) {
             return Err(crate::KratosError::Config(format!(
                 "unknown brain.provider `{}` (expected one of {})",
@@ -1060,11 +1097,16 @@ impl KratosConfig {
                 self.voice.tts_provider
             )));
         }
-        if !matches!(self.voice.stt_provider.as_str(), "gemini_live" | "whisper" | "openai_stt" | "windows_speech" | "auto") {
+        if !matches!(self.voice.stt_provider.as_str(), "gemini_live" | "qwen_live" | "whisper" | "openai_stt" | "windows_speech" | "auto") {
             return Err(crate::KratosError::Config(format!(
-                "voice.stt_provider must be gemini_live, whisper, openai_stt, windows_speech or auto, not `{}`",
+                "voice.stt_provider must be gemini_live, qwen_live, whisper, openai_stt, windows_speech or auto, not `{}`",
                 self.voice.stt_provider
             )));
+        }
+        if !self.voice.qwen_workspace.trim().is_empty() && qwen_host(&self.voice.qwen_workspace).is_none() {
+            return Err(crate::KratosError::Config(
+                "voice.qwen_workspace is the workspace id from Model Studio: letters, digits, - and _ only".into(),
+            ));
         }
         if !(PATIENCE_MIN_MS..=PATIENCE_MAX_MS).contains(&self.voice.patience_ms) {
             return Err(crate::KratosError::Config(format!("voice.patience_ms must be between {PATIENCE_MIN_MS} and {PATIENCE_MAX_MS}")));
@@ -1316,11 +1358,39 @@ mod tests {
     }
 
     #[test]
+    fn a_former_default_live_model_means_the_default_and_another_name_is_a_choice() {
+        for former in ["models/gemini-live-1", "gemini-3.8-live", "models/gemini-3.1-flash-live-preview", ""] {
+            assert_eq!(effective_live_model(former), DEFAULT_LIVE_MODEL, "{former}");
+        }
+        for chosen in ["models/gemini-4-live", "qwen3.8-omni-flash-realtime", DEFAULT_LIVE_MODEL] {
+            assert_eq!(effective_live_model(chosen), chosen);
+        }
+    }
+
+    #[test]
+    fn a_workspace_id_can_only_be_a_host_label() {
+        assert_eq!(qwen_host(" llm-ab_1 ").as_deref(), Some("llm-ab_1.ap-southeast-1.maas.aliyuncs.com"));
+        for bad in ["", "evil.example/", "a.b", "a b", "x@y"] {
+            assert_eq!(qwen_host(bad), None, "{bad}");
+        }
+        let mut cfg = KratosConfig::default();
+        cfg.voice.qwen_workspace = "evil.example/#".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
     fn secret_names_cover_env_and_vault_names() {
         let names = KratosConfig::default().secret_names();
-        for expected in
-            ["KRATOS_API_KEY", "Kratos:api-key", "GEMINI_API_KEY", "Kratos:gemini-api-key", "OPENAI_API_KEY", "BRAVE_SEARCH_API_KEY"]
-        {
+        for expected in [
+            "KRATOS_API_KEY",
+            "Kratos:api-key",
+            "GEMINI_API_KEY",
+            "Kratos:gemini-api-key",
+            "OPENAI_API_KEY",
+            "BRAVE_SEARCH_API_KEY",
+            GROQ_KEY,
+            DASHSCOPE_KEY,
+        ] {
             assert!(names.iter().any(|n| n == expected), "missing {expected}");
         }
         let mut sorted = names.clone();
