@@ -352,7 +352,18 @@ pub struct ElementRequest {
     pub action: Option<UiAction>,
     #[serde(default)]
     pub text: Option<String>,
+    /// Probe: compare the field's whole value with this text
+    /// ([`Probe::value_is`], [`Probe::value_has`]).
+    #[serde(default)]
+    pub expect: Option<String>,
+    /// Probe: also tell the row the element belongs to and whether something
+    /// inside it has the keyboard.
+    #[serde(default)]
+    pub context: bool,
 }
+
+/// [`ActReply::method`] when the pattern call was under way and the app never answered.
+pub const NO_ANSWER: &str = "pattern (no answer yet)";
 
 /// What the backend did for an [`ElementRequest`] with an action.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -386,7 +397,16 @@ pub struct Probe {
     #[serde(default)]
     pub patterns: u16,
     #[serde(default)]
+    /// The start of the value, for showing it.
     pub value: Option<String>,
+    /// The whole value equals / contains [`ElementRequest::expect`].
+    #[serde(default)]
+    pub value_is: Option<bool>,
+    #[serde(default)]
+    pub value_has: Option<bool>,
+    /// Name of the list row or table line the element stands in.
+    #[serde(default)]
+    pub row: String,
     #[serde(default)]
     pub toggle: Option<i32>,
     #[serde(default)]
@@ -1080,96 +1100,10 @@ fn role_alias(role: &str) -> &'static str {
 // Destructive controls
 // ---------------------------------------------------------------------------
 
-/// Single words that commit something irreversible or speak for the user.
-const DESTRUCTIVE_WORDS: &[&str] = &[
-    "delete",
-    "remove",
-    "erase",
-    "wipe",
-    "destroy",
-    "discard",
-    "purge",
-    "uninstall",
-    "send",
-    "pay",
-    "buy",
-    "purchase",
-    "checkout",
-    "submit",
-    "publish",
-    "transfer",
-    "donate",
-    "reset",
-    "overwrite",
-    "permanently",
-    "shutdown",
-    "restart",
-    "mitao",
-    "hatao",
-    "bhejo",
-    "kharido",
-    "bhugtan",
-    "logout",
-    "signout",
-    "unsubscribe",
-    "deactivate",
-];
-
-/// Phrases (normalised) that are destructive even though no single word is.
-const DESTRUCTIVE_PHRASES: &[&str] = &[
-    "place order",
-    "order now",
-    "confirm order",
-    "confirm payment",
-    "empty recycle bin",
-    "empty trash",
-    "empty bin",
-    "shut down",
-    "end task",
-    "end process",
-    "dont save",
-    "don t save",
-    "do not save",
-    "close without saving",
-    "replace all",
-    "post now",
-    "sign and send",
-    "sign out",
-    "log out",
-    "log off",
-    "sign off",
-    "close account",
-    "clear all",
-    "clear history",
-    "clear browsing",
-    "clear data",
-    "close without",
-];
-
-/// Why clicking a control named `name` needs the local confirmation, or `None`.
+/// Why clicking a control named `name` needs the local confirmation, or
+/// `None`. The words live in the safety gate, in every display language.
 pub fn destructive_label(name: &str) -> Option<String> {
-    let norm = normalize(name);
-    if norm.is_empty() {
-        return None;
-    }
-    let padded = format!(" {norm} ");
-    if let Some(p) = DESTRUCTIVE_PHRASES.iter().find(|p| padded.contains(&format!(" {p} "))) {
-        return Some(format!("\"{}\" ({p}) cannot be undone from here.", clip(name, 60)));
-    }
-    let words: Vec<&str> = norm.split(' ').collect();
-    if let Some(w) = words.iter().find(|w| DESTRUCTIVE_WORDS.contains(w)) {
-        return Some(format!("\"{}\" ({w}) may delete data, spend money or speak for you.", clip(name, 60)));
-    }
-    // "Format" alone or with a drive word (not "Format Painter", "Format Cells").
-    if words.first() == Some(&"format")
-        && (words.len() == 1 || words.iter().any(|w| matches!(*w, "drive" | "disk" | "volume" | "partition" | "usb" | "c" | "d")))
-    {
-        return Some(format!("\"{}\" may erase a drive.", clip(name, 60)));
-    }
-    if norm == "post" || norm == "buy now" {
-        return Some(format!("\"{}\" publishes or spends for you.", clip(name, 60)));
-    }
-    None
+    kratos_core::gate::label_hold(name).map(|hold| hold.reason)
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,6 +1253,22 @@ fn loose(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+/// Longest value a backend sends back for showing; comparing needs all of it.
+pub const SHOWN_VALUE_CHARS: usize = 200;
+
+/// Does a field's whole value equal / contain the text that was entered?
+/// Line ends, spacing and case are the app's business.
+pub fn compare_value(want: &str, value: &str) -> (bool, bool) {
+    let (want, value) = (loose(want), loose(value));
+    (want == value, value.contains(&want))
+}
+
+/// The same control by name: counters ("Inbox (3)") and case may change.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let key = |t: &str| t.chars().filter(|c| c.is_alphabetic()).flat_map(char::to_lowercase).collect::<String>();
+    key(a) == key(b)
+}
+
 /// Cheap local verification: feed it probes until it returns a final verdict.
 #[derive(Debug, Clone)]
 pub struct Verifier {
@@ -1382,14 +1332,19 @@ impl Verifier {
         match &self.expect {
             Expect::Value(want) | Expect::ValueContains(want) => {
                 let got = now.value.clone().unwrap_or_default();
+                let (is, has) = compare_value(want, &got);
                 let ok = match &self.expect {
-                    Expect::Value(_) => loose(&got) == loose(want),
-                    _ => loose(&got).contains(&loose(want)),
+                    Expect::Value(_) => now.value_is.unwrap_or(is),
+                    _ => now.value_has.unwrap_or(has),
                 };
+                // without the backend's own comparison a cut value proves nothing
+                let cut = now.value_is.is_none() && got.chars().count() >= SHOWN_VALUE_CHARS;
                 if ok {
                     Verdict::Verified("the value reads back as typed".into())
                 } else if !now.exists {
                     Verdict::Failed("the field disappeared before its value could be read".into())
+                } else if late && (cut || now.value.is_none()) {
+                    Verdict::Unverified
                 } else if late {
                     Verdict::Failed(format!("the field reads \"{}\"", clip(&got, 60)))
                 } else {
@@ -1641,6 +1596,25 @@ mod tests {
         for name in ["Save", "Open", "Format Painter", "Formatting", "Sort order", "Settings", "Sender details", "Search", ""] {
             assert!(destructive_label(name).is_none(), "{name} must not be gated");
         }
+    }
+
+    #[test]
+    fn a_long_text_is_not_reported_as_failed_because_the_value_was_cut() {
+        let long = "word ".repeat(120);
+        let cut: String = long.chars().take(SHOWN_VALUE_CHARS).collect();
+        let before = Probe { exists: true, patterns: pat::VALUE, ..Probe::default() };
+        let late = Duration::from_secs(1);
+        for action in [UiAction::SetValue, UiAction::Type] {
+            let v = Verifier::new(action, Some(&long), before.clone());
+            let now = Probe { value: Some(cut.clone()), ..before.clone() };
+            assert_eq!(v.observe(late, &now), Verdict::Unverified);
+            let (is, has) = compare_value(&long, &long.replace(' ', "\r\n"));
+            let now = Probe { value_is: Some(is), value_has: Some(has), ..now };
+            assert!(matches!(v.observe(late, &now), Verdict::Verified(_)));
+            let wrong = Probe { value_is: Some(false), value_has: Some(false), value: Some("other".into()), ..before.clone() };
+            assert!(matches!(v.observe(late, &wrong), Verdict::Failed(_)));
+        }
+        assert!(same_name("Inbox (3)", "inbox (12)") && !same_name("Delete", "Archive"));
     }
 
     #[test]

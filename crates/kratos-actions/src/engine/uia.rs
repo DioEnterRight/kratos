@@ -18,11 +18,13 @@
 //! most 300 ms. The user's stop words are honoured between every step.
 
 use super::desktop::run_action_for;
+use super::input_gate::{bring_front, judge_element};
 use super::{Args, CapabilityEngine};
 use crate::uia::{
-    center, compact, destructive_label, ranked_matches, render, resolve, ActReply, ElementRequest, Locator, MapKey, Probe, SnapshotRequest,
+    center, compact, ranked_matches, render, resolve, same_name, ActReply, ElementRequest, Locator, MapKey, Probe, SnapshotRequest,
     UiAction, UiMap, UiSnapshot, UiWindow, Verdict, Verifier, DEFAULT_MAX_ITEMS, MATCH_THRESHOLD, MAX_RAW_ELEMENTS,
 };
+use kratos_core::gate::Verdict as Judged;
 use kratos_core::{Action, Button, CapabilityOutcome, KratosError, KratosEvent, OverlayShape, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -35,6 +37,8 @@ const PROBE_EVERY: Duration = Duration::from_millis(25);
 const MAX_TEXT_CHARS: usize = 10_000;
 /// Two matches closer than this are the same answer: ask which one.
 const AMBIGUOUS_GAP: f32 = 0.05;
+/// A field gets this long to take the keyboard.
+const FOCUS_DEADLINE: Duration = Duration::from_millis(500);
 /// A shown step waits this long for "do it".
 const SHOWN_TTL: Duration = Duration::from_secs(300);
 
@@ -75,7 +79,14 @@ struct Target {
 
 impl Target {
     fn request(&self) -> ElementRequest {
-        ElementRequest { hwnd: self.window.hwnd, seq: self.seq, index: self.index, locator: self.locator.clone(), action: None, text: None }
+        ElementRequest {
+            hwnd: self.window.hwnd,
+            seq: self.seq,
+            index: self.index,
+            locator: self.locator.clone(),
+            context: true,
+            ..ElementRequest::default()
+        }
     }
 }
 
@@ -143,26 +154,7 @@ pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcom
         return Err(KratosError::Denied(format!("`text` is required for {}", action.as_str())));
     }
     let target = resolve_target(e, a, action)?;
-    // two controls answer to the name: ask instead of guessing
-    if a.u64("id").is_none() && target.via != "app map" {
-        if let (Some(snap), Some(asked)) = (e.uia.last(), a.any_str(&["name", "element", "target", "query"])) {
-            let ranked = ranked_matches(&snap, &asked, action, None);
-            if let [first, second, ..] = ranked.as_slice() {
-                if second.score >= MATCH_THRESHOLD && first.score - second.score < AMBIGUOUS_GAP {
-                    let both: Vec<String> = ranked
-                        .iter()
-                        .take(3)
-                        .filter(|r| r.score >= MATCH_THRESHOLD)
-                        .map(|r| format!("{} {} \"{}\"", r.item.id, r.item.role, r.item.name))
-                        .collect();
-                    return Err(KratosError::Denied(format!(
-                        "more than one control matches \"{asked}\": {}; which one (by id)?",
-                        both.join("; ")
-                    )));
-                }
-            }
-        }
-    }
+    refuse_a_guess(e, a, action, &target)?;
     let (target, probe) = probe_target(e, a, action, target)?;
     let name = if probe.name.trim().is_empty() { target.name.clone() } else { probe.name.clone() };
     let rect = probe.rect;
@@ -190,6 +182,26 @@ pub(crate) fn ui_show(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcom
         format!("Marked \"{name}\" in {app}. Say \"do it\" and I will find it again and {} it.", action.as_str().replace('_', " ")),
         json!({ "element": name, "action": action.as_str(), "rect": rect, "label": label, "window": target.window.title }),
     ))
+}
+
+/// Two controls answer to the name: ask instead of guessing.
+fn refuse_a_guess(e: &CapabilityEngine, a: &Args, action: UiAction, target: &Target) -> Result<()> {
+    if !matches!(target.via, "snapshot" | "new snapshot") {
+        return Ok(());
+    }
+    let (Some(snap), Some(asked)) = (e.uia.last(), a.any_str(&["name", "element", "target", "label", "query"])) else { return Ok(()) };
+    let ranked = ranked_matches(&snap, &asked, action, None);
+    let [first, second, ..] = ranked.as_slice() else { return Ok(()) };
+    if second.score < MATCH_THRESHOLD || first.score - second.score >= AMBIGUOUS_GAP {
+        return Ok(());
+    }
+    let both: Vec<String> = ranked
+        .iter()
+        .take(3)
+        .filter(|r| r.score >= MATCH_THRESHOLD)
+        .map(|r| format!("{} {} \"{}\"", r.item.id, r.item.role, r.item.name))
+        .collect();
+    Err(KratosError::Denied(format!("more than one control matches \"{asked}\": {}; which one (by id)?", both.join("; "))))
 }
 
 /// The element named `name` in the active window and its on-screen
@@ -374,8 +386,10 @@ fn resolve_target(e: &CapabilityEngine, a: &Args, action: UiAction) -> Result<Ta
 
 /// Probe the target; a stale app-map entry is forgotten and the name resolved afresh.
 fn probe_target(e: &CapabilityEngine, a: &Args, action: UiAction, mut target: Target) -> Result<(Target, Probe)> {
+    // a position in a list that moved holds another control now
+    let renamed = |t: &Target, p: &Probe| p.exists && !t.locator.name.trim().is_empty() && !same_name(&t.locator.name, &p.name);
     let mut probe = e.ctx.hooks.ui_probe(&target.request())?;
-    if !probe.exists && target.via == "app map" {
+    if (!probe.exists || renamed(&target, &probe)) && target.via == "app map" {
         let key = MapKey::for_window(&target.window).kv_key();
         let locator = target.locator.clone();
         with_map(e, &key, |m| {
@@ -393,26 +407,62 @@ fn probe_target(e: &CapabilityEngine, a: &Args, action: UiAction, mut target: Ta
             crate::host::truncate(&target.window.title, 60)
         )));
     }
+    if renamed(&target, &probe) {
+        return Err(KratosError::Denied(format!(
+            "\"{}\" is where \"{}\" was; the list changed, look again with ui_snapshot",
+            crate::host::truncate(&probe.name, 60),
+            crate::host::truncate(&target.locator.name, 60)
+        )));
+    }
+    let row = a.0.pointer("/pin/row").and_then(Value::as_str).unwrap_or("");
+    if !row.is_empty() && row != probe.row {
+        return Err(KratosError::Denied(format!(
+            "\"{}\" now belongs to another row than the one you approved; nothing was pressed",
+            crate::host::truncate(&target.name, 60)
+        )));
+    }
     Ok((target, probe))
+}
+
+/// Keys may follow only once the field, or something inside it, really has
+/// the keyboard: Ctrl+A anywhere else selects the whole document.
+fn wait_for_focus(e: &CapabilityEngine, target: &Target) -> Result<()> {
+    let deadline = Instant::now() + FOCUS_DEADLINE;
+    loop {
+        if e.ctx.hooks.ui_probe(&target.request())?.focused {
+            return Ok(());
+        }
+        kratos_core::fence::check()?;
+        if Instant::now() >= deadline {
+            return Err(KratosError::Denied(format!(
+                "\"{}\" did not take the keyboard, so I typed nothing",
+                crate::host::truncate(&target.name, 60)
+            )));
+        }
+        std::thread::sleep(PROBE_EVERY);
+    }
+}
+
+/// Ctrl+A first when the text replaces what is there.
+fn enter_text(e: &CapabilityEngine, target: &Target, replace: bool, text: &str, confirmed: bool) -> Result<()> {
+    let label = Some(target.name.as_str()).filter(|n| !n.is_empty());
+    wait_for_focus(e, target)?;
+    let mut steps = vec![Action::Type { text: text.to_string() }];
+    if replace {
+        steps.insert(0, Action::Hotkey { keys: vec!["ctrl".into(), "a".into()] });
+    }
+    for step in steps {
+        let out = run_action_for(e, step, confirmed, label)?;
+        if !out.ok {
+            return Err(KratosError::Denied(out.summary));
+        }
+    }
+    Ok(())
 }
 
 /// Bring the target window forward for keyboard input and check it worked.
 fn ensure_foreground(e: &CapabilityEngine, window: &UiWindow) -> Result<()> {
-    let is_front = |e: &CapabilityEngine| e.ctx.hooks.ui_target().map(|t| t.events.foreground_hwnd == window.hwnd).unwrap_or(false);
-    if is_front(e) {
-        return Ok(());
-    }
-    if !window.title.trim().is_empty() {
-        let _ = e.ctx.hooks.window_control(&window.title, "focus", None);
-    }
-    if is_front(e) {
-        Ok(())
-    } else {
-        Err(KratosError::Denied(format!(
-            "\"{}\" is not in the foreground, so I did not type (the keys would land in another window)",
-            crate::host::truncate(&window.title, 60)
-        )))
-    }
+    bring_front(e, window.hwnd, &window.title)
 }
 
 /// The SendInput fallback the backend asked for.
@@ -428,14 +478,13 @@ fn fallback(
     let rect = if reply.rect[2] > 0 && reply.rect[3] > 0 { reply.rect } else { before.rect };
     let (x, y) = center(&rect);
     let label = Some(target.name.as_str()).filter(|n| !n.is_empty());
+    // every key and click below goes to this window or nowhere
+    let _window = kratos_core::gate::expect_window(target.window.hwnd);
+    let replace = action == UiAction::SetValue;
     match reply.method.as_str() {
         "keyboard" => {
-            let text = text.unwrap_or("");
             ensure_foreground(e, &target.window)?;
-            if action == UiAction::SetValue {
-                run_action_for(e, Action::Hotkey { keys: vec!["ctrl".into(), "a".into()] }, confirmed, label)?;
-            }
-            run_action_for(e, Action::Type { text: text.to_string() }, confirmed, label)?;
+            enter_text(e, target, replace, text.unwrap_or(""), confirmed)?;
             Ok("keyboard".into())
         }
         "wheel" => {
@@ -451,13 +500,12 @@ fn fallback(
                 return Err(KratosError::Denied(format!("\"{}\" has no on-screen area to click and no pattern for it", target.name)));
             }
             ensure_foreground(e, &target.window)?;
-            run_action_for(e, Action::Click { x, y, button: Button::Left }, confirmed, label)?;
+            let clicked = run_action_for(e, Action::Click { x, y, button: Button::Left }, confirmed, label)?;
+            if !clicked.ok {
+                return Err(KratosError::Denied(clicked.summary));
+            }
             if action.needs_text() {
-                let text = text.unwrap_or("");
-                if action == UiAction::SetValue {
-                    run_action_for(e, Action::Hotkey { keys: vec!["ctrl".into(), "a".into()] }, confirmed, label)?;
-                }
-                run_action_for(e, Action::Type { text: text.to_string() }, confirmed, label)?;
+                enter_text(e, target, replace, text.unwrap_or(""), confirmed)?;
             }
             Ok("pointer".into())
         }
@@ -527,16 +575,27 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
     let (target, before) = probe_target(e, a, action, target)?;
 
     let live_name = if before.name.trim().is_empty() { target.name.clone() } else { before.name.clone() };
-    if action.commits() {
-        if let Some(reason) = destructive_label(&live_name).or_else(|| destructive_label(&target.name)) {
+    let entered = text.as_deref().filter(|_| action.needs_text());
+    match judge_element(&target.window, &before.role, [&live_name, &target.name], action.commits(), entered) {
+        Judged::Free => {}
+        Judged::Refused(why) => return Err(KratosError::Denied(why)),
+        Judged::Confirm(hold) => {
+            let mut locator = target.locator.clone();
+            locator.name = before.name.clone();
             let pinned = json!({
                 "op": "ui_act",
                 "action": action.as_str(),
                 "text": text,
-                "pin": { "window": target.window, "locator": target.locator, "name": live_name },
+                "pin": { "window": target.window, "locator": locator, "name": live_name, "row": before.row },
             });
-            let summary = format!("{} \"{}\" in {}", action.as_str(), live_name, app_label(&target.window));
-            if let Some(p) = e.confirm_always(confirmed, "desktop_control", &pinned, summary, reason) {
+            let row = if before.row.trim().is_empty() || same_name(&before.row, &live_name) {
+                String::new()
+            } else {
+                format!(" of \"{}\"", crate::host::truncate(&before.row, 80))
+            };
+            let typed = entered.map(|t| format!(": {t}")).unwrap_or_default();
+            let summary = format!("{} \"{}\"{row} in {}{typed}", action.as_str(), live_name, app_label(&target.window));
+            if let Some(p) = e.confirm_always(confirmed, "desktop_control", &pinned, summary, hold.reason) {
                 return Ok(p);
             }
         }
@@ -565,7 +624,10 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
     }
 
     let verifier = Verifier::new(action, text.as_deref(), before.clone());
-    let verdict = verify(e, &req, &verifier, generation)?;
+    let check = ElementRequest { expect: entered.map(str::to_string), context: false, ..req };
+    let verdict = verify(e, &check, &verifier, generation)?;
+    // the app never answered: it may still press the control later
+    let unsure = reply.method == crate::uia::NO_ANSWER && !matches!(verdict, Verdict::Verified(_));
     let key = MapKey::for_window(&target.window).kv_key();
     let alias = a.any_str(&["name", "element", "target", "label", "query"]).unwrap_or_default();
     let now = kratos_core::unix_secs();
@@ -576,7 +638,7 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
                 ((), n > 0)
             });
         }
-        _ if target.locator.is_usable() => with_map(e, &key, |m| {
+        _ if target.locator.is_usable() && !unsure => with_map(e, &key, |m| {
             m.record(&alias, &target.locator, now);
             ((), true)
         }),
@@ -585,6 +647,7 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
 
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     let (ok, verified, note) = match &verdict {
+        _ if unsure => (true, false, "the app has not answered yet, so I cannot tell whether it worked".to_string()),
         Verdict::Verified(why) => (true, true, why.clone()),
         Verdict::Unverified => (true, false, "no visible change yet".to_string()),
         Verdict::Failed(why) => (false, false, why.clone()),
@@ -615,7 +678,7 @@ mod tests {
     use crate::host::PlatformHooks;
     use crate::uia::{pat, RawElement, RawTree, UiEvents, UiTarget};
     use serde_json::{json, Value};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// A mock UIA backend: a little mail window whose elements react to
@@ -628,6 +691,8 @@ mod tests {
         walks: AtomicU64,
         foreground: Mutex<i64>,
         acted: Mutex<Vec<Value>>,
+        takes_focus: AtomicBool,
+        row: Mutex<String>,
     }
 
     fn el(index: u32, role: &str, name: &str, x: i32, patterns: u16) -> RawElement {
@@ -655,6 +720,8 @@ mod tests {
                 walks: AtomicU64::new(0),
                 foreground: Mutex::new(77),
                 acted: Mutex::new(Vec::new()),
+                takes_focus: AtomicBool::new(true),
+                row: Mutex::new(String::new()),
             })
         }
 
@@ -722,6 +789,8 @@ mod tests {
                             toggle: e.toggle,
                             rect: e.rect,
                             process_id: 9,
+                            focused: self.takes_focus.load(Ordering::SeqCst),
+                            row: self.row.lock().unwrap().clone(),
                             events: self.events(),
                             ..Default::default()
                         },
@@ -931,6 +1000,53 @@ mod tests {
         assert!(m.calls().contains(&"ui_act".to_string()));
         let discard = e.invoke("desktop_control", &json!({"op": "ui_act", "name": "discard draft"}));
         assert!(discard.needs_confirmation || discard.summary.contains("confirmation card"), "{}", discard.summary);
+    }
+
+    #[test]
+    fn a_field_without_the_keyboard_gets_no_keys() {
+        let (_d, e, m) = engine();
+        assert!(e.invoke("desktop_control", &json!({"op": "ui_snapshot"})).ok);
+        let id = |name: &str| e.uia.last().unwrap().items.iter().find(|i| i.name == name).unwrap().id;
+        let fill = json!({"op": "ui_act", "id": id("Attach"), "action": "set_value", "text": "x"});
+        m.takes_focus.store(false, Ordering::SeqCst);
+        let out = e.invoke("desktop_control", &fill);
+        assert!(!out.ok && out.summary.contains("did not take the keyboard"), "{}", out.summary);
+        let keys = |m: &UiMock| m.acted.lock().unwrap().iter().filter(|a| a["type"] == "type" || a["type"] == "hotkey").count();
+        assert_eq!(keys(&m), 0, "no Ctrl+A into whatever has the keyboard");
+        m.takes_focus.store(true, Ordering::SeqCst);
+        e.effects.observed();
+        assert!(e.invoke("desktop_control", &fill).ok);
+        assert_eq!(keys(&m), 2);
+    }
+
+    #[test]
+    fn a_confirmed_button_that_moved_to_another_row_is_not_pressed() {
+        let (_d, e, m) = engine();
+        *m.row.lock().unwrap() = "Invoice March".into();
+        assert!(e.invoke("desktop_control", &json!({"op": "ui_act", "name": "discard draft"})).needs_confirmation);
+        let pending = e.ctx.gate.pending().unwrap();
+        assert!(pending.summary.contains("Invoice March"), "{}", pending.summary);
+        let pressed = |m: &UiMock| m.calls().iter().filter(|c| *c == "ui_act").count();
+        *m.row.lock().unwrap() = "Contract".into();
+        let out = e.execute_ticket_action(&pending.action).unwrap();
+        assert!(!out.ok && out.summary.contains("another row"), "{}", out.summary);
+        *m.row.lock().unwrap() = "Invoice March".into();
+        m.elements.lock().unwrap()[5].name = "Pay".into();
+        let out = e.execute_ticket_action(&pending.action).unwrap();
+        assert!(!out.ok, "{}", out.summary);
+        assert_eq!(pressed(&m), 0);
+        m.elements.lock().unwrap()[5].name = "Discard draft".into();
+        assert!(e.execute_ticket_action(&pending.action).unwrap().ok);
+        assert_eq!(pressed(&m), 1);
+    }
+
+    #[test]
+    fn two_equal_names_are_a_question_not_a_guess() {
+        let (_d, e, m) = engine();
+        m.elements.lock().unwrap().push(el(6, "button", "Attach", 600, 0));
+        let out = e.invoke("desktop_control", &json!({"op": "ui_act", "name": "attach"}));
+        assert!(!out.ok && out.summary.contains("which one"), "{}", out.summary);
+        assert!(m.acted.lock().unwrap().is_empty());
     }
 
     #[test]

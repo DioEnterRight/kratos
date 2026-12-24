@@ -98,6 +98,9 @@ pub struct Surface {
     /// One of KRATOS's own windows.
     #[serde(default)]
     pub kratos: bool,
+    /// Left, top, width, height in desktop pixels.
+    #[serde(default)]
+    pub rect: [i32; 4],
 }
 
 /// The control under the pointer or with the keyboard.
@@ -484,6 +487,9 @@ fn judge_chord(c: &Chord, shown: &str, scene: &Scene) -> Verdict {
     if place == Place::Files && ((c.plain() && c.only(VK_DELETE)) || (c.ctrl && c.only(u16::from(b'D')))) {
         return confirm(Risk::Reversible, format!("{shown} moves the selected files to the Recycle Bin."));
     }
+    if place == Place::Files && c.is_enter() && opens_the_unknown(scene) {
+        return confirm(Risk::Command, "Enter opens the selected file, which may be a program.");
+    }
     if c.is_enter() && !c.shift {
         if let Some(hold) = window.sensitive() {
             return Verdict::Confirm(hold);
@@ -567,6 +573,11 @@ pub fn judge(action: &Action, scene: &Scene) -> Verdict {
     }
 }
 
+/// Explorer hides extensions, so a remote caller may be opening a program.
+fn opens_the_unknown(scene: &Scene) -> bool {
+    is_remote(scene.origin) && scene.control.is_none_or(|c| !c.name.contains('.'))
+}
+
 fn judge_press(button: Button, double: bool, scene: &Scene) -> Verdict {
     if let Some(w) = scene.window {
         match w.place() {
@@ -576,6 +587,9 @@ fn judge_press(button: Button, double: bool, scene: &Scene) -> Verdict {
             Place::Files if double => {
                 if let Some(c) = scene.control.filter(|c| crate::safety::looks_like_executable_payload(&c.name)) {
                     return confirm(Risk::Command, format!("A double click runs \"{}\".", clip(&c.name)));
+                }
+                if opens_the_unknown(scene) {
+                    return confirm(Risk::Command, "A double click opens a file, which may be a program.");
                 }
             }
             _ => {}
@@ -950,9 +964,18 @@ fn why(risk: Risk, name: &str) -> String {
     format!("\"{}\" {what}.", clip(name))
 }
 
+/// A label without the shortcut menus print behind it: `Delete\tDel`, `Format (Alt+D)`.
+fn without_shortcut(name: &str) -> &str {
+    let name = name.split('\t').next().unwrap_or("").trim_end();
+    match name.rfind('(') {
+        Some(at) if at > 0 && name.ends_with(')') && name[at..].contains('+') => &name[..at],
+        _ => name,
+    }
+}
+
 /// Why pressing something called `name` needs the owner, whatever it is part of.
 pub fn label_hold(name: &str) -> Option<Hold> {
-    let words = label_words(name);
+    let words = label_words(without_shortcut(name));
     if words.is_empty() {
         return None;
     }
@@ -1125,7 +1148,7 @@ mod tests {
     }
 
     fn window(process: &str, class: &str, title: &str) -> Surface {
-        Surface { hwnd: 7, process: process.into(), class: class.into(), title: title.into(), kratos: false }
+        Surface { hwnd: 7, process: process.into(), class: class.into(), title: title.into(), ..Surface::default() }
     }
 
     fn on(action: &Action, w: &Surface, origin: Origin) -> Verdict {
@@ -1290,6 +1313,7 @@ mod tests {
             "Search",
             "Blog post settings",
             "Merge cells",
+            "Format (Alt+D) painter",
             "Order history",
             "Allow list",
             "खोजें",

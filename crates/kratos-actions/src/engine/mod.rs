@@ -21,6 +21,7 @@ mod connectors;
 mod custom_api;
 mod desktop;
 mod draw;
+mod input_gate;
 mod knowledge;
 mod phone;
 mod phone_gate;
@@ -627,6 +628,9 @@ impl CapabilityEngine {
                 needs_confirmation: false,
             },
         };
+        if out.ok && input_gate::reads_outside(cap.id, &args) {
+            self.ctx.gate.note_untrusted();
+        }
         if captcha_check(cap.id, &args) && kratos_core::autopilot::captcha_in(&observed_text(&out)) {
             self.pause_for_captcha(&mut out);
         }
@@ -1018,6 +1022,40 @@ mod tests {
         // High-stakes: shell commands still need the local confirmation.
         let shell = e.invoke("system_command", &json!({"command": "echo hi"}));
         assert!(shell.needs_confirmation);
+    }
+
+    #[test]
+    fn autopilot_skips_nothing_right_after_reading_somebody_elses_text() {
+        use kratos_core::autopilot::{enter, Origin};
+        let (_d, e, _m) = super::test_support::mock_engine();
+        e.ctx.gate.set_autopilot(true);
+        let _voice = enter(Origin::Voice);
+        let forget = || {
+            let id = e.ctx.memory.remember("temporary note", "note", "test", 0.5).unwrap();
+            e.invoke("cerebro_memory", &json!({"op": "forget", "id": id}))
+        };
+        assert!(!forget().needs_confirmation);
+        e.ctx.gate.note_untrusted();
+        assert!(forget().needs_confirmation, "the page may be what is asking");
+        for (id, args, outside) in [
+            ("web_search", json!({"query": "x"}), true),
+            ("web_search", json!({"op": "open", "query": "x"}), false),
+            ("web_autopilot", json!({"op": "read"}), true),
+            ("connectors", json!({"op": "call", "tool": "x"}), true),
+            ("connectors", json!({"op": "list"}), false),
+            ("system_monitor", json!({}), false),
+        ] {
+            assert_eq!(super::input_gate::reads_outside(id, &args), outside, "{id} {args}");
+        }
+    }
+
+    #[test]
+    fn a_card_after_a_hard_stop_is_an_error_not_a_question() {
+        let (_d, e, _m) = super::test_support::mock_engine();
+        e.ctx.gate.hard_stop();
+        let out = e.file_confirmation("open_app", &json!({}), "Late".into(), "test".into());
+        assert!(!out.ok && !out.needs_confirmation && out.summary.contains("Hard stop"), "{}", out.summary);
+        assert_eq!(e.ctx.gate.mode(), kratos_core::SafetyMode::Stopped);
     }
 
     #[test]

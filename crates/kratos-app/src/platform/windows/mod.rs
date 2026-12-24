@@ -116,10 +116,12 @@ fn wait(ms: u64) -> Result<()> {
     }
 }
 
-/// Execute one `kratos_core::Action`. The capability engine has already
-/// applied the destructive-action confirmation rules before calling this.
+/// Execute one `kratos_core::Action`. The capability engine has asked the
+/// safety gate and approved this thread; without that approval only what
+/// needs no hold runs ([`input::permit`]).
 fn act(base: &PortableHooks, raw: &Value) -> Result<Value> {
     let action: Action = serde_json::from_value(raw.clone()).map_err(|e| KratosError::Denied(format!("invalid action: {e}")))?;
+    input::permit(&action)?;
     let summary = match action {
         Action::Move { x, y } => {
             let ms = input::move_to(x, y, true)?;
@@ -257,8 +259,16 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             let title = arg.get("title").and_then(Value::as_str).unwrap_or("active");
             let operation = require_str(arg, "operation")?;
             let zone = arg.get("zone").and_then(Value::as_str);
-            Ok(json!({ "summary": windows_mgmt::control(title, operation, zone)? }))
+            let summary = match arg.get("hwnd").and_then(Value::as_i64).filter(|h| *h != 0) {
+                Some(hwnd) => windows_mgmt::control_hwnd(hwnd, title, operation, zone)?,
+                None => windows_mgmt::control(title, operation, zone)?,
+            };
+            Ok(json!({ "summary": summary }))
         }
+        "input_target" => windows_mgmt::input_target(arg),
+        "focus_hwnd" => windows_mgmt::focus_hwnd(arg.get("hwnd").and_then(Value::as_i64).unwrap_or(0)),
+        "find_window" => windows_mgmt::find_window(arg.get("title").and_then(Value::as_str).unwrap_or("active")),
+        "front_monitor" => Ok(json!({ "index": windows_mgmt::front_monitor() })),
         "monitors" => Ok(json!(windows_mgmt::monitors())),
         "tile_all" => windows_mgmt::tile_all(arg.get("layout").and_then(Value::as_str).unwrap_or("grid")),
         "act" => act(base, arg),
@@ -285,9 +295,18 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             Ok(json!({ "rect": [area.x, area.y, area.w, area.h], "grid": grid }))
         }
         "ocr" => {
+            // the screen of the window the owner works in, unless one is named
+            let index = arg.get("monitor").and_then(Value::as_u64).map_or_else(windows_mgmt::front_monitor, |i| i as usize);
             // No cursor: it would hide the text under it.
-            let frame = capture::capture_primary(false)?;
-            ocr::recognize_bgra(&frame.bgra, frame.width, frame.height)
+            let frame = capture::capture_monitor(index, false)?;
+            let mut read = ocr::recognize_bgra(&frame.bgra, frame.width, frame.height)?;
+            if let Value::Object(map) = &mut read {
+                // boxes are inside this frame; add the origin for desktop pixels
+                let (x, y) = windows_mgmt::monitor_origin(index);
+                map.insert("monitor".into(), json!(index));
+                map.insert("origin".into(), json!([x, y]));
+            }
+            Ok(read)
         }
         "camera_devices" => Ok(json!({ "devices": camera::devices()? })),
         "wlan_scan" => wlan::scan(),

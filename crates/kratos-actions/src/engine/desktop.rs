@@ -70,6 +70,10 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
                     "invalid action ({err}); expected an object with a `type` such as click, type, hotkey or focus_window"
                 ))
             })?;
+            if let Action::CloseWindow { title } = &action {
+                return super::input_gate::close_window(e, a.0, title, confirmed);
+            }
+            let _window = super::input_gate::pinned(e, a.0, &action, confirmed)?;
             run_action_for(e, action, confirmed, target)
         }
         "move" => {
@@ -147,17 +151,7 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
                 .any_str(&["title", "window", "app"])
                 .or_else(|| a.query())
                 .ok_or_else(|| KratosError::Denied("`title` is required".into()))?;
-            if let Some(p) = e.confirm(
-                confirmed,
-                "desktop_control",
-                a.0,
-                format!("Close window \"{title}\""),
-                format!("Closing \"{title}\" may discard unsaved work."),
-            ) {
-                return Ok(p);
-            }
-            let msg = hooks.window_control(&title, "close", None)?;
-            outcome(sentence_of(&msg), json!({ "title": title }))
+            super::input_gate::close_window(e, a.0, &title, confirmed)
         }
         "tile" | "snap" => {
             let title = a.any_str(&["title", "window", "app"]).unwrap_or_else(|| "active".into());
@@ -233,27 +227,11 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
             )));
         }
     }
-    let gate: Option<(String, bool)> = match &action {
-        Action::Shell { .. } => Some((
-            kratos_core::safety::destructive_reason(&action)
-                .unwrap_or_else(|| "Shell commands always run behind a local confirmation.".into()),
-            true,
-        )),
-        Action::OpenApp { app, .. } => kratos_core::safety::destructive_reason(&action).or_else(|| launch_risk(app)).map(|r| (r, true)),
-        Action::FileDelete { permanent: true, .. } => kratos_core::safety::destructive_reason(&action).map(|r| (r, true)),
-        _ => kratos_core::safety::destructive_reason(&action).map(|r| (r, false)),
-    };
-    if let Some((reason, always)) = gate {
-        let args = json!({ "op": "act", "action": action });
-        let pending = if always {
-            e.confirm_always(confirmed, "desktop_control", &args, action.summary(), reason)
-        } else {
-            e.confirm(confirmed, "desktop_control", &args, action.summary(), reason)
-        };
-        if let Some(p) = pending {
-            return Ok(p);
-        }
+    if let Some(card) = super::input_gate::pass(e, &action, confirmed, target)? {
+        return Ok(card);
     }
+    // the motor asks the gate once more and sends only what passed here
+    let _approved = kratos_core::gate::approve();
     // An input that showed no effect is not sent again until someone looked.
     let checked = crate::effect::verifies(&action);
     if checked {
@@ -1453,8 +1431,9 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     match a.op("describe").as_str() {
         "capture" | "screenshot" => {
             // a named display is captured itself (never the primary relabelled)
-            let obs = match a.u64("monitor") {
-                Some(i) => hooks.capture_monitor(i as usize)?,
+            let monitor = a.u64("monitor").map(|i| i as usize).or_else(|| super::input_gate::front_monitor(e));
+            let obs = match monitor {
+                Some(i) => hooks.capture_monitor(i)?,
                 None => hooks.capture_screen()?,
             };
             if obs.png.is_empty() {
@@ -1470,13 +1449,18 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "ocr" | "read" | "text" => {
-            let v = hooks.ocr_screen()?;
+            let v = match a.u64("monitor") {
+                Some(i) => hooks.system_control("ocr", &json!({ "monitor": i }))?,
+                None => hooks.ocr_screen()?,
+            };
+            // which screen was read, when it is not the first one
+            let screen = v.get("monitor").and_then(Value::as_u64).filter(|i| *i > 0).map(|i| format!(" {}", i + 1)).unwrap_or_default();
             let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
             outcome(
                 if text.trim().is_empty() {
                     "I don't see any readable text on screen.".into()
                 } else {
-                    format!("On screen: {}", truncate(&text, 900))
+                    format!("On screen{screen}: {}", truncate(&text, 900))
                 },
                 v,
             )
@@ -1488,8 +1472,9 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 .unwrap_or_else(|| "What is on this screen? Mention the active app and anything that needs attention.".into());
             let vision = e.vision.read().ok().and_then(|v| v.clone());
             if let Some(brain) = vision {
-                let obs = match a.u64("monitor") {
-                    Some(i) => hooks.capture_monitor(i as usize),
+                let monitor = a.u64("monitor").map(|i| i as usize).or_else(|| super::input_gate::front_monitor(e));
+                let obs = match monitor {
+                    Some(i) => hooks.capture_monitor(i),
                     None => hooks.capture_screen(),
                 };
                 if let Ok(obs) = obs {
@@ -1501,7 +1486,11 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             }
             // Local path: OCR plus the active window.
             let active = hooks.active_window().ok().flatten();
-            match hooks.ocr_screen() {
+            let read = match a.u64("monitor") {
+                Some(i) => hooks.system_control("ocr", &json!({ "monitor": i })),
+                None => hooks.ocr_screen(),
+            };
+            match read {
                 Ok(v) => {
                     let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let app = active
