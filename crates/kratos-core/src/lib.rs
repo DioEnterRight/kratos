@@ -5,6 +5,7 @@
 
 pub mod agent_pointer;
 pub mod announce;
+pub mod appearance;
 pub mod autopilot;
 pub mod config;
 pub mod connectors;
@@ -17,6 +18,8 @@ pub mod memview;
 pub mod moments;
 pub mod persona;
 pub mod phone;
+pub mod phrases;
+pub mod presence;
 pub mod proactive;
 pub mod reasoning;
 pub mod safety;

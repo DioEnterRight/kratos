@@ -29,6 +29,9 @@ mod learned;
 mod memory;
 mod moments;
 pub mod orb;
+mod presence;
+#[cfg(test)]
+mod render_tests;
 mod routines;
 mod settings;
 mod state;
@@ -38,6 +41,7 @@ mod ui;
 mod voicelock;
 mod wake;
 mod wakefx;
+mod words;
 
 use crate::link::{HudCommand, HudLink};
 use anyhow::{anyhow, Context};
@@ -76,6 +80,8 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(380);
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     Wake,
+    /// Another process (the installer) asked KRATOS to quit.
+    Quit,
 }
 
 /// Frame interval for the given pacing inputs (pure, unit-tested): full rate
@@ -250,6 +256,8 @@ struct App {
     config: Arc<KratosConfig>,
     start_minimized: bool,
     state: HudState,
+    /// The caption choices as last written to disk.
+    kept_appearance: kratos_core::appearance::Appearance,
     gfx: Option<Gfx>,
     orb: Option<OrbOverlay>,
     /// Rebuilds the renderers after a lost GPU device.
@@ -296,6 +304,14 @@ struct App {
     moments: moments::MomentsOverlay,
 }
 
+/// Where the caption and density choices are kept (tests keep nothing).
+fn appearance_store(_config: &KratosConfig) -> anyhow::Result<std::path::PathBuf> {
+    anyhow::ensure!(!cfg!(test), "no store in tests");
+    let dir = kratos_core::config::user_data_dir();
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join("appearance.json"))
+}
+
 impl App {
     fn new(link: HudLink) -> Self {
         let HudLink { events, bus, gate, commands, config, info, initial_mode, minimized, speak_replies } = link;
@@ -308,6 +324,11 @@ impl App {
         state.configure(Prefs::from_config(&config));
         state.speak_replies = speak_replies;
         state.line.focused = true;
+        if let Some(kept) = appearance_store(&config).ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok())
+        {
+            state.presence.appearance = kept;
+        }
+        let kept_appearance = state.presence.appearance;
         let now = Instant::now();
         Self {
             events,
@@ -317,6 +338,7 @@ impl App {
             config,
             start_minimized: minimized,
             state,
+            kept_appearance,
             gfx: None,
             recovery: gpu::Recovery::default(),
             orb: None,
@@ -516,6 +538,7 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             self.moments.observe(&event);
             if let KratosEvent::AgentPointer { seq, x, y, kind, label } = event {
+                self.state.presence.target = Some(([x, y], self.state.now));
                 match self.ghost.as_mut() {
                     Some(g) => g.push(&ghost::PointerEvent { seq, at: [x, y], kind, label }),
                     // nobody draws it: never hold the input back
@@ -678,7 +701,7 @@ impl App {
                 }
                 Effect::Copy(text) => {
                     if !clipboard_set(&text) {
-                        self.state.push_toast(ToastLevel::Warning, "Clipboard unavailable");
+                        self.state.push_toast(ToastLevel::Warning, "Couldn't reach the clipboard.");
                     }
                 }
             }
@@ -890,6 +913,7 @@ impl App {
         }
         self.frame_index += 1;
         let look = self.look(dt);
+        self.keep_appearance();
         let Some(gfx) = self.gfx.as_mut() else { return };
         let surface_texture = match gfx.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -908,6 +932,7 @@ impl App {
         let view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
         gfx.renderer.set_wing_size(&gfx.device, self.layout.wings[0].tex);
         gfx.text.clear();
+        self.layout.detail.density = self.state.density();
         ui::build(&self.state, &self.layout, &mut gfx.text, &mut self.cache, &mut self.frame, &self.clock, &look, &mut self.out);
         gfx.renderer.render(&gfx.device, &gfx.queue, &view, &self.frame, &mut gfx.text);
         gfx.window.pre_present_notify();
@@ -949,6 +974,8 @@ impl App {
         };
         let (Some(orb), Some(gfx)) = (self.orb.as_mut(), self.gfx.as_ref()) else { return };
         orb.set_panel_info(info);
+        orb.set_pill(presence::pill(&self.state));
+        orb.set_tasks(self.state.presence.orbit(self.state.now));
         if let Err(err) = orb.frame(&gfx.device, &gfx.queue, &input) {
             tracing::warn!("orb frame failed: {err:#}");
         }
@@ -1068,11 +1095,22 @@ impl App {
         if let Some(orb) = self.orb.as_mut() {
             orb.abort_confirm_hold();
         }
-        self.state.push_toast(ToastLevel::Warning, "Confirmation needs a physical press");
+        self.state.push_toast(ToastLevel::Warning, "Approve with your own mouse or keyboard.");
         self.request_redraw();
     }
 
     /// An injected press while a hold is in progress aborts the hold.
+    /// Write the owner's caption and density choices when they change.
+    fn keep_appearance(&mut self) {
+        let now = self.state.presence.appearance;
+        if now != self.kept_appearance {
+            self.kept_appearance = now;
+            if let Err(err) = appearance_store(&self.config).and_then(|path| Ok(std::fs::write(path, serde_json::to_vec(&now)?)?)) {
+                tracing::warn!("could not keep the caption choices: {err:#}");
+            }
+        }
+    }
+
     fn guard_hold(&mut self) {
         let holding = self.state.confirm.as_ref().is_some_and(|c| c.holding())
             || self.state.settings.memory.holding()
@@ -1262,8 +1300,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            // the same way out as the orb's Quit, so the cursor comes back
+            UserEvent::Quit => self.quit(event_loop),
             UserEvent::Wake => {
                 if self.drain_events() {
                     self.request_redraw();
@@ -1386,9 +1426,38 @@ fn ghost_monitors(event_loop: &ActiveEventLoop) -> Vec<ghost::Monitor> {
         .collect()
 }
 
+/// Quit when the registered message `KRATOS.Quit` is posted to our window
+/// (class "KratosHud"): the installer uses it to close KRATOS gracefully.
+#[cfg(target_os = "windows")]
+fn listen_for_quit(
+    builder: &mut winit::event_loop::EventLoopBuilder<UserEvent>,
+    proxy: Arc<std::sync::OnceLock<winit::event_loop::EventLoopProxy<UserEvent>>>,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, MSG};
+    use winit::platform::windows::EventLoopBuilderExtWindows as _;
+    let name: Vec<u16> = "KRATOS.Quit\0".encode_utf16().collect();
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+    let quit = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+    builder.with_msg_hook(move |msg| {
+        // SAFETY: winit passes a pointer to the MSG it has just retrieved.
+        let asked = quit != 0 && unsafe { (*msg.cast::<MSG>()).message } == quit;
+        if asked {
+            if let Some(proxy) = proxy.get() {
+                let _ = proxy.send_event(UserEvent::Quit);
+            }
+        }
+        asked
+    });
+}
+
 /// Open the HUD window and block until it closes. Sends [`HudCommand::Quit`] on exit.
 pub fn run(link: HudLink) -> anyhow::Result<()> {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build().context("cannot start the window event loop")?;
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    let quit_proxy = Arc::new(std::sync::OnceLock::new());
+    #[cfg(target_os = "windows")]
+    listen_for_quit(&mut builder, quit_proxy.clone());
+    let event_loop = builder.build().context("cannot start the window event loop")?;
+    let _ = quit_proxy.set(event_loop.create_proxy());
     let proxy = Mutex::new(event_loop.create_proxy());
     link.bus.set_waker(Arc::new(move || {
         if let Ok(proxy) = proxy.lock() {
@@ -1517,7 +1586,8 @@ fn render_png(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut renderer = Renderer::new(&device, format, width, height, particles);
     let mut text = TextRenderer::new(&device, &queue, format, 1);
-    let layout = Layout::compute(width as f32, height as f32, snapshot_scale(width, height));
+    let mut layout = Layout::compute(width as f32, height as f32, snapshot_scale(width, height));
+    layout.detail.density = state.density();
     renderer.set_wing_size(&device, layout.wings[0].tex);
     let clock = ClockText::now();
     let mut cache = TextCache::default();

@@ -1549,9 +1549,12 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     match a.op("describe").as_str() {
         "capture" | "screenshot" => {
             // a named display is captured itself (never the primary relabelled)
-            let obs = match a.u64("monitor") {
-                Some(i) => hooks.capture_monitor(i as usize)?,
-                None => hooks.capture_screen()?,
+            let obs = {
+                let _eye = e.ctx.bus.looking();
+                match a.u64("monitor") {
+                    Some(i) => hooks.capture_monitor(i as usize)?,
+                    None => hooks.capture_screen()?,
+                }
             };
             if obs.png.is_empty() {
                 return Err(KratosError::Backend("the capture returned no image".into()));
@@ -1566,7 +1569,10 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "ocr" | "read" | "text" => {
-            let v = hooks.ocr_screen()?;
+            let v = {
+                let _eye = e.ctx.bus.looking();
+                hooks.ocr_screen()?
+            };
             let text = v.get("text").and_then(Value::as_str).unwrap_or("").to_string();
             outcome(
                 if text.trim().is_empty() {
@@ -1584,9 +1590,12 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 .unwrap_or_else(|| "What is on this screen? Mention the active app and anything that needs attention.".into());
             let vision = e.vision.read().ok().and_then(|v| v.clone());
             if let Some(brain) = vision {
-                let obs = match a.u64("monitor") {
-                    Some(i) => hooks.capture_monitor(i as usize),
-                    None => hooks.capture_screen(),
+                let obs = {
+                    let _eye = e.ctx.bus.looking();
+                    match a.u64("monitor") {
+                        Some(i) => hooks.capture_monitor(i as usize),
+                        None => hooks.capture_screen(),
+                    }
                 };
                 if let Ok(obs) = obs {
                     let png = downscale_png(&obs.png, 1600).unwrap_or(obs.png);
@@ -1597,7 +1606,11 @@ fn look(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             }
             // Local path: OCR plus the active window.
             let active = hooks.active_window().ok().flatten();
-            match hooks.ocr_screen() {
+            let read = {
+                let _eye = e.ctx.bus.looking();
+                hooks.ocr_screen()
+            };
+            match read {
                 Ok(v) => {
                     let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
                     let app = active

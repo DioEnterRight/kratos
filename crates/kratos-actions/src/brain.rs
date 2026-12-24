@@ -20,6 +20,7 @@
 use crate::intent::{self, Intent, IntentContext};
 use base64::Engine as _;
 use kratos_core::config::{BrainConfig, KratosConfig};
+use kratos_core::presence::Issue;
 use kratos_core::{KratosError, Result, Secrets};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -176,6 +177,22 @@ fn tidy_temperature(t: f32) -> Value {
 /// auth or quota) rather than a final answer?
 fn retriable(err: &KratosError) -> bool {
     matches!(err, KratosError::Backend(_) | KratosError::NotConfigured(_))
+}
+
+/// Which thing to tell the owner about a failed model call; `None` for faults
+/// that pass by themselves (a busy minute, a server error).
+fn classify_trouble(err: &KratosError) -> Option<Issue> {
+    let text = err.to_string().to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&[NOT_RUNNING, NOT_INSTALLED]) {
+        Some(Issue::LocalModel)
+    } else if has(&["401", "403", "api key not valid", "invalid api key", "api_key_invalid", "permission_denied"]) {
+        Some(Issue::BadKey)
+    } else if has(&["unreachable", "error sending request", "dns", "connect error", "failed to lookup", "network"]) {
+        Some(Issue::Offline)
+    } else {
+        None
+    }
 }
 
 /// Phrases of the two local-server states that will not fix themselves.
@@ -372,6 +389,12 @@ const QUOTA_WAIT: Duration = Duration::from_secs(300);
 
 /// Marker the fallback chain looks for to tell the owner about a used-up limit.
 const QUOTA_USED_UP: &str = "limit is used up";
+
+/// Whether a limit that returns in `left` is the day's quota: hours away, or
+/// back at midnight Pacific even when that is only minutes from now.
+fn is_day_quota(left: Duration, now: chrono::DateTime<chrono::Utc>) -> bool {
+    left >= Duration::from_secs(3600) || left.abs_diff(until_pacific_midnight(now)) <= Duration::from_secs(90)
+}
 
 /// Seconds until the next midnight Pacific time, when Gemini's daily quotas
 /// reset (US daylight saving: second Sunday of March to first of November).
@@ -1514,6 +1537,7 @@ impl Brain for OfflineBrain {
             Intent::Halt => (format!("Hard stop engaged, {}.", self.ctx.address), Vec::new()),
             Intent::Stop => ("Stopped.".to_string(), Vec::new()),
             Intent::Feedback => ("Noted.".to_string(), Vec::new()),
+            Intent::Appearance(_) => ("Done.".to_string(), Vec::new()),
             Intent::Resume => (format!("Controls released, {}.", self.ctx.address), Vec::new()),
             Intent::None => (NO_BRAIN.to_string(), Vec::new()),
         };
@@ -1541,6 +1565,8 @@ pub struct FallbackBrain {
     trouble: Mutex<Vec<Option<&'static str>>>,
     /// The owner has been told once since a model last answered.
     quota_told: AtomicBool,
+    /// Why the last model call fell back, until a model answers again.
+    issue: Mutex<Option<Issue>>,
     /// `brain.expert_model`, tried first on hard turns, and when it may be
     /// tried again after a failure.
     expert: RwLock<Option<Arc<dyn Brain>>>,
@@ -1558,8 +1584,36 @@ impl FallbackBrain {
             quota_until: Mutex::new(vec![None; n]),
             trouble: Mutex::new(vec![None; n]),
             quota_told: AtomicBool::new(false),
+            issue: Mutex::new(None),
             expert: RwLock::new(None),
             expert_down: Mutex::new(None),
+        }
+    }
+
+    /// What the owner should know about the model chain right now: no model
+    /// at all, a used-up quota with no sibling left, or why the last call fell
+    /// back. Empty while a model answers.
+    pub fn health(&self) -> Vec<Issue> {
+        if !self.chain().iter().any(|b| !b.label().starts_with("offline")) {
+            return vec![Issue::NoKey];
+        }
+        let mut issues = Vec::new();
+        if !self.has_language_model() {
+            let now = Instant::now();
+            let soonest = self.quota_until.lock().ok().and_then(|q| q.iter().flatten().filter(|t| **t > now).min().copied());
+            if let Some(until) = soonest {
+                issues.push(Issue::Quota { until_unix: Some(kratos_core::unix_secs() + (until - now).as_secs() as i64) });
+            }
+        }
+        if let Some(issue) = self.issue.lock().ok().and_then(|t| t.clone()) {
+            issues.push(issue);
+        }
+        issues
+    }
+
+    fn set_issue(&self, issue: Option<Issue>) {
+        if let Ok(mut slot) = self.issue.lock() {
+            *slot = issue;
         }
     }
 
@@ -1617,6 +1671,7 @@ impl FallbackBrain {
             *trouble = vec![None; n];
         }
         self.quota_told.store(false, Ordering::Relaxed);
+        self.set_issue(None);
         if let (Ok(mut mine), Ok(mut down)) = (self.expert.write(), self.expert_down.lock()) {
             *mine = other.expert.read().ok().and_then(|e| e.clone());
             *down = None;
@@ -1691,8 +1746,11 @@ impl FallbackBrain {
         };
         if !self.quota_told.swap(true, Ordering::Relaxed) || unanswered {
             let left = until - now;
-            let what =
-                if left >= Duration::from_secs(3600) { "Today's Gemini limit is used up." } else { "The Gemini limit is used up for now." };
+            let what = if is_day_quota(left, chrono::Utc::now()) {
+                "Today's Gemini limit is used up."
+            } else {
+                "The Gemini limit is used up for now."
+            };
             let notice = format!("{what} Full answers are back in about {}; basic commands still work.", coarse_wait(left));
             reply.text = format!("{notice} {}", reply.text).trim_end().to_string();
         }
@@ -1785,6 +1843,7 @@ impl Brain for FallbackBrain {
                         self.set_quota(i, None);
                         self.set_trouble(i, None);
                         self.quota_told.store(false, Ordering::Relaxed);
+                        self.set_issue(None);
                     }
                     if let Ok(mut d) = self.down_until.lock() {
                         if let Some(slot) = d.get_mut(i) {
@@ -1802,6 +1861,9 @@ impl Brain for FallbackBrain {
                     self.set_trouble(i, Some(plain_trouble(&err)));
                     if let Some(wait) = quota_wait(&err) {
                         self.set_quota(i, Some(Instant::now() + wait));
+                    }
+                    if let Some(trouble) = classify_trouble(&err) {
+                        self.set_issue(Some(trouble));
                     }
                     if let Ok(mut d) = self.down_until.lock() {
                         if let Some(slot) = d.get_mut(i) {
@@ -2263,6 +2325,14 @@ mod tests {
     }
 
     #[test]
+    fn the_last_hour_of_the_day_is_still_the_day_quota() {
+        let now = "2026-12-24T07:15:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        assert!(is_day_quota(Duration::from_secs(45 * 60), now), "45 minutes before the reset");
+        assert!(!is_day_quota(Duration::from_secs(60), now), "a busy minute is not the day's quota");
+        assert!(is_day_quota(Duration::from_secs(5 * 3600), now));
+    }
+
+    #[test]
     fn daily_quota_waits_until_midnight_pacific() {
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
         // Winter (UTC-8): 20:00 UTC is noon Pacific, twelve hours before reset.
@@ -2625,6 +2695,16 @@ mod tests {
         assert!(brain.last_used().starts_with("offline"));
         assert!(!brain.has_language_model(), "the only model is cooling down");
         assert!(brain.cooldowns()[0].1 > 0);
+    }
+
+    #[test]
+    fn health_says_what_is_wrong_with_the_chain_and_nothing_else() {
+        let offline: Arc<dyn Brain> = Arc::new(OfflineBrain::new(IntentContext::default()));
+        assert_eq!(FallbackBrain::new(vec![offline]).health(), vec![Issue::NoKey]);
+        assert_eq!(classify_trouble(&KratosError::Backend("gemini: 403 API key not valid".into())), Some(Issue::BadKey));
+        assert_eq!(classify_trouble(&KratosError::Backend("error sending request for url".into())), Some(Issue::Offline));
+        assert_eq!(classify_trouble(&KratosError::Backend(not_running("http://127.0.0.1:11434"))), Some(Issue::LocalModel));
+        assert_eq!(classify_trouble(&KratosError::Backend("HTTP 500".into())), None);
     }
 
     #[test]

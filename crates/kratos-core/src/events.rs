@@ -5,6 +5,7 @@
 //! lock-free atomics ([`LiveLevels`]) so a busy voice thread can never flood the
 //! queue. A waker callback lets an idle event loop wake up immediately.
 
+use crate::presence::{Activity, Board, Issue, IssueSource, StepState, TaskView, UpItem};
 use crate::types::{AssistantMode, ConfirmView, SystemSnapshot};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -192,6 +193,30 @@ pub enum KratosEvent {
     Routines {
         view: Box<crate::proactive::RoutinesView>,
     },
+    /// The task in hand with its steps (`None` clears it).
+    Task {
+        task: Option<Box<TaskView>>,
+    },
+    /// One thing KRATOS did, in words, with how it turned out.
+    Activity {
+        item: Activity,
+    },
+    /// Timers, reminders and meetings, soonest first.
+    UpNext {
+        items: Vec<UpItem>,
+    },
+    /// Everything wrong right now, most urgent first (empty: all is well).
+    Health {
+        issues: Vec<Issue>,
+    },
+    /// The screen is being read (`true`) or no longer (`false`).
+    Looking {
+        on: bool,
+    },
+    /// The owner asked for bigger or recoloured captions, or for a denser HUD.
+    Appearance {
+        change: crate::appearance::Change,
+    },
     /// The record of the task just run (updated as steps finish; same `id`).
     Receipt {
         receipt: Box<crate::history::Receipt>,
@@ -315,6 +340,7 @@ pub struct EventBus {
     tx: Sender<KratosEvent>,
     taps: Arc<Mutex<Arc<Taps>>>,
     waker: Arc<Mutex<Option<Waker>>>,
+    board: Arc<Mutex<Board>>,
     pub levels: Arc<LiveLevels>,
 }
 
@@ -322,7 +348,7 @@ impl EventBus {
     /// Create a bus and the receiver the HUD (or a CLI printer) drains.
     pub fn channel() -> (Self, Receiver<KratosEvent>) {
         let (tx, rx) = channel();
-        (Self { tx, taps: Arc::default(), waker: Arc::default(), levels: Arc::new(LiveLevels::default()) }, rx)
+        (Self { tx, taps: Arc::default(), waker: Arc::default(), board: Arc::default(), levels: Arc::default() }, rx)
     }
 
     /// A bus whose receiver is dropped: every event is discarded. Used by
@@ -381,6 +407,82 @@ impl EventBus {
 
     pub fn confirm(&self, pending: Option<ConfirmView>) {
         self.emit(KratosEvent::Confirm { pending });
+    }
+
+    /// Change the board and emit what it says changed. The lock is held while
+    /// sending so two threads can never deliver stale state after fresh state.
+    fn report<T>(&self, change: impl FnOnce(&mut Board) -> Option<T>, event: impl FnOnce(T) -> KratosEvent) {
+        if let Ok(mut board) = self.board.lock() {
+            if let Some(changed) = change(&mut board) {
+                self.emit(event(changed));
+            }
+        }
+    }
+
+    /// Replace everything `source` knows to be wrong with `issues`.
+    pub fn health(&self, source: IssueSource, issues: Vec<Issue>) {
+        self.report(|b| b.set_health(source, issues), |issues| KratosEvent::Health { issues });
+    }
+
+    /// Timers, reminders and meetings coming up.
+    pub fn up_next(&self, items: Vec<UpItem>) {
+        self.report(|b| b.set_up_next(items), |items| KratosEvent::UpNext { items });
+    }
+
+    fn task_event(task: TaskView) -> KratosEvent {
+        KratosEvent::Task { task: Some(Box::new(task)) }
+    }
+
+    /// A directive started (it shows as a task only once something runs for it).
+    pub fn task_begin(&self, asked: &str) {
+        if let Ok(mut board) = self.board.lock() {
+            board.begin(asked);
+        }
+    }
+
+    /// A step of the current directive is now running.
+    pub fn task_step(&self, label: &str) {
+        self.report(|b| Some(b.step(label)), Self::task_event);
+    }
+
+    /// The step in progress turned out as `state`.
+    pub fn task_settle(&self, label: &str, state: StepState) {
+        self.report(|b| b.settle(label, state), Self::task_event);
+    }
+
+    /// The current directive is over (`stopped`: the owner stopped it).
+    pub fn task_finish(&self, stopped: bool) {
+        self.report(|b| b.finish(stopped), Self::task_event);
+    }
+
+    /// Show a task that carries its own steps (a long-running plan).
+    pub fn task_show(&self, view: TaskView) {
+        self.report(|b| b.show(view), Self::task_event);
+    }
+
+    /// Add one line to the activity list, with what the owner asked for.
+    pub fn activity(&self, sentence: impl Into<String>, outcome: crate::presence::Outcome) {
+        let asked = self.board.lock().map(|b| b.asked().to_string()).unwrap_or_default();
+        let item = Activity { at_unix_ms: crate::unix_ms(), sentence: sentence.into(), asked, outcome };
+        self.emit(KratosEvent::Activity { item });
+    }
+
+    /// The screen is being read until the returned guard is dropped.
+    #[must_use = "dropping the guard ends the screen indicator"]
+    pub fn looking(&self) -> Looking {
+        self.report(|b| b.look(true), |on| KratosEvent::Looking { on });
+        Looking { bus: self.clone() }
+    }
+}
+
+/// Keeps the "looking at your screen" indicator on while it lives.
+pub struct Looking {
+    bus: EventBus,
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        self.bus.report(|b| b.look(false), |on| KratosEvent::Looking { on });
     }
 }
 

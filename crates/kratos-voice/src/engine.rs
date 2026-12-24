@@ -40,6 +40,7 @@ use crate::speaker::Verdict;
 use crate::spectrum::{SpectrumAnalyzer, FFT_SIZE};
 use crate::speech;
 use crate::uplink_lock::{UplinkLock, VoiceLockConfig};
+use kratos_core::presence::{Issue, IssueSource};
 use kratos_core::task::{ActiveTask, TaskStatus};
 use kratos_core::{
     AssistantMode, EventBus, FeedKind, KratosConfig, KratosEvent, SafetyGate, SafetyMode, Secrets, Speaker, ToastLevel, SPECTRUM_BINS,
@@ -181,6 +182,9 @@ pub trait VoiceHost: Send + Sync + 'static {
     /// transcripts, so the host can log the turn (the Live route answers
     /// without going through `handle_utterance`).
     fn on_live_turn(&self, _user: &str, _reply: &str) {}
+
+    /// A live tool call is about to run for the request `_asked` (the task it belongs to).
+    fn tool_turn(&self, _asked: &str) {}
     /// The task the Live route is working on changed (`None`: finished or
     /// stopped). The host keeps it so a restart can tell the user about it.
     fn task_changed(&self, _task: Option<&ActiveTask>) {}
@@ -2005,6 +2009,9 @@ async fn live_link_main(
                                 continue;
                             }
                             calls.running.insert(call_id.clone(), PendingCall { name: name.clone(), key, reply_to: Some(call_id.clone()) });
+                            if !turn_user.trim().is_empty() {
+                                host.tool_turn(turn_user.trim());
+                            }
                             let host = host.clone();
                             let tx = tool_tx.clone();
                             let gone = cancelled.clone();
@@ -3320,6 +3327,7 @@ impl Worker {
     fn mic_lost(&mut self, title: &str, why: String) {
         if self.listen.as_ref().is_none_or(|l| l.one_turn) {
             self.report_error(title, why);
+            self.bus.health(IssueSource::Voice, vec![Issue::MicBlocked]);
             self.stop_listening_now("microphone lost");
             return;
         }
@@ -3332,6 +3340,7 @@ impl Worker {
         // a blip is over before anyone notices; say so when it is not
         if self.mic_tries == 2 {
             self.report_error("Waiting for the microphone", why);
+            self.bus.health(IssueSource::Voice, vec![Issue::MicBlocked]);
         } else {
             tracing::warn!("{title} ({why}); trying again in {} ms", pause.as_millis());
             self.voice_event("waiting for the microphone".into());
@@ -3357,6 +3366,7 @@ impl Worker {
         match opened {
             Ok(()) => {
                 self.capture_failures = 0;
+                self.bus.health(IssueSource::Voice, Vec::new());
                 self.voice_event("listening".into());
             }
             Err(e) => self.mic_lost("Microphone lost", e),
@@ -3642,6 +3652,7 @@ impl Worker {
         if let Err(e) = opened {
             if !system {
                 self.report_error("Microphone unavailable", e);
+                self.bus.health(IssueSource::Voice, vec![Issue::MicBlocked]);
                 return;
             }
             // the platform recognizer opens the microphone itself; only the meters are lost
@@ -3652,6 +3663,7 @@ impl Worker {
             return;
         }
         self.capture_failures = 0;
+        self.bus.health(IssueSource::Voice, Vec::new());
         self.mic_tries = 0;
         self.mic_retry = None;
         self.echo_roll.clear();
@@ -4367,6 +4379,7 @@ impl Worker {
                     link.ready = true;
                 }
                 self.reconnect_at = None;
+                self.bus.health(IssueSource::Voice, Vec::new());
                 self.voice_event(format!("live · {}", short_model(&model)));
                 tracing::info!("voice link ready on {model}");
                 self.ready_model = Some((model.clone(), Instant::now()));
@@ -4726,6 +4739,13 @@ impl Worker {
         }
         let typed = self.turn.typed.take();
         let (user, reply) = self.turn.captions.take();
+        self.bus.task_finish(cut);
+        // "make the text yellow" changes the HUD even when the live model answers it
+        if typed.is_none() {
+            if let Some(change) = kratos_core::appearance::parse(&user) {
+                self.bus.emit(KratosEvent::Appearance { change });
+            }
+        }
         if !user.is_empty() && typed.is_none() {
             self.bus.caption(Speaker::User, user.clone(), false);
         }
@@ -4884,6 +4904,8 @@ impl Worker {
             }
             Some(err) if one_turn && !was_ready && self.reconnect.failures() >= 3 => {
                 self.report_error("Voice link failed", err);
+                // nothing is reconnecting any more
+                self.bus.health(IssueSource::Voice, Vec::new());
                 self.stop_listening_now("voice link offline");
                 self.bus.caption(Speaker::Kratos, LINK_OFFLINE, false);
                 self.enqueue_speech(LINK_OFFLINE.into());
@@ -4892,6 +4914,7 @@ impl Worker {
                 // never give up on the link while the mic is open: back off, capped at 10 s
                 let delay = self.reconnect.next_delay().min(Duration::from_secs(10));
                 self.reconnect_at = Some(Instant::now() + delay);
+                self.bus.health(IssueSource::Voice, vec![Issue::VoiceReconnecting]);
                 if self.reconnect.failures() == MAX_RECONNECTS {
                     self.report_error("Voice link unstable", format!("{err}; still reconnecting every {} s", delay.as_secs()));
                 } else {
@@ -4911,7 +4934,18 @@ impl Worker {
     fn refuse_link(&mut self, error: String) {
         self.shelve_task();
         self.reconnect_at = None;
+        let lower = error.to_ascii_lowercase();
+        let says = |marks: &[&str]| marks.iter().any(|m| lower.contains(m));
+        // only what the service said: a refusal without a reason names no cause
+        let issue = if says(&["quota", "exhausted"]) {
+            Some(Issue::Quota { until_unix: None })
+        } else if says(&["api key", "api_key", "unauthenticated", "401 unauthorized", "403 forbidden", "permission"]) {
+            Some(Issue::BadKey)
+        } else {
+            None
+        };
         self.report_error("Voice link refused", error);
+        self.bus.health(IssueSource::Voice, issue.into_iter().collect());
         self.stop_listening_now("voice link offline");
         self.bus.caption(Speaker::Kratos, LINK_REFUSED, false);
         self.enqueue_speech(LINK_REFUSED.into());

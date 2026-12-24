@@ -19,7 +19,11 @@ use super::frame::{CORE_CPU_SLOTS, CORE_HISTORY, CORE_SPECTRUM_BINS};
 use super::input::CommandLine;
 use super::settings::{SettingsHit, SettingsPanel};
 use super::theme::{Rgb, Theme};
+use crate::hud::presence::Presence;
+use crate::hud::ui::Density;
+use crate::hud::words;
 use crate::link::{HudCommand, HudInfo};
+use kratos_core::presence::Activity;
 use kratos_core::{
     ActiveContext, AssistantMode, ConfirmView, FeedEntry, KratosConfig, KratosEvent, LiveLevels, LiveStats, SafetyMode, Speaker,
     SystemSnapshot, ToastLevel,
@@ -40,7 +44,7 @@ pub const MAX_CORES: usize = CORE_CPU_SLOTS;
 /// Spectrum bands (matches `kratos_core::SPECTRUM_BINS`).
 pub const BINS: usize = CORE_SPECTRUM_BINS;
 /// Number of hover-animated controls (see [`Hit::slot`]).
-pub const HIT_SLOTS: usize = 15;
+pub const HIT_SLOTS: usize = 19;
 /// Angular frequency of the critically damped layout springs (rad/s).
 pub const LAYOUT_OMEGA: f32 = 16.0;
 /// Damping ratio of "mechanical" settles.
@@ -303,7 +307,6 @@ impl History {
         self.len == 0
     }
 
-    #[allow(dead_code)]
     /// Sample `i` counted from the oldest kept one.
     pub fn get(&self, i: usize) -> f32 {
         if i >= self.len {
@@ -318,94 +321,8 @@ impl History {
     }
 }
 
-/// Words kept by a margin data column.
-pub const DATA_COL_LEN: usize = 48;
 /// Audio level samples per second kept for the oscilloscope strip.
 pub const LEVEL_RATE: f64 = 30.0;
-
-/// A margin data column: 16-bit words derived from live values (telemetry counters,
-/// event sequence ids), newest last, with a scroll lag that eases each push into place.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DataColumn {
-    buf: [u16; DATA_COL_LEN],
-    len: usize,
-    head: usize,
-    /// Words pushed since the HUD started.
-    pub pushed: u64,
-    /// Rows not yet scrolled into place (eases to 0; 0 in reduced motion).
-    pub lag: f32,
-}
-
-impl Default for DataColumn {
-    fn default() -> Self {
-        Self { buf: [0; DATA_COL_LEN], len: 0, head: 0, pushed: 0, lag: 0.0 }
-    }
-}
-
-impl DataColumn {
-    pub fn push(&mut self, word: u16) {
-        self.buf[self.head] = word;
-        self.head = (self.head + 1) % DATA_COL_LEN;
-        self.len = (self.len + 1).min(DATA_COL_LEN);
-        self.pushed += 1;
-        self.lag = (self.lag + 1.0).min(8.0);
-    }
-
-    #[allow(dead_code)] // the margin columns that read it are gone from the calm HUD
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    #[allow(dead_code)] // the margin columns that read it are gone from the calm HUD
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[allow(dead_code)] // the margin columns that read it are gone from the calm HUD
-    /// Word `i` counted from the newest (0).
-    pub fn newest(&self, i: usize) -> Option<u16> {
-        (i < self.len).then(|| self.buf[(self.head + DATA_COL_LEN - 1 - i) % DATA_COL_LEN])
-    }
-
-    fn step(&mut self, dt: f32, motion: bool) {
-        self.lag = if motion { self.lag * (1.0 - approach(dt, 0.16)) } else { 0.0 };
-        if self.lag < 1e-3 {
-            self.lag = 0.0;
-        }
-    }
-}
-
-/// Sequence-id code of an event kind (low nibble of the event column words).
-pub fn event_code(event: &KratosEvent) -> u16 {
-    match event {
-        KratosEvent::Mode { .. } => 0x1,
-        KratosEvent::Caption { .. } => 0x2,
-        KratosEvent::Feed { .. } => 0x3,
-        KratosEvent::Confirm { .. } => 0x4,
-        KratosEvent::Telemetry { .. } => 0x5,
-        KratosEvent::Context { .. } => 0x6,
-        KratosEvent::Toast { .. } => 0x7,
-        KratosEvent::Voice { .. } => 0x8,
-        KratosEvent::Brain { .. } => 0x9,
-        KratosEvent::Stats { .. } => 0xA,
-        KratosEvent::Halted { .. } => 0xB,
-        KratosEvent::Resumed => 0xC,
-        KratosEvent::Summon => 0xD,
-        KratosEvent::Lock { .. } => 0xE,
-        KratosEvent::Settings { .. }
-        | KratosEvent::VoiceLock { .. }
-        | KratosEvent::VoiceLockDenied
-        | KratosEvent::Connectors { .. }
-        | KratosEvent::Memory { .. }
-        | KratosEvent::Routines { .. }
-        | KratosEvent::Receipt { .. }
-        | KratosEvent::Phone { .. }
-        | KratosEvent::Wake { .. }
-        | KratosEvent::Sense { .. } => 0xF,
-        // the ghost cursor and marks overlays consume these before the HUD state does
-        KratosEvent::AgentPointer { .. } | KratosEvent::Overlay { .. } | KratosEvent::Draw { .. } => 0x0,
-    }
-}
 
 /// Live system telemetry with smoothed values and short histories.
 #[derive(Clone, Debug)]
@@ -588,6 +505,14 @@ pub enum Hit {
     Settings(SettingsHit),
     /// Something on the CONNECTORS sheet.
     Connectors(super::connectors::ConnectorsHit),
+    /// Send what is in the field.
+    Send,
+    /// The bar's menu button.
+    More,
+    /// Menu: lock the HUD.
+    Lock,
+    /// Menu: calm view or full detail.
+    Detail,
 }
 
 impl Hit {
@@ -609,6 +534,10 @@ impl Hit {
             Hit::Gear => 12,
             Hit::Settings(_) => 13,
             Hit::Connectors(_) => 14,
+            Hit::Send => 15,
+            Hit::More => 16,
+            Hit::Lock => 17,
+            Hit::Detail => 18,
         }
     }
 
@@ -700,6 +629,10 @@ pub struct Prefs {
     pub lock_on_start: bool,
     /// Re-seal after this many idle seconds; 0 = never (`[hud].relock_after_secs`).
     pub relock_after_secs: u64,
+    /// Hold-to-talk keys, empty in the hands-free voice modes.
+    pub ptt: String,
+    /// `[hud] density = "full"`.
+    pub full_detail: bool,
 }
 
 impl Default for Prefs {
@@ -720,6 +653,8 @@ impl Prefs {
             confirm_ttl: cfg.safety.confirm_ttl_secs as f64,
             lock_on_start: cfg.hud.lock_on_start,
             relock_after_secs: cfg.hud.relock_after_secs,
+            ptt: if cfg.voice.voice_mode == "push_to_talk" { cfg.voice.ptt_hotkey.clone() } else { String::new() },
+            full_detail: cfg.hud.density.eq_ignore_ascii_case("full"),
         }
     }
 }
@@ -742,6 +677,10 @@ pub struct HudState {
     pub feed: VecDeque<FeedItem>,
     /// Feed scroll offset in rows (0 = newest at the top).
     pub feed_scroll: f32,
+    /// The bar's menu is open.
+    pub menu_open: bool,
+    /// What Tab has put the keyboard on.
+    pub kb_focus: Option<Hit>,
     pub telemetry: Telemetry,
     /// Latest live counters (`None` until the runtime reports them).
     pub stats: Option<LiveStats>,
@@ -753,6 +692,8 @@ pub struct HudState {
     pub voice_route: String,
     pub voice_detail: String,
     pub brain: String,
+    /// Tasks, results, what is coming and what is wrong.
+    pub presence: Presence,
     pub speak_replies: bool,
     pub line: CommandLine,
     /// Raw audio levels of the last tick.
@@ -808,10 +749,6 @@ pub struct HudState {
     pub drop_hover: bool,
     pub fullscreen: bool,
     pub focused: bool,
-    /// Margin data columns: 0 = telemetry counters, 1 = event sequence words.
-    pub data_cols: [DataColumn; 2],
-    /// Runtime events applied since the HUD started.
-    pub events_seen: u64,
     /// Process id of this session (sequence ids, barcode strips).
     pub session_id: u32,
     /// Pointer in window px (`None` outside the window).
@@ -865,6 +802,8 @@ impl HudState {
             captions: Captions::default(),
             feed: VecDeque::with_capacity(FEED_CAP),
             feed_scroll: 0.0,
+            menu_open: false,
+            kb_focus: None,
             telemetry: Telemetry::default(),
             stats: None,
             battery: None,
@@ -875,6 +814,7 @@ impl HudState {
             voice_route,
             voice_detail: String::new(),
             brain,
+            presence: Presence::default(),
             speak_replies: false,
             line: CommandLine::default(),
             input_level: 0.0,
@@ -907,8 +847,6 @@ impl HudState {
             drop_hover: false,
             fullscreen: false,
             focused: true,
-            data_cols: [DataColumn::default(), DataColumn::default()],
-            events_seen: 0,
             session_id: std::process::id(),
             pointer: None,
             pointer_trail: [Spring::omega(0.0, 11.0, 0.9); 2],
@@ -1099,12 +1037,42 @@ impl HudState {
         self.stats.map(|s| s.plugins).unwrap_or(self.info.plugins as u64)
     }
 
+    /// How much to show: calm unless the owner asked for the instruments.
+    pub fn density(&self) -> Density {
+        if self.presence.appearance.full_detail.unwrap_or(self.prefs.full_detail) {
+            Density::Full
+        } else {
+            Density::Calm
+        }
+    }
+
+    /// Add an Activity row, keeping the rows the owner scrolled to in place.
+    fn record_activity(&mut self, item: Activity) {
+        let rows = self.presence.activity.len();
+        self.presence.record(item);
+        if self.density() == Density::Calm && self.presence.activity.len() > rows {
+            self.keep_scrolled_rows();
+        }
+    }
+
+    /// Rows in the list on the right wing: Activity, or the raw feed in full detail.
+    pub fn scroll_rows(&self) -> usize {
+        match self.density() {
+            Density::Calm => self.presence.activity.len(),
+            Density::Full => self.feed.len(),
+        }
+    }
+
+    /// A row arrived at the top: stay on the rows the owner scrolled to.
+    fn keep_scrolled_rows(&mut self) {
+        if self.feed_scroll > 0.0 {
+            self.feed_scroll = (self.feed_scroll + 1.0).min(self.scroll_rows().saturating_sub(1) as f32);
+        }
+    }
+
     /// Apply one runtime event.
     pub fn apply(&mut self, event: KratosEvent) {
         let now = self.now;
-        self.events_seen += 1;
-        let seq = ((self.events_seen as u16) << 4) | event_code(&event);
-        self.data_cols[1].push(seq);
         match event {
             KratosEvent::Mode { mode } => {
                 if mode == AssistantMode::Halted && self.halted_reason.is_none() {
@@ -1115,19 +1083,23 @@ impl HudState {
                 }
                 self.set_mode(mode);
             }
-            KratosEvent::Caption { who, text, partial } => match who {
-                Speaker::User => {
+            // a model that writes "\n" means a new line
+            KratosEvent::Caption { who, text, partial } => match (who, text.replace("\\n", "\n")) {
+                (Speaker::User, text) => {
                     let was_partial = self.captions.user.partial || self.captions.user.text.is_empty();
                     self.captions.user.set(&text, partial, now, false);
                     self.kinetic.update(&self.captions.user.text, partial, now);
                     self.note_activity();
+                    if !partial {
+                        self.presence.heard(now);
+                    }
                     if !partial && was_partial && !self.captions.user.text.is_empty() {
                         // a spoken directive just completed: it wakes the vault too
                         self.unlock();
                         self.trigger_shockwave();
                     }
                 }
-                Speaker::Kratos | Speaker::System => {
+                (who, text) => {
                     self.captions.kratos_is_system = who == Speaker::System;
                     let motion = self.motion;
                     self.captions.kratos.set(&text, partial, now, motion);
@@ -1137,6 +1109,9 @@ impl HudState {
                 }
             },
             KratosEvent::Feed { entry } => {
+                if let Some(item) = words::notice(&entry) {
+                    self.record_activity(item);
+                }
                 let mut appear = Spring::omega(0.0, 13.0, 0.86);
                 appear.set(1.0);
                 if !self.motion {
@@ -1144,18 +1119,14 @@ impl HudState {
                 }
                 let time_label = local_time_label(entry.at_unix_ms);
                 let elapsed_label = entry.elapsed_ms.filter(|ms| ms.is_finite() && *ms >= 0.0).map(elapsed_label);
-                if let Some(ms) = entry.elapsed_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
-                    self.data_cols[1].push(ms.min(65_535.0) as u16);
-                }
                 self.feed.push_front(FeedItem { entry, appear, born: now, time_label, elapsed_label });
                 self.feed.truncate(FEED_CAP);
+                if self.density() == Density::Full {
+                    self.keep_scrolled_rows();
+                }
                 self.event_pulse = 1.0;
                 self.wing_event_at[1] = Some(now);
                 self.note_activity();
-                if self.feed_scroll > 0.0 {
-                    // keep the rows the user scrolled to in place
-                    self.feed_scroll = (self.feed_scroll + 1.0).min(self.feed.len().saturating_sub(1) as f32);
-                }
             }
             KratosEvent::Confirm { pending } => match pending {
                 Some(view) => {
@@ -1184,18 +1155,6 @@ impl HudState {
                 None => self.close_confirm(),
             },
             KratosEvent::Telemetry { snapshot } => {
-                // the counters this sample carries, as 16-bit words for the margin column
-                let words = [
-                    snapshot.uptime_secs as u16,
-                    (snapshot.cpu_percent.clamp(0.0, 100.0) * 100.0) as u16,
-                    snapshot.memory_used_mb as u16,
-                    snapshot.process_count as u16,
-                    (snapshot.download_kbps.max(0.0) * 10.0).min(65_535.0) as u16,
-                    (snapshot.upload_kbps.max(0.0) * 10.0).min(65_535.0) as u16,
-                ];
-                for word in words {
-                    self.data_cols[0].push(word);
-                }
                 self.telemetry.apply(snapshot);
                 self.telemetry_pulse = 1.0;
                 if self.reveal_at.is_none() {
@@ -1212,7 +1171,9 @@ impl HudState {
                 }
                 self.context = Some((context, now));
             }
-            KratosEvent::Toast { text, level } => self.push_toast(level, text),
+            // the calm view shows this one as a card
+            KratosEvent::Toast { text, .. } if self.density() == Density::Calm && self.presence.on_card(&text) => {}
+            KratosEvent::Toast { text, level } => self.push_toast(level, words::say(&text)),
             KratosEvent::Voice { active, route, detail } => {
                 self.voice_active = active;
                 if !route.trim().is_empty() {
@@ -1221,6 +1182,14 @@ impl HudState {
                 self.voice_detail = detail;
             }
             KratosEvent::Brain { label } => self.brain = label,
+            KratosEvent::Task { task } => self.presence.task(task.map(|t| *t), now),
+            KratosEvent::Activity { item } => self.record_activity(item),
+            KratosEvent::UpNext { items } => self.presence.up_next = items,
+            KratosEvent::Health { issues } => self.presence.issues = issues,
+            KratosEvent::Looking { on } => self.presence.looking = on,
+            KratosEvent::Appearance { change } => {
+                self.presence.appearance.apply(change);
+            }
             KratosEvent::Stats { stats } => {
                 if stats.memories > self.memories() {
                     self.memory_pulse = 1.0;
@@ -1231,6 +1200,7 @@ impl HudState {
                 self.stats = Some(stats);
             }
             KratosEvent::Halted { reason } => {
+                self.presence.stop_all(now);
                 self.halted_reason = Some(if reason.trim().is_empty() { "Hard stop engaged".into() } else { reason });
                 self.set_mode(AssistantMode::Halted);
                 if let Some(card) = self.confirm.as_mut() {
@@ -1280,7 +1250,8 @@ impl HudState {
             }
             KratosEvent::VoiceLockDenied => self.settings.enroll.denied(self.now),
             // the window shell plays the wake sequence (hud/wakefx); nothing to mirror here
-            KratosEvent::Wake { .. } | KratosEvent::Sense { .. } => {}
+            KratosEvent::Wake { .. } => {}
+            KratosEvent::Sense { note } => self.presence.sense(note, now, kratos_core::unix_ms()),
             KratosEvent::Memory { view } => {
                 if self.settings.memory.apply(*view) {
                     self.unlock();
@@ -1298,8 +1269,7 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
-            // drawn by the receipt card; nothing in the core state changes
-            KratosEvent::Receipt { .. } => {}
+            KratosEvent::Receipt { receipt } => self.presence.receipt(&receipt, now),
         }
     }
 
@@ -1460,6 +1430,7 @@ impl HudState {
 
     /// Advance animations to state time `now` with the live audio levels.
     pub fn tick(&mut self, now: f64, audio: &AudioFrame) {
+        self.presence.prune(now);
         let dt = ((now - self.now).max(0.0) as f32).min(0.25);
         self.now = now;
         let motion = self.motion;
@@ -1505,9 +1476,6 @@ impl HudState {
             spring.step(dt, motion);
         }
         self.telemetry.step(dt, motion);
-        for col in &mut self.data_cols {
-            col.step(dt, motion);
-        }
         for spring in &mut self.pointer_trail {
             spring.step(dt, motion);
         }
@@ -1652,7 +1620,6 @@ impl HudState {
             || self.confirm.as_ref().is_some_and(|c| c.holding() || c.hold > 0.0 || !c.appear.settled())
             || self.hover_springs.iter().any(|s| !s.settled())
             || !self.telemetry.settled()
-            || self.data_cols.iter().any(|c| c.lag > 0.0)
             || self.pointer_trail.iter().any(|s| !s.settled())
             || !self.pointer_vis.settled()
             || (self.motion && self.context_switched_at.is_some_and(|at| self.now - at < 0.8))
@@ -2221,34 +2188,6 @@ mod tests {
         s.apply(KratosEvent::Context { context: ActiveContext { app: "Code".into(), focus_secs: 100, ..Default::default() } });
         run(&mut s, 3.0);
         assert!(s.focus_secs() >= 102);
-    }
-
-    #[test]
-    fn data_columns_carry_live_counters_and_event_ids() {
-        let mut s = state();
-        assert!(s.data_cols[0].is_empty() && s.data_cols[1].is_empty());
-        let snap =
-            SystemSnapshot { cpu_percent: 12.5, uptime_secs: 0x1_2345, memory_used_mb: 4096, process_count: 210, ..Default::default() };
-        s.apply(KratosEvent::Telemetry { snapshot: snap });
-        assert_eq!(s.events_seen, 1);
-        assert_eq!(s.data_cols[0].len(), 6);
-        // oldest of the sample first: uptime (low 16 bits), then CPU ×100, memory, processes
-        assert_eq!(s.data_cols[0].newest(5), Some(0x2345));
-        assert_eq!(s.data_cols[0].newest(4), Some(1250));
-        assert_eq!(s.data_cols[0].newest(3), Some(4096));
-        assert_eq!(s.data_cols[0].newest(2), Some(210));
-        assert_eq!(s.data_cols[1].newest(0), Some((1 << 4) | 0x5));
-        s.apply(KratosEvent::Brain { label: "ollama".into() });
-        assert_eq!(s.data_cols[1].newest(0), Some((2 << 4) | 0x9));
-        assert!(s.data_cols[0].lag > 0.0 && s.animating());
-        run(&mut s, 2.0);
-        assert_eq!(s.data_cols[0].lag, 0.0);
-        for i in 0..100u16 {
-            s.data_cols[1].push(i);
-        }
-        assert_eq!(s.data_cols[1].len(), DATA_COL_LEN);
-        assert_eq!(s.data_cols[1].newest(0), Some(99));
-        assert_eq!(s.data_cols[1].newest(DATA_COL_LEN), None);
     }
 
     #[test]

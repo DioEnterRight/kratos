@@ -169,6 +169,7 @@ impl Driver for HookDriver<'_> {
     }
 
     fn ocr(&mut self) -> Option<String> {
+        let _eye = self.e.ctx.bus.looking();
         let v = self.e.ctx.hooks.ocr_screen().ok()?;
         v.get("text").and_then(Value::as_str).map(str::to_string)
     }

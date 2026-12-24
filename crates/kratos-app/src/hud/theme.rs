@@ -265,6 +265,7 @@ impl Theme {
     }
 
     /// Alert colour (hard stop, failures): distinct from the accent in every theme.
+    #[cfg(test)]
     pub fn alert(&self) -> Rgb {
         self.modes[4].0
     }
@@ -293,9 +294,47 @@ impl Theme {
     }
 }
 
+/// Relative luminance (WCAG).
+fn luminance(c: Rgb) -> f32 {
+    let f = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+}
+
+/// WCAG contrast ratio, 1..21.
+pub fn contrast(a: Rgb, b: Rgb) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// `color`, lifted towards white just enough to read on the dark `backdrop`.
+pub fn legible(color: Rgb, backdrop: Rgb, ratio: f32) -> Rgb {
+    let mut out = color;
+    for step in 1..=20 {
+        if contrast(out, backdrop) >= ratio {
+            break;
+        }
+        out = mix(color, [1.0; 3], step as f32 / 20.0);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_orb_colour_tints_to_readable_text() {
+        let hex = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8].map(|c| f32::from(c) / 255.0);
+        let colours = [0x00E5FF, 0x2F6BFF, 0x35E07A, 0xFFB000, 0xFF2D2D, 0xB45CFF, 0xFFFFFF, 0xFFE24A, 0x101080];
+        for colour in colours {
+            let (theme, _) = Theme::resolve("orb", hex(colour));
+            let back = mix(theme.bg_bottom, [1.0; 3], 0.04);
+            for tone in [theme.text, theme.dim, theme.faint, hex(colour)] {
+                let shown = legible(tone, back, 4.5);
+                assert!(contrast(shown, back) >= 4.5, "{colour:06x}: {tone:?}");
+            }
+        }
+    }
     use kratos_core::AssistantMode;
 
     fn distance(a: Rgb, b: Rgb) -> f32 {

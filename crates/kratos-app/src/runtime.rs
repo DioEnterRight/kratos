@@ -39,6 +39,8 @@ use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
 use kratos_core::connectors::ConnectorRequest;
+use kratos_core::phrases::plain_reason;
+use kratos_core::presence::{IssueSource, Outcome, StepState, UpItem, UpKind};
 use kratos_core::sense::pause::{Notice, Urgency};
 use kratos_core::settings::{apply_to_toml, validate_update};
 use kratos_core::{
@@ -332,6 +334,34 @@ impl KratosRuntime {
         if changed {
             self.bus.emit(KratosEvent::Stats { stats });
         }
+    }
+
+    /// Report what is wrong with the model chain and what is coming up
+    /// (timers, reminders, meetings). The bus sends only changes.
+    fn publish_presence(&self) {
+        self.bus.health(IssueSource::Brain, self.brain.health());
+        let now_ms = kratos_core::unix_ms();
+        let now = (now_ms / 1000) as i64;
+        let mut items: Vec<UpItem> = self
+            .engine
+            .timers()
+            .iter()
+            .map(|t| UpItem {
+                kind: UpKind::Timer,
+                label: t.label.clone(),
+                // the end time to the nearest second, so an unchanged timer reads as unchanged
+                at_unix: ((now_ms + t.remaining().as_millis() as u64 + 500) / 1000) as i64,
+            })
+            .collect();
+        if let Ok(reminders) = self.memory.reminders_open(kratos_core::presence::MAX_UP_NEXT) {
+            items.extend(reminders.into_iter().map(|r| UpItem { kind: UpKind::Reminder, label: r.text, at_unix: r.due_at }));
+        }
+        items.extend(self.engine.proactive.meetings().into_iter().filter(|m| m.starts_at >= now).map(|m| UpItem {
+            kind: UpKind::Meeting,
+            label: m.title,
+            at_unix: m.starts_at,
+        }));
+        self.bus.up_next(items);
     }
 
     /// Send [`KratosEvent::Brain`] when the live brain label changed (always
@@ -707,6 +737,7 @@ impl KratosRuntime {
         let cancelled = self.gate.cancel_local(id);
         self.bus.confirm(self.gate.pending_view());
         if cancelled {
+            self.bus.task_finish(true);
             self.bus.feed(FeedKind::Safety, "Cancelled", "The pending action was dismissed; nothing ran.", Some(true), None);
             self.announce(&format!("Cancelled{}.", self.comma_address()), false);
             self.settle_mode();
@@ -733,6 +764,15 @@ impl KratosRuntime {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let kind = if outcome.ok { FeedKind::Result } else { FeedKind::Error };
         self.bus.feed(kind, action.summary(), truncate(&outcome.summary, 220), Some(outcome.ok), Some(ms));
+        // the step that waited for this OK, and its row in Activity
+        let (sentence, step, result) = if outcome.ok {
+            (format!("Approved: {}", action.summary()), StepState::Done, Outcome::Done)
+        } else {
+            (format!("Couldn't finish that. {}", plain_reason(&outcome.summary)), StepState::Failed, Outcome::Failed)
+        };
+        self.bus.task_settle(&sentence, step);
+        self.bus.activity(sentence, result);
+        self.bus.task_finish(false);
         let line = if outcome.ok { outcome.summary.clone() } else { format!("Failed. {}", outcome.summary) };
         self.announce(&truncate(&line, 400), self.speak_replies());
         self.settle_mode();
@@ -856,6 +896,7 @@ impl KratosRuntime {
             self.bus.emit(KratosEvent::Voice { active: false, route: self.voice_route(), detail: detail.into() });
         }
         self.publish_stats(true);
+        self.publish_presence();
         // Connect enabled MCP servers in the background (built-ins need no connection).
         self.agent.engine.connectors().start_background();
         crate::morning::register_connector_sources(self.agent.engine.connectors(), &self.engine.proactive);
@@ -1143,6 +1184,7 @@ impl KratosRuntime {
                     // A turn can remember, schedule, install or fail over.
                     self.publish_stats(false);
                     self.publish_brain(false);
+                    self.publish_presence();
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if self.signal.is_set() {
@@ -1179,6 +1221,7 @@ impl KratosRuntime {
             Chore::Stats => {
                 self.publish_stats(false);
                 self.publish_brain(false);
+                self.publish_presence();
             }
             Chore::Relock => {
                 let after = Duration::from_secs(self.config.hud.relock_after_secs);
@@ -1198,6 +1241,7 @@ impl KratosRuntime {
             }
             Chore::Reap => {
                 if self.gate.reap_expired() {
+                    self.bus.task_finish(true);
                     self.bus.confirm(None);
                     self.bus.feed(
                         FeedKind::Safety,
@@ -1330,7 +1374,8 @@ impl KratosRuntime {
                 if interactive {
                     self.lock.set(false);
                     self.bus.emit(KratosEvent::Summon);
-                    self.voice_command(VoiceCommand::Listen, true);
+                    // the same keys start a session and end it
+                    self.voice_command(VoiceCommand::Toggle, true);
                 }
             }
             HotkeyEvent::Kill => {
@@ -1650,6 +1695,10 @@ impl AppVoiceHost {
 }
 
 impl VoiceHost for AppVoiceHost {
+    fn tool_turn(&self, asked: &str) {
+        self.agent.engine.ctx.bus.task_begin(asked);
+    }
+
     fn handle_utterance(&self, text: &str) -> String {
         if let Some(line) = self.lock_reflex(text) {
             return line;
