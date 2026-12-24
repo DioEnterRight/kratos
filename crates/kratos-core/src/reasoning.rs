@@ -14,7 +14,7 @@ fn decode_newlines(text: &str) -> String {
     while let Some(at) = rest.find("\\n") {
         let after = &rest[at + 2..];
         let before = &rest[..at];
-        let escape = !before.ends_with(':')
+        let escape = !ends_with_drive(before)
             && (after.is_empty()
                 || after.starts_with("\\n")
                 || out.ends_with('\n') && before.is_empty()
@@ -27,6 +27,47 @@ fn decode_newlines(text: &str) -> String {
     out
 }
 
+/// `text` ends with a drive ("C:"), so a backslash behind it starts a path.
+fn ends_with_drive(text: &str) -> bool {
+    let mut back = text.chars().rev();
+    back.next() == Some(':') && back.next().is_some_and(|c| c.is_ascii_alphabetic()) && back.next().is_none_or(|c| !c.is_alphanumeric())
+}
+
+/// Words that end like a gerund but usually head an ordinary answer
+/// ("**Meeting with Rao**").
+const NOUNS: [&str; 21] = [
+    "meeting",
+    "morning",
+    "evening",
+    "building",
+    "briefing",
+    "warning",
+    "nothing",
+    "something",
+    "anything",
+    "everything",
+    "during",
+    "spring",
+    "upcoming",
+    "pending",
+    "remaining",
+    "missing",
+    "wedding",
+    "parking",
+    "shopping",
+    "shipping",
+    "pricing",
+];
+
+/// The model naming what it is about to do ("Verifying app launch"). A word
+/// from [`NOUNS`] is a verb only in front of an article ("Building the plan").
+fn is_gerund_title(title: &str) -> bool {
+    let mut words = title.split_whitespace();
+    let first = words.next().unwrap_or("");
+    let mut verb = || words.next().is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "a" | "an" | "the" | "my" | "your"));
+    first.len() > 4 && first.ends_with("ing") && (!NOUNS.contains(&first.to_ascii_lowercase().as_str()) || verb())
+}
+
 /// Byte offset of the next `**Verifying app launch**` style heading and the
 /// offset just past it.
 fn heading(text: &str) -> Option<(usize, usize)> {
@@ -35,11 +76,10 @@ fn heading(text: &str) -> Option<(usize, usize)> {
         let inner = open + 2;
         let close = text[inner..].find("**").map(|i| inner + i)?;
         let title = text[inner..close].trim();
-        let first = title.split_whitespace().next().unwrap_or("");
         // a heading stands on its own line; bold words inside a sentence do not
         let after = text[close + 2..].trim_start_matches([' ', '\t', '\r']);
         let alone = after.is_empty() || after.starts_with('\n');
-        if alone && title.len() <= 80 && !title.contains('\n') && first.len() > 4 && first.ends_with("ing") {
+        if alone && title.len() <= 80 && !title.contains('\n') && is_gerund_title(title) {
             return Some((open, close + 2));
         }
         from = close + 2;
@@ -104,12 +144,17 @@ trace, I'm going to take a screenshot.";
             "Done, sir. Calculator is open.",
             "**Opening hours** are nine to five.",
             "**Warning** I could not delete it.",
+            "**Meeting with Rao**\nI moved it to 5 pm.",
+            "**Morning**\nI have nothing planned for you.",
+            "**Upcoming meetings**\nMy list has two.",
             "**Heading** to the store, I will be quick.",
             "It is in C:\\notes\\new, sir.",
             "I saved it to D:\\work\\nightly.",
         ] {
             assert_eq!(clean(reply), reply);
         }
+        assert_eq!(clean("Here is your day:\\n\\nStandup at 9."), "Here is your day:\n\nStandup at 9.");
+        assert_eq!(clean("**Building the plan**\nI should look first."), "", "a verb in front of an article");
         assert_eq!(clean("First line.\\n\\nSecond line."), "First line.\n\nSecond line.");
     }
 }

@@ -47,17 +47,20 @@ fn is_abbreviation(before: &str) -> bool {
 }
 
 /// Screen text made fit for the ear: a file path becomes its file name,
-/// "1920x1080" "1920 by 1080", "1d 4h" "1 day 4 hours".
+/// "1920x1080" "1920 by 1080", "1d 4h" "1 day 4 hours". "2d" and "3d" alone
+/// are what a drawing or a model is, not days.
 fn plain(text: &str) -> String {
     let mut words: Vec<String> = Vec::new();
     let mut after_duration = false;
-    for word in path_to_name(text).split_whitespace() {
+    let text = path_to_name(text);
+    let mut rest = text.split_whitespace().peekable();
+    while let Some(word) = rest.next() {
         let core = word.trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
         let tail = &word[core.len()..];
         let unit = core.chars().last();
         let number = core.get(..core.len().saturating_sub(1)).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         let name = match unit {
-            Some('d') => Some("day"),
+            Some('d') if !matches!(number, Some("2" | "3")) || rest.peek().is_some_and(|w| is_time_part(w)) => Some("day"),
             Some('h') => Some("hour"),
             // "30m" alone may be a distance; after "1h" it is minutes
             Some('m') if after_duration => Some("minute"),
@@ -81,12 +84,20 @@ fn plain(text: &str) -> String {
     words.join(" ")
 }
 
-/// Replace every `C:\folder\file.ext` with `file.ext`.
+/// "4h", "30m" or "5s", with or without punctuation behind it.
+fn is_time_part(word: &str) -> bool {
+    let core = word.trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
+    core.strip_suffix(['h', 'm', 's']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Replace every `C:\folder\file.ext` with `file.ext`, `C:\folder\` with
+/// `folder` and a bare `C:\` with `drive C`.
 fn path_to_name(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(":\\") {
-        let drive = rest[..at].chars().last().filter(char::is_ascii_alphabetic).map_or(at, |_| at - 1);
+        let letter = rest[..at].chars().last().filter(char::is_ascii_alphabetic);
+        let drive = letter.map_or(at, |_| at - 1);
         out.push_str(&rest[..drive]);
         let path = &rest[at + 2..];
         // folders may hold spaces: the path runs to the last backslash of the sentence, then to a space
@@ -96,6 +107,19 @@ fn path_to_name(text: &str) -> String {
             path[..sentence].find(":\\").map_or(sentence, |next| path[..next].trim_end_matches(|c: char| c.is_ascii_alphabetic()).len());
         let name = path[..sentence].rfind('\\').map_or(0, |i| i + 1);
         let end = path[name..].find([' ', '\n', '"', '”']).map_or(path.len(), |i| name + i);
+        if path[name..end].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']).is_empty() {
+            // nothing after the last backslash: the folder, or the drive itself, is what is meant
+            match (path[..name.saturating_sub(1)].rsplit('\\').next().filter(|f| !f.is_empty()), letter) {
+                (Some(folder), _) => out.push_str(folder),
+                (None, Some(letter)) => {
+                    if !out.to_ascii_lowercase().ends_with("drive ") {
+                        out.push_str("drive ");
+                    }
+                    out.push(letter);
+                }
+                (None, None) => {}
+            }
+        }
         out.push_str(&path[name..end]);
         rest = &path[end..];
     }
@@ -175,6 +199,15 @@ mod tests {
             ("Captured at 1920x1080, all of it.", "Captured at 1920 by 1080, all of it."),
             ("Up for 1d 4h.", "Up for 1 day 4 hours."),
             ("Ends in 1h 30m", "Ends in 1 hour 30 minutes"),
+            ("Opened the 3d model.", "Opened the 3d model."),
+            ("Up for 3d 4h.", "Up for 3 days 4 hours."),
+            ("Due in 5d.", "Due in 5 days."),
+            (
+                r"Disks: C:\ has 120 GB free of 475; D:\ has 300 GB free of 931.",
+                "Disks: drive C has 120 GB free of 475; drive D has 300 GB free of 931.",
+            ),
+            (r"Your drive D:\ is full.", "Your drive D is full."),
+            (r"Saved in C:\Users\A B\Pictures\.", "Saved in Pictures."),
             ("The rope is 30m long, the file 0x10.", "The rope is 30m long, the file 0x10."),
         ] {
             assert_eq!(spoken(screen), ear);
