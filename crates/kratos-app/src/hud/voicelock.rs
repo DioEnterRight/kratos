@@ -46,7 +46,7 @@ impl EnrollSheet {
     pub fn begin(&mut self) -> Option<PanelAction> {
         self.open = true;
         self.appear.set(1.0);
-        self.view = VoiceLockView::ready(0, "Opening the microphone…", true);
+        self.view = VoiceLockView::ready(0, "Opening your microphone", true);
         Some(PanelAction::Command(HudCommand::VoiceLockEnroll(EnrollStep::Begin)))
     }
 
@@ -54,7 +54,7 @@ impl EnrollSheet {
     pub fn begin_wake(&mut self, phrase: &str) -> Option<PanelAction> {
         self.open = true;
         self.appear.set(1.0);
-        self.view = VoiceLockView::wake_ready(0, phrase, "Opening the microphone…", true);
+        self.view = VoiceLockView::wake_ready(0, phrase, "Opening your microphone", true);
         Some(PanelAction::Command(HudCommand::WakeEnroll { step: EnrollStep::Begin, phrase: phrase.to_string() }))
     }
 
@@ -83,12 +83,12 @@ impl EnrollSheet {
     /// What the primary button says.
     pub fn primary_label(&self) -> &'static str {
         match self.view.phase {
-            EnrollPhase::Ready if !self.view.ok && !self.view.message.is_empty() => "TRY AGAIN",
-            EnrollPhase::Ready | EnrollPhase::Idle => "RECORD",
-            EnrollPhase::Recording => "STOP",
-            EnrollPhase::Training => "TRAINING…",
-            EnrollPhase::Done => "DONE",
-            EnrollPhase::Failed | EnrollPhase::Cancelled => "CLOSE",
+            EnrollPhase::Ready if !self.view.ok && !self.view.message.is_empty() => "Try again",
+            EnrollPhase::Ready | EnrollPhase::Idle => "Record",
+            EnrollPhase::Recording => "Stop",
+            EnrollPhase::Training => "Learning your voice",
+            EnrollPhase::Done => "Done",
+            EnrollPhase::Failed | EnrollPhase::Cancelled => "Close",
         }
     }
 
@@ -167,18 +167,18 @@ mod tests {
         assert!(!sheet.apply(VoiceLockView::ready(0, "", true)), "already open from the panel");
         let mut remote = EnrollSheet::default();
         assert!(remote.apply(VoiceLockView::ready(0, "", true)), "an enrollment started elsewhere brings the HUD forward");
-        assert_eq!(sheet.primary_label(), "RECORD");
+        assert_eq!(sheet.primary_label(), "Record");
         assert_eq!(command(sheet.click(EnrollHit::Primary)), Some(EnrollStep::Record));
         sheet.apply(VoiceLockView::at(EnrollPhase::Recording, 0, "", true));
-        assert_eq!(sheet.primary_label(), "STOP");
+        assert_eq!(sheet.primary_label(), "Stop");
         assert_eq!(command(sheet.click(EnrollHit::Primary)), Some(EnrollStep::Stop));
         sheet.apply(VoiceLockView::ready(0, "Too quiet — move closer to the mic and try again.", false));
-        assert_eq!(sheet.primary_label(), "TRY AGAIN");
+        assert_eq!(sheet.primary_label(), "Try again");
         sheet.apply(VoiceLockView::at(EnrollPhase::Training, ENROLL_PHRASES.len(), "Training…", true));
         assert_eq!(command(sheet.click(EnrollHit::Primary)), None);
         sheet.apply(VoiceLockView::at(EnrollPhase::Done, ENROLL_PHRASES.len(), "Voice lock on ✓", true));
         assert!(sheet.open, "the success state stays until dismissed");
-        assert_eq!(sheet.primary_label(), "DONE");
+        assert_eq!(sheet.primary_label(), "Done");
         assert_eq!(command(sheet.click(EnrollHit::Primary)), None);
         assert!(!sheet.open);
     }

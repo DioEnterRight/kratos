@@ -1799,6 +1799,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU or software adapter (lavapipe/WARP)"]
     fn render_settings() {
+        use kratos_core::voicelock::{EnrollPhase, VoiceLockView};
         use settings::rows::{id, Target};
         use settings::{tests as fx, Section, SettingsHit, SettingsPanel};
         type Then = fn(&mut HudState);
@@ -1889,6 +1890,14 @@ mod tests {
             view.pairing = Some(fx::code(290));
         }
         shot("pairing", normal, pairing, Section::Phone, false, none);
+        for (name, phase) in
+            [("enroll-ready", EnrollPhase::Ready), ("enroll-recording", EnrollPhase::Recording), ("enroll-done", EnrollPhase::Done)]
+        {
+            let mut enrolling = fx::typical();
+            enrolling.enroll.begin();
+            enrolling.apply_voice_lock(VoiceLockView::at(phase, 2, "", true));
+            shot(name, normal, enrolling, Section::Voice, false, none);
+        }
         shot("devanagari", normal, hindi, Section::Memory, false, none);
         // the far end of the long sections, where the More rows are
         for section in [Section::General, Section::Voice, Section::Routines, Section::Appearance, Section::Accounts] {

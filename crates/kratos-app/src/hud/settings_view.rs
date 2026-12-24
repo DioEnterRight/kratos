@@ -15,14 +15,14 @@ use crate::hud::ui::BuildOutput;
 
 // Colours are linear light (blending happens before the sRGB encode), so the
 // alphas for hairlines and washes are far smaller than they would be in sRGB.
-const BACK: Rgb = [0.0030, 0.0036, 0.0070];
-const PRIMARY: Rgb = [0.87, 0.89, 0.955];
-const SECONDARY: Rgb = [0.42, 0.46, 0.57];
-const FAINT: Rgb = [0.24, 0.26, 0.34];
+pub(super) const BACK: Rgb = [0.0030, 0.0036, 0.0070];
+pub(super) const PRIMARY: Rgb = [0.87, 0.89, 0.955];
+pub(super) const SECONDARY: Rgb = [0.42, 0.46, 0.57];
+pub(super) const FAINT: Rgb = [0.24, 0.26, 0.34];
 // Meaning has its own colours; the accent never says that something is wrong.
-const DANGER: Rgb = [1.0, 0.11, 0.09];
-const GOOD: Rgb = [0.10, 0.70, 0.32];
-const WARN: Rgb = [1.0, 0.50, 0.06];
+pub(super) const DANGER: Rgb = [1.0, 0.11, 0.09];
+pub(super) const GOOD: Rgb = [0.10, 0.70, 0.32];
+pub(super) const WARN: Rgb = [1.0, 0.50, 0.06];
 
 fn alpha(c: &Ctx) -> f32 {
     c.st.settings.appear.value.clamp(0.0, 1.0)
@@ -32,7 +32,7 @@ fn frame(c: &Ctx) -> Frame {
     Frame { floor: c.l.capsule.y, ..Frame::window(c.l.width, c.l.height, c.l.dpi) }
 }
 
-fn style(ink: &Ink, dpi: f32, font: Font, color: [f32; 4]) -> TextStyle {
+pub(super) fn style(ink: &Ink, dpi: f32, font: Font, color: [f32; 4]) -> TextStyle {
     let face = if font == Font::Title { FontFace::Display } else { FontFace::Body };
     let mut st = ink.st(face, font.size(), color);
     st.size_px = st.size_px.max(MIN_TEXT * dpi);
@@ -73,6 +73,14 @@ enum Look {
     Quiet,
     Primary,
     Danger,
+}
+
+/// The same button on a sheet of its own (`main` = its one main action).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn button(c: &Ctx, a: f32, p: &mut Painter, ink: &mut Ink, face: Rect, text: &str, main: bool, hover: f32, dim: f32) {
+    let paint = Paint { c, a, u: c.l.text_k, accent: mix(c.acc, WHITE, 0.16), fade: Fade::NONE };
+    let look = if main { Look::Primary } else { Look::Quiet };
+    paint.pill(p, ink, face, &[text.to_string()], look, hover, 0.0, dim);
 }
 
 /// Where the column starts to fade so no glyph is ever cut in half.
