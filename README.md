@@ -215,10 +215,14 @@ The agent runs up to `[brain].max_tool_rounds` (40) tool rounds per directive, k
 | `lmstudio` | set `base_url = "http://127.0.0.1:1234/v1"` | optional `api_key_env` | set `model` to the loaded model |
 | `openai` | `https://api.openai.com/v1` | `api_key_env` or `OPENAI_API_KEY` | `gpt-4o-mini` |
 | `deepseek` | `https://api.deepseek.com/v1` | `api_key_env` | `deepseek-chat` |
-| `openrouter` | `https://openrouter.ai/api/v1` | `api_key_env` | `openai/gpt-4o-mini` |
-| `groq` | `https://api.groq.com/openai/v1` | `api_key_env` | `llama-3.3-70b-versatile` |
+| `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` or `api_key_env` | `google/gemma-4-31b-it:free` |
+| `groq` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` or `api_key_env` | `qwen/qwen3.8-27b` |
+| `cerebras` | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` or `api_key_env` | `qwen-3.8-27b` |
+| `qwen` | Model Studio, Singapore (your workspace, or the shared address) | `DASHSCOPE_API_KEY` or `api_key_env` | `qwen3.7-plus` |
 | `gemini` / `gemini_live` | Gemini REST `generateContent` | `[voice].gemini_key_env` (`GEMINI_API_KEY`) | `gemini-4-hydrogen` |
 | `offline` | none | none | intent engine only |
+
+Groq, Cerebras, OpenRouter and Qwen also join the chain by themselves once their own key is stored: after the chosen provider, in that order, so a used-up limit moves on to the next one. What you ask then goes to that company. With `ollama`, `lmstudio` or `offline` chosen they never join.
 
 For the cloud providers, a `base_url` other than the Ollama default replaces the official endpoint (useful for proxies and OpenAI-compatible gateways). `[brain].api_key_env` defaults to `KRATOS_API_KEY`.
 
@@ -685,7 +689,7 @@ Sections: `[general]`, `[brain]`, `[voice]`, `[safety]`, `[memory]`, `[iot]`, `[
 | Secret name (default) | Config key | Used for |
 |---|---|---|
 | `GEMINI_API_KEY` | `[voice].gemini_key_env` | Gemini Live voice, Gemini brain, Gemini TTS, vision |
-| `KRATOS_API_KEY` | `[brain].api_key_env` | OpenAI / DeepSeek / OpenRouter / Groq brain |
+| `KRATOS_API_KEY` | `[brain].api_key_env` | OpenAI / DeepSeek brain (also read for a chosen Groq, Cerebras, OpenRouter or Qwen without its own key) |
 | `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `OPENROUTER_API_KEY` | fixed | backup answers from console.groq.com, cloud.cerebras.ai and openrouter.ai |
 | `DASHSCOPE_API_KEY` | fixed (workspace id: `[voice].qwen_workspace`) | Qwen live voice and backup answers, modelstudio.console.alibabacloud.com |
 | `OPENAI_API_KEY` | `[voice].tts_api_key_env` | OpenAI TTS; also the OpenAI brain in `auto` |

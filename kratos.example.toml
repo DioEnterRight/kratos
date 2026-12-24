@@ -72,12 +72,16 @@ speak_on_start = true
 # intent engine, so common commands work with no model at all.
 # ---------------------------------------------------------------------------
 [brain]
-# auto | ollama | lmstudio | openai | deepseek | openrouter | groq | gemini | gemini_live | offline
+# auto | ollama | lmstudio | openai | deepseek | openrouter | groq | cerebras | qwen | gemini | gemini_live | offline
 # auto = local model (only when local_model = true) → Gemini (if a Gemini key exists)
 #        → OpenAI (if OPENAI_API_KEY exists) → offline.
+# Groq, Cerebras, OpenRouter and Qwen each join the chain after the chosen provider when
+# their own key is stored (GROQ_API_KEY, CEREBRAS_API_KEY, OPENROUTER_API_KEY,
+# DASHSCOPE_API_KEY), so a used-up limit moves on. Not with ollama, lmstudio or offline.
 provider = "auto"
 # Model for the primary provider. Left at "llama3.2", cloud providers use their own
-# default (gpt-4o-mini, deepseek-chat, openai/gpt-4o-mini, llama-3.3-70b-versatile, gemini-4-hydrogen).
+# default (gpt-4o-mini, deepseek-chat, google/gemma-4-31b-it:free, qwen/qwen3.8-27b on Groq,
+# qwen-3.8-27b on Cerebras, qwen3.7-plus on Qwen, gemini-4-hydrogen).
 model = "llama3.2"
 # OpenAI-compatible base URL for local providers (Ollama: :11434/v1, LM Studio: :1234/v1).
 # Left at the Ollama default, cloud providers use their official endpoints.
@@ -89,11 +93,12 @@ local_model_name = "qwen3.5:4b-q4_K_M"
 # Strong model for hard tasks only (long briefs, "think hard", many tool steps):
 # "provider:model" (e.g. "gemini:gemini-4-carbon", a paid model) or a model of `provider`.
 # At most three calls of a turn, only for requests made at this PC. Empty = none.
-# Keys: gemini uses [voice].gemini_key_env and openai OPENAI_API_KEY. deepseek, openrouter
-# and groq only have api_key_env below, so one of them cannot be the expert beside another
-# cloud provider that uses that key (`kratos doctor` says so).
+# Keys: gemini uses [voice].gemini_key_env, openai OPENAI_API_KEY and the four above their
+# own. deepseek only has api_key_env below, so it cannot be the expert beside another cloud
+# provider that uses that key (`kratos doctor` says so).
 expert_model = ""
-# Name of the secret holding the API key for openai / deepseek / openrouter / groq.
+# Name of the secret holding the API key for openai / deepseek (also read for the chosen
+# groq / cerebras / openrouter / qwen when its own key is not stored).
 api_key_env = "KRATOS_API_KEY"
 # Reserved alternate secret name for the brain key.
 api_key_credential = "Kratos:api-key"

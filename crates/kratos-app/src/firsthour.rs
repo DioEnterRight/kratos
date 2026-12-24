@@ -67,6 +67,10 @@ pub fn ask_provider(slot: &str, key: &str) -> KeyVerdict {
     let (url, header, value) = match slot {
         "gemini" => ("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", "x-goog-api-key", key.to_string()),
         "openai" => ("https://api.openai.com/v1/models", "authorization", format!("Bearer {key}")),
+        "groq" => ("https://api.groq.com/openai/v1/models", "authorization", format!("Bearer {key}")),
+        "cerebras" => ("https://api.cerebras.ai/v1/models", "authorization", format!("Bearer {key}")),
+        // its model list is public: this one looks at the key itself
+        "openrouter" => ("https://openrouter.ai/api/v1/key", "authorization", format!("Bearer {key}")),
         _ => return KeyVerdict::Unchecked,
     };
     let answer = reqwest::blocking::Client::builder()
@@ -136,18 +140,24 @@ pub fn stored_line(rt: &KratosRuntime, verdicts: &[(&'static str, KeyVerdict)]) 
     Some(words::key_line(slot, *verdict, &talk_hint(rt)))
 }
 
-/// A Gemini key typed or pasted into the command line: checked, stored and in
-/// use, without ever reaching a caption, the memory or a model.
+/// A key typed or pasted into the command line: checked, stored and in use,
+/// without ever reaching a caption, the memory or a model.
 pub fn accept_key(rt: &KratosRuntime, raw: &str) {
+    let slot = words::pasted_slot(raw.trim());
+    let who = words::key_provider(slot).map_or("the provider", |(who, _)| who);
+    let title = if slot == "gemini" { "Gemini key".to_string() } else { format!("{who} key") };
     let said = |line: String, ok: bool| {
-        rt.bus.feed(FeedKind::Info, "Gemini key", line.clone(), Some(ok), None);
-        if ok {
+        rt.bus.feed(FeedKind::Info, title.as_str(), line.clone(), Some(ok), None);
+        if ok && slot == "gemini" {
             rt.bus.feed(FeedKind::Info, "What a key changes", words::WHAT_LEAVES, None, None);
+        } else if ok {
+            let leaves = format!("When the other models are used up, what you ask goes to {who}.");
+            rt.bus.feed(FeedKind::Info, "What a key changes", leaves, None, None);
         }
         rt.announce(&line, rt.speak_replies());
     };
-    rt.announce("One moment, I'm checking the key with Google.", false);
-    let name = key_env(&rt.live_config(), "gemini").unwrap_or_else(|| "GEMINI_API_KEY".into());
+    rt.announce(&format!("One moment, I'm checking the key with {who}."), false);
+    let name = key_env(&rt.live_config(), slot).unwrap_or_else(|| "GEMINI_API_KEY".into());
     let stored = validate_key(raw).and_then(|key| store_keys(rt, &[(name, SecretValue::new(key))]));
     match stored {
         Ok(verdicts) => {

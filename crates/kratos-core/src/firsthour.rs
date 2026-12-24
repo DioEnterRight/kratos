@@ -251,6 +251,9 @@ pub fn key_provider(slot: &str) -> Option<(&'static str, &'static str)> {
     match slot {
         "gemini" => Some(("Google", "aistudio.google.com/apikey")),
         "openai" => Some(("OpenAI", "platform.openai.com/api-keys")),
+        "groq" => Some(("Groq", "console.groq.com/keys")),
+        "cerebras" => Some(("Cerebras", "cloud.cerebras.ai")),
+        "openrouter" => Some(("OpenRouter", "openrouter.ai/keys")),
         _ => None,
     }
 }
@@ -271,12 +274,26 @@ pub fn saved_key_refused(slot: &str) -> String {
     format!("{who} refuses the saved key. Copy it again from {page} and paste it here.")
 }
 
-/// A Gemini key inside a typed line ("AIza…" or "AQ.…"). Such a line is a key
-/// being handed over: it must never reach a model, a caption or the memory.
+/// The key slot a pasted key belongs to, told by its first letters.
+pub fn pasted_slot(key: &str) -> &'static str {
+    match PASTED.iter().find(|(prefix, _)| key.starts_with(prefix)) {
+        Some((_, slot)) => slot,
+        None => "gemini",
+    }
+}
+
+/// Keys whose beginning belongs to one provider only.
+const PASTED: [(&str, &str); 3] = [("gsk_", "groq"), ("csk-", "cerebras"), ("sk-or-", "openrouter")];
+
+/// A key inside a typed line (Gemini "AIza…" or "AQ.…", or one of [`PASTED`]).
+/// Such a line is a key being handed over: it must never reach a model, a
+/// caption or the memory.
 pub fn pasted_key(text: &str) -> Option<&str> {
     text.split_whitespace().map(|w| w.trim_matches(['"', '\'', '`', ',', ';'])).find(|w| {
         let body = w.strip_prefix("AIza").filter(|b| (30..=60).contains(&b.len()));
         let body = body.or_else(|| w.strip_prefix("AQ.").filter(|b| (30..=200).contains(&b.len())));
+        let other = PASTED.iter().find_map(|(prefix, _)| w.strip_prefix(prefix)).filter(|b| (30..=200).contains(&b.len()));
+        let body = body.or(other);
         body.is_some_and(|b| b.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
     })
 }
@@ -461,6 +478,15 @@ mod tests {
         let key = fake_key();
         assert_eq!(pasted_key(&key), Some(key.as_str()));
         assert_eq!(pasted_key(&format!("here is my key: \"{key}\"")), Some(key.as_str()));
+        assert_eq!(pasted_slot(&key), "gemini");
+        for (prefix, slot) in PASTED {
+            let key = format!("{prefix}{}", "x".repeat(40));
+            assert_eq!(pasted_key(&format!("use {key}")), Some(key.as_str()));
+            assert_eq!(pasted_slot(&key), slot);
+            assert!(key_provider(slot).is_some());
+            assert_eq!(pasted_key(prefix), None);
+        }
+        assert_eq!(pasted_key(&format!("sk-{}", "x".repeat(40))), None, "several providers use this one");
         for other in ["open notepad", "AIza", "what is an AIza key", "AQ.", "remind me at 5"] {
             assert_eq!(pasted_key(other), None, "{other}");
         }
