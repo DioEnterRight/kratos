@@ -34,6 +34,10 @@ const KEY_HEADER: &str = "x-goog-api-key";
 /// While the microphone is quiet: this much silence, 100 ms, ten times a second
 /// (real time, so the server's end-of-speech clock runs at its normal speed).
 const SILENCE_BYTES: usize = 3_200;
+/// Samples up to this are silence (the service sends 0 and -1).
+const SILENCE_PEAK: u16 = 32;
+/// Silence that still belongs to speech: 600 ms at 24 kHz.
+const PAUSE_BYTES: usize = 24_000 * 2 * 6 / 10;
 /// Creating the interaction, and joining it, may take this long each.
 const CREATE_TIMEOUT: Duration = Duration::from_secs(4);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -204,9 +208,23 @@ struct Reader {
     model: Joiner,
     /// Something happened since the last finished turn.
     busy: bool,
+    /// Bytes of silence since the last speech.
+    pause: usize,
+    /// The model said something in this turn.
+    spoke: bool,
 }
 
 impl Reader {
+    /// The service streams sound without pause, digital silence included, from
+    /// the first second on. Only speech is an answer: silence passes for a
+    /// moment after speech (the pauses between words) and is dropped otherwise.
+    fn audible(&mut self, pcm16le: &[u8]) -> bool {
+        let loud = pcm16le.chunks_exact(2).any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > SILENCE_PEAK);
+        self.pause = if loud { 0 } else { self.pause.saturating_add(pcm16le.len()) };
+        self.spoke |= loud;
+        self.spoke && self.pause <= PAUSE_BYTES
+    }
+
     /// `Err`: the session is over (a used-up limit, a failed interaction).
     fn read(&mut self, value: &Value) -> Result<Vec<LiveEvent>, String> {
         if interrupted(value) {
@@ -217,7 +235,7 @@ impl Reader {
         match text_of(value, "event_type") {
             "output.audio.append" => {
                 if let Ok(pcm16le) = base64::engine::general_purpose::STANDARD.decode(text_of(value, "data")) {
-                    if !pcm16le.is_empty() {
+                    if self.audible(&pcm16le) {
                         self.busy = true;
                         events.push(LiveEvent::Audio { pcm16le, mime: None });
                     }
@@ -439,19 +457,20 @@ async fn join(cfg: &LiveConfig, url: &str, hello: Value, id: Option<String>) -> 
             let Some(value) = json_of(&message) else { continue };
             step(|| format!("server: {}", frame_line(&value)));
             match text_of(&value, "event_type") {
-                "interaction.connected" | "interaction.created" => return Ok((socket, id_of(&value))),
+                "interaction.connected" | "interaction.created" => return Ok(socket),
                 "error" => return Err(error_line(&value)),
                 _ => {}
             }
         }
     };
-    let (socket, answered) = tokio::time::timeout(JOIN_TIMEOUT, joined)
+    let socket = tokio::time::timeout(JOIN_TIMEOUT, joined)
         .await
         .map_err(|_| "duplex: the service did not answer the connect message".to_string())??;
     let (sink, stream) = socket.split();
     let writer = Writer::spawn(sink, Some(audio_event(&[0; SILENCE_BYTES]).to_string()));
     let mut ready = VecDeque::from([vec![LiveEvent::SetupComplete]]);
-    if let Some(handle) = id.or(answered) {
+    // a session made over the socket cannot be joined again: it gets no handle
+    if let Some(handle) = id {
         ready.push_back(vec![LiveEvent::Resumption { handle }]);
     }
     Ok((DuplexSink { writer }, DuplexStream { stream, reader: Reader::default(), ready, closed: false }))
@@ -683,7 +702,7 @@ pub(crate) mod tests {
         for _ in 0..2 {
             let (mut sink, mut stream) = connect_split(&cfg(&endpoint)).await.expect("created over the socket");
             assert_eq!(stream.next_events().await.unwrap(), vec![LiveEvent::SetupComplete]);
-            assert_eq!(stream.next_events().await.unwrap(), vec![LiveEvent::Resumption { handle: "int-2".into() }]);
+            assert!(stream.ready.is_empty(), "nobody could join it again: no handle");
             sink.close().await;
         }
         let seen = seen.lock().unwrap();
@@ -696,6 +715,26 @@ pub(crate) mod tests {
             assert!(head.contains("x-goog-api-key: test-key"), "the key travels in a header");
             assert!(!head.lines().next().unwrap_or("").contains("test-key"), "never in the address");
         }
+    }
+
+    /// Seen on the real service: 40 ms chunks of 0 and -1 from the first second
+    /// on, whether anybody speaks or not.
+    #[test]
+    fn the_endless_silence_of_the_service_is_no_answer() {
+        let chunk = |sample: i16| {
+            let pcm: Vec<u8> = std::iter::repeat_n(sample.to_le_bytes(), 960).flatten().collect();
+            json!({ "event_type": "output.audio.append", "stream_id": "out_0", "data": base64::engine::general_purpose::STANDARD.encode(pcm) })
+        };
+        let mut reader = Reader::default();
+        for _ in 0..50 {
+            assert!(reader.read(&chunk(-1)).unwrap().is_empty());
+        }
+        let idle = json!({ "event_type": "interaction.status_update", "status": "idle" });
+        assert!(reader.read(&idle).unwrap().is_empty(), "nothing was said, so no turn ended");
+        assert_eq!(reader.read(&chunk(4_000)).unwrap().len(), 1);
+        let pause = (0..50).filter(|_| !reader.read(&chunk(0)).unwrap().is_empty()).count();
+        assert_eq!(pause, 15, "600 ms of pause belong to the sentence, the rest is dropped");
+        assert_eq!(reader.read(&idle).unwrap(), vec![LiveEvent::TurnComplete]);
     }
 
     #[tokio::test]

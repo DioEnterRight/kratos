@@ -850,6 +850,7 @@ pub const SETTINGS: &[Setting] = &[
     live("voice.speak_replies", ON),
     live("voice.stt_provider", SettingKind::Choice(&crate::wakeprefs::STT_ROUTES)),
     live("voice.whisper_url", SettingKind::Url { optional: true }),
+    live("voice.gemini_model", SettingKind::Choice(&crate::config::LIVE_MODELS)),
     live("voice.qwen_workspace", SettingKind::Text { max: 63 }),
     live("general.wake_word", SettingKind::WakePhrase),
     live("voice.wake_sensitivity", SettingKind::Choice(SENS)),

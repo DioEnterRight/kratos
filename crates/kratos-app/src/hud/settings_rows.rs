@@ -745,6 +745,14 @@ impl Build<'_> {
             }
             .into();
         }
+        if p.string("voice.stt_provider") == "gemini_live" {
+            self.choices(
+                "voice.gemini_model",
+                "Live model",
+                "Live 1 acts fastest. Duplex 1 listens while it talks, but acts many seconds later.",
+                &[("models/gemini-live-1", "Live 1"), ("models/gemini-4-live", "4 Live"), ("models/gemini-live-duplex-1", "Duplex 1")],
+            );
+        }
         if p.string("voice.stt_provider") == "whisper" {
             self.text("voice.whisper_url", "Server address", "A Whisper-compatible server you run.", "http://");
         }

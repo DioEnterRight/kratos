@@ -4539,7 +4539,13 @@ impl Worker {
 
     /// The model and handle of the last session while it can be carried on.
     fn held_session(&self) -> Option<(String, String)> {
-        self.resume.as_ref().filter(|(_, _, at)| at.elapsed() < HANDLE_TTL).map(|(m, h, _)| (m.clone(), h.clone()))
+        let (model, handle, at) = self.resume.as_ref()?;
+        let VoiceRoute::GeminiLive { model: configured, .. } = &self.route else { return None };
+        // a stand-in is left for the first choice once its talk is over
+        let now = chrono::Utc::now();
+        let first = self.s.with_key(model_order(None, configured, &self.demoted())).into_iter().find(|m| self.s.health.usable(m, now));
+        let keep = if first.is_none_or(|f| f == *model) { HANDLE_TTL } else { WARM_SESSION };
+        (at.elapsed() < keep).then(|| (model.clone(), handle.clone()))
     }
 
     fn demoted(&self) -> Vec<String> {
@@ -5397,7 +5403,7 @@ mod tests {
         let s = VoiceSettings::from_config(&cfg, &secrets);
         assert_eq!(s.route, VoiceRoute::GeminiLive { model: cfg.voice.gemini_model.clone(), voice: "Charon".into() });
         // KRATOS wrote the old default there; only another name is the owner's choice
-        cfg.voice.gemini_model = "models/gemini-live-1".into();
+        cfg.voice.gemini_model = "models/gemini-3.8-live".into();
         assert_eq!(VoiceSettings::from_config(&cfg, &secrets).live_model, kratos_core::config::DEFAULT_LIVE_MODEL);
         cfg.voice.gemini_model = "models/gemini-4-live".into();
         assert_eq!(VoiceSettings::from_config(&cfg, &secrets).live_model, "models/gemini-4-live");

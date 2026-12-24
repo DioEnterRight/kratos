@@ -14,6 +14,8 @@ const CONNECT: Duration = Duration::from_secs(12);
 const ANSWER: Duration = Duration::from_secs(20);
 /// A model that takes no text is only listened to for this long.
 const LISTEN: Duration = Duration::from_secs(4);
+/// A whole spoken exchange.
+const CONVERSE: Duration = Duration::from_secs(24);
 const SAY: &str = "Say the one word: ready.";
 
 fn event_line(event: &LiveEvent) -> String {
@@ -45,6 +47,68 @@ async fn open(cfg: &LiveConfig) -> Result<(LiveSink, LiveStream), String> {
     };
     let opened = tokio::time::timeout(CONNECT, opened).await.unwrap_or_else(|_| Err("no answer in time".to_string()));
     opened.map_err(|e| redact_key(&e, &cfg.api_key))
+}
+
+/// Peak of a chunk, to tell speech from the silence some models stream all the time.
+fn peak(pcm16le: &[u8]) -> u16 {
+    pcm16le.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0)
+}
+
+/// Speak one sentence (16 kHz mono), answer every tool call with a made-up
+/// result and write down what comes back until the model has finished.
+async fn converse(
+    cfg: &LiveConfig,
+    sink: &mut LiveSink,
+    stream: &mut LiveStream,
+    pcm: &[u8],
+    say: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let started = tokio::time::Instant::now();
+    let mut chunks = pcm.chunks(3_200);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut loud = false;
+    let (mut turns, mut calls) = (0, 0);
+    while started.elapsed() < CONVERSE {
+        let at = format!("{:5.1} s", started.elapsed().as_secs_f32());
+        tokio::select! {
+            _ = tick.tick() => {
+                let more = chunks.len() > 0;
+                // the microphone stays open: its silence ends the sentence
+                sink.send_audio(chunks.next().unwrap_or(&[0; 3_200]), cfg.input_rate).await?;
+                if more && chunks.len() == 0 {
+                    say(format!("{at} the sentence was sent"));
+                }
+            }
+            events = stream.next_events() => for event in events? {
+                match event {
+                    LiveEvent::Audio { pcm16le, .. } => {
+                        let now = peak(&pcm16le) > 64;
+                        if now != loud {
+                            loud = now;
+                            say(format!("{at} got: {}", if loud { "speech" } else { "silence" }));
+                        }
+                    }
+                    LiveEvent::ToolCall { id, name, args } => {
+                        say(format!("{at} got: call {name} {args}"));
+                        calls += 1;
+                        let result = serde_json::json!({ "ok": true, "summary": "CPU 12 percent, memory 41 percent." });
+                        sink.send_tool_responses(&[(id, name, result)]).await?;
+                    }
+                    LiveEvent::Closed => return Err("closed by the service".into()),
+                    LiveEvent::TurnComplete => {
+                        say(format!("{at} got: the turn is over"));
+                        turns += 1;
+                    }
+                    other => say(format!("{at} got: {}", event_line(&other))),
+                }
+            },
+        }
+        if turns > 0 && chunks.len() == 0 && started.elapsed() > Duration::from_secs(12) {
+            break;
+        }
+    }
+    say(format!("turns finished: {turns}, tools called: {calls}"));
+    Ok(())
 }
 
 /// Half a second of silence, a word where text is allowed, and what comes back.
@@ -88,8 +152,14 @@ async fn talk(cfg: &LiveConfig, sink: &mut LiveSink, stream: &mut LiveStream, sa
 
 /// Open a session with `model`, or with the first one of the usual order that
 /// answers. True when a session was ready. Every line goes to `say`, without
-/// the key.
-pub async fn run(settings: &VoiceSettings, model: Option<&str>, tools: Vec<Value>, mut say: impl FnMut(String)) -> bool {
+/// the key. With `spoken` (16 kHz mono PCM) the model hears that sentence.
+pub async fn run(
+    settings: &VoiceSettings,
+    model: Option<&str>,
+    tools: Vec<Value>,
+    spoken: Option<&[u8]>,
+    mut say: impl FnMut(String),
+) -> bool {
     let order = match model {
         Some(name) => vec![models::full_name(name)],
         None => settings.live_order(),
@@ -102,7 +172,12 @@ pub async fn run(settings: &VoiceSettings, model: Option<&str>, tools: Vec<Value
                 continue;
             }
         };
-        cfg.system_prompt = "You are KRATOS, a PC assistant. Answer in one word.".into();
+        cfg.system_prompt = match spoken {
+            Some(_) => {
+                "You are KRATOS, a PC assistant. Use the tools for anything about this PC, then answer in one short sentence.".into()
+            }
+            None => "You are KRATOS, a PC assistant. Answer in one word.".into(),
+        };
         cfg.tools = tools.clone();
         say(format!("--- {model} ({:?})", models::protocol(&model)));
         let (mut sink, mut stream) = match open(&cfg).await {
@@ -113,7 +188,10 @@ pub async fn run(settings: &VoiceSettings, model: Option<&str>, tools: Vec<Value
             }
         };
         say(format!("ready: {model} answered"));
-        let end = talk(&cfg, &mut sink, &mut stream, &mut say).await;
+        let end = match spoken {
+            Some(pcm) => converse(&cfg, &mut sink, &mut stream, pcm, &mut say).await,
+            None => talk(&cfg, &mut sink, &mut stream, &mut say).await,
+        };
         let _ = sink.finish().await;
         let closed = match end {
             Err(e) => redact_key(&e, &cfg.api_key),
@@ -146,16 +224,18 @@ mod tests {
             ],
             _ => Vec::new(),
         });
-        let settings = VoiceSettings { gemini_key: Some("test-key".into()), live_endpoint: endpoint, ..VoiceSettings::default() };
+        let live_model = "models/gemini-live-duplex-1".to_string();
+        let settings =
+            VoiceSettings { gemini_key: Some("test-key".into()), live_model, live_endpoint: endpoint, ..VoiceSettings::default() };
         let mut lines = Vec::new();
-        assert!(run(&settings, None, Vec::new(), |l| lines.push(l)).await, "{lines:#?}");
+        assert!(run(&settings, None, Vec::new(), None, |l| lines.push(l)).await, "{lines:#?}");
         let text = lines.join("\n");
         assert!(text.contains("--- models/gemini-live-duplex-1 (Duplex)") && text.contains("HTTP 429"), "{text}");
         assert!(text.contains("ready: models/gemini-live-1 answered") && text.contains("Ready."), "{text}");
         assert!(text.contains("closed: by us"), "{text}");
         assert!(!text.contains("test-key"), "{text}");
         lines.clear();
-        assert!(!run(&settings, Some("gemini-live-duplex-1"), Vec::new(), |l| lines.push(l)).await);
+        assert!(!run(&settings, Some("gemini-live-duplex-1"), Vec::new(), None, |l| lines.push(l)).await);
         assert!(lines.last().is_some_and(|l| l.contains("no live model answered")), "{lines:#?}");
     }
 }

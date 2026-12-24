@@ -19,14 +19,10 @@ const LIVE_ENDPOINT: &str =
 
 /// Live models tried in order after the configured one when a model is used up
 /// for the day, was renamed or retired, or is not enabled for the key's
-/// project: the best one first, the legacy preview last.
-pub const FALLBACK_LIVE_MODELS: [&str; 5] = [
-    "models/gemini-live-duplex-1",
-    "models/gemini-live-1",
-    "models/gemini-4-live",
-    "models/gemini-3.8-live",
-    "models/gemini-3.1-flash-live-preview",
-];
+/// project: the quickest to act first, the legacy preview last. The duplex
+/// model is used only when it was chosen: it answers fast but acts late.
+pub const FALLBACK_LIVE_MODELS: [&str; 4] =
+    ["models/gemini-live-1", "models/gemini-4-live", "models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"];
 
 /// Models that keep talking while a tool call runs unless told to wait. The
 /// engine answers calls in order, so these are told to block. The extended

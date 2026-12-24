@@ -123,9 +123,12 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         }
         Some(Command::Mcp(_)) => mcp_serve(cfg, config_path),
         Some(Command::Voice { action }) => voice(cfg, config_path, action),
-        Some(Command::LiveCheck { model }) => {
-            crate::liveprobe::check(&cfg, &load_secrets(&cfg, &config_path, &platform::NativeHooks::new()), model.as_deref())
-        }
+        Some(Command::LiveCheck { model, say }) => crate::liveprobe::check(
+            &cfg,
+            &load_secrets(&cfg, &config_path, &platform::NativeHooks::new()),
+            model.as_deref(),
+            say.as_deref(),
+        ),
         Some(Command::Ask(args)) => ask(cfg, config_path, args),
         Some(Command::Invoke(args)) => invoke(cfg, config_path, args),
         Some(Command::Brief(args)) => brief(cfg, config_path, args),

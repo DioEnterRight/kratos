@@ -127,9 +127,29 @@ pub fn run(cfg: &KratosConfig, secrets: &Secrets, args: ProbeArgs) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+/// `text` in the PC's own voice as 16 kHz mono PCM, with a little silence after it.
+fn sentence(text: &str, cfg: &KratosConfig) -> Result<Vec<u8>> {
+    let (samples, rate) = crate::platform::synthesize_local(text, &cfg.voice).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let step = f64::from(rate.max(1)) / 16_000.0;
+    let len = (samples.len() as f64 / step) as usize;
+    let at = |i: usize| {
+        let place = i as f64 * step;
+        let (a, part) = (place as usize, place.fract() as f32);
+        let next = samples.get(a + 1).copied().unwrap_or(0.0);
+        samples.get(a).copied().unwrap_or(0.0) * (1.0 - part) + next * part
+    };
+    let quiet = std::iter::repeat_n(0i16, 8_000);
+    let pcm = (0..len).map(|i| (at(i).clamp(-1.0, 1.0) * 32_767.0) as i16).chain(quiet);
+    Ok(pcm.flat_map(i16::to_le_bytes).collect())
+}
+
 /// `kratos live-check`: does a live session open, with the real tool list, and
 /// what does the service answer?
-pub fn check(cfg: &KratosConfig, secrets: &Secrets, model: Option<&str>) -> Result<ExitCode> {
+pub fn check(cfg: &KratosConfig, secrets: &Secrets, model: Option<&str>, say: Option<&str>) -> Result<ExitCode> {
+    let spoken = match say {
+        Some(text) => Some(sentence(text, cfg)?),
+        None => None,
+    };
     let settings = VoiceSettings::from_config(cfg, secrets);
     let keys: Vec<String> = settings.gemini_key.iter().chain(&settings.qwen_key).filter(|k| !k.trim().is_empty()).cloned().collect();
     let shown = move |line: &str| {
@@ -137,9 +157,14 @@ pub fn check(cfg: &KratosConfig, secrets: &Secrets, model: Option<&str>) -> Resu
         crate::commands::emit(&format!("{safe}\n"));
     };
     let steps = shown.clone();
-    kratos_voice::link::observe(Box::new(move |line| steps(&format!("  {line}"))));
+    kratos_voice::link::observe(Box::new(move |line| {
+        // sound is summed up by the check itself
+        if !line.contains("output.audio.append") {
+            steps(&format!("  {line}"));
+        }
+    }));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let tools = crate::runtime::tool_declarations();
-    let answered = rt.block_on(kratos_voice::check::run(&settings, model, tools, |line| shown(&line)));
+    let answered = rt.block_on(kratos_voice::check::run(&settings, model, tools, spoken.as_deref(), |line| shown(&line)));
     Ok(if answered { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

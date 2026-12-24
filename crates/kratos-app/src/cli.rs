@@ -118,6 +118,9 @@ pub enum Command {
         /// Only this live model (default: the usual order until one answers)
         #[arg(long)]
         model: Option<String>,
+        /// Say this sentence in the PC's own voice and write down the answer
+        #[arg(long)]
+        say: Option<String>,
     },
     /// Release a hard stop latched by double-Esc or STOP in any KRATOS process of this session
     Resume,
