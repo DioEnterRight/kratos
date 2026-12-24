@@ -22,11 +22,13 @@ mod camera;
 mod capture;
 mod clipboard;
 pub mod console;
+mod deskwin;
 pub mod hotkeys;
 mod input;
 mod media;
 mod ocr;
 pub mod onecore_tts;
+mod pointat;
 mod power;
 pub(crate) mod secrets;
 mod sense;
@@ -310,6 +312,12 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             Ok(json!({ "name": name, "value": secrets::load(name)? }))
         }
         "secret_remove" => Ok(json!({ "summary": secrets::remove(require_str(arg, "name")?)? })),
+        "desk_windows" => deskwin::list(arg.get("detail").and_then(Value::as_bool).unwrap_or(false)),
+        "desk_place" => deskwin::place(arg),
+        "desk_focus" => deskwin::focus(arg),
+        "desk_close" => deskwin::close(arg),
+        "recycle" => deskwin::recycle(require_str(arg, "path")?),
+        "element_at" => pointat::element_at(require_i32(arg, "x")?, require_i32(arg, "y")?),
         "ui_target" => uia::ui_target(),
         "ui_snapshot" => uia::ui_snapshot(arg),
         "ui_act" => uia::ui_act(arg),
@@ -318,8 +326,12 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
         "theme" => sysctl::theme(arg),
         "radio" => sysctl::radio(arg),
         "mic_mute" => {
+            let was = audio::capture_muted()?;
+            if arg.get("read").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({ "muted": was }));
+            }
             let muted = audio::set_capture_mute(arg.get("mute").and_then(Value::as_bool))?;
-            Ok(json!({ "muted": muted, "summary": if muted { "microphone muted" } else { "microphone live" } }))
+            Ok(json!({ "muted": muted, "was": was, "summary": if muted { "microphone muted" } else { "microphone live" } }))
         }
         "notification_state" => sysctl::notification_state(),
         "input_idle" => sense::input_idle(),

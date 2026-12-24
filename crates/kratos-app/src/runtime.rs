@@ -675,6 +675,7 @@ impl KratosRuntime {
     /// Latch the hard stop and tell every surface.
     pub fn hard_stop(&self, reason: &str) {
         self.gate.hard_stop();
+        kratos_actions::selflearn::playbooks::discard(&self.agent.engine);
         // Every other KRATOS process of this session (`kratos mcp`, console
         // tools) halts too; only a local resume clears the shared latch.
         platform::set_global_stop(true);
@@ -978,6 +979,7 @@ impl KratosRuntime {
                     if self.signal.is_set() {
                         break;
                     }
+                    kratos_actions::selflearn::playbooks::flush_quiet(&self.agent.engine);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.shutdown();
@@ -1408,6 +1410,10 @@ impl KratosRuntime {
             return;
         }
         self.signal.trigger();
+        // a request cut off by quitting was never finished, so it is not kept
+        if !self.busy.load(Ordering::SeqCst) {
+            kratos_actions::selflearn::playbooks::flush(&self.agent.engine);
+        }
         self.phone.shutdown();
         if let Some(voice) = self.voice() {
             voice.send(VoiceCommand::Shutdown);
@@ -1721,6 +1727,7 @@ impl VoiceHost for AppVoiceHost {
         // the realtime voice model acts on what the user just said
         let (result, out) = {
             let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
+            engine.signature.join_task();
             let turn = kratos_actions::sense::Turn::begin();
             let done = self.agent.execute_tool(&call);
             engine.sense.live_calls(turn.end());
@@ -1775,6 +1782,7 @@ impl VoiceHost for AppVoiceHost {
     fn tool_policy(&self, user_turn: &str, _name: &str, _args: &Value) -> Option<Value> {
         let engine = &self.agent.engine;
         engine.guard.set_utterance(user_turn);
+        engine.signature.continue_task(user_turn);
         if intent::is_feedback(&intent::clean(user_turn)) {
             engine.ctx.bus.feed(FeedKind::Safety, "Feedback, not a command", truncate(user_turn, 120), Some(true), None);
             return Some(json!({

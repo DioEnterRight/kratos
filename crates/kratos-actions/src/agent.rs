@@ -1062,7 +1062,12 @@ How you work:\n\
         }
         if out.needs_confirmation {
             let summary = out.data.get("summary").and_then(Value::as_str).unwrap_or(&out.summary);
-            format!("Needs confirmation: {}. Hold CONFIRM on HUD.", summary.trim_end_matches('.'))
+            let asks = format!("Needs confirmation: {}. Hold CONFIRM on HUD.", summary.trim_end_matches('.'));
+            // a saved playbook that stopped at this step
+            match out.data.get("left").and_then(Value::as_str) {
+                Some(left) => format!("{asks} {left}"),
+                None => asks,
+            }
         } else if out.ok {
             out.summary.clone()
         } else {
@@ -1242,6 +1247,7 @@ How you work:\n\
         match &intent {
             Intent::Halt => {
                 gate.hard_stop();
+                crate::selflearn::playbooks::discard(&self.engine);
                 bus.mode(AssistantMode::Halted);
                 bus.emit(KratosEvent::Halted { reason: format!("{source:?} stop command") });
                 bus.feed(FeedKind::Safety, "HARD STOP", "All actions blocked until a local resume.", Some(true), None);
@@ -1270,6 +1276,8 @@ How you work:\n\
 
         self.turn_stops.store(self.engine.guard.stop_generation(), Ordering::SeqCst);
         self.engine.guard.set_utterance(text);
+        self.engine.signature.begin_task(text);
+        let known = crate::selflearn::playbooks::begin(&self.engine, text);
         let Some(epoch) = gate.begin_run() else {
             let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);
@@ -1289,6 +1297,13 @@ How you work:\n\
             Intent::Capability { id: "desktop_control", args: json!({ "op": "do_it" }) }
         } else {
             intent
+        };
+        // a saved playbook answers only what would otherwise go to the model
+        let intent = match known {
+            Some(args) if !intent::is_reflex(&intent) && matches!(source, Source::Voice | Source::Hud) => {
+                Intent::Capability { id: "macro_protocol", args }
+            }
+            _ => intent,
         };
         // Reflex: unambiguous direct commands run without a model round-trip.
         let reply = if carry_on.is_some() {
@@ -1333,6 +1348,11 @@ How you work:\n\
         } else {
             reply
         };
+        // only a turn that came to its own end can become a playbook
+        let cut_short = halted || self.soft_stopped() || !gate.run_allowed(epoch) || job.task.status != TaskStatus::Running;
+        if cut_short || pending.is_some() || carry_on.is_some() {
+            crate::selflearn::playbooks::discard(&self.engine);
+        }
         gate.end_run();
         if job.stored {
             if halted || self.soft_stopped() {
@@ -1390,7 +1410,9 @@ How you work:\n\
         if let Ok(h) = self.history.lock() {
             messages.extend(h.iter().cloned());
         }
-        messages.push(ChatMessage::user(text));
+        let pointed = crate::signature::pointing::grounding(&self.engine, text);
+        let said = pointed.map_or_else(|| text.to_string(), |note| format!("{text}\n{note}"));
+        messages.push(ChatMessage::user(&said));
         // Results of calls already made this directive, by canonical call.
         let mut executed: HashMap<String, (bool, String)> = HashMap::new();
         if let Some((call, result)) = prior {
@@ -1577,6 +1599,7 @@ How you work:\n\
             &|| gate.run_allowed(epoch),
             &|j| {
                 let _origin = kratos_core::autopilot::enter(origin);
+                self.engine.signature.join_task();
                 self.execute_tool(&calls[todo[j]])
             },
             &|r: &(String, CapabilityOutcome)| r.1.needs_confirmation || crate::engine::is_captcha_pause(&r.1),

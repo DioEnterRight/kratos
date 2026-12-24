@@ -1263,6 +1263,8 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
+            // drawn by the receipt card; nothing in the core state changes
+            KratosEvent::Receipt { .. } => {}
         }
     }
 
