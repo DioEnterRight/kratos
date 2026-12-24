@@ -80,6 +80,9 @@ const HARD_TOOL_ROUNDS: u32 = 96;
 /// Rounds in a row that change nothing before the model is told to try another
 /// way, and as many again before the run ends.
 const STALL_ROUNDS: u32 = 2;
+/// How every note KRATOS writes into the conversation begins (they are sent
+/// in the user role, but they are not the owner's words).
+pub(crate) const NOTE_PREFIX: &str = "(KRATOS system note";
 const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing. Do not repeat them. Try a different route: \
 another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
 other route, say plainly what is blocking you.)";
@@ -137,6 +140,8 @@ pub struct Agent {
     /// The engine's stop generation when the running turn began: a soft
     /// stop bumps it and the turn ends at its next check.
     turn_stops: AtomicU64,
+    /// A spoken or typed correction ended the running turn.
+    corrected: AtomicBool,
     /// Long-term memory capture, extraction and consolidation.
     pub memory: crate::memory_pipeline::MemoryPipeline,
     /// The configuration in force: starts as the engine's and follows every
@@ -538,6 +543,7 @@ impl Agent {
             phone_drops: AtomicU64::new(0),
             style: Mutex::new(kratos_core::persona::normalize(&engine_style).to_string()),
             turn_stops: AtomicU64::new(0),
+            corrected: AtomicBool::new(false),
             live_cfg,
             trail: crate::selflearn::NavTrail::default(),
         }
@@ -582,6 +588,9 @@ impl Agent {
         let bus = &self.engine.ctx.bus;
         self.engine.ctx.gate.cancel_run();
         self.engine.guard.stopped();
+        // A soft Stop lets go of anything KRATOS still holds down (an earlier
+        // "button down", a modifier mid-chord).
+        let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
         let kept_on = self.engine.stop_pending_power();
         let said = if kept_on { "Stopped. The PC stays on." } else { "Stopped." };
         bus.confirm(None);
@@ -599,6 +608,22 @@ impl Agent {
             h.push(ChatMessage::assistant(said));
         }
         self.finish(said.to_string(), "local".into(), Vec::new(), None, false, started)
+    }
+
+    /// "No, use Edge instead": a correction over a running turn ends it (what
+    /// it did stays done). Returns whether `text` is a correction. For the
+    /// owner's own words only; call it as soon as they arrive, even if the
+    /// turn for them is still queued.
+    pub fn correct_running(&self, text: &str) -> bool {
+        let correction = intent::is_correction(text);
+        if correction && matches!(self.turn.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+            self.corrected.store(true, Ordering::SeqCst);
+            // this withdraws a pending confirmation too, so its card goes as well
+            self.engine.ctx.gate.cancel_run();
+            self.engine.ctx.bus.confirm(None);
+            let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
+        }
+        correction
     }
 
     /// Feedback ("do it faster next time"): remembered as a preference and
@@ -676,7 +701,7 @@ How you work:\n\
 - A result marked duplicate means that exact step already ran in this request; do not ask for it again.\n\
 - Every click, keypress and typing result says \"Checked:\" (the screen reacted) or \"Unverified:\" (nothing visibly changed). After Unverified, look first (screen OCR or `ui_snapshot`) and decide from what is there; never resend a click, Enter or Send blind.\n\
 - Route: when {address} explicitly says to use an API, a connector or to do it in the background, use the connector tool quietly. Otherwise do the task visibly on the desktop (real pointer and keys; the ghost cursor shows each step), even when a connector could do it.\n\
-- Show-then-do: when {address} wants to see first (\"show me\", \"where\", \"which one\") or a step is risky, call desktop_control ui_show with the element's name; it is marked on screen and runs when they say \"do it\".\n\
+- Show-then-do: when {address} wants to see first (\"show me\", \"where\", \"which one\") or a step is risky, call desktop_control ui_show with the element's name; it is marked on screen and runs when they say \"do it\". After \"show me how\" or \"guide me\" input is blocked: only point and explain until they say \"do it\".\n\
 - To explain or point something out on screen, `draw` on it (circle, arrow, underline, highlight, handwritten note; any colour; aim by element name).
 - Small talk and questions you can answer from knowledge need no tools.\n\
 - Replies are spoken aloud: one to three short sentences of plain words. No Markdown, lists, tables or code unless {address} asks for them; never read raw JSON or long URLs aloud; say numbers the way a person would.\n\
@@ -1155,6 +1180,9 @@ How you work:\n\
         if intent == Intent::Stop {
             return self.stop(text, source);
         }
+        // A Stop that lands while this directive is still queued or setting up
+        // cancels it too (a removed phone's own stop does not count here).
+        let stops = self.asked_stops();
         // Every call this directive makes is judged by where it came from.
         let _origin = kratos_core::autopilot::enter(source.origin());
         // A phone can stop me, never approve, resume or raise what I may do
@@ -1165,13 +1193,16 @@ How you work:\n\
         }
         kratos_core::latency::begin(text);
         kratos_core::latency::mark(kratos_core::latency::Stage::Intent);
-        // a request that waits behind another one dies with any Stop said meanwhile
-        let stops = self.asked_stops();
+        let correction = matches!(source, Source::Voice | Source::Hud) && self.correct_running(text);
         let _turn = if matches!(intent, Intent::Halt | Intent::Resume) {
             None
         } else {
             Some(self.turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
         };
+        // (this turn's own correction has done its work once it has the lock)
+        if _turn.is_some() {
+            self.corrected.store(false, Ordering::SeqCst);
+        }
         if _turn.is_some() && self.asked_stops() != stops {
             return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
         }
@@ -1237,6 +1268,9 @@ How you work:\n\
 
         self.turn_stops.store(self.engine.guard.stop_generation(), Ordering::SeqCst);
         self.engine.guard.set_utterance(text);
+        if matches!(source, Source::Voice | Source::Hud) {
+            self.engine.guard.owner_said(text);
+        }
         let Some(epoch) = gate.begin_run() else {
             let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);
@@ -1244,6 +1278,12 @@ How you work:\n\
         // Every input this turn injects is bound to its epoch: after a Stop,
         // queued or in-flight input from this turn never reaches SendInput.
         let _fence = kratos_core::fence::arm(&gate, epoch);
+        // checked again now that the run exists: a Stop or a removed phone from
+        // before it could not end it
+        if self.asked_stops() != stops || phone.is_some_and(|(_, still_paired)| !still_paired()) {
+            gate.end_run();
+            return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
+        }
         bus.mode(AssistantMode::Thinking);
 
         let mut actions = Vec::new();
@@ -1261,7 +1301,7 @@ How you work:\n\
         let reply = if carry_on.is_some() {
             // the two words say nothing: the model gets the whole task
             self.reason(carry_on.as_deref().unwrap_or(text), &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
-        } else if intent::is_reflex(&intent) {
+        } else if intent::is_reflex(&intent) && !(correction && self.brain.has_language_model()) {
             match intent {
                 Intent::Reply(t) => t,
                 Intent::Feedback => self.take_feedback(text),
@@ -1290,7 +1330,18 @@ How you work:\n\
         };
 
         let halted = gate.mode() == SafetyMode::Stopped;
-        let reply = if self.soft_stopped() { "Stopped.".to_string() } else { reply };
+        let corrected = self.corrected.swap(false, Ordering::SeqCst);
+        let reply = if corrected {
+            // goes into the history, so the corrected turn starts from here
+            format!(
+                "Changing course. {}",
+                if actions.is_empty() { "Nothing was done yet.".into() } else { Self::fallback_summary(&actions, &address) }
+            )
+        } else if self.soft_stopped() {
+            "Stopped.".to_string()
+        } else {
+            reply
+        };
         let reply = if gate.mode() == SafetyMode::PausedPhysical {
             format!("Paused — you took the controls, {address}. {reply}").trim().to_string()
         } else {
@@ -1298,7 +1349,7 @@ How you work:\n\
         };
         gate.end_run();
         if job.stored {
-            if halted || self.soft_stopped() {
+            if halted || corrected || self.soft_stopped() {
                 crate::taskstore::save(&self.engine, None);
             } else {
                 if job.task.status == TaskStatus::Running && reply.starts_with("Paused") {
@@ -1316,7 +1367,7 @@ How you work:\n\
     }
 
     /// A reply assembled from what actually ran, for when the model gave none.
-    fn fallback_summary(actions: &[Value], address: &str) -> String {
+    pub(crate) fn fallback_summary(actions: &[Value], address: &str) -> String {
         let done: Vec<String> = actions
             .iter()
             .filter(|a| a.get("ok").and_then(Value::as_bool) == Some(true))
@@ -1387,6 +1438,8 @@ How you work:\n\
             }
             let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
+                // a Stop ended the model call: that is not a brain failure
+                Err(_) if !gate.run_allowed(epoch) => return self.fenced_text(&address, last_text),
                 Err(err) => {
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
                     job.task.status = TaskStatus::Stuck;
@@ -1399,6 +1452,13 @@ How you work:\n\
                     return format!("My reasoning core is unavailable, {address}: {}", truncate(&err.to_string(), 160));
                 }
             };
+            // the model dropped out mid-task and the offline engine only says what
+            // ran so far: the rest is kept for "carry on"
+            let lost =
+                !actions.is_empty() && provider != "reflex" && !provider.starts_with("offline") && reply.provider.starts_with("offline");
+            if lost && reply.tool_calls.is_empty() {
+                job.task.status = TaskStatus::Stuck;
+            }
             *provider = reply.provider.clone();
             bus.emit(KratosEvent::Brain { label: reply.provider.clone() });
             // reasoning is cut before anything else sees the text (the raw parts keep their signatures)
@@ -1593,6 +1653,10 @@ How you work:\n\
                 let said = kratos_core::reasoning::clean(&reply.text);
                 if !said.is_empty() {
                     *provider = reply.provider;
+                    // the offline engine only lists what ran, not that work is left
+                    if provider.starts_with("offline") {
+                        return format!("I could not finish that, {address}. {said}");
+                    }
                     return said;
                 }
             }

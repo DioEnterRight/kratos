@@ -5,7 +5,7 @@
 
 use super::CapabilityEngine;
 use kratos_core::agent_pointer::{caveman_label, mask_typed, ArrivalBoard, PointerKind, LEAD_MAX};
-use kratos_core::{Action, Button, KratosEvent};
+use kratos_core::{Action, Button, FeedKind, KratosEvent};
 use serde_json::Value;
 
 /// One ghost step: what, where (`None` = where the pointer is now) and
@@ -89,9 +89,20 @@ impl CapabilityEngine {
             let label = caveman_label(&lead.kind, target);
             self.ctx.bus.emit(KratosEvent::AgentPointer { seq, x, y, kind: lead.kind, label });
             if lead.wait && !board.wait_arrival(seq, LEAD_MAX) {
-                tracing::debug!(seq, "ghost cursor did not arrive in time; input goes ahead");
+                let late = board.note_late();
+                tracing::warn!(seq, late, "ghost cursor did not arrive in time; input goes ahead");
+                // once in the activity feed, not once per click
+                if late == 1 {
+                    let detail = format!("The ghost cursor was not there within {} ms; input went ahead.", LEAD_MAX.as_millis());
+                    self.ctx.bus.feed(FeedKind::Info, "Ghost cursor late", detail, Some(false), None);
+                }
             }
         }
+    }
+
+    /// True while a ghost overlay is on screen (so a lead is worth preparing).
+    pub(crate) fn ghost_on_screen(&self) -> bool {
+        board().presenter_active()
     }
 }
 
@@ -216,6 +227,56 @@ mod tests {
         let (out, clicks) = stop_while_the_ghost_glides(|g| g.hard_stop());
         assert!(!out.ok, "{}", out.summary);
         assert_eq!(clicks, 0);
+    }
+
+    #[test]
+    fn a_stop_while_the_arrival_is_held_past_the_timeout_sends_zero_clicks() {
+        let board: &'static ArrivalBoard = Box::leak(Box::new(ArrivalBoard::new()));
+        use_test_board(board);
+        let _presenter = board.register();
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, mut e) = engine_with(hooks.clone());
+        let (bus, rx) = EventBus::channel();
+        e.ctx.bus = bus;
+        let gate = e.ctx.gate.clone();
+        gate.begin_run().expect("a run starts");
+        // the presenter never reports arrival: the lead gives up, the fence still holds
+        let overlay = std::thread::spawn(move || {
+            rx.recv_timeout(Duration::from_secs(5)).expect("pointer event");
+            gate.cancel_run();
+        });
+        let out = e.invoke("desktop_control", &json!({"op": "click", "x": 300, "y": 200}));
+        overlay.join().expect("overlay thread");
+        assert!(!out.ok, "{}", out.summary);
+        assert_eq!(hooks.calls_of("act").len(), 0);
+        assert_eq!(board.late_count(), 1, "the missed arrival is recorded");
+    }
+
+    #[test]
+    fn show_me_blocks_input_until_the_owner_says_do_it() {
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, e) = engine_with(hooks.clone());
+        let click = json!({"op": "click", "x": 3, "y": 4});
+        e.guard.owner_said("show me how to save this");
+        let out = e.invoke("desktop_control", &click);
+        assert!(!out.ok && out.summary.contains("asked to be shown"), "{}", out.summary);
+        assert!(!e.invoke("desktop_control", &json!({"op": "type", "text": "hi"})).ok);
+        e.guard.owner_said("what is the next step");
+        assert!(!e.invoke("desktop_control", &click).ok, "a follow-up question does not hand it back");
+        assert_eq!(hooks.calls_of("act").len(), 0);
+        e.guard.owner_said("okay do it");
+        assert!(e.invoke("desktop_control", &click).ok);
+        assert_eq!(hooks.calls_of("act").len(), 1);
+    }
+
+    #[test]
+    fn a_soft_stop_asks_the_platform_to_release_what_it_holds() {
+        let hooks = Arc::new(MockHooks::default());
+        let (_d, e) = engine_with(hooks.clone());
+        let brain = Arc::new(crate::brain::FallbackBrain::new(Vec::new()));
+        let agent = crate::agent::Agent::new(Arc::new(e), brain);
+        agent.stop("stop", crate::Source::Hud);
+        assert_eq!(hooks.calls_of("release_input").len(), 1);
     }
 
     #[test]

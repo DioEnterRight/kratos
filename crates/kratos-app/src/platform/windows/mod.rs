@@ -234,6 +234,7 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             let hint = arg.get("voice").and_then(Value::as_str).unwrap_or("");
             Ok(json!({ "summary": tts::speak(text, hint)? }))
         }
+        "release_input" => Ok(json!({ "summary": format!("released {} held keys/buttons", input::release_held()) })),
         "stop_speaking" => {
             tts::stop_speaking()?;
             Ok(json!({ "summary": "speech stopped" }))

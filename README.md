@@ -171,17 +171,19 @@ The agent runs up to `[brain].max_tool_rounds` (6) tool rounds per directive, ke
 
 | `provider` | Endpoint | Key (secret name) | Model when `model` stays `"llama3.2"` |
 |---|---|---|---|
-| `auto` (default) | local `base_url` → Gemini → OpenAI | Gemini key / `OPENAI_API_KEY` when present | `llama3.2` → `gemini-flash-latest` → `gpt-4o-mini` |
+| `auto` (default) | local `base_url` (only with `local_model = true`) → Gemini → OpenAI | Gemini key / `OPENAI_API_KEY` when present | `local_model_name` → `gemini-4-hydrogen` → `gpt-4o-mini` |
 | `ollama` | `base_url` (`http://127.0.0.1:11434/v1`) | optional `api_key_env` | `llama3.2` |
 | `lmstudio` | set `base_url = "http://127.0.0.1:1234/v1"` | optional `api_key_env` | set `model` to the loaded model |
 | `openai` | `https://api.openai.com/v1` | `api_key_env` or `OPENAI_API_KEY` | `gpt-4o-mini` |
 | `deepseek` | `https://api.deepseek.com/v1` | `api_key_env` | `deepseek-chat` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `api_key_env` | `openai/gpt-4o-mini` |
 | `groq` | `https://api.groq.com/openai/v1` | `api_key_env` | `llama-3.3-70b-versatile` |
-| `gemini` / `gemini_live` | Gemini REST `generateContent` | `[voice].gemini_key_env` (`GEMINI_API_KEY`) | `gemini-flash-latest` |
+| `gemini` / `gemini_live` | Gemini REST `generateContent` | `[voice].gemini_key_env` (`GEMINI_API_KEY`) | `gemini-4-hydrogen` |
 | `offline` | none | none | intent engine only |
 
 For the cloud providers, a `base_url` other than the Ollama default replaces the official endpoint (useful for proxies and OpenAI-compatible gateways). `[brain].api_key_env` defaults to `KRATOS_API_KEY`.
+
+When a Gemini model is rate limited, overloaded or not served, the next free one answers (each has its own quota); once all are used up KRATOS says so and when full answers are back. `[brain].expert_model` (empty by default, for example `"gemini:gemini-4-carbon"`, a paid model) names a stronger model for hard turns; it takes at most three calls of a turn and runs only for requests made at this PC, never for routines, phones, relayed messages or MCP clients.
 
 **Vision.** `screen_processor describe` and `biometric_sentinel describe` send an image to the first vision-capable link (Gemini or OpenAI). Without one, screen reading uses local Windows OCR.
 
@@ -648,7 +650,7 @@ Sections: `[general]`, `[brain]`, `[voice]`, `[safety]`, `[memory]`, `[iot]`, `[
 | `BRAVE_SEARCH_API_KEY` | `[browser].search_api_key_env` | Brave web search (optional; SearXNG or keyless DuckDuckGo otherwise) |
 | your choice | `[alerts].telegram_bot_token_env`, `telegram_chat_id_env`, `whatsapp_api_key_env` | Telegram messages and relay, WhatsApp bridge — empty by default, so off |
 
-Everything is optional for a first run: without keys KRATOS uses a local Ollama if one is running and otherwise the offline intent engine, and voice falls back as described in [Voice](#6-voice).
+Everything is optional for a first run: without keys KRATOS uses the offline intent engine, or a local Ollama once you switch it on in Settings (`[brain].local_model`), and voice falls back as described in [Voice](#6-voice).
 
 **Telegram relay.** Set the bot token and chat id names in `[alerts]`, list your Telegram user id or `@username` in `allowed_telegram_users`, and set `relay_enabled = true` (or `omni_telepathy enable`). Messages from anyone else are ignored. Remote directives run like voice directives: they cannot confirm destructive actions or release a hard stop.
 
