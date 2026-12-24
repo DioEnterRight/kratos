@@ -162,10 +162,7 @@ pub fn routines_view(rt: &KratosRuntime, status: String, ok: bool) -> RoutinesVi
 
 /// Save one `[proactive]` switch to kratos.toml (the live hub already has it).
 fn persist(rt: &KratosRuntime, key: &str, value: toml_edit::Item) -> Result<(), String> {
-    let path = rt.config_path();
-    let existing = std::fs::read_to_string(&path).ok();
-    let text = kratos_core::proactive::set_in_toml(existing.as_deref(), key, value)?;
-    crate::runtime::write_atomically(&path, &text)
+    rt.save_applied_config(|old| kratos_core::proactive::set_in_toml(old, key, value))
 }
 
 /// Apply one command from the sheet and answer with a fresh view.

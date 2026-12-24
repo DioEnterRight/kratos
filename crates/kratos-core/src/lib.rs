@@ -7,6 +7,7 @@ pub mod agent_pointer;
 pub mod announce;
 pub mod autopilot;
 pub mod config;
+pub mod configstore;
 pub mod connectors;
 pub mod events;
 pub mod fence;

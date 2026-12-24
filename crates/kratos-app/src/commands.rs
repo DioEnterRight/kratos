@@ -273,10 +273,7 @@ fn config_init(path: &Path, force: bool) -> Result<ExitCode> {
     if path.exists() && !force {
         bail!("{} already exists (use --force to overwrite)", path.display());
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(path, default_config_text()?).with_context(|| format!("writing {}", path.display()))?;
+    kratos_core::configstore::write_atomic(path, default_config_text()?.as_bytes()).map_err(|e| anyhow!(e))?;
     out!("wrote {}", path.display());
     Ok(ExitCode::SUCCESS)
 }
