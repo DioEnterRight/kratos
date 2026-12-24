@@ -12,6 +12,8 @@ enum Calculator {
 
     static func answer(_ raw: String) -> String? {
         var s = raw.lowercased()
+            // The keyboard writes "What’s".
+            .replacingOccurrences(of: "’", with: "'")
             .replacingOccurrences(of: "(?<=\\d),(?=\\d)", with: "", options: .regularExpression)
             .replacingOccurrences(of: filler, with: " ", options: .regularExpression)
         for (pattern, symbol) in spoken {
@@ -71,7 +73,10 @@ enum Calculator {
 
     static func text(_ value: Double) -> String {
         if value == value.rounded(), abs(value) < 1e15 { return String(Int(value)) }
-        var t = String(format: "%.6f", value)
+        let size = abs(value)
+        if size < 1e-15 { return String(format: "%.6g", value) }
+        // Six digits that count, so a small number is never shown as 0.
+        var t = String(format: "%.\(size < 0.1 ? 5 - Int(floor(log10(size))) : 6)f", value)
         while t.hasSuffix("0") { t.removeLast() }
         if t.hasSuffix(".") { t.removeLast() }
         return t

@@ -66,6 +66,79 @@ final class IntentTests: XCTestCase {
             ("what is the meaning of life", nil),
             ("tell me a joke", nil),
             ("open the pod bay doors", nil),
+            // What a phone keyboard and a speaker really write.
+            ("What’s 18% of 2400", .calculate("18% of 2400 = 432")),
+            ("1 divided by 10000000", .calculate("1 ÷ 10000000 = 0.0000001")),
+            ("5 times 0.0000001", .calculate("5 × 0.0000001 = 0.0000005")),
+            ("What time is it.", .time),
+            ("hey kratos, what time is it now?", .time),
+            ("tell me the time", .time),
+            ("what day is it today", .date),
+            ("what's today's date", .date),
+            ("how much battery is left", .battery),
+            ("please open youtube", .openApp("youtube")),
+            // Off is off in Hindi too.
+            ("टॉर्च ऑफ करो", .torch(false)),
+            ("टॉर्च ऑफ़ करो", .torch(false)),
+            ("टॉर्च बुझा दो", .torch(false)),
+            ("टॉर्च ऑन करो", .torch(true)),
+            // The whole duration or none of it.
+            ("set a timer for an hour and 30 minutes", .timer(seconds: 5400, label: "")),
+            ("timer for forty five minutes", .timer(seconds: 2700, label: "")),
+            ("timer for fifty five minutes", .timer(seconds: 3300, label: "")),
+            ("timer for half an hour", .timer(seconds: 1800, label: "")),
+            ("timer for 1 1/2 hours", nil),
+            ("timer for 1/2 hour", nil),
+            ("timer for an hour and a half", nil),
+            ("timer for 24 hours", .timer(seconds: 86_400, label: "")),
+            ("timer for 25 hours", nil),
+            ("timer 9999999999999999999 minutes", nil),
+            // Questions are not commands and not about this iPhone.
+            ("what time is it in London", nil),
+            ("what time does the match start", nil),
+            ("what day is Diwali", nil),
+            ("what's the date of Easter", nil),
+            ("how do I save battery", nil),
+            ("who invented the torch", nil),
+            // A reminder is only a reminder, whatever it is about.
+            ("remind me in 10 minutes to turn off the flashlight", .timer(seconds: 600, label: "turn off the flashlight")),
+            ("remind me to take 2 pills in an hour", .timer(seconds: 3600, label: "take 2 pills")),
+            ("remind me to turn off the torch at 7", nil),
+            ("remind me to call 98765 43210", nil),
+            ("don't remind me in 10 minutes", nil),
+            // A countdown is not a clock time.
+            ("wake me up in 10 minutes", .timer(seconds: 600, label: "")),
+            ("alarm in 5 minutes", .timer(seconds: 300, label: "")),
+            ("wake me 10 minutes before 7", nil),
+            // Taking one away sets none, and a day or a repeat cannot be kept.
+            ("cancel my 7 am alarm", nil),
+            ("delete the 7:30 alarm", nil),
+            ("7 baje ka alarm band karo", nil),
+            ("cancel the 10 minute timer", nil),
+            ("set an alarm for Monday 7 am", nil),
+            ("every day at 7 alarm", nil),
+            // Clock times as people write them.
+            ("alarm 7 p.m.", .alarm(hour: 19, minute: 0, label: "")),
+            ("alarm 7.30 pm", .alarm(hour: 19, minute: 30, label: "")),
+            ("alarm 7 30 am", .alarm(hour: 7, minute: 30, label: "")),
+            ("alarm for seven forty five", .alarm(hour: 7, minute: 45, label: "")),
+            ("saade 7 baje alarm", .alarm(hour: 7, minute: 30, label: "")),
+            ("alarm at half past 6", nil),
+            ("raat 12 baje alarm lagao", .alarm(hour: 0, minute: 0, label: "")),
+            ("रात 12 बजे का अलार्म", .alarm(hour: 0, minute: 0, label: "")),
+            ("raat 2 baje alarm", .alarm(hour: 2, minute: 0, label: "")),
+            ("raat 10 baje alarm", .alarm(hour: 22, minute: 0, label: "")),
+            ("wake me tonight at 2 am", .alarm(hour: 2, minute: 0, label: "")),
+            ("dopahar 12 baje alarm", .alarm(hour: 12, minute: 0, label: "")),
+            // Short numbers.
+            ("call 112", .dial("112")),
+            ("dial 100", .dial("100")),
+            ("100 ko call karo", .dial("100")),
+            ("call 100 people", nil),
+            // A dot inside a name makes no address.
+            ("open st. louis", nil),
+            ("open dr. strange trailer", nil),
+            ("open github dot com", .openURL(URL(string: "https://github.com")!)),
             ("alarm", nil),
             ("", nil),
         ]
@@ -77,5 +150,7 @@ final class IntentTests: XCTestCase {
     func testDurationSum() {
         XCTAssertEqual(IntentParser.durationSeconds("2 hours 15 minutes 10 seconds"), 8110)
         XCTAssertNil(IntentParser.durationSeconds("no number here"))
+        XCTAssertNil(IntentParser.durationSeconds("2 hours and 5"))
+        XCTAssertNil(IntentParser.durationSeconds("hundred 20 minutes"))
     }
 }
