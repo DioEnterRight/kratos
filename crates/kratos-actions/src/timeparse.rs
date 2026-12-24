@@ -509,7 +509,7 @@ fn clock_phrase(due_unix: i64, now_unix: i64) -> String {
 /// Open reminders in one line, soonest first: what lies ahead, and what was
 /// announced but never marked done. `None` when there is nothing to say.
 pub fn reminders_line(open: &[&kratos_memory::Reminder], now_unix: i64) -> Option<String> {
-    let (overdue, ahead): (Vec<_>, Vec<_>) = open.iter().partition(|r| now_unix - r.due_at > LATE_SECS);
+    let (overdue, ahead): (Vec<&kratos_memory::Reminder>, Vec<_>) = open.iter().copied().partition(|r| now_unix - r.due_at > LATE_SECS);
     let count = |n: usize| format!("{n} reminder{}", if n == 1 { "" } else { "s" });
     let say = |r: &kratos_memory::Reminder| format!("{} {}", r.text.trim_end_matches('.'), describe_due(r.due_at, now_unix));
     let mut parts = Vec::new();
