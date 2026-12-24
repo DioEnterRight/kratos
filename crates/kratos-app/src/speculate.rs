@@ -27,6 +27,8 @@ struct Pending {
     gen: u64,
     key: String,
     started: Instant,
+    /// A pre-warm was started for this prediction.
+    warming: bool,
     /// Milliseconds the pre-warm took, once it finished.
     warm_ms: Option<f32>,
 }
@@ -133,17 +135,22 @@ impl Speculator {
         let Some(plan) = plan else { return };
         let gen = {
             let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            if pending.as_ref().is_some_and(|p| p.key == plan.key && p.started.elapsed() < PENDING_TTL) {
-                return;
+            match pending.as_ref().filter(|p| p.key == plan.key && p.started.elapsed() < PENDING_TTL) {
+                Some(p) if p.warming => return,
+                // tracked while another warm-up ran: its turn may have come
+                Some(p) => p.gen,
+                None => {
+                    let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    *pending = Some(Pending { gen, key: plan.key.clone(), started: Instant::now(), warming: false, warm_ms: None });
+                    gen
+                }
             }
-            let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
-            *pending = Some(Pending { gen, key: plan.key.clone(), started: Instant::now(), warm_ms: None });
-            gen
         };
         if self.warming.swap(true, Ordering::SeqCst) {
             // A warm-up is still running; this prediction is tracked but not warmed.
             return;
         }
+        self.mark_warming(gen, true);
         let slot = self.pending.clone();
         let busy = self.warming.clone();
         let kind = plan.kind.clone();
@@ -156,7 +163,14 @@ impl Speculator {
             busy.store(false, Ordering::SeqCst);
         });
         if spawned.is_err() {
+            self.mark_warming(gen, false);
             self.warming.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn mark_warming(&self, gen: u64, on: bool) {
+        if let Some(p) = self.pending.lock().unwrap_or_else(|p| p.into_inner()).as_mut().filter(|p| p.gen == gen) {
+            p.warming = on;
         }
     }
 
@@ -170,8 +184,9 @@ impl Speculator {
         let lead_ms = p.started.elapsed().as_secs_f32() * 1000.0;
         let result = if final_key == Some(p.key.as_str()) {
             // Work done before the commit is off the critical path; a warm-up
-            // still running has saved the part already done.
-            Commit::Hit { saved_ms: p.warm_ms.unwrap_or(lead_ms).min(lead_ms), lead_ms }
+            // still running has saved the part already done, one that never
+            // started has saved nothing.
+            Commit::Hit { saved_ms: if p.warming { p.warm_ms.unwrap_or(lead_ms).min(lead_ms) } else { 0.0 }, lead_ms }
         } else {
             Commit::Miss
         };
@@ -319,6 +334,32 @@ mod tests {
         assert_eq!((s.committed, s.hits, s.misses), (2, 1, 1));
         assert!((s.hit_rate() - 0.5).abs() < 1e-9);
         assert!(s.line().contains("1/2 hits"));
+    }
+
+    #[test]
+    fn a_prediction_that_was_never_warmed_saves_nothing_and_gets_its_turn_later() {
+        let spec = Speculator::new();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        spec.observe(plan("open calculator"), move |_| {
+            let _ = wait.recv();
+            ("slow".into(), 5.0)
+        });
+        let key = plan("open notepad").map(|p| p.key);
+        spec.observe(plan("open notepad"), |_| panic!("one warm-up at a time"));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(spec.commit(key.as_deref()), Commit::Hit { saved_ms, lead_ms } if saved_ms == 0.0 && lead_ms > 0.0));
+
+        spec.observe(plan("open notepad"), |_| panic!("one warm-up at a time"));
+        go.send(()).unwrap();
+        wait_for(|| !spec.warming.load(Ordering::SeqCst));
+        let warmed = Arc::new(AtomicBool::new(false));
+        let w = warmed.clone();
+        spec.observe(plan("open notepad"), move |_| {
+            w.store(true, Ordering::SeqCst);
+            ("warm".into(), 1.0)
+        });
+        wait_for(|| warmed.load(Ordering::SeqCst));
+        assert!(warmed.load(Ordering::SeqCst), "the same prediction is warmed once the other warm-up ended");
     }
 
     #[test]

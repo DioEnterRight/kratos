@@ -1,11 +1,15 @@
-//! `kratos bench` — deterministic, hardware-independent measurements of the
+//! `kratos bench` — repeatable measurements of the
 //! parts that run anywhere: Cerebro memory (embed, remember, search), the
 //! offline intent engine, capability lookup, the event bus that feeds the HUD,
 //! a full offline agent turn, telemetry snapshots and UI Automation (a
 //! read-only walk of the foreground window on Windows, plus the pure
 //! compaction and name resolution everywhere). Nothing here changes the
-//! desktop or touches the network or the user's data folder; GPU, capture and
-//! hook latency are measured on the Windows host by the HUD's own frame stats.
+//! desktop, touches the network or writes to the user's data folder; GPU, capture
+//! and hook latency are measured on the Windows host by the HUD's own frame stats.
+//!
+//! The `latency` part is the exception: it reads what a running KRATOS recorded
+//! in the log folder (timings and counts of real commands, no text), so it differs
+//! from PC to PC and from run to run.
 //!
 //! JSON field names are stable: the build script and CI read
 //! `memory.{entries,search.p50_ms,search.p95_ms,remember_total_ms,embed_us_per_call}`
@@ -480,7 +484,7 @@ fn rate(per_sec: f64) -> String {
     }
 }
 
-/// "recorded 12 cmds: intent 3 · dispatch 5 · verified 410 ms (median) · speculation 7/9".
+/// "bench turn done p50 0.42 ms · recorded 12 cmds: intent 3 · dispatch 5 · action 6 · verified 410 · done 415 ms (p50) · speculation 7/9 hits".
 fn latency_row(v: &serde_json::Value) -> String {
     let r = &v["recorded"];
     let ms = |k: &str| r[k].as_f64().map(|x| format!("{x:.0}")).unwrap_or_else(|| "–".into());

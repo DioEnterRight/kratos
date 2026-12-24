@@ -209,6 +209,8 @@ impl PhoneLink {
         }
         *lock(&self.poke) = None;
         *lock(&self.pairing) = None;
+        // nothing keeps it up to date until the link is on again
+        *lock(&self.mode) = AssistantMode::Idle;
         lock(&self.online).clear();
         // outside every lock (its network thread calls back into this link), and
         // explicit: a `do` in flight still holds the server
@@ -556,14 +558,16 @@ impl LinkHost for Host {
     fn clip_get(&self, phone: &Device) -> Option<Result<String, String>> {
         let rt = self.open_clipboard()?;
         let read = rt.engine.ctx.hooks.system_control("clipboard", &json!({ "op": "get" })).map_err(|e| e.to_string());
-        rt.bus.feed(FeedKind::Safety, "Clipboard shared", format!("{} read your clipboard.", phone.name), Some(true), None);
+        let (line, ok) = clipboard_line(&phone.name, "read your clipboard", read.is_ok());
+        rt.bus.feed(FeedKind::Safety, "Clipboard shared", line, Some(ok), None);
         Some(read.map(|v| v.get("text").and_then(Value::as_str).unwrap_or_default().to_string()))
     }
 
     fn clip_set(&self, phone: &Device, text: &str) -> Option<Result<(), String>> {
         let rt = self.open_clipboard()?;
         let written = rt.engine.ctx.hooks.system_control("clipboard", &json!({ "op": "set", "text": text }));
-        rt.bus.feed(FeedKind::Safety, "Clipboard shared", format!("{} put text on your clipboard.", phone.name), Some(true), None);
+        let (line, ok) = clipboard_line(&phone.name, "put text on your clipboard", written.is_ok());
+        rt.bus.feed(FeedKind::Safety, "Clipboard shared", line, Some(ok), None);
         Some(written.map(drop).map_err(|e| e.to_string()))
     }
 
@@ -576,6 +580,11 @@ impl LinkHost for Host {
             link.poke(Poke::Phones);
         }
     }
+}
+
+/// What the feed says about a phone at the clipboard, and whether it worked.
+fn clipboard_line(phone: &str, did: &str, ok: bool) -> (String, bool) {
+    (if ok { format!("{phone} {did}.") } else { format!("{phone} asked for the clipboard, but Windows refused.") }, ok)
 }
 
 /// The screen without the HUD, at most [`SHOT_WIDTH`] wide, as JPEG.
@@ -629,11 +638,18 @@ impl PhonePort for Port {
     fn show_pairing(&self) -> String {
         let Ok(link) = self.link() else { return "KRATOS is closing.".into() };
         let said = match link.begin_pairing() {
-            Ok(()) => "Pairing is open for five minutes.",
-            Err(_) => "The phone link is off, so I cannot pair yet.",
+            Ok(()) => "Pairing is open for five minutes.".into(),
+            Err(e) => {
+                let broken = lock(&link.error).clone();
+                match broken {
+                    Some(why) => format!("The phone link does not work, so I cannot pair yet: {}.", why.trim_end_matches('.')),
+                    None if link.server().is_none() => "The phone link is off, so I cannot pair yet.".into(),
+                    None => format!("I could not make a pairing code: {}.", e.trim_end_matches('.')),
+                }
+            }
         };
         link.publish(true);
-        said.into()
+        said
     }
 
     fn unpair(&self, id: &str) -> Result<bool, String> {
@@ -758,6 +774,13 @@ mod tests {
         rt.phone.shutdown();
         assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
         drop(held);
+    }
+
+    #[test]
+    fn the_feed_tells_a_refused_clipboard_from_a_shared_one() {
+        assert_eq!(clipboard_line("Pixel", "read your clipboard", true), ("Pixel read your clipboard.".into(), true));
+        let (line, ok) = clipboard_line("Pixel", "read your clipboard", false);
+        assert!(!ok && !line.contains("read your clipboard"), "{line}");
     }
 
     #[test]
