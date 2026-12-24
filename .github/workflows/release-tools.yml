@@ -5,10 +5,12 @@ name: Release tools
 
 on:
   push:
-    branches: ["feat/**"]
+    branches: [main, feat/int, "feat/train*", "feat/release*", "feat/mobile*"]
+    tags: ["v*"]
     paths: ["scripts/**", ".github/**"]
   pull_request:
     paths: ["scripts/**", ".github/**"]
+  workflow_dispatch:
 
 permissions:
   contents: read

@@ -2,7 +2,7 @@ name: mobile-android
 
 on:
   push:
-    branches: ["**"]
+    branches: [main, feat/int, "feat/train*", "feat/release*", "feat/mobile*"]
     tags: ["v*"]
     paths: ["mobile/android/**", "mobile/protocol/**", ".github/workflows/mobile-android.yml"]
   pull_request:
