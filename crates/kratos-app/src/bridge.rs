@@ -55,6 +55,10 @@ pub fn route_system(op: &str, arg: &Value) -> SystemRoute {
         "act" => SystemRoute::Deny("use the `act` tool so destructive input gets a local confirmation".into()),
         // the raw backend call presses without asking; the capability asks first
         "ui_act" => SystemRoute::Deny("use the `desktop_control` capability with op `ui_act`, which asks the safety gate first".into()),
+        // these close windows or remove files without asking; the capabilities ask first
+        "close_app_windows" | "desk_close" | "recycle" => SystemRoute::Deny(
+            "use the `open_app`, `desktop_control` or `file_controller` capability, which asks the safety gate first".into(),
+        ),
         "power_state" => {
             let state = arg.get("state").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             match state.as_str() {
@@ -595,6 +599,9 @@ mod tests {
                 SystemRoute::Act(Action::CloseWindow { title: "Notepad".into() }),
                 "{operation:?}"
             );
+        }
+        for op in ["close_app_windows", "desk_close", "recycle"] {
+            assert!(matches!(route_system(op, &json!({"image": "notepad.exe", "id": 7, "path": "C:/x"})), SystemRoute::Deny(_)), "{op}");
         }
         for operation in ["focus", " Minimize ", "maximise", "restore", "tile", "snap"] {
             assert_eq!(
