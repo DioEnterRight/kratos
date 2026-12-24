@@ -456,12 +456,13 @@ fn fallback_chain_stops_on_final_errors_and_cools_bad_keys_for_long() {
 
 #[test]
 fn used_up_gemini_quota_moves_to_another_model_then_says_so_once() {
+    // Two hours, so the wording does not depend on how near the daily reset is.
     let daily = || {
         Reply::json(
             429,
             json!({ "error": { "code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED", "details": [
                 { "@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{ "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] },
-                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "30s" }
+                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "7200s" }
             ] } }),
         )
     };
@@ -476,11 +477,7 @@ fn used_up_gemini_quota_moves_to_another_model_then_says_so_once() {
     assert_eq!((first.text.as_str(), first.provider.as_str()), ("Lite here.", "gemini · gemini-flash-lite-latest"));
 
     let second = chain.chat(&convo(), &tools()).unwrap();
-    // In the last hour before the daily reset (07:00 to 08:00 UTC in winter) it is no longer "today's".
-    let said = ["Today's Gemini limit is used up.", "The Gemini limit is used up for now."]
-        .iter()
-        .any(|what| second.text.starts_with(&format!("{what} Full answers are back in about ")));
-    assert!(said, "{}", second.text);
+    assert!(second.text.starts_with("Today's Gemini limit is used up. Full answers are back in about "), "{}", second.text);
     let third = chain.chat(&convo(), &tools()).unwrap();
     assert!(!third.text.contains("limit"), "said once: {}", third.text);
 
