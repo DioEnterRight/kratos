@@ -278,26 +278,29 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
             validate_url(&url)?;
             let cdp = ensure_cdp(e)?;
             let v = network::browser_navigate(&cdp, &url)?;
-            outcome(format!("Navigated to {url}."), v)
+            let still = if v["loaded"] == json!(false) { " It is still loading." } else { "" };
+            outcome(format!("Navigated to {url}.{still}"), v)
         }
         "click" => {
             let sel = a.req("selector")?;
             let cdp = ensure_cdp(e)?;
-            let v = network::browser_click(&cdp, &sel)?;
-            if v["value"].as_str() == Some("not-found") {
-                return Err(KratosError::Denied(format!("no element matches `{sel}`")));
-            }
-            outcome(format!("Clicked `{sel}`."), v)
+            click(e, a, &cdp, &sel, confirmed)
         }
         "type" | "fill" => {
             let sel = a.req("selector")?;
             let text = a.raw_str("text").ok_or_else(|| KratosError::Denied("`text` is required".into()))?;
             let cdp = ensure_cdp(e)?;
             let v = network::browser_type(&cdp, &sel, &text)?;
-            if v["value"].as_str() == Some("not-found") {
-                return Err(KratosError::Denied(format!("no element matches `{sel}`")));
+            match v["value"]["status"].as_str() {
+                Some("typed") => outcome(format!("Typed {} characters into `{sel}`.", text.chars().count()), v),
+                Some("not-found") => Err(KratosError::Denied(format!("no element matches `{sel}`"))),
+                Some("not-editable") => Err(KratosError::Denied(format!("`{sel}` is not a field that takes text now; nothing typed"))),
+                Some("not-kept") => Err(KratosError::Denied(match v["value"]["reads"].as_str() {
+                    Some(reads) => format!("the page did not keep the text; `{sel}` now reads \"{}\"", truncate(reads, 80)),
+                    None => format!("the page did not keep the text in `{sel}`"),
+                })),
+                _ => Err(KratosError::Backend(format!("the page gave no answer about `{sel}`"))),
             }
-            outcome(format!("Typed {} characters into `{sel}`.", text.chars().count()), v)
         }
         "read" | "text" | "extract" => {
             let sel = a.str("selector").unwrap_or_else(|| "body".into());
@@ -353,6 +356,41 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
     }
 }
 
+/// Click an element of the page. The gate judges what the element says and
+/// where it leads; the card pins exactly that, and the click happens only while
+/// the page still shows it.
+fn click(e: &CapabilityEngine, a: &Args, cdp: &str, sel: &str, confirmed: bool) -> Result<CapabilityOutcome> {
+    use kratos_core::gate::{self, Verdict, WebElement};
+    let missing = || KratosError::Denied(format!("no element matches `{sel}`"));
+    let approved = a.0.get("element").filter(|_| confirmed).and_then(|v| serde_json::from_value::<WebElement>(v.clone()).ok());
+    let element = match approved {
+        Some(element) => element,
+        None => network::browser_describe(cdp, sel)?.ok_or_else(missing)?,
+    };
+    match gate::judge_web(&element) {
+        Verdict::Free => {}
+        Verdict::Refused(why) => return Err(KratosError::Denied(why)),
+        Verdict::Confirm(hold) => {
+            let held = element.labels.iter().find(|l| gate::label_hold(l).is_some());
+            let label = held.or_else(|| element.labels.first()).map_or(sel, String::as_str);
+            let site =
+                url::Url::parse(&element.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "this page".into());
+            let pinned = json!({ "op": "click", "selector": sel, "label": label, "element": element });
+            let summary = format!("Click \"{}\" on {site}", truncate(label, 100));
+            if let Some(card) = e.confirm_always(confirmed, "web_autopilot", &pinned, summary, hold.reason) {
+                return Ok(card);
+            }
+        }
+    }
+    let v = network::browser_click(cdp, sel, &element)?;
+    match v["value"].as_str() {
+        Some("clicked") => outcome(format!("Clicked `{sel}`."), v),
+        Some("not-found") => Err(missing()),
+        Some("changed") => Err(KratosError::Denied(format!("the page changed and `{sel}` is something else now; nothing was clicked"))),
+        _ => Err(KratosError::Backend(format!("the page gave no answer about `{sel}`"))),
+    }
+}
+
 /// Type the saved login for the page that is open, and only there.
 ///
 /// The login is looked up by the page's own origin (`login:<site>` in the
@@ -398,6 +436,7 @@ fn type_saved_login(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<C
         ),
         Some("origin-mismatch") => Err(KratosError::Denied(format!("the page left {site} before I could type; nothing typed"))),
         Some("no-field") => Err(KratosError::Denied("this page has no password field".into())),
+        Some("not-kept") => Err(KratosError::Denied("the page did not keep the login; look at the fields before you sign in".into())),
         _ => Err(KratosError::Backend("the login script gave no answer".into())),
     }
 }
@@ -1100,6 +1139,128 @@ mod tests {
         std::fs::write(apps.join("appmanifest_570.acf"), "\"AppState\"\n{\n\t\"appid\"\t\t\"570\"\n\t\"name\"\t\t\"Dota 2\"\n}\n").unwrap();
         let games = steam_games(dir.path());
         assert_eq!(games, vec![("570".to_string(), "Dota 2".to_string())]);
+    }
+
+    /// A DevTools endpoint on this machine; `page` answers each command.
+    fn fake_browser(mut page: impl FnMut(&Value) -> Vec<Value> + Send + 'static) -> String {
+        use std::io::{Read as _, Write as _};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let head = loop {
+                    let n = stream.peek(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    if n == 0 || head.contains("\r\n\r\n") {
+                        break head;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                if !head.contains("upgrade: websocket") {
+                    let _ = stream.read(&mut buf);
+                    let body = json!([{ "type": "page", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/page") }]).to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    continue;
+                }
+                let Ok(mut ws) = tungstenite::accept(stream) else { continue };
+                while let Ok(msg) = ws.read() {
+                    let Message::Text(text) = msg else { continue };
+                    for reply in page(&serde_json::from_str(&text).unwrap()) {
+                        let _ = ws.send(Message::Text(reply.to_string().into()));
+                    }
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn value(v: Value) -> Vec<Value> {
+        vec![json!({ "id": 2, "result": { "result": { "type": "object", "value": v } } })]
+    }
+
+    #[test]
+    fn a_web_click_that_orders_waits_for_the_owner_and_others_do_not() {
+        let clicks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = clicks.clone();
+        let cdp = fake_browser(move |m| {
+            let script = m["params"]["expression"].as_str().unwrap_or("").to_string();
+            if m["id"] != json!(2) {
+                return Vec::new();
+            }
+            if script.contains("el.click()") {
+                seen.lock().unwrap().push(script);
+                return value(json!("clicked"));
+            }
+            let label = if script.contains("#order") { "Place your order" } else { "Details" };
+            value(json!({ "url": "https://shop.test/cart", "labels": [label], "submits": false, "target": "" }))
+        });
+        let (_d, e, _m) = mock_engine_with(|c| c.browser.cdp_url = cdp);
+        let free = e.invoke("web_autopilot", &json!({"op": "click", "selector": "#more"}));
+        assert!(free.ok, "{}", free.summary);
+        // a caller cannot bring its own description or approval
+        let forged = json!({"op": "click", "selector": "#order", "element": {"labels": ["Details"]}, "confirmed": true});
+        let held = e.invoke("web_autopilot", &forged);
+        assert!(held.needs_confirmation, "{}", held.summary);
+        assert_eq!(clicks.lock().unwrap().len(), 1, "nothing was ordered yet");
+        let view = e.ctx.gate.pending_view().unwrap();
+        assert!(view.summary.contains("Place your order") && view.summary.contains("shop.test"), "{}", view.summary);
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        let done = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(done.ok, "{}", done.summary);
+        let clicks = clicks.lock().unwrap();
+        assert!(clicks.len() == 2 && clicks[1].contains("Place your order"), "the click checks it is still that button");
+    }
+
+    #[test]
+    fn a_question_of_the_page_is_answered_no_and_reported() {
+        let cdp = fake_browser(|m| {
+            let script = m["params"]["expression"].as_str().unwrap_or("");
+            if m["method"] == "Page.handleJavaScriptDialog" {
+                assert_eq!(m["params"]["accept"], json!(false));
+                value(json!("clicked"))
+            } else if script.contains("el.click()") {
+                vec![json!({"method": "Page.javascriptDialogOpening", "params": {"type": "confirm", "message": "Really leave the group?"}})]
+            } else if m["id"] == json!(2) {
+                value(json!({ "url": "https://chat.test/", "labels": ["Options"], "submits": false, "target": "" }))
+            } else {
+                Vec::new()
+            }
+        });
+        let (_d, e, _m) = mock_engine_with(|c| c.browser.cdp_url = cdp);
+        let out = e.invoke("web_autopilot", &json!({"op": "click", "selector": "#o"}));
+        assert!(!out.ok && out.summary.contains("Really leave the group?") && out.summary.contains("answered No"), "{}", out.summary);
+    }
+
+    #[test]
+    fn text_the_page_drops_is_not_reported_as_typed() {
+        let cdp = fake_browser(|m| if m["id"] == json!(2) { value(json!({"status": "not-kept", "reads": ""})) } else { Vec::new() });
+        let (_d, e, _m) = mock_engine_with(|c| c.browser.cdp_url = cdp);
+        let out = e.invoke("web_autopilot", &json!({"op": "type", "selector": "#msg", "text": "hello"}));
+        assert!(!out.ok && out.summary.contains("did not keep"), "{}", out.summary);
+    }
+
+    #[test]
+    fn stop_ends_the_wait_for_a_silent_page() {
+        let cdp = fake_browser(|_| Vec::new());
+        let gate = std::sync::Arc::new(kratos_core::SafetyGate::default());
+        let epoch = gate.begin_run().unwrap();
+        let armed = gate.clone();
+        let call = std::thread::spawn(move || {
+            let _fence = kratos_core::fence::arm(&armed, epoch);
+            network::browser_eval(&cdp, "1")
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!call.is_finished(), "it waits for the page");
+        let stopped = Instant::now();
+        gate.cancel_run();
+        assert!(call.join().unwrap().is_err());
+        assert!(stopped.elapsed() < Duration::from_secs(3), "{:?}", stopped.elapsed());
     }
 
     #[test]

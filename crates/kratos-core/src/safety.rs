@@ -499,8 +499,52 @@ pub fn stop_command(text: &str) -> Option<StopWord> {
         "सब कुछ रोको",
         "इमरजेंसी स्टॉप",
     ];
-    if HARD_PHRASES.contains(&joined.as_str()) || matches!(first, "halt" | "abort" | "freeze") {
+    // alone, repeated, or said about whatever is going on ("abort it now")
+    let about_this = |w: &String| {
+        matches!(
+            w.as_str(),
+            "halt" | "abort" | "freeze" | "stop" | "it" | "this" | "that" | "now" | "please" | "all" | "everything" | "kratos"
+        )
+    };
+    if HARD_PHRASES.contains(&joined.as_str()) || (matches!(first, "halt" | "abort" | "freeze") && words.iter().all(about_this)) {
         return Some(StopWord::Hard);
+    }
+    // "abort the upload" stops the work without latching; "freeze the top row" is a task
+    if matches!(first, "halt" | "abort") {
+        return Some(StopWord::Soft);
+    }
+    // "oh no, wait, stop!": nothing but breath before the word
+    const BREATH: &[&str] = &[
+        "oh",
+        "no",
+        "wait",
+        "please",
+        "just",
+        "now",
+        "whoa",
+        "hey",
+        "ok",
+        "okay",
+        "kratos",
+        "nahi",
+        "nahin",
+        "are",
+        "arre",
+        "yaar",
+        "ab",
+        "अब",
+        "नहीं",
+        "अरे",
+        "यार",
+        "stop",
+    ];
+    const LAST: &[&str] = &["stop", "ruko", "ruk", "रुको", "रुकिए", "स्टॉप"];
+    if words.len() > 1 && words.len() <= 6 {
+        if let Some((last, before)) = words.split_last() {
+            if LAST.contains(&last.as_str()) && before.iter().all(|w| BREATH.contains(&w.as_str())) {
+                return Some(StopWord::Soft);
+            }
+        }
     }
     // Hindi as the recogniser writes it. "बस" is also a bus, so it counts only alone or as "बस करो".
     const DEVANAGARI_FIRST: &[&str] = &["रुको", "रुक", "रुकिए", "रुकिये", "रूको", "रोको", "रोकिए", "ठहरो", "स्टॉप", "कैंसल", "कैंसिल"];
@@ -524,6 +568,19 @@ pub fn stop_command(text: &str) -> Option<StopWord> {
         return None;
     }
     Some(StopWord::Soft)
+}
+
+/// The words so far are a stop word that may be the start of an ordinary
+/// command: "Stop" before "the music", "Freeze" before "the top row". Only for
+/// speech still coming in; punctuation or a finished sentence ends the doubt.
+pub fn stop_may_go_on(partial: &str) -> bool {
+    if partial.trim_end().ends_with(['.', '!', '?', '।']) {
+        return false;
+    }
+    let words = stop_words_of(partial);
+    let Some((first, rest)) = words.split_first() else { return false };
+    matches!(first.as_str(), "stop" | "cancel" | "freeze")
+        && rest.iter().all(|w| matches!(w.as_str(), "the" | "my" | "this" | "that" | "a" | "all"))
 }
 
 /// Why an action must wait for the local confirmation, judged without knowing
@@ -1240,6 +1297,25 @@ mod tests {
         assert!(!gate.read_untrusted());
         gate.note_untrusted();
         assert!(gate.read_untrusted());
+    }
+
+    #[test]
+    fn a_hard_word_latches_alone_and_a_stop_at_the_end_counts() {
+        for hard in ["freeze", "Freeze!", "abort it now", "halt halt", "halt everything"] {
+            assert_eq!(stop_command(hard), Some(StopWord::Hard), "{hard}");
+        }
+        for soft in ["Oh no, wait, stop!", "wait stop", "abort the upload", "nahi nahi ruko"] {
+            assert_eq!(stop_command(soft), Some(StopWord::Soft), "{soft}");
+        }
+        for not in ["Freeze the top row in Excel", "where is the bus stop", "don't stop"] {
+            assert_eq!(stop_command(not), None, "{not}");
+        }
+        for open in ["Stop", " stop the", "Cancel my", "Kratos, freeze"] {
+            assert!(stop_may_go_on(open), "{open}");
+        }
+        for done in ["Stop!", "stop the music", "ruko", "halt", "stop it", ""] {
+            assert!(!stop_may_go_on(done), "{done}");
+        }
     }
 
     #[test]

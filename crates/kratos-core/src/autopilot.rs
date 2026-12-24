@@ -177,7 +177,9 @@ pub fn still_asks(id: &str, args: &Value, summary: &str, reason: &str) -> Option
     if let Some(risk) = label.and_then(gate::label_hold).map(|h| h.risk).and_then(asks_for) {
         return Some(risk);
     }
-    if sending(id, &words) {
+    // a click on a page is only held when it can pay, send or grant something
+    let web_click = id == "web_autopilot" && args.get("op").and_then(Value::as_str) == Some("click");
+    if web_click || sending(id, &words) {
         return Some(StillAsks::Sending);
     }
     match command {
@@ -674,8 +676,13 @@ mod tests {
             Decision::Ask(Some(StillAsks::LowersSafety)),
             "its own settings are its own safety"
         );
-        let act = json!({"op": "act", "action": {"type": "shell", "command": "format-something"}});
+        let act = json!({"op": "act", "action": {"type": "shell", "command": "build-something"}});
         assert_eq!(ask("desktop_control", act, "Run"), Decision::Ask(Some(StillAsks::Command)));
+        let act = json!({"op": "act", "action": {"type": "shell", "command": "format-something"}});
+        assert_eq!(ask("desktop_control", act, "Run"), Decision::Ask(Some(StillAsks::PermanentDeletion)));
+        // a click on a page only gets a card when the gate found a reason
+        let press = json!({"op": "click", "selector": "#next", "label": "Weiter"});
+        assert_eq!(ask("web_autopilot", press, "Click \"Weiter\" on shop.test"), Decision::Ask(Some(StillAsks::Sending)));
         assert_eq!(
             ask("web_autopilot", json!({"op": "eval", "script": "1"}), "Run page script: 1"),
             Decision::Ask(Some(StillAsks::Command))

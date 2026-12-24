@@ -1563,7 +1563,7 @@ mod tests {
                     Ok(json!({ "summary": "clicked" }))
                 }
                 "pixel_probe" => Ok(json!({ "rect": [arg["x"], arg["y"], arg["w"], arg["h"]], "grid": vec![180u8; 256] })),
-                "ocr" => Ok(json!({ "text": "Send" })),
+                "ocr" => Ok(json!({ "text": "Refresh" })),
                 _ => Err(KratosError::NotConfigured(format!("no {op}"))),
             }
         }
@@ -1573,7 +1573,8 @@ mod tests {
     fn an_input_with_no_visible_effect_is_never_repeated_blind() {
         let hooks = std::sync::Arc::new(DeadButton::default());
         let (_d, e) = engine_with(hooks.clone());
-        let send = json!({"op": "click", "x": 900, "y": 640, "target": "Send"});
+        // a label that sends would wait for the owner before the first click
+        let send = json!({"op": "click", "x": 900, "y": 640, "target": "Refresh"});
         let first = e.invoke("desktop_control", &send);
         assert!(first.ok, "{}", first.summary);
         assert!(first.summary.contains("Unverified"), "{}", first.summary);

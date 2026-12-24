@@ -1821,7 +1821,7 @@ async fn live_link_main(
                         LiveEvent::Transcript { who, text } => {
                             if who == TranscriptSource::User {
                                 turn_user.push_str(&text);
-                                if kratos_core::stop_command(&turn_user).is_some() {
+                                if kratos_core::stop_command(&turn_user).is_some() && !kratos_core::stop_may_go_on(&turn_user) {
                                     // Calls queued but not started are dropped before the voice thread acts.
                                     cancelled.store(true, Ordering::SeqCst);
                                 }
@@ -2040,6 +2040,9 @@ struct LiveTurn {
 /// The transcript must rest this long after the end of speech before the
 /// local fast path reads it (late fragments would change its meaning).
 const FAST_SETTLE: Duration = Duration::from_millis(180);
+/// "Stop" may be the start of "stop the music": with nothing running, the
+/// sentence gets this long to go on before the turn is dropped.
+const STOP_SETTLE: Duration = Duration::from_millis(500);
 
 impl LiveTurn {
     fn in_progress(&self) -> bool {
@@ -2142,6 +2145,8 @@ struct Worker {
     live_opened: Option<Instant>,
     reconnect: Backoff,
     reconnect_at: Option<Instant>,
+    /// A bare "stop" that may still go on, and when it was heard.
+    stop_heard: Option<(String, Instant)>,
     /// Typed directives waiting for the answer they talked over to end.
     pending_typed: VecDeque<String>,
     /// Announce-only Live replies in a row ("on it" with no tool call) that were pushed to act.
@@ -2228,6 +2233,7 @@ impl Worker {
             live_opened: None,
             reconnect: Backoff::default(),
             reconnect_at: None,
+            stop_heard: None,
             pending_typed: VecDeque::new(),
             live_nudges: 0,
             task: None,
@@ -2275,7 +2281,9 @@ impl Worker {
 
     /// Poll fast only while audio (or a spectrum on screen) is moving.
     fn tick(&self) -> Duration {
-        if self.capture.is_some() {
+        if self.stop_heard.is_some() {
+            Duration::from_millis(20)
+        } else if self.capture.is_some() {
             CAPTURE_TICK
         } else if self.audio_active() || self.spectra.animating() {
             ANIMATION_TICK
@@ -2423,6 +2431,7 @@ impl Worker {
         self.wake_check_turn(now);
         self.check_player(now);
         self.check_live(now);
+        self.check_stop(now);
         self.check_fast(now);
         self.check_tts(now);
         let out = match &self.player {
@@ -2487,6 +2496,7 @@ impl Worker {
     /// consults a model; the word itself is never sent on as a request.
     fn local_stop(&mut self, heard: &str, hard: bool, notify_host: bool) {
         let t0 = Instant::now();
+        self.stop_heard = None;
         self.interrupt_speech();
         if let Some(p) = &self.player {
             p.clear();
@@ -2522,6 +2532,7 @@ impl Worker {
 
     /// Run the stop reflex when `text` is a stop word. True when it fired.
     fn stop_reflex(&mut self, text: &str) -> bool {
+        self.stop_heard = None;
         match kratos_core::stop_command(text) {
             Some(word) => {
                 self.local_stop(text.trim(), word == kratos_core::StopWord::Hard, true);
@@ -2531,11 +2542,37 @@ impl Worker {
         }
     }
 
+    /// The stop reflex for words still coming in. A bare "stop" silences
+    /// KRATOS at once; the turn is dropped when nothing follows it, so "stop
+    /// the music" stays a command. While something runs it stops right away.
+    fn stop_partial(&mut self, text: &str) -> bool {
+        let busy = self.turn.tools_running > 0 || self.gate.mode() == SafetyMode::Running;
+        if busy || kratos_core::stop_command(text).is_none() || !kratos_core::stop_may_go_on(text) {
+            return self.stop_reflex(text);
+        }
+        self.interrupt_speech();
+        self.stop_heard = Some((text.to_string(), Instant::now()));
+        false
+    }
+
+    /// Nothing followed the bare "stop": it was one.
+    fn check_stop(&mut self, now: Instant) {
+        if self.stop_heard.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= STOP_SETTLE) {
+            if let Some((text, _)) = self.stop_heard.take() {
+                self.stop_reflex(&text);
+            }
+        }
+    }
+
     /// Live route: once the utterance ended and its transcript settled, a
     /// direct command runs locally at once; the model's own call for it is
     /// answered from that run instead of running twice.
     fn check_fast(&mut self, now: Instant) {
-        if !matches!(self.route, VoiceRoute::GeminiLive { .. }) || self.live.is_none() || self.turn.fast_tried || self.turn.typed.is_some()
+        if !matches!(self.route, VoiceRoute::GeminiLive { .. })
+            || self.live.is_none()
+            || self.turn.fast_tried
+            || self.turn.typed.is_some()
+            || self.stop_heard.is_some()
         {
             return;
         }
@@ -3212,7 +3249,7 @@ impl Worker {
                 if self.audio_active() || text.trim().is_empty() || !self.recognizer_owner(false) {
                     return;
                 }
-                if self.stop_reflex(&text) {
+                if self.stop_partial(&text) {
                     return;
                 }
                 self.host.speculate(&text);
@@ -3532,7 +3569,7 @@ impl Worker {
                 match who {
                     TranscriptSource::User => {
                         let so_far = format!("{}{text}", self.turn.captions.user_text());
-                        if self.stop_reflex(&so_far) {
+                        if self.stop_partial(&so_far) {
                             return;
                         }
                         self.host.speculate(&so_far);
@@ -5014,6 +5051,37 @@ mod tests {
         });
         w.on_live(LiveOut::Transcript { who: TranscriptSource::User, text: "halt".into() });
         assert_eq!(host.stops.lock().unwrap().as_slice(), [("Ruko".to_string(), false), ("halt".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_stop_that_goes_on_is_a_command_and_one_that_does_not_stops() {
+        let user = |t: &str| LiveOut::Transcript { who: TranscriptSource::User, text: t.into() };
+        let later = || Instant::now() + STOP_SETTLE;
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, mut link, _events) = worker_with_link(host.clone());
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::Model, text: "Playing".into() });
+        w.on_live(user("Stop"));
+        assert!(w.turn.muted, "KRATOS is silent at the first word");
+        assert!(host.stops.lock().unwrap().is_empty());
+        w.check_stop(Instant::now());
+        w.on_live(user(" the"));
+        w.on_live(user(" music"));
+        w.check_stop(later());
+        assert!(host.stops.lock().unwrap().is_empty() && w.live.is_some(), "the request goes on");
+        assert!(link_messages(&mut link).is_empty());
+        assert_eq!(w.turn.captions.user_text().trim(), "Stop the music");
+        // nothing follows
+        let (mut w, _msgs, _link, _events) = worker_with_link(host.clone());
+        w.on_live(user("Stop"));
+        w.check_stop(later());
+        assert!(w.live.is_none());
+        assert_eq!(host.stops.lock().unwrap().as_slice(), [("Stop".to_string(), false)]);
+        // while something runs there is no waiting
+        let (mut w, _msgs, _link, _events) = worker_with_link(host.clone());
+        w.on_live(LiveOut::ToolStarted { name: "capability".into() });
+        w.on_live(user("Stop"));
+        assert!(w.live.is_none());
+        assert_eq!(host.stops.lock().unwrap().len(), 2);
     }
 
     #[test]

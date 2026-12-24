@@ -957,25 +957,34 @@ fn why(risk: Risk, name: &str) -> String {
     let what = match risk {
         Risk::Payment => "can spend or move money",
         Risk::Sending => "speaks for you",
-        Risk::PermanentDeletion => "cannot be undone from here",
+        Risk::PermanentDeletion => "can delete or discard something and cannot be undone from here",
         Risk::Security => "changes who may do what",
         _ => "takes effect at once",
     };
     format!("\"{}\" {what}.", clip(name))
 }
 
-/// A label without the shortcut menus print behind it: `Delete\tDel`, `Format (Alt+D)`.
-fn without_shortcut(name: &str) -> &str {
-    let name = name.split('\t').next().unwrap_or("").trim_end();
-    match name.rfind('(') {
-        Some(at) if at > 0 && name.ends_with(')') && name[at..].contains('+') => &name[..at],
+/// A label without the shortcut it prints: `Delete\tDel`, `Format (Alt+D)`.
+/// Only real key chords go; every other word stays part of the label.
+fn without_shortcut(name: &str) -> String {
+    let chord = |t: &str| Chord::parse(&[t.trim().to_string()]).is_ok();
+    let name = match name.split_once('\t') {
+        Some((label, keys)) if chord(keys) => label,
         _ => name,
+    };
+    if let Some((before, rest)) = name.split_once('(') {
+        if let Some((keys, after)) = rest.split_once(')') {
+            if keys.contains('+') && chord(keys) {
+                return format!("{before} {after}");
+            }
+        }
     }
+    name.to_string()
 }
 
 /// Why pressing something called `name` needs the owner, whatever it is part of.
 pub fn label_hold(name: &str) -> Option<Hold> {
-    let words = label_words(without_shortcut(name));
+    let words = label_words(&without_shortcut(name));
     if words.is_empty() {
         return None;
     }
@@ -1294,6 +1303,9 @@ mod tests {
             ("Move to Recycle Bin", Risk::PermanentDeletion),
             ("Don’t Save", Risk::PermanentDeletion),
             ("Format drive", Risk::PermanentDeletion),
+            ("Delete\tDel", Risk::PermanentDeletion),
+            ("Cart\tPay now", Risk::Payment),
+            ("Continue (and + send)", Risk::Sending),
             ("Approve", Risk::Security),
             ("Run as administrator", Risk::Security),
             ("Merge pull request", Risk::Commit),

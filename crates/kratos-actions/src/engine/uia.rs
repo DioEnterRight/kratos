@@ -571,6 +571,7 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
     }
     check_stop(e, generation, "finding the element")?;
     let target = resolve_target(e, a, action)?;
+    refuse_a_guess(e, a, action, &target)?;
     check_stop(e, generation, "acting")?;
     let (target, before) = probe_target(e, a, action, target)?;
 
