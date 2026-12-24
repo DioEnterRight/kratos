@@ -42,9 +42,10 @@ fn automation() -> Result<IUIAutomation> {
     unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.map_err(backend("UI Automation"))
 }
 
-/// Folders shown by open Explorer windows: handle → every tab's folder.
-fn explorer_folders() -> HashMap<u64, Vec<PathBuf>> {
-    let mut out: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+/// Folders shown by open Explorer windows: handle → every tab's folder
+/// (`None` for a page without one, such as Home or This PC).
+fn explorer_folders() -> HashMap<u64, Vec<Option<PathBuf>>> {
+    let mut out: HashMap<u64, Vec<Option<PathBuf>>> = HashMap::new();
     // SAFETY: standard shell automation on a thread with COM initialised.
     unsafe {
         let Ok(shell) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) else { return out };
@@ -52,18 +53,19 @@ fn explorer_folders() -> HashMap<u64, Vec<PathBuf>> {
             let item: windows::core::Result<IDispatch> = shell.Item(&VARIANT::from(i));
             let Ok(browser) = item.and_then(|d| d.cast::<IWebBrowser2>()) else { continue };
             let (Ok(hwnd), Ok(url)) = (browser.HWND(), browser.LocationURL()) else { continue };
-            if let Some(path) = file_url(&url.to_string()) {
-                out.entry(hwnd.0 as u64).or_default().push(path);
-            }
+            out.entry(hwnd.0 as u64).or_default().push(file_url(&url.to_string()));
         }
     }
     out
 }
 
-/// `file:///C:/a%20b` → `C:\a b` (virtual folders have no such address).
+/// `file:///C:/a%20b` → `C:\a b`, `file://nas/media` → `\\nas\media`
+/// (virtual folders have no such address).
 fn file_url(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("file:///")?;
-    let mut bytes = Vec::with_capacity(rest.len());
+    let (mut bytes, rest) = match url.strip_prefix("file:///") {
+        Some(rest) => (Vec::with_capacity(rest.len()), rest),
+        None => (b"\\\\".to_vec(), url.strip_prefix("file://").filter(|r| !r.is_empty())?),
+    };
     let mut it = rest.bytes();
     while let Some(b) = it.next() {
         if b == b'%' {
@@ -76,13 +78,58 @@ fn file_url(url: &str) -> Option<PathBuf> {
     String::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
-/// The tab the window title names, else the first.
-fn active_folder(tabs: &[PathBuf], title: &str) -> Option<PathBuf> {
+/// The folder of the tab in front. With several tabs it is the one the window
+/// title names; `None` when that is not certain, because files are moved and
+/// deleted by this answer.
+fn active_folder(tabs: &[Option<PathBuf>], title: &str) -> Option<PathBuf> {
+    if let [only] = tabs {
+        return only.clone();
+    }
     let title = title.to_lowercase();
-    tabs.iter()
-        .find(|p| p.file_name().is_some_and(|n| title.starts_with(&n.to_string_lossy().to_lowercase())))
-        .or_else(|| tabs.first())
-        .cloned()
+    let mut named: Vec<(usize, &PathBuf)> = tabs.iter().flatten().filter_map(|p| Some((title_names(&title, p)?, p))).collect();
+    named.sort_by_key(|(len, _)| std::cmp::Reverse(*len));
+    named.dedup_by(|a, b| a.1 == b.1);
+    match named.as_slice() {
+        [(_, one)] => Some((*one).clone()),
+        // "Photos 2024" rather than "Photos"; two folders of one name stay a riddle
+        [(a, best), (b, _), ..] if a > b => Some((*best).clone()),
+        _ => None,
+    }
+}
+
+/// How many bytes of a lower-case Explorer title name `folder`: "photos",
+/// "photos - file explorer", "photos and 2 more tabs - file explorer", or the
+/// same with the full path. A drive is named "windows (c:)".
+fn title_names(title: &str, folder: &Path) -> Option<usize> {
+    let whole = folder.to_string_lossy().to_lowercase();
+    let mut labels = vec![whole.clone()];
+    match folder.file_name() {
+        Some(name) => labels.push(name.to_string_lossy().to_lowercase()),
+        None => {
+            let drive = format!("({})", whole.trim_end_matches('\\'));
+            if let Some(at) = title.find(&drive) {
+                labels.push(title[..at + drive.len()].to_string());
+            }
+        }
+    }
+    labels
+        .into_iter()
+        .filter(|label| !label.is_empty())
+        .filter(|label| {
+            title.strip_prefix(label.as_str()).is_some_and(|rest| {
+                // " and 2 more tabs": a word, then a number
+                let counts_tabs = || {
+                    let mut words = rest.split_whitespace();
+                    words.next().is_some_and(|w| w.chars().all(char::is_alphabetic))
+                        && words.take(2).any(|w| w.chars().all(|c| c.is_ascii_digit()))
+                };
+                rest.trim().is_empty()
+                    || [" - ", " – ", " — "].iter().any(|sep| rest.starts_with(sep))
+                    || (rest.starts_with(' ') && counts_tabs())
+            })
+        })
+        .map(|label| label.len())
+        .max()
 }
 
 fn value_of(el: &IUIAutomationElement) -> Option<String> {
@@ -108,7 +155,12 @@ fn browser_address(auto: &IUIAutomation, hwnd: u64) -> Option<String> {
             let el = found.GetElement(i).ok()?;
             let name = el.CurrentName().unwrap_or_default().to_string().to_lowercase();
             let id = el.CurrentAutomationId().unwrap_or_default().to_string();
-            let bar = name.starts_with("address and search bar") || name.starts_with("search with ") || id == "urlbar-input";
+            // Chromium's own name for the address bar, the same in every language
+            let class = el.CurrentClassName().unwrap_or_default().to_string();
+            let bar = class.starts_with("Omnibox")
+                || id == "urlbar-input"
+                || name.starts_with("address and search bar")
+                || name.starts_with("search with ");
             if !bar || el.CurrentIsPassword().is_ok_and(|p| p.as_bool()) {
                 continue;
             }
@@ -118,7 +170,9 @@ fn browser_address(auto: &IUIAutomation, hwnd: u64) -> Option<String> {
     }
 }
 
-/// Browsers hide the scheme; text with spaces or no dot is a search, not an address.
+/// Browsers hide the scheme; text with spaces or no dot is a search, not an
+/// address. A bare IP address or `localhost` with a port is a device or a
+/// server at home, which rarely has a certificate.
 fn address(text: &str) -> Option<String> {
     let t = text.trim();
     if t.is_empty() || t.contains(char::is_whitespace) {
@@ -128,7 +182,14 @@ fn address(text: &str) -> Option<String> {
         return Some(t.to_string());
     }
     let host = t.split(['/', '?', '#']).next()?;
-    (host.contains('.') && !host.contains(':')).then(|| format!("https://{t}"))
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => (name, Some(port)),
+        Some(_) => return None,
+        None => (host, None),
+    };
+    let local = port.is_some() && (name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::Ipv4Addr>().is_ok());
+    let scheme = if local { "http" } else { "https" };
+    (local || name.contains('.')).then(|| format!("{scheme}://{t}"))
 }
 
 /// Fill `folder` and `url` for the windows that have them.
@@ -208,6 +269,19 @@ fn file_in(folder: &Path, name: &str) -> Option<PathBuf> {
     }
 }
 
+/// The desktop shows the user's own items and those of all users together:
+/// the one item called `name`, never a guess between two.
+fn desktop_item(folders: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let mut hits = folders.iter().filter_map(|f| file_in(f, name));
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
+}
+
+/// The Desktop folder all users share.
+fn public_desktop() -> Option<PathBuf> {
+    std::env::var_os("PUBLIC").map(|p| PathBuf::from(p).join("Desktop"))
+}
+
 fn describe(x: i32, y: i32) -> Result<Spot> {
     let mut spot = Spot { x, y, ..Spot::default() };
     let at = windows_sys::Win32::Foundation::POINT { x, y };
@@ -269,7 +343,9 @@ fn describe(x: i32, y: i32) -> Result<Spot> {
         };
         if let Some(folder) = folder {
             if *kind == UIA_ListItemControlTypeId {
-                if let Some(path) = file_in(&folder, name.trim()) {
+                let mut folders = vec![folder.clone()];
+                folders.extend(public_desktop().filter(|_| desktop));
+                if let Some(path) = desktop_item(&folders, name.trim()) {
                     spot.kind = if path.is_dir() { "folder".into() } else { "file".into() };
                     spot.path = path.to_string_lossy().to_string();
                 }
@@ -297,6 +373,41 @@ mod tests {
         assert_eq!(address("localhost"), None);
         assert_eq!(file_url("file:///C:/My%20Stuff/a"), Some(PathBuf::from("C:\\My Stuff\\a")));
         assert_eq!(file_url("::{virtual}"), None);
+        assert_eq!(file_url("file://server/share/a%20b"), Some(PathBuf::from("\\\\server\\share\\a b")));
+        assert_eq!(file_url("file://"), None);
+        assert_eq!(address("192.168.1.1:8080").as_deref(), Some("http://192.168.1.1:8080"));
+        assert_eq!(address("localhost:3000/x").as_deref(), Some("http://localhost:3000/x"));
+        assert_eq!(address("example.com:8443/x").as_deref(), Some("https://example.com:8443/x"));
+        assert_eq!(address("me:secret@example.com"), None);
+        assert_eq!(address("example.com:"), None);
+    }
+
+    #[test]
+    fn the_tab_in_front_is_named_by_the_title_or_not_at_all() {
+        let tab = |p: &str| Some(PathBuf::from(p));
+        let (photos, year) = (tab(r"C:\me\Photos"), tab(r"C:\me\Photos 2024"));
+        let two = [photos.clone(), year.clone()];
+        assert_eq!(active_folder(&two, "Photos 2024 and 1 more tab - File Explorer"), year);
+        assert_eq!(active_folder(&two, "Photos 2024"), year);
+        assert_eq!(active_folder(&two, "Photos und 1 weitere Registerkarte – Datei-Explorer"), photos);
+        assert_eq!(active_folder(&two, r"C:\me\Photos - File Explorer"), photos, "the title may show the full path");
+        // the tab in front shows no folder, or one of two with the same name
+        assert_eq!(active_folder(&[photos.clone(), None], "Home and 1 more tab - File Explorer"), None);
+        assert_eq!(active_folder(&[photos.clone(), None], "Photos (D:) and 1 more tab - File Explorer"), None);
+        assert_eq!(active_folder(&[photos.clone(), tab(r"D:\old\Photos")], "Photos and 1 more tab - File Explorer"), None);
+        assert_eq!(active_folder(&[photos.clone(), tab(r"D:\")], "Data (D:) and 1 more tab - File Explorer"), tab(r"D:\"));
+        assert_eq!(active_folder(&[photos.clone()], "anything"), photos);
+        assert_eq!(active_folder(&[None], "Home"), None);
+    }
+
+    #[test]
+    fn desktop_items_of_all_users_are_found_but_never_guessed() {
+        let (own, shared) = (tempfile::tempdir().expect("tempdir"), tempfile::tempdir().expect("tempdir"));
+        let folders = [own.path().to_path_buf(), shared.path().to_path_buf()];
+        std::fs::write(shared.path().join("Chrome.lnk"), b"x").expect("write");
+        assert_eq!(desktop_item(&folders, "Chrome"), Some(shared.path().join("Chrome.lnk")));
+        std::fs::write(own.path().join("Chrome.lnk"), b"x").expect("write");
+        assert_eq!(desktop_item(&folders, "Chrome"), None);
     }
 
     #[test]

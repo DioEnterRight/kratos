@@ -4,9 +4,11 @@
 //! `EVENT_OBJECT_SHOW` (a new top-level window) and `EVENT_SYSTEM_FOREGROUND`
 //! (an app that was already running comes forward), pumps its message queue
 //! until a matching window appears or the deadline passes, then unhooks. The
-//! hooks go in *before* the launch, so a fast window is never missed. No
-//! polling, no model round-trip.
+//! hooks go in *before* the launch, so a fast window is never missed. An app
+//! that was in front all along causes no event, so the last look goes to the
+//! foreground window. No polling, no model round-trip.
 
+use super::wide;
 use super::windows_mgmt::process_exe_name;
 use kratos_actions::verify::{WindowExpect, WindowWatch};
 use std::cell::RefCell;
@@ -17,9 +19,9 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetAncestor, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, MsgWaitForMultipleObjects, PeekMessageW,
-    TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, MSG, OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    DispatchMessageW, FindWindowExW, GetAncestor, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, MSG,
+    OBJID_WINDOW, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 struct Watching {
@@ -54,15 +56,56 @@ unsafe extern "system" fn on_event(_hook: HWINEVENTHOOK, _event: u32, hwnd: HWND
     if !top || !visible {
         return;
     }
-    let image = process_exe_name(pid);
-    let title = window_title(hwnd);
+    let (image, title) = (app_image(hwnd, pid), window_title(hwnd));
     WATCHING.with(|w| {
         if let Some(w) = w.borrow_mut().as_mut() {
-            if w.expect.matches(&image, &title) {
+            if is_app(&w.expect, image.as_deref(), &title) {
                 w.found = true;
             }
         }
     });
+}
+
+/// The program whose window this is. Windows draws the frame of every Store app
+/// (Camera, Clock, Settings) itself; the app is behind the window inside it.
+/// `None` = such a frame, and the app inside cannot be told yet.
+fn app_image(hwnd: HWND, pid: u32) -> Option<String> {
+    let image = process_exe_name(pid);
+    if !image.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+        return Some(image);
+    }
+    let class = wide("Windows.UI.Core.CoreWindow");
+    let mut inner = 0u32;
+    // SAFETY: a NUL-terminated class name; a missing child gives a null window, for which the id stays 0.
+    unsafe {
+        let child = FindWindowExW(hwnd, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+        if !child.is_null() {
+            GetWindowThreadProcessId(child, &mut inner);
+        }
+    }
+    (inner != 0 && inner != pid).then(|| process_exe_name(inner)).filter(|i| !i.is_empty())
+}
+
+/// [`WindowExpect::matches`]; a frame whose app is not known goes by its title,
+/// which Windows takes from the app and not from a page in it.
+fn is_app(expect: &WindowExpect, image: Option<&str>, title: &str) -> bool {
+    match image {
+        Some(image) => expect.matches(image, title),
+        None => WindowExpect { strict: false, ..expect.clone() }.matches("", title),
+    }
+}
+
+/// The app is in front already: Windows then reports neither a new window nor a
+/// change of the foreground, and the launch still did what was asked.
+fn already_in_front(expect: &WindowExpect) -> bool {
+    // SAFETY: read-only queries; the foreground window may be null.
+    let (hwnd, visible, pid) = unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (hwnd, IsWindowVisible(hwnd) != 0, pid)
+    };
+    !hwnd.is_null() && visible && is_app(expect, app_image(hwnd, pid).as_deref(), &window_title(hwnd))
 }
 
 struct Watch {
@@ -114,7 +157,13 @@ pub fn watch_window(expect: WindowExpect, timeout: Duration) -> Option<Box<dyn W
                     break;
                 }
                 let now = Instant::now();
-                if stop.load(Ordering::SeqCst) || now >= deadline {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if now >= deadline {
+                    if WATCHING.with(|w| w.borrow().as_ref().is_some_and(|w| already_in_front(&w.expect))) {
+                        result = Some(started.elapsed());
+                    }
                     break;
                 }
                 let wait_ms = (deadline - now).as_millis().min(50) as u32;
@@ -146,5 +195,19 @@ pub fn watch_window(expect: WindowExpect, timeout: Duration) -> Option<Box<dyn W
             cancel.store(true, Ordering::SeqCst);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_store_app_is_known_by_the_program_inside_its_frame() {
+        let camera = WindowExpect { images: vec!["windowscamera".into()], words: vec!["camera".into()], strict: true };
+        assert!(is_app(&camera, Some("WindowsCamera.exe"), ""));
+        assert!(is_app(&camera, None, "Camera"), "the app inside is not there yet: the title of the frame counts");
+        assert!(!is_app(&camera, None, "Calculator"));
+        assert!(!is_app(&camera, Some("chrome.exe"), "Best camera 2026 - Google Chrome"));
     }
 }

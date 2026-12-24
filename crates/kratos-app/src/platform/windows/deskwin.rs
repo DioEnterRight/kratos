@@ -21,8 +21,9 @@ use windows_sys::Win32::UI::Shell::{
     SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsZoomed, PostMessageW, SetWindowPos, ShowWindowAsync, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT, WM_CLOSE,
+    GetForegroundWindow, GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsZoomed, PostMessageW, SetWindowPos, ShowWindowAsync,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT,
+    WM_CLOSE,
 };
 
 /// `DRIVE_FIXED`: only local disks have a Recycle Bin we can rely on.
@@ -145,22 +146,19 @@ fn settled(done: impl Fn() -> bool, what: &str) -> Result<()> {
     Err(KratosError::Denied(format!("Windows did not {what} that window")))
 }
 
-pub(super) fn place(arg: &Value) -> Result<Value> {
-    let hwnd = target(arg)?;
-    let rect: Option<Rect> = arg.get("rect").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose()?;
-    let state: Option<WinState> = arg.get("state").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose()?;
-    if rect.is_some() || state == Some(WinState::Normal) {
-        // twice: a minimised window can come back maximised
-        for _ in 0..2 {
-            if state_of(hwnd) == WinState::Normal {
-                break;
-            }
-            show(hwnd, SW_RESTORE);
-            std::thread::sleep(Duration::from_millis(80));
-        }
-    }
-    if let Some(r) = rect {
-        let goal = Area::new(r.x, r.y, r.width as i32, r.height as i32);
+/// Close enough to what was asked: frames are a few pixels off on scaled screens.
+fn near(a: Area, b: Area) -> bool {
+    const SLACK: i32 = 8;
+    [(a.x, b.x), (a.y, b.y), (a.w, b.w), (a.h, b.h)].iter().all(|(a, b)| (a - b).abs() <= SLACK)
+}
+
+/// Move the visible frame of `hwnd` to `goal` and look whether it got there.
+/// The move is only a request: a second one corrects an app that resized itself
+/// on the way (another screen scaling). A window that keeps a size of its own is
+/// fine, one that never moved is an error.
+fn move_to(hwnd: HWND, goal: Area) -> Result<()> {
+    let before = windows_mgmt::frame_area(hwnd);
+    for _ in 0..2 {
         let placed = layout::compensate_frame(goal, rect_of(hwnd), windows_mgmt::frame_area(hwnd));
         // SAFETY: asynchronous move on a valid window; no z-order or focus change.
         let ok = unsafe {
@@ -177,6 +175,36 @@ pub(super) fn place(arg: &Value) -> Result<Value> {
         if ok == 0 {
             return Err(KratosError::Denied("Windows refused to move that window (it may run as administrator)".into()));
         }
+        for _ in 0..15 {
+            if near(windows_mgmt::frame_area(hwnd), goal) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    if windows_mgmt::frame_area(hwnd) == before {
+        return Err(KratosError::Denied("that window did not move; its app may be busy or keep it in place".into()));
+    }
+    Ok(())
+}
+
+pub(super) fn place(arg: &Value) -> Result<Value> {
+    let hwnd = target(arg)?;
+    let rect: Option<Rect> = arg.get("rect").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose()?;
+    let state: Option<WinState> = arg.get("state").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose()?;
+    if rect.is_some() || state == Some(WinState::Normal) {
+        // twice: a minimised window can come back maximised
+        for _ in 0..2 {
+            if state_of(hwnd) == WinState::Normal {
+                break;
+            }
+            show(hwnd, SW_RESTORE);
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        settled(|| state_of(hwnd) == WinState::Normal, "restore")?;
+    }
+    if let Some(r) = rect {
+        move_to(hwnd, Area::new(r.x, r.y, r.width as i32, r.height as i32))?;
     }
     match state {
         Some(WinState::Minimized) => {
@@ -196,7 +224,10 @@ pub(super) fn place(arg: &Value) -> Result<Value> {
 
 pub(super) fn focus(arg: &Value) -> Result<Value> {
     let hwnd = target(arg)?;
-    Ok(json!({ "ok": windows_mgmt::force_foreground(hwnd) }))
+    // a minimised window is restored asynchronously and comes to the front a moment later
+    // SAFETY: a plain query.
+    let in_front = || windows_mgmt::force_foreground(hwnd) || settled(|| unsafe { GetForegroundWindow() } == hwnd, "focus").is_ok();
+    Ok(json!({ "ok": in_front() }))
 }
 
 pub(super) fn close(arg: &Value) -> Result<Value> {
@@ -258,6 +289,14 @@ mod probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_counts_as_placed_within_a_few_pixels() {
+        let goal = Area::new(100, 50, 800, 600);
+        assert!(near(Area::new(93, 50, 807, 600), goal));
+        assert!(!near(Area::new(100, 50, 1200, 900), goal), "resized by its own scaling");
+        assert!(!near(Area::new(400, 50, 800, 600), goal));
+    }
 
     #[test]
     fn a_window_that_did_not_change_is_not_called_changed() {
