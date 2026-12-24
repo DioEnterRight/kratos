@@ -179,3 +179,26 @@ impl Screen for Desktop {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real desktop of whoever runs the tests; nothing is kept or written.
+    #[test]
+    fn a_shot_of_this_desktop_is_whole_and_names_at_most_one_front_window() {
+        let desktop = Desktop::default();
+        let started = std::time::Instant::now();
+        match desktop.shoot() {
+            Err(why) => assert!(!why.is_empty(), "a locked or headless session says so"),
+            Ok(shot) => {
+                assert_eq!(shot.bgra.len(), shot.width as usize * shot.height as usize * 4);
+                for list in &shot.windows {
+                    assert!(list.iter().filter(|w| w.foreground).count() <= 1);
+                    assert!(list.iter().all(|w| w.rect.w > 0 && w.rect.h > 0));
+                }
+                println!("{}x{} with {} windows in {:?}", shot.width, shot.height, shot.windows[1].len(), started.elapsed());
+            }
+        }
+    }
+}

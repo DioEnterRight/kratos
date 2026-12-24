@@ -194,6 +194,12 @@ fn typing(name: &str, args: &Value) -> bool {
     matches!(action.pointer("/action/type").and_then(Value::as_str), Some("type" | "key" | "hotkey"))
 }
 
+/// Steps that change nothing on the screen when they work.
+fn quiet(name: &str, args: &Value) -> bool {
+    let action = if name == "desktop_action" { kratos_actions::action_args::repair(args).unwrap_or_default() } else { Value::Null };
+    matches!(action.pointer("/action/type").and_then(Value::as_str), Some("wait" | "move"))
+}
+
 /// What the model saw last.
 struct Seen {
     grid: TileGrid,
@@ -475,7 +481,7 @@ impl Look {
             }
         }
         let view = view.ok();
-        Ok(Before { key, front: view.as_ref().map(|v| v.front.clone()), grid: view.and_then(|v| v.grid) })
+        Ok(Before { key, quiet: quiet(name, args), front: view.as_ref().map(|v| v.front.clone()), grid: view.and_then(|v| v.grid) })
     }
 
     /// After the step ran: say what changed and hand over the picture.
@@ -503,7 +509,8 @@ impl Look {
         }
         let mut st = self.state();
         // a step whose effect nobody can see is judged by its own result
-        let miss = !asks && !changed && (failed || view.is_ok());
+        let seen = view.as_ref().is_ok_and(|v| v.grid.is_some()) && !before.quiet;
+        let miss = !asks && !changed && (failed || seen);
         if !miss {
             if !asks {
                 st.misses = 0;
@@ -651,6 +658,8 @@ impl Look {
 /// What the screen was before a step.
 pub struct Before {
     key: String,
+    /// The step is not meant to show anything (a pause, a pointer move).
+    quiet: bool,
     front: Option<String>,
     grid: Option<TileGrid>,
 }
@@ -677,7 +686,7 @@ fn tiles_inside(window: Rect, area: Rect) -> std::collections::HashSet<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kratos_eyes::WindowFacts;
     use std::sync::Arc;
@@ -686,17 +695,17 @@ mod tests {
     const H: u32 = 360;
 
     /// A desktop the tests paint on.
-    struct Desk {
+    pub(crate) struct Desk {
         pixels: Mutex<Vec<u8>>,
         front: Mutex<(String, String)>,
     }
 
     impl Desk {
-        fn new() -> Arc<Self> {
+        pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self { pixels: Mutex::new(vec![200; (W * H * 4) as usize]), front: Mutex::new(("chrome.exe".into(), "Inbox".into())) })
         }
 
-        fn paint(&self, x: u32, y: u32, side: u32, v: u8) {
+        pub(crate) fn paint(&self, x: u32, y: u32, side: u32, v: u8) {
             let mut px = self.pixels.lock().unwrap();
             for yy in y..y + side {
                 for xx in x..x + side {
@@ -794,6 +803,22 @@ mod tests {
         assert_eq!(out["screen"]["changed"], true);
         run(&look, &key("tab"), true, || ran = true);
         assert!(ran);
+    }
+
+    #[test]
+    fn what_cannot_be_judged_is_no_miss() {
+        let desk = Desk::new();
+        let look = Look::new(Box::new(desk.clone()));
+        for _ in 0..3 {
+            run(&look, &json!({ "type": "wait", "ms": 10 }), true, || {});
+        }
+        desk.show("bitwarden.exe", "Vault");
+        for k in ["a", "b", "c"] {
+            run(&look, &key(k), true, || {});
+        }
+        assert_eq!(look.state().misses, 0, "a pause, and a window that stays hidden");
+        run(&look, &key("d"), false, || {});
+        assert_eq!(look.state().misses, 1, "a step that says it failed still counts");
     }
 
     #[test]

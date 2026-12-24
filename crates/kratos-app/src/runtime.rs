@@ -3059,6 +3059,39 @@ mod tests {
         }
     }
 
+    /// The live model's whole way: tool call, desktop, picture, brakes.
+    #[test]
+    fn the_live_model_sees_what_each_step_did_and_is_stopped_when_nothing_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, hooks, _) = runtime(dir.path());
+        let desk = crate::look::tests::Desk::new();
+        let host = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone()).with_screen(Box::new(desk.clone()));
+        let step = |args: Value| {
+            assert!(host.tool_policy("scroll down in the browser", "desktop_action", &args).is_none(), "{args}");
+            host.tool_call("desktop_action", &args)
+        };
+        // a scroll without a place, the way a voice model sends it
+        let out = step(json!({ "type": "scroll", "direction": "down" }));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["screen"]["front"], "chrome: Inbox");
+        assert_eq!(&host.take_picture().expect("a picture")[..2], &[0xff, 0xd8]);
+        // a second step that did not wait for the first one's picture
+        let next = json!({ "type": "key", "keys": "down" });
+        assert!(host.tool_policy("scroll down in the browser", "ui_act", &json!({ "name": "File" })).is_none());
+        let early = host.tool_policy("scroll down in the browser", "desktop_action", &next).expect("refused");
+        assert!(early["summary"].as_str().unwrap().contains("still running"), "{early}");
+        host.look.finished();
+        // nothing moves on the screen: the keys stop reaching the desktop
+        let mut last = Value::Null;
+        for key in ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8"] {
+            last = step(json!({ "type": "key", "keys": key }));
+        }
+        assert_eq!(last["stop"], true, "{last}");
+        assert!(hooks.calls().iter().filter(|c| *c == "sys:act").count() <= 7, "{:?}", hooks.calls());
+        let prompt = host.system_prompt();
+        assert!(prompt.contains(look::STEP_RULE) && !prompt.contains(kratos_actions::agent::BATCH_RULE));
+    }
+
     #[test]
     fn voice_host_exposes_gemini_tools_and_runs_them_under_the_gate() {
         let dir = tempfile::tempdir().unwrap();

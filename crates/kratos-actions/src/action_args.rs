@@ -202,7 +202,7 @@ fn fields(raw: &Value) -> Result<Map<String, Value>, String> {
 fn kind(map: &Map<String, Value>) -> Result<&'static str, String> {
     let mut named = None;
     for field in KIND_FIELDS {
-        if let Some(name) = map.get(*field).and_then(Value::as_str).filter(|n| *n != "act") {
+        if let Some(name) = map.get(*field).and_then(Value::as_str).filter(|n| !matches!(n.trim(), "" | "act")) {
             if let Some(kind) = kind_of(name) {
                 return Ok(kind);
             }
@@ -235,8 +235,16 @@ fn kind(map: &Map<String, Value>) -> Result<&'static str, String> {
 pub fn repair(raw: &Value) -> Result<Value, String> {
     // already right: nothing is touched
     let inner = raw.get("action").filter(|v| v.is_object()).unwrap_or(raw);
-    if serde_json::from_value::<Action>(inner.clone()).is_ok() {
-        return Ok(json!({ "op": "act", "action": inner }));
+    if let Ok(action) = serde_json::from_value::<Action>(inner.clone()) {
+        // a shortcut written as one key ("ctrl+s") is still split
+        let split = match (&action, inner.as_object()) {
+            (Action::Key { .. } | Action::Hotkey { .. }, Some(map)) => keys(map),
+            _ => Vec::new(),
+        };
+        return Ok(match split.as_slice() {
+            [] | [_] => json!({ "op": "act", "action": inner }),
+            many => json!({ "op": "act", "action": { "type": "hotkey", "keys": many } }),
+        });
     }
     let map = fields(raw)?;
     if serde_json::from_value::<Action>(Value::Object(map.clone())).is_ok() {
@@ -395,7 +403,7 @@ mod tests {
         assert_eq!(act(json!({ "type": "snap", "title": "Chrome", "zone": "Top Left" }))["zone"], "top_left");
     }
 
-    /// The voice model sent these again and again on 24 December and every one failed.
+    /// These used to fail at once, and a voice model answered with the next guess.
     #[test]
     fn scrolling_needs_no_place_and_no_second_axis() {
         assert_eq!(act(json!({ "type": "scroll", "direction": "down" })), json!({ "type": "scroll", "x": 0, "y": 0, "dx": 0, "dy": -600 }));
