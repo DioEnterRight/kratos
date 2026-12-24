@@ -69,7 +69,7 @@ const GUIDE_TTL: Duration = Duration::from_secs(600);
 #[derive(Default)]
 pub struct ActionGuard {
     state: Mutex<State>,
-    stops: AtomicU64,
+    stops: std::sync::Arc<AtomicU64>,
 }
 
 const NUMBER_WORDS: &[(&str, u32)] =
@@ -173,6 +173,11 @@ impl ActionGuard {
     /// Stops so far (compare before and after queued work).
     pub fn stop_generation(&self) -> u64 {
         self.stops.load(Ordering::SeqCst)
+    }
+
+    /// The counter itself, for work that outlives a borrow of the guard.
+    pub(crate) fn stop_counter(&self) -> std::sync::Arc<AtomicU64> {
+        self.stops.clone()
     }
 
     /// Runaway detector for model-issued calls (a typed "volume up" four

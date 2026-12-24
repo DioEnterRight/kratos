@@ -83,7 +83,7 @@ local_model = false
 local_model_name = "qwen3.5:4b-q4_K_M"
 # Strong model for hard tasks only (long briefs, "think hard", many tool steps):
 # "provider:model" (e.g. "gemini:gemini-4-carbon", a paid model) or a model of `provider`.
-# At most three calls of a turn; never for routines or MCP clients. Empty = none.
+# At most three calls of a turn, only for requests made at this PC. Empty = none.
 # Keys: gemini uses [voice].gemini_key_env and openai OPENAI_API_KEY. deepseek, openrouter
 # and groq only have api_key_env below, so one of them cannot be the expert beside another
 # cloud provider that uses that key (`kratos doctor` says so).

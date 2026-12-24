@@ -661,6 +661,8 @@ impl Agent {
         // A soft Stop lets go of anything KRATOS still holds down (an earlier
         // "button down", a modifier mid-chord).
         let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
+        let kept_on = self.engine.stop_pending_power();
+        let said = if kept_on { "Stopped. The PC stays on." } else { "Stopped." };
         bus.confirm(None);
         // Stop also takes down show-then-do marks and the step they wait for
         self.engine.uia.clear_shown();
@@ -669,13 +671,13 @@ impl Agent {
             bus.caption(Speaker::User, text.trim(), false);
         }
         bus.feed(FeedKind::Safety, "STOP", format!("{source:?}: turn and pending actions cancelled."), Some(true), None);
-        bus.toast(ToastLevel::Info, "Stopped.");
+        bus.toast(ToastLevel::Info, said);
         // a removed phone stops without having said anything
         if let Some(mut h) = self.history.lock().ok().filter(|_| !text.trim().is_empty()) {
             h.push(ChatMessage::user(text.trim()));
-            h.push(ChatMessage::assistant("Stopped."));
+            h.push(ChatMessage::assistant(said));
         }
-        self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started)
+        self.finish(said.to_string(), "local".into(), Vec::new(), None, false, started)
     }
 
     /// "No, use Edge instead": a correction over a running turn ends it (what
@@ -1807,6 +1809,13 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
                     return format!("My reasoning core is unavailable, {address}: {}", truncate(&err.to_string(), 160));
                 }
             };
+            // the model dropped out mid-task and the offline engine only says what
+            // ran so far: the rest is kept for "carry on"
+            let lost =
+                !actions.is_empty() && provider != "reflex" && !provider.starts_with("offline") && reply.provider.starts_with("offline");
+            if lost && reply.tool_calls.is_empty() {
+                job.task.status = TaskStatus::Stuck;
+            }
             *provider = reply.provider.clone();
             bus.emit(KratosEvent::Brain { label: reply.provider.clone() });
             // reasoning is cut before anything else sees the text (the raw parts keep their signatures)

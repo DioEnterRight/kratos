@@ -15,29 +15,30 @@
 use super::overlay::overlay_extras;
 use super::paint::{Painter, PanelContent};
 use super::panel::{self, CaptionGeom, MenuShape, PanelItem, PanelLayout};
+use super::pill_view;
 use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
 use super::store::{self, Corner};
 use super::OrbInput;
 use crate::hud::cursor::{busy_cursor_frame, cursor_image, working_cursor_image, CursorImage, CursorKind};
 use std::path::{Path, PathBuf};
 
-const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const RED: [f32; 3] = [1.0, 0.231, 0.122];
-const CYAN: [f32; 3] = [0.0, 0.898, 1.0];
-const GREEN: [f32; 3] = [0.204, 1.0, 0.478];
+pub(super) const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub(super) const RED: [f32; 3] = [1.0, 0.231, 0.122];
+pub(super) const CYAN: [f32; 3] = [0.0, 0.898, 1.0];
+pub(super) const GREEN: [f32; 3] = [0.204, 1.0, 0.478];
 const LABEL_TTF: &[u8] = include_bytes!("../../../assets/fonts/ChakraPetch-SemiBold-kratos.ttf");
 /// The simulated laptop screen and its work area (taskbar at the bottom).
 const SCREEN: (u32, u32) = (1366, 768);
 const WORK: [i32; 4] = [0, 0, 1366, 728];
 const SIDE: u32 = 120;
 
-struct Gpu {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    label: String,
+pub(super) struct Gpu {
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
+    pub(super) label: String,
 }
 
-fn gpu() -> Gpu {
+pub(super) fn gpu() -> Gpu {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let mut last = String::new();
     for fallback in [false, true] {
@@ -66,7 +67,7 @@ fn gpu() -> Gpu {
     panic!("no adapter for the orb gallery: {last}");
 }
 
-fn read_rgba(gpu: &Gpu, texture: &wgpu::Texture, w: u32, h: u32) -> Vec<u8> {
+pub(super) fn read_rgba(gpu: &Gpu, texture: &wgpu::Texture, w: u32, h: u32) -> Vec<u8> {
     let unpadded = w * 4;
     let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -105,7 +106,7 @@ fn read_rgba(gpu: &Gpu, texture: &wgpu::Texture, w: u32, h: u32) -> Vec<u8> {
 
 /// A dark desktop (deep navy with a faint vignette) or a light Windows-11-like
 /// bloom wallpaper, as sRGB bytes.
-fn wallpaper(w: u32, h: u32, light: bool, seed: f32) -> Vec<u8> {
+pub(super) fn wallpaper(w: u32, h: u32, light: bool, seed: f32) -> Vec<u8> {
     let mut px = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
         for x in 0..w {
@@ -128,7 +129,7 @@ fn wallpaper(w: u32, h: u32, light: bool, seed: f32) -> Vec<u8> {
 }
 
 /// DWM-style "over" of a premultiplied, sRGB-encoded RGBA tile onto an RGB background.
-fn composite(tile: &[u8], bg: &mut [u8]) {
+pub(super) fn composite(tile: &[u8], bg: &mut [u8]) {
     for (t, b) in tile.chunks_exact(4).zip(bg.chunks_exact_mut(3)) {
         let a = f32::from(t[3]) / 255.0;
         for c in 0..3 {
@@ -149,21 +150,21 @@ fn out_dir() -> PathBuf {
     }
 }
 
-fn save_rgb(path: &Path, rgb: &[u8], w: u32, h: u32) {
+pub(super) fn save_rgb(path: &Path, rgb: &[u8], w: u32, h: u32) {
     image::save_buffer(path, rgb, w, h, image::ColorType::Rgb8).unwrap_or_else(|e| panic!("writing {}: {e}", path.display()));
 }
 
 /// Tiny label rasteriser (fontdue) for the contact sheets.
-struct Labels {
+pub(super) struct Labels {
     font: fontdue::Font,
 }
 
 impl Labels {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { font: fontdue::Font::from_bytes(LABEL_TTF, fontdue::FontSettings::default()).expect("label font") }
     }
 
-    fn draw(&self, rgb: &mut [u8], width: u32, origin: [i32; 2], text: &str, px: f32, color: [u8; 3]) {
+    pub(super) fn draw(&self, rgb: &mut [u8], width: u32, origin: [i32; 2], text: &str, px: f32, color: [u8; 3]) {
         let [x, y] = origin;
         let mut pen = x as f32;
         let height = rgb.len() as i32 / (width as i32 * 3);
@@ -190,7 +191,7 @@ impl Labels {
 }
 
 /// A synthetic voice spectrum: formant bumps over a falling floor.
-fn voice_spectrum(level: f32, wobble: f32) -> [f32; 48] {
+pub(super) fn voice_spectrum(level: f32, wobble: f32) -> [f32; 48] {
     let mut s = [0.0f32; 48];
     for (i, v) in s.iter_mut().enumerate() {
         let x = i as f32;
@@ -203,7 +204,7 @@ fn voice_spectrum(level: f32, wobble: f32) -> [f32; 48] {
     s
 }
 
-fn weights(i: usize) -> [f32; 6] {
+pub(super) fn weights(i: usize) -> [f32; 6] {
     let mut w = [0.0; 6];
     w[i] = 1.0;
     w
@@ -232,14 +233,14 @@ fn states() -> [State; 4] {
 }
 
 /// Renders overlay frames through `OrbStage` exactly as the window does.
-struct Scene {
+pub(super) struct Scene {
     stage: OrbStage,
     target: Option<((u32, u32), wgpu::Texture)>,
     painter: Painter,
 }
 
 impl Scene {
-    fn new(gpu: &Gpu) -> Self {
+    pub(super) fn new(gpu: &Gpu) -> Self {
         Self {
             stage: OrbStage::new(&gpu.device, OUT_FORMAT, OutputMode::Premultiplied, 12_000, (SIDE, SIDE)),
             target: None,
@@ -248,7 +249,7 @@ impl Scene {
     }
 
     /// One frame of a `size` window with the orb at `center`.
-    fn render(&mut self, gpu: &Gpu, size: (u32, u32), center: [f32; 2], input: &OrbInput, shot: Shot<'_>) -> Vec<u8> {
+    pub(super) fn render(&mut self, gpu: &Gpu, size: (u32, u32), center: [f32; 2], input: &OrbInput, shot: Shot<'_>) -> Vec<u8> {
         self.stage.resize(&gpu.device, size.0, size.1);
         if self.target.as_ref().is_none_or(|(s, _)| *s != size) {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -310,12 +311,12 @@ impl Scene {
                 };
                 (Some(view), None)
             }
-            Shot::Caption { geom, text } => {
+            Shot::Caption { geom, set } => {
                 let content = PanelContent {
                     mode: None,
                     clock: String::new(),
                     layout: None,
-                    caption: Some((text.to_string(), geom.pill)),
+                    caption: Some((set.clone(), geom.pill)),
                     scale: 1.0,
                     size,
                 };
@@ -325,6 +326,7 @@ impl Scene {
             }
         };
         let frame = StageFrame {
+            satellites: Default::default(),
             center,
             orb_radius: r,
             window_radius: SIDE as f32 * 0.5,
@@ -343,10 +345,10 @@ impl Scene {
 
 /// What a gallery frame shows besides the orb.
 #[derive(Clone, Copy)]
-enum Shot<'a> {
+pub(super) enum Shot<'a> {
     Orb,
     Menu { layout: &'a PanelLayout, progress: f32, colour: f32, hover: Option<PanelItem> },
-    Caption { geom: CaptionGeom, text: &'a str },
+    Caption { geom: CaptionGeom, set: &'a pill_view::Set },
 }
 
 /// A laptop desktop with a taskbar strip.
@@ -564,10 +566,12 @@ fn render_orb_gallery() {
 
     // 2b. the caption under a speaking orb
     let text = panel::caveman_summary("Sure! I've opened Spotify and queued your focus playlist.");
-    let width = scene.painter.caption_width(&text, 1.0);
-    let geom = CaptionGeom::compute(WORK, origin, SIDE, 1.0, width);
+    let pill = super::pill::PillInfo { state: super::pill::PillState::Speaking, ..Default::default() };
+    let capsule = pill_view::Capsule::compose(&pill, Some(&text), false).expect("speaking shows a pill");
+    let set = pill_view::set(&scene.painter, &capsule, 1.0);
+    let geom = CaptionGeom::place(WORK, origin, SIDE, 1.0, set.size, None);
     let size = ((geom.window[2] - geom.window[0]) as u32, (geom.window[3] - geom.window[1]) as u32);
-    let tile = scene.render(&gpu, size, geom.orb, &states()[3].input, Shot::Caption { geom, text: &text });
+    let tile = scene.render(&gpu, size, geom.orb, &states()[3].input, Shot::Caption { geom, set: &set });
     let mut bg = desktop_bg(false);
     place(&mut bg, &tile, size, [geom.window[0], geom.window[1]]);
     let (img, w, h) = crop(&bg, corner_crop, 2);

@@ -19,8 +19,8 @@ pub struct PanelContent {
     pub clock: String,
     /// The open menu's layout (glyphs, labels and the status arc).
     pub layout: Option<PanelLayout>,
-    /// Caption text and its pill `[x0, y0, x1, y1]` (window px).
-    pub caption: Option<(String, [f32; 4])>,
+    /// The live pill and its rectangle `[x0, y0, x1, y1]` (window px).
+    pub caption: Option<(super::pill_view::Set, [f32; 4])>,
     /// Physical px per logical px.
     pub scale: f32,
     /// Bitmap size (physical px) = the window size.
@@ -385,12 +385,8 @@ impl Painter {
                 self.arc_text(&mut c, Face::Display, &text, px, l.orb, l.text_r, l.fan, 0.22, soft_accent, 0.95);
             }
         }
-        if let Some((text, pill)) = &content.caption {
-            let px = super::panel::CAPTION_PX * s;
-            let tw = self.measure_face(Face::Body, text, px, 0.0);
-            let cx = (pill[0] + pill[2]) * 0.5;
-            let base = (pill[1] + pill[3]) * 0.5 + px * 0.36;
-            self.text(&mut c, Face::Body, text, px, cx - tw * 0.5, base, 0.0, white, 0.95);
+        if let Some((set, rect)) = &content.caption {
+            super::pill_view::paint(self, &mut c, set, *rect, s, accent);
         }
         c
     }
@@ -404,11 +400,6 @@ impl Painter {
     #[allow(clippy::too_many_arguments)]
     pub fn body_text(&self, canvas: &mut Canvas, text: &str, px: f32, x: f32, baseline: f32, color: [f32; 3], alpha: f32) {
         self.text(canvas, Face::Body, text, px, x, baseline, 0.0, color, alpha);
-    }
-
-    /// Width (px) of a caption at `scale`.
-    pub fn caption_width(&self, text: &str, scale: f32) -> f32 {
-        self.measure_face(Face::Body, text, super::panel::CAPTION_PX * scale.max(0.25), 0.0)
     }
 
     /// Width (px) of handwritten `text` at `px` (as [`Painter::hand_text`] sets it).
@@ -527,21 +518,17 @@ mod tests {
     }
 
     #[test]
-    fn the_caption_paints_centred_in_its_pill() {
+    fn the_pill_is_painted_where_it_was_placed() {
         let p = Painter::new();
-        let pill = [10.0, 160.0, 210.0, 185.0];
-        let content = PanelContent {
-            mode: None,
-            clock: String::new(),
-            layout: None,
-            caption: Some(("Opened Spotify".into(), pill)),
-            scale: 1.25,
-            size: (220, 190),
-        };
+        let pill = super::super::pill::PillInfo { state: super::super::pill::PillState::Listening, ..Default::default() };
+        let capsule = super::super::pill_view::Capsule::compose(&pill, None, false).expect("shown");
+        let set = super::super::pill_view::set(&p, &capsule, 1.25);
+        let rect = [20.0, 160.0, 20.0 + set.size[0], 160.0 + set.size[1]];
+        let content =
+            PanelContent { mode: None, clock: String::new(), layout: None, caption: Some((set, rect)), scale: 1.25, size: (260, 230) };
         let c = p.paint(&content, [1.0, 0.23, 0.12]);
-        assert!(ink(&c, pill) > 40);
-        assert_eq!(ink(&c, [0.0, 0.0, 220.0, 150.0]), 0, "nothing above the pill");
-        assert!(p.caption_width("Opened Spotify", 1.25) > 60.0);
+        assert!(ink(&c, rect) > 40);
+        assert_eq!(ink(&c, [0.0, 0.0, 260.0, 140.0]), 0, "nothing far above the pill");
     }
 
     #[test]

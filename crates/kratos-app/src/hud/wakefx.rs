@@ -406,7 +406,7 @@ pub struct WakeOverlay {
 fn pipeline_for(device: &wgpu::Device, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::Buffer, wgpu::BindGroup) {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kratos-wake"),
-        source: wgpu::ShaderSource::Wgsl(WAKE_WGSL.into()),
+        source: wgpu::ShaderSource::Wgsl(crate::hud::frame::wgsl(&["wake.wgsl"], WAKE_WGSL)),
     });
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("kratos-wake"),

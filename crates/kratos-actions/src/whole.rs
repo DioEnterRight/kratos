@@ -315,6 +315,8 @@ pub fn is_whole(t: &str, raw: &str, id: &str, args: &Value) -> bool {
         // these came from fixed phrases
         "connectors" => op != "agenda",
         "desktop_control" => op.starts_with("ui_connector"),
+        // calling off a shutdown is matched on the whole sentence already
+        "power_controls" => op == "cancel_shutdown",
         "kratos_settings" => args.get("key").and_then(Value::as_str) != Some("orb_color"),
         _ => false,
     };
