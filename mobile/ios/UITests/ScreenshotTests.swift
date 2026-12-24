@@ -52,7 +52,7 @@ final class ScreenshotTests: XCTestCase {
             ("11-long-reply", "longreply", text("heat pump")),
             ("12-hindi", "hindi", text("टाइमर")),
             ("14-permissions", "permissions", text("Show notifications")),
-            ("15-unpair", "unpair", text("Unpair")),
+            ("15-unpair", "unpair", text("stop reaching each other")),
             ("16-viewer", "viewer", button("stop")),
             ("20-chat", "chat", text("Battery 82%")),
             ("21-quote", "quote", text("never follows it")),
@@ -113,6 +113,18 @@ final class ScreenshotTests: XCTestCase {
         see(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Stopped")).firstMatch, "Stopped")
     }
 
+    /// The PC of a demo cannot be reached, so its hard stop is never sent.
+    func testAHardStopThatDoesNotArriveSaysSo() {
+        let app = launch("working")
+        let stop = app.descendants(matching: .any).matching(identifier: "stop").firstMatch
+        see(stop, "Stop")
+        stop.press(forDuration: 1.2)
+        see(app.alerts.buttons["Hard stop"], "the hard stop question")
+        app.alerts.buttons["Hard stop"].tap()
+        see(app.alerts["The PC was not reached"], "the warning")
+        snap("44-hard-stop-missed")
+    }
+
     /// The keyboard leaves the conversation and the field in view.
     func testTyping() {
         let app = launch("chat")
@@ -140,6 +152,9 @@ final class ScreenshotTests: XCTestCase {
         see(app.buttons["Done"], "Done")
         XCUIDevice.shared.orientation = .landscapeLeft
         snap("43-viewer-wide")
+        let window = app.windows.firstMatch
+        for _ in 0..<20 where window.frame.width <= window.frame.height { Thread.sleep(forTimeInterval: 0.5) }
+        XCTAssertGreaterThan(window.frame.width, window.frame.height, "the viewer did not turn")
         XCUIDevice.shared.orientation = .portrait
     }
 }

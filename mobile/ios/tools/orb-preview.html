@@ -82,7 +82,7 @@ void main(){
  float arcs=0.0;
  for(int k=0;k<3;k++){ float fk=float(k);
   float ar=mix(0.80-0.17*fk,0.52-0.13*fk,think)*(1.0+0.03*sin(t*0.7+fk*2.0));
-  float a0=t*(0.16+0.07*fk)*(k==1?-1.0:1.0)*(1.0+2.6*think)+fk*2.2+0.7;
+  float a0=uTurn*(0.8+0.4*fk)*(k==1?-1.0:1.0)+fk*2.2+0.7;
   float da=mod(ang-a0+3.14159,6.28318)-3.14159;
   float span=mix(0.95,1.5,think);
   float wob=0.05*sin(da*2.3+t*0.5+fk)+0.10*think*da/span;
