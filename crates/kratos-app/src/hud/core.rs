@@ -34,6 +34,10 @@ pub const ORBIT_SQUASH: f32 = 0.34;
 pub const ORBIT_TILT: f32 = -0.20;
 /// Where a task that needs the owner (or failed) drifts to.
 const ATTENTION_R: f32 = 1.34;
+/// Orbit angle where the first of them waits (near right), and the step to the next
+/// (up the outside, clear of the level ring).
+const ATTENTION_ANGLE: f32 = 0.55;
+const ATTENTION_STEP: f32 = -0.46;
 /// Radius a satellite launches from and docks into.
 const DOCK_R: f32 = 0.45;
 
@@ -124,12 +128,15 @@ impl Orbit {
         }
         let shown = self.sats.iter().filter(|s| s.used).count().max(1);
         let mut rank = 0;
+        let mut waiting = 0;
         self.settling = false;
         for sat in &mut self.sats {
             if !sat.used {
                 continue;
             }
             let attention = matches!(sat.phase, TaskPhase::NeedsYou | TaskPhase::Failed);
+            let berth = ATTENTION_ANGLE + waiting as f32 * ATTENTION_STEP;
+            waiting += usize::from(attention);
             let docking = sat.listed && sat.phase == TaskPhase::Done;
             let (radius, alpha) = match (sat.listed, sat.phase) {
                 (false, _) => (sat.radius, 0.0),
@@ -138,13 +145,14 @@ impl Orbit {
                 (true, _) => (ORBIT_R, 1.0),
             };
             if still {
-                sat.angle = if attention { 0.55 } else { 0.55 + rank as f32 * TAU / shown as f32 };
+                sat.angle = if attention { berth } else { ATTENTION_ANGLE + rank as f32 * TAU / shown as f32 };
                 sat.radius = radius;
                 sat.alpha = if docking { 0.0 } else { alpha };
             } else {
                 if attention {
-                    // glide to the near right side, where it is easy to see, and wait there
-                    sat.angle += turn_toward(sat.angle, 0.55) * (1.0 - (-2.2 * dt).exp());
+                    // glide to the near right side, where it is easy to see, and wait
+                    // there side by side
+                    sat.angle += turn_toward(sat.angle, berth) * (1.0 - (-2.2 * dt).exp());
                 } else {
                     let speed = if docking { 1.6 } else { 0.42 + 0.6 * sat.activity };
                     sat.angle += speed * dt;
@@ -154,7 +162,7 @@ impl Orbit {
                 sat.alpha = approach(sat.alpha, alpha, 8.0, dt);
                 self.settling |= (sat.radius - radius).abs() > 0.01
                     || (sat.alpha - alpha).abs() > 0.02
-                    || (attention && turn_toward(sat.angle, 0.55).abs() > 0.03);
+                    || (attention && turn_toward(sat.angle, berth).abs() > 0.03);
             }
             rank += 1;
             if !sat.listed && sat.alpha < 0.01 {
@@ -710,6 +718,26 @@ pub(crate) mod tests {
         assert_eq!(orbit, Orbit::default(), "unlisted tasks leave and free their orbit");
         orbit.step(&tasks(&[(9, TaskPhase::Done)]), DT, false);
         assert_eq!(orbit, Orbit::default(), "a task already done never appears");
+    }
+
+    #[test]
+    fn tasks_that_wait_for_the_owner_never_cover_each_other() {
+        let list = tasks(&[(1, TaskPhase::NeedsYou), (2, TaskPhase::Failed), (3, TaskPhase::NeedsYou)]);
+        for still in [false, true] {
+            let mut orbit = Orbit::default();
+            for _ in 0..300 {
+                orbit.step(&list, DT, still);
+            }
+            assert!(!orbit.settling);
+            let at: Vec<[f32; 2]> = orbit.visible().map(|s| orbit_point(s.angle, s.radius).0).collect();
+            assert_eq!(at.len(), 3);
+            for (i, a) in at.iter().enumerate() {
+                assert!(a[0].hypot(a[1]) > 1.1, "outside the rings: {a:?}");
+                for b in &at[i + 1..] {
+                    assert!((a[0] - b[0]).hypot(a[1] - b[1]) > 0.2, "{a:?} {b:?}");
+                }
+            }
+        }
     }
 
     #[test]
