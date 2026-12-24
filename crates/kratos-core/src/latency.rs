@@ -7,7 +7,9 @@
 //! the first action count), so parallel tool calls do not overwrite each
 //! other. Finished traces go to an in-memory ring and, once a sink is set, to
 //! a small JSON-lines file so `kratos doctor` and `kratos bench` (separate
-//! processes) can summarise the median of the last 50 commands.
+//! processes) can summarise the median of the last 50 commands. What was said
+//! or typed is never part of a trace: it would end up in the log files,
+//! whatever the memory mode is.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -40,6 +42,7 @@ const SINK_MAX_BYTES: u64 = 64 * 1024;
 pub struct Record {
     /// `voice` (measured from end of speech) or `typed`.
     pub origin: String,
+    /// KRATOS's own name for the work, or empty for a directive. Never the owner's words.
     pub label: String,
     pub ms: [Option<f32>; STAGES],
 }
@@ -85,8 +88,12 @@ impl LatencyLog {
         f(&mut guard)
     }
 
-    /// Persist finished records to `path` (JSON lines).
+    /// Persist finished records to `path` (JSON lines). Words that an older
+    /// version wrote there are taken out first.
     pub fn set_sink(&self, path: PathBuf) {
+        if let Err(e) = forget_words(&path) {
+            tracing::warn!("old latency log not cleaned: {e}");
+        }
         self.with(|s| s.sink = Some(path));
     }
 
@@ -95,7 +102,8 @@ impl LatencyLog {
         self.with(|s| s.heard = Some(at));
     }
 
-    /// Start a trace for a directive (replaces an unfinished one).
+    /// Start a trace (replaces an unfinished one). `label` is written to the
+    /// logs, so it must be a name of KRATOS's own, never what the owner said.
     pub fn begin(&self, label: &str) {
         let now = Instant::now();
         self.with(|s| {
@@ -160,10 +168,31 @@ impl LatencyLog {
     }
 }
 
-/// "voice 'open chrome': intent 4 ms → dispatch 6 → action 7 → verified 412 → done 415".
+/// "voice 'live open_app': intent 4 ms → dispatch 6 → action 7 → verified 412 → done 415".
 pub fn describe(r: &Record) -> String {
     let parts: Vec<String> = STAGE_NAMES.iter().zip(r.ms.iter()).filter_map(|(name, ms)| ms.map(|v| format!("{name} {v:.0} ms"))).collect();
-    format!("{} '{}': {}", r.origin, r.label, parts.join(" → "))
+    let label = if r.label.is_empty() { String::new() } else { format!(" '{}'", r.label) };
+    format!("{}{label}: {}", r.origin, parts.join(" → "))
+}
+
+/// How [`LatencyLog::begin_if_idle`] callers name a tool call of a live conversation.
+const LIVE_LABEL: &str = "live ";
+
+/// Older versions kept words: the first ones of every directive were the label of its trace.
+fn forget_words(path: &Path) -> std::io::Result<()> {
+    let old = load(path);
+    if old.iter().all(|r| r.label.is_empty() || r.label.starts_with(LIVE_LABEL)) {
+        return Ok(());
+    }
+    let mut text = String::new();
+    for mut r in old {
+        if !r.label.starts_with(LIVE_LABEL) {
+            r.label.clear();
+        }
+        text.push_str(&serde_json::to_string(&r).unwrap_or_default());
+        text.push('\n');
+    }
+    std::fs::write(path, text)
 }
 
 fn append(path: &Path, record: &Record) -> std::io::Result<()> {
@@ -248,8 +277,9 @@ pub fn heard(at: Instant) {
     LatencyLog::global().heard(at);
 }
 
-pub fn begin(label: &str) {
-    LatencyLog::global().begin(label);
+/// Start the trace of a directive. Its words are not kept.
+pub fn begin(_directive: &str) {
+    LatencyLog::global().begin("");
 }
 
 pub fn mark(stage: Stage) {
@@ -283,6 +313,23 @@ mod tests {
         log.begin("typed");
         assert_eq!(log.finish().unwrap().origin, "typed", "a consumed speech end is not reused");
         assert!(!log.begin_if_idle("x") || log.finish().is_some());
+    }
+
+    #[test]
+    fn what_was_said_never_reaches_a_trace_or_a_log_file() {
+        begin("my wifi password is hunter2");
+        let r = finish().unwrap();
+        assert_eq!(r.label, "");
+        assert!(!describe(&r).contains("hunter2") && describe(&r).starts_with("typed: "), "{}", describe(&r));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latency.jsonl");
+        let old = |label: &str| Record { origin: "typed".into(), label: label.into(), ms: [Some(1.0), None, None, None, Some(2.0)] };
+        for label in ["my wifi password is hunter2", "live open_app"] {
+            append(&path, &old(label)).unwrap();
+        }
+        LatencyLog::new().set_sink(path.clone());
+        assert_eq!(load(&path), [old(""), old("live open_app")], "older words are gone, the timings stay");
     }
 
     #[test]
