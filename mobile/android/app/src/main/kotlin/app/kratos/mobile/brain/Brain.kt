@@ -48,6 +48,8 @@ interface PcLink {
 interface Mind {
     val ready: Boolean
     suspend fun ask(text: String, tools: Boolean): String
+    /** Drops the conversation so far. */
+    fun forget()
 }
 
 class Brain(

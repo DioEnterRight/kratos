@@ -4,18 +4,19 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.SystemClock
 import app.kratos.mobile.BuildConfig
 import app.kratos.mobile.brain.Device
 import app.kratos.mobile.brain.PcLink
 import app.kratos.mobile.brain.clipTo
 import app.kratos.mobile.store.Paired
 import app.kratos.mobile.store.Store
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel as KChannel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -38,7 +39,8 @@ sealed interface LinkStatus {
 
 const val NO_PICTURE = "The picture from the PC did not open. Try again."
 
-data class PcEvent(val kind: String, val title: String, val text: String)
+/** The PC answers every stop with its state at once; no word within this time means it did not hear. */
+private const val STOP_HEARD_MS = 3_000L
 
 class LinkManager(
     private val ctx: Context,
@@ -55,6 +57,9 @@ class LinkManager(
     val events: SharedFlow<PcEvent> = _events
 
     @Volatile private var session: LinkSession? = null
+    /** How often the PC has said how it is. */
+    private val states = AtomicInteger()
+    val hardStop = HardStop(scope, { session?.send(Msg.hardStop()) ?: false }, { session?.close() }, SystemClock::elapsedRealtime)
     private var loop: Job? = null
     private var settingsJob: Job? = null
     private var idleStop: Job? = null
@@ -102,6 +107,7 @@ class LinkManager(
 
     fun unpair() {
         stop()
+        hardStop.withdraw()
         store.forgetPaired()
         _status.value = LinkStatus.Unpaired
     }
@@ -143,6 +149,7 @@ class LinkManager(
                 try {
                     withTimeout(10_000) { s.ready.await() }
                     session = s
+                    hardStop.online()
                     _status.value = LinkStatus.Online(host)
                     sendHi()
                     watch(s)
@@ -187,9 +194,14 @@ class LinkManager(
 
     private fun handle(pairedAs: String, m: JSONObject) {
         when (m.optString("t")) {
-            "state" -> _pc.value = PcState.from(m)
+            "state" -> {
+                val state = PcState.from(m)
+                states.incrementAndGet()
+                _pc.value = state
+                hardStop.heard(state.halted)
+            }
             "event" -> {
-                val e = PcEvent(m.optString("kind", "info"), m.optString("title", "KRATOS"), m.optString("text"))
+                val e = PcEvent.from(m)
                 _events.tryEmit(e)
                 if ("notify" in store.settings.value.allowedOps) scope.launch(Dispatchers.Default) { device.notify(e.title, e.text) }
             }
@@ -197,8 +209,12 @@ class LinkManager(
             "unpaired" -> scope.launch(Dispatchers.Main) { if (store.paired.value?.id == pairedAs) unpair() }
             "do" -> if (!doing.tryAcquire()) session?.send(Msg.did(m.optInt("id"), false, "The phone is still busy with the last requests.")) else scope.launch(Dispatchers.Default) {
                 val id = m.optInt("id")
+                val op = m.optString("op")
                 val r = try {
-                    device.doOp(m.optString("op"), m.optJSONObject("args") ?: JSONObject(), store.settings.value.allowedOps)
+                    // the microphone is opened on the main thread: speech is decided there too, so the two never overlap
+                    withContext(if (op == "say") Dispatchers.Main else Dispatchers.Default) {
+                        device.doOp(op, m.optJSONObject("args") ?: JSONObject(), store.settings.value.allowedOps)
+                    }
                 } catch (e: Exception) {
                     app.kratos.mobile.brain.Outcome(false, "That did not work on the phone.")
                 } finally {
@@ -218,15 +234,14 @@ class LinkManager(
     }
 
     private fun check(m: JSONObject): JSONObject {
-        if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").ifBlank { "The PC could not do that." })
+        if (m.optString("t") == "error") throw errorFrom(m)
         return m
     }
 
     override suspend fun ask(text: String, quote: String?): Reply {
         // a PC that does not know the field would ignore it and answer without the text: say so instead
         if (quote != null && !can("quote")) throw LinkException("quote", "Your PC cannot read shared text yet. Update KRATOS there.")
-        return check(request({ Msg.ask(it, text.clipTo(MAX_ASK), quote?.clipTo(MAX_ASK)) }, 120_000))
-            .let { Reply(it.optString("text").ifBlank { "Done." }, it.optBoolean("ok", true)) }
+        return Reply.from(check(request({ Msg.ask(it, text.clipTo(MAX_ASK), quote?.clipTo(MAX_ASK)) }, 120_000)))
     }
     suspend fun clipSet(text: String) { check(request({ Msg.clipSet(it, text) })) }
     suspend fun clipGet(): String = check(request({ Msg.clipGet(it) })).optString("text")
@@ -240,24 +255,36 @@ class LinkManager(
             throw LinkException("picture", NO_PICTURE)
         }
     }
-    fun cancel(): Boolean = session?.send(Msg.cancel()) ?: false
-    fun hardStop(): Boolean = session?.send(Msg.hardStop()) ?: false
+    /** A question from this phone is still open at the PC. */
+    val waiting: Boolean get() = asks.size > 0
+
+    /** False when nothing could be sent. `unheard` runs when it was sent but the PC never answered. */
+    fun cancel(unheard: () -> Unit = {}): Boolean {
+        val s = session ?: return false
+        val before = states.get()
+        if (!s.send(Msg.cancel())) return false
+        scope.launch {
+            delay(STOP_HEARD_MS)
+            if (session !== s || states.get() == before) unheard()
+        }
+        return true
+    }
     override fun isOnline(): Boolean = _status.value is LinkStatus.Online
     override fun can(ability: String): Boolean = ability in (_pc.value?.can ?: emptySet())
 
-    /** Pairs from a confirmed link, stores the device key, starts the device link. */
-    suspend fun pair(link: PairingLink): Result<String> = withContext(Dispatchers.IO) {
-        try {
-            val r = LinkOps.pair(http, link, deviceName, BuildConfig.VERSION_NAME)
-            // cancelled while the PC was answering: nothing may be paired behind the person's back
-            ensureActive()
-            // the host that answered goes first next time
-            val hosts = listOf(r.host) + link.hosts.filter { it != r.host }
-            store.savePaired(Paired(r.id, r.key, hosts, link.port, r.name))
-            withContext(Dispatchers.Main) { restart() }
-            Result.success(r.name)
-        } catch (e: LinkException) {
-            Result.failure(e)
-        }
+    /** The three steps of a pairing, in the order [Pairing] takes them. */
+    suspend fun askPairing(link: PairingLink): Paired = withContext(Dispatchers.IO) {
+        val r = LinkOps.pair(http, link, deviceName, BuildConfig.VERSION_NAME)
+        // the host that answered goes first next time
+        Paired(r.id, r.key, listOf(r.host) + link.hosts.filter { it != r.host }, link.port, r.name)
+    }
+
+    suspend fun sealPairing(p: Paired): String = withContext(Dispatchers.IO) { store.sealPaired(p) }
+
+    /** Main thread. A stop meant for the old PC must not reach the new one. */
+    fun adoptPairing(p: Paired, sealed: String) {
+        hardStop.withdraw()
+        store.adoptPaired(p, sealed)
+        restart()
     }
 }

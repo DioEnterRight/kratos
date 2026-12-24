@@ -53,7 +53,8 @@ fun sensitiveClip(text: String): ClipData = ClipData.newPlainText("KRATOS", text
 }
 
 /** Everything the phone can do to itself. Used by local intents, Gemini function calls and PC `do` ops. */
-class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
+/** `speaker` answers false when it may not speak now. */
+class Device(private val ctx: Context, private val speaker: (String) -> Boolean) {
     private val main = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
     private var alarmVolumeBefore: Int? = null
@@ -239,7 +240,7 @@ class Device(private val ctx: Context, private val speaker: (String) -> Unit) {
         else Outcome(true, t.take(4000), JSONObject().put("text", t.take(4000)))
     }
 
-    fun say(text: String): Outcome { speaker(text); return Outcome(true, "Spoken.") }
+    fun say(text: String): Outcome = if (speaker(text)) Outcome(true, "Spoken.") else Outcome(false, "The phone is listening right now.")
 
     fun ring(on: Boolean): Outcome {
         main.post {

@@ -58,6 +58,8 @@ fun homeOrb(listening: Boolean, speaking: Boolean, thinking: Boolean, stopped: B
 }
 
 const val NEEDS_OK = "Needs your OK"
+const val STOP_UNHEARD = "Stopped here, but the PC did not confirm the stop. Check the PC."
+private val STOPPED = Reply("Stopped.")
 
 /** The ears, the mouth and the brake, kept behind an interface so the rules below run in a plain test. */
 interface Body {
@@ -67,13 +69,15 @@ interface Body {
     fun canListen(): Boolean
     fun listen(onPartial: (String) -> Unit, onLevel: (Float) -> Unit, onFinal: (String) -> Unit, onError: (String) -> Unit)
     fun unlisten()
-    fun cancelPc()
+    /** False when the PC has something to stop and was not told. */
+    fun cancelPc(): Boolean
 }
 
 /** What the screens share: the conversation, what is running, and requests that arrive from outside. */
 class Assistant(
     private val scope: CoroutineScope,
     private val body: Body,
+    private val forget: () -> Unit = {},
     private val think: suspend (text: String, toPc: Boolean, quote: Quote?) -> Reply,
 ) {
     private val _messages = MutableStateFlow<List<ChatMsg>>(emptyList())
@@ -101,6 +105,8 @@ class Assistant(
 
     /** A request to start listening, from the launcher shortcut or the assist gesture. */
     val talkRequest = MutableStateFlow(false)
+    /** What was said after something outside the app opened the microphone. It waits in the field until the person sends it. */
+    val heard = MutableStateFlow<String?>(null)
     /** Text from another app, waiting for a question. One at a time, whichever screen asks. */
     val quote = MutableStateFlow<Quote?>(null)
 
@@ -111,6 +117,8 @@ class Assistant(
     private var job: Job? = null
     private var pcJob: Job? = null
     private var stoppedJob: Job? = null
+    /** The "Stopped." line of the last stop, while the PC may still turn out not to have heard it. */
+    private var stopLine = 0
 
     fun setTarget(t: Target) { _target.value = t }
 
@@ -118,9 +126,10 @@ class Assistant(
 
     /** A clean page: whatever was running for the old conversation ends with it. */
     fun newChat() {
-        if (_thinking.value) stop() else body.hush()
+        val told = if (_thinking.value) stop() else { body.hush(); true }
+        forget()
         _messages.value = emptyList()
-        _problem.value = null
+        _problem.value = if (told) null else STOP_UNHEARD
         quote.value = null
         unstop()
     }
@@ -143,7 +152,8 @@ class Assistant(
             val reply = answer(t, toPc, about)
             _thinking.value = false
             add { ChatMsg(it, false, reply.text, !reply.ok, note = reply.note) }
-            if (body.readAloud) {
+            // never into an open microphone: the phone would take its own words for the person's
+            if (body.readAloud && !_listening.value) {
                 // a spoken question gets a spoken follow-up: listen again once the answer is out.
                 // Never after a quote: a foreign text must not be able to open the microphone.
                 val again = spokenTurn && about == null && reply.text.trimEnd().endsWith("?")
@@ -176,29 +186,53 @@ class Assistant(
             Reply("That did not work. Try again.", false)
         }
 
-    /** Stop whatever is running: the answer being fetched, the speech, and the PC's task. */
-    fun stop() {
+    /** Stop whatever is running: the answer being fetched, the speech, and the PC's task. False when the PC was not told. */
+    fun stop(): Boolean {
+        // always: with no key, "This phone" hands the question to the PC. First, while the question still counts as open.
+        val told = body.cancelPc()
+        val line = if (told) STOPPED else Reply(STOP_UNHEARD, false)
         job?.cancel(); job = null
         pcJob?.cancel(); pcJob = null
+        stopLine = 0
+        val running = _thinking.value || _pcBusy.value
         if (_thinking.value) {
             _thinking.value = false
-            add { ChatMsg(it, false, "Stopped.") }
+            add { ChatMsg(it, false, line.text, !line.ok) }
+            stopLine = nextId
         }
         if (_pcBusy.value) {
             _pcBusy.value = false
-            _pcReply.value = Reply("Stopped.")
+            _pcReply.value = line
         }
+        if (!told && !running) { _problem.value = STOP_UNHEARD; _pcReply.value = line }
         body.hush()
-        // always: with no key, "This phone" hands the question to the PC
-        body.cancelPc()
         stoppedJob?.cancel()
         _stopped.value = true
         stoppedJob = scope.launch { delay(4_000); _stopped.value = false }
+        return told
+    }
+
+    /** The stop was sent, but no word came back: say so where it said "Stopped.". */
+    fun stopUnheard() {
+        val said = _messages.value.any { it.id == stopLine }
+        _messages.value = _messages.value.map { if (it.id == stopLine) it.copy(text = STOP_UNHEARD, error = true) else it }
+        val onPc = _pcReply.value == STOPPED
+        if (onPc || !said) _pcReply.value = Reply(STOP_UNHEARD, false)
+        if (!onPc && !said) _problem.value = STOP_UNHEARD
+        stopLine = 0
+    }
+
+    /** Words the PC wants spoken. False while the microphone is open: they would come back as the person's own. */
+    fun say(text: String): Boolean {
+        if (_listening.value) return false
+        body.speak(text, null)
+        return true
     }
 
     private fun unstop() { stoppedJob?.cancel(); _stopped.value = false }
 
-    fun startVoice() {
+    /** `review`: opened from outside the app, where anyone may be the one talking, so nothing is sent by itself. */
+    fun startVoice(review: Boolean = false) {
         if (!body.canListen()) { _problem.value = "This phone has no speech recognition. Type instead."; return }
         body.hush()
         unstop()
@@ -207,7 +241,7 @@ class Assistant(
         body.listen(
             onPartial = { _partial.value = it },
             onLevel = { _level.value = it },
-            onFinal = { quiet(); submit(it, spokenTurn = true) },
+            onFinal = { quiet(); if (review) heard.value = it else submit(it, spokenTurn = true) },
             onError = { quiet(); _problem.value = it },
         )
     }

@@ -8,6 +8,7 @@ import app.kratos.mobile.ui.Assistant
 import app.kratos.mobile.ui.Body
 import app.kratos.mobile.ui.ChatMsg
 import app.kratos.mobile.ui.OrbState
+import app.kratos.mobile.ui.STOP_UNHEARD
 import app.kratos.mobile.ui.Target
 import app.kratos.mobile.ui.homeIdeas
 import app.kratos.mobile.ui.homeOrb
@@ -31,7 +32,8 @@ class AssistantTest {
         override fun canListen() = true
         override fun listen(onPartial: (String) -> Unit, onLevel: (Float) -> Unit, onFinal: (String) -> Unit, onError: (String) -> Unit) { listens++; final = onFinal }
         override fun unlisten() {}
-        override fun cancelPc() { cancels++ }
+        var told = true
+        override fun cancelPc(): Boolean { cancels++; return told }
     }
 
     private data class Asked(val text: String, val toPc: Boolean, val quote: Quote?)
@@ -64,6 +66,74 @@ class AssistantTest {
         assertFalse(a.pcBusy.value)
         assertEquals("Stopped.", a.pcReply.value?.text)
         assertEquals(1, body.cancels)
+    }
+
+    /** "Stopped." is only said when the PC was told; otherwise it may still be working. */
+    @Test fun aStopThePcDidNotGetSaysSo() {
+        val body = FakeBody().apply { told = false }
+        val a = assistant(body) { CompletableDeferred<Reply>().await() }
+        a.submit("do something long", toPc = true)
+        a.stop()
+        assertEquals(STOP_UNHEARD, a.messages.value.last().text)
+        assertTrue(a.messages.value.last().error)
+        a.askPcOnly("and this")
+        a.stop()
+        assertEquals(Reply(STOP_UNHEARD, false), a.pcReply.value)
+        a.submit("again", toPc = true)
+        a.newChat()
+        assertEquals(STOP_UNHEARD, a.problem.value)
+    }
+
+    @Test fun aStopWithoutAnAnswerIsTakenBack() {
+        val a = assistant(FakeBody()) { CompletableDeferred<Reply>().await() }
+        a.submit("first")
+        a.stop()
+        a.submit("second")
+        a.stop()
+        a.stopUnheard()
+        assertEquals(listOf("first", "Stopped.", "second", STOP_UNHEARD), a.messages.value.map { it.text })
+        a.askPcOnly("on the PC screen")
+        a.stop()
+        a.stopUnheard()
+        assertEquals(STOP_UNHEARD, a.pcReply.value?.text)
+        assertEquals("Stopped.", a.messages.value[1].text)
+    }
+
+    /** Any app can open the microphone with an intent, so what is heard then waits for the person. */
+    @Test fun wordsAfterAnOutsideRequestAreNotSent() {
+        val body = FakeBody()
+        val a = assistant(body) { Reply("ok") }
+        a.startVoice(review = true)
+        body.final!!("delete everything")
+        assertTrue(asked.isEmpty())
+        assertEquals("delete everything", a.heard.value)
+        assertFalse(a.listening.value)
+        a.startVoice()
+        body.final!!("torch on")
+        assertEquals("torch on", asked.single().text)
+    }
+
+    @Test fun nothingIsSpokenIntoAnOpenMicrophone() {
+        val body = FakeBody()
+        val gate = CompletableDeferred<Reply>()
+        val a = assistant(body) { gate.await() }
+        a.submit("a slow question")
+        a.startVoice()
+        assertFalse(a.say("open the front door"))
+        gate.complete(Reply("a late answer"))
+        assertTrue(body.spoken.isEmpty())
+        a.stopVoice()
+        assertTrue(a.say("dinner is ready"))
+        assertEquals(listOf("dinner is ready"), body.spoken)
+    }
+
+    @Test fun aNewChatIsForgottenByTheModelToo() {
+        var forgotten = 0
+        val a = Assistant(scope, FakeBody(), { forgotten++ }) { _, _, _ -> Reply("ok") }
+        a.submit("one")
+        assertEquals(0, forgotten)
+        a.newChat()
+        assertEquals(1, forgotten)
     }
 
     /** The PC screen has to be able to say that the PC did not answer. */
