@@ -577,7 +577,8 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
 
     let live_name = if before.name.trim().is_empty() { target.name.clone() } else { before.name.clone() };
     let entered = text.as_deref().filter(|_| action.needs_text());
-    match judge_element(&target.window, &before.role, [&live_name, &target.name], action.commits(), entered) {
+    let selects = action == UiAction::Select && before.patterns & crate::uia::pat::SELECTION_ITEM != 0;
+    match judge_element(&target.window, &before.role, [&live_name, &target.name], action.commits(), selects, entered) {
         Judged::Free => {}
         Judged::Refused(why) => return Err(KratosError::Denied(why)),
         Judged::Confirm(hold) => {
@@ -596,7 +597,7 @@ pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<
             };
             let typed = entered.map(|t| format!(": {t}")).unwrap_or_default();
             let summary = format!("{} \"{}\"{row} in {}{typed}", action.as_str(), live_name, app_label(&target.window));
-            if let Some(p) = e.confirm_always(confirmed, "desktop_control", &pinned, summary, hold.reason) {
+            if let Some(p) = e.confirm_hold(confirmed, "desktop_control", &pinned, summary, hold) {
                 return Ok(p);
             }
         }

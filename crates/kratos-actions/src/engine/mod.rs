@@ -466,6 +466,27 @@ impl CapabilityEngine {
         Some(self.file_confirmation(id, args, summary, reason))
     }
 
+    /// File the hold the safety gate asked for. What the gate found travels
+    /// with the call, so Autopilot decides on that and not on the card's words.
+    pub(crate) fn confirm_hold(
+        &self,
+        confirmed: bool,
+        id: &str,
+        args: &Value,
+        summary: String,
+        hold: kratos_core::gate::Hold,
+    ) -> Option<CapabilityOutcome> {
+        let mut args = args.clone();
+        if let Value::Object(map) = &mut args {
+            map.insert("risk".into(), json!(hold.risk));
+        }
+        if hold.always() {
+            self.confirm_always(confirmed, id, &args, summary, hold.reason)
+        } else {
+            self.confirm(confirmed, id, &args, summary, hold.reason)
+        }
+    }
+
     /// Autopilot's verdict ([`kratos_core::autopilot::decide`]) for one
     /// confirmation. A skipped hold is still shown in the feed; a hold that
     /// Autopilot keeps says why on the card.
@@ -628,7 +649,9 @@ impl CapabilityEngine {
                 needs_confirmation: false,
             },
         };
-        if out.ok && input_gate::reads_outside(cap.id, &args) {
+        // a call that failed may still quote the page; one that waits for its card read nothing
+        let quotes = !out.ok && matches!(cap.id, "web_autopilot" | "browser_control");
+        if !out.needs_confirmation && (quotes || input_gate::reads_outside(cap.id, &args)) {
             self.ctx.gate.note_untrusted();
         }
         if captcha_check(cap.id, &args) && kratos_core::autopilot::captcha_in(&observed_text(&out)) {

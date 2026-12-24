@@ -67,6 +67,8 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(2500);
 const ACT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Deadline for one probe.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Deadline for asking a slow app once more what is under the pointer.
+const SECOND_TIMEOUT: Duration = Duration::from_millis(1200);
 /// UIA's own cross-process timeouts (ms).
 const UIA_TIMEOUT_MS: u32 = 1500;
 /// Object hooks are dropped after this long without a UIA call.
@@ -308,7 +310,7 @@ enum Job {
     Act(ElementRequest, Arc<AtomicU8>, Reply<ActReply>),
     Probe(ElementRequest, Reply<Probe>),
     /// The control at a point, or the one with the keyboard.
-    ControlAt(Option<(i32, i32)>, Reply<Option<Control>>),
+    ControlAt(Option<(i32, i32)>, Reply<Control>),
 }
 
 /// How far an [`Job::Act`] got. The caller that gives up waiting takes a job
@@ -657,8 +659,9 @@ impl Worker {
     }
 
     /// The control a click or key would press. The text inside a button
-    /// counts as that button.
-    fn control_at(&self, point: Option<(i32, i32)>) -> Result<Option<Control>> {
+    /// counts as that button, a column of a file list as its row. An app that
+    /// does not answer is an error, never a blank spot.
+    fn control_at(&self, point: Option<(i32, i32)>) -> Result<Control> {
         // SAFETY: COM calls on this MTA thread.
         let hit = unsafe {
             match point {
@@ -666,23 +669,29 @@ impl Worker {
                 None => self.uia.GetFocusedElementBuildCache(&self.one),
             }
         };
-        let Ok(hit) = hit else { return Ok(None) };
+        let hit = hit.map_err(backend)?;
         let own = read_props(&hit);
-        let mut found = Control { name: own.name, role: own.role.to_string() };
-        if matches!(own.role, "text" | "image" | "group" | "custom" | "pane") {
+        // SAFETY: one property read; only the field with the keyboard is asked.
+        let multiline = own.role == "edit"
+            && point.is_none()
+            && unsafe { hit.CurrentAriaProperties() }.is_ok_and(|p| p.to_string().contains("multiline=true"));
+        // Explorer's columns are fields called "Name" with ids like System.ItemNameDisplay
+        let column = own.role == "edit" && own.automation_id.starts_with("System.");
+        let mut found = Control { name: own.name, role: own.role.to_string(), value: own.value, multiline };
+        if column || matches!(own.role, "text" | "image" | "group" | "custom" | "pane") {
             let mut at = self.parent(&hit);
             for _ in 0..4 {
                 let Some(up) = at else { break };
                 let p = read_props(&up);
-                if matches!(p.role, "button" | "splitbutton" | "link" | "menuitem" | "listitem" | "checkbox" | "tabitem") {
+                if matches!(p.role, "button" | "splitbutton" | "link" | "menuitem" | "listitem" | "dataitem" | "checkbox" | "tabitem") {
                     let name = if p.name.trim().is_empty() { found.name.clone() } else { p.name };
-                    found = Control { name, role: p.role.to_string() };
+                    found = Control { name, role: p.role.to_string(), ..Control::default() };
                     break;
                 }
                 at = self.parent(&up);
             }
         }
-        Ok(Some(found))
+        Ok(found)
     }
 
     fn resolve(&mut self, req: &ElementRequest) -> Result<Option<IUIAutomationElement>> {
@@ -1054,9 +1063,10 @@ fn gave_up(phase: &AtomicU8) -> Option<ActReply> {
     (!waiting).then(|| ActReply { performed: true, method: NO_ANSWER.into(), rect: [0; 4] })
 }
 
-/// The control at `point`, or the one that has the keyboard.
-pub(super) fn control_at(point: Option<(i32, i32)>) -> Result<Option<Control>> {
-    call(PROBE_TIMEOUT, |tx| Job::ControlAt(point, tx))
+/// The control at `point`, or the one that has the keyboard. `patient`: the
+/// app did not answer the first time.
+pub(super) fn control_at(point: Option<(i32, i32)>, patient: bool) -> Result<Control> {
+    call(if patient { SECOND_TIMEOUT } else { PROBE_TIMEOUT }, |tx| Job::ControlAt(point, tx))
 }
 
 /// `ui_probe`: live state of one element plus the counters.

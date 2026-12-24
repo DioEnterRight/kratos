@@ -63,9 +63,18 @@ pub fn route_system(op: &str, arg: &Value) -> SystemRoute {
                 other => SystemRoute::Deny(format!("unknown power state `{other}` (sleep, restart, shutdown, abort)")),
             }
         }
-        "window_control" if arg.get("operation").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case("close")) => {
-            SystemRoute::Act(Action::CloseWindow { title: arg.get("title").and_then(Value::as_str).unwrap_or("active").to_string() })
-        }
+        // read the way the backend reads it; what is not known to be harmless does not pass
+        "window_control" => match arg.get("operation").and_then(Value::as_str).unwrap_or("").trim().to_lowercase().as_str() {
+            "focus" | "activate" | "show" | "switch" | "minimize" | "minimise" | "hide" | "maximize" | "maximise" | "restore"
+            | "unmaximize" | "tile" | "snap" => SystemRoute::Pass,
+            "close" => {
+                SystemRoute::Act(Action::CloseWindow { title: arg.get("title").and_then(Value::as_str).unwrap_or("active").to_string() })
+            }
+            other => SystemRoute::Deny(format!(
+                "unknown window operation `{}` (focus, minimize, maximize, restore, close, tile)",
+                truncate(other, 40)
+            )),
+        },
         _ => SystemRoute::Pass,
     }
 }
@@ -582,11 +591,23 @@ mod tests {
             SystemRoute::Capability("power_controls", json!({"op": "cancel_shutdown"}))
         );
         assert!(matches!(route_system("power_state", &json!({"state": "explode"})), SystemRoute::Deny(_)));
-        assert_eq!(
-            route_system("window_control", &json!({"title": "Notepad", "operation": "CLOSE"})),
-            SystemRoute::Act(Action::CloseWindow { title: "Notepad".into() })
-        );
-        assert_eq!(route_system("window_control", &json!({"title": "Notepad", "operation": "focus"})), SystemRoute::Pass);
+        for operation in ["CLOSE", " close ", "close\n", "\u{a0}Close"] {
+            assert_eq!(
+                route_system("window_control", &json!({"title": "Notepad", "operation": operation, "hwnd": 7})),
+                SystemRoute::Act(Action::CloseWindow { title: "Notepad".into() }),
+                "{operation:?}"
+            );
+        }
+        for operation in ["focus", " Minimize ", "maximise", "restore", "tile", "snap"] {
+            assert_eq!(
+                route_system("window_control", &json!({"title": "Notepad", "operation": operation})),
+                SystemRoute::Pass,
+                "{operation}"
+            );
+        }
+        for arg in [json!({"title": "Notepad"}), json!({"operation": "end"}), json!({"operation": 7})] {
+            assert!(matches!(route_system("window_control", &arg), SystemRoute::Deny(_)), "{arg}");
+        }
         for op in ["snapshot", "volume", "media", "battery", "list_windows", "monitors", "now_playing", "ocr", "clipboard"] {
             assert_eq!(route_system(op, &json!({})), SystemRoute::Pass, "{op}");
         }

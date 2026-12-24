@@ -377,7 +377,7 @@ fn click(e: &CapabilityEngine, a: &Args, cdp: &str, sel: &str, confirmed: bool) 
                 url::Url::parse(&element.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "this page".into());
             let pinned = json!({ "op": "click", "selector": sel, "label": label, "element": element });
             let summary = format!("Click \"{}\" on {site}", truncate(label, 100));
-            if let Some(card) = e.confirm_always(confirmed, "web_autopilot", &pinned, summary, hold.reason) {
+            if let Some(card) = e.confirm_hold(confirmed, "web_autopilot", &pinned, summary, hold) {
                 return Ok(card);
             }
         }

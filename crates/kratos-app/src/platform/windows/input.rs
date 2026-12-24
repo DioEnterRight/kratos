@@ -83,7 +83,7 @@ pub(super) fn permit(action: &Action) -> Result<()> {
         _ if keys => Some(windows_mgmt::keyboard_surface()?),
         _ => None,
     };
-    let scene = Scene { origin: autopilot::current(), window: window.as_ref(), control: None };
+    let scene = Scene { origin: autopilot::current(), window: window.as_ref(), control: None, unanswered: false };
     match gate::judge(action, &scene) {
         Verdict::Free => Ok(()),
         Verdict::Confirm(hold) => Err(KratosError::Denied(format!("this needs your hold on the card first: {}", hold.reason))),
