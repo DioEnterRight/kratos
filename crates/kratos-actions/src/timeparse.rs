@@ -476,6 +476,9 @@ pub fn now_local() -> NaiveDateTime {
 /// due time that always says which half of the day it means.
 pub fn describe_due(due_unix: i64, now_unix: i64) -> String {
     let delta = due_unix - now_unix;
+    if delta < -LATE_SECS {
+        return format!("was due {}", clock_phrase(due_unix, now_unix));
+    }
     if delta <= 0 {
         return "now".into();
     }
@@ -485,14 +488,38 @@ pub fn describe_due(due_unix: i64, now_unix: i64) -> String {
     if delta < 90 * 60 {
         return format!("in {} minutes", (delta + 30) / 60);
     }
+    clock_phrase(due_unix, now_unix)
+}
+
+/// Past its time by more than this, a reminder is late rather than due now.
+pub const LATE_SECS: i64 = 120;
+
+/// "at 5:30 PM", "tomorrow at 9:00 AM", "on Mon 21 Dec at 5:30 PM".
+fn clock_phrase(due_unix: i64, now_unix: i64) -> String {
     let when = Local.timestamp_opt(due_unix, 0).single();
     let today = Local.timestamp_opt(now_unix, 0).single().map(|t| t.date_naive());
     match when {
         Some(t) if today == Some(t.date_naive()) => format!("at {}", t.format("%-I:%M %p")),
         Some(t) if today.and_then(|d| d.succ_opt()) == Some(t.date_naive()) => format!("tomorrow at {}", t.format("%-I:%M %p")),
         Some(t) => format!("on {}", t.format("%a %d %b at %-I:%M %p")),
-        None => format!("in {} hours", delta / 3600),
+        None => format!("at unix time {due_unix}"),
     }
+}
+
+/// Open reminders in one line, soonest first: what lies ahead, and what was
+/// announced but never marked done. `None` when there is nothing to say.
+pub fn reminders_line(open: &[&kratos_memory::Reminder], now_unix: i64) -> Option<String> {
+    let (overdue, ahead): (Vec<_>, Vec<_>) = open.iter().partition(|r| now_unix - r.due_at > LATE_SECS);
+    let count = |n: usize| format!("{n} reminder{}", if n == 1 { "" } else { "s" });
+    let say = |r: &kratos_memory::Reminder| format!("{} {}", r.text.trim_end_matches('.'), describe_due(r.due_at, now_unix));
+    let mut parts = Vec::new();
+    if let Some(next) = ahead.first() {
+        parts.push(format!("{} ahead; next: {}.", count(ahead.len()), say(next)));
+    }
+    if let Some(latest) = overdue.last() {
+        parts.push(format!("{} not marked done; latest: {}.", count(overdue.len()), say(latest)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 pub fn format_duration(d: Duration) -> String {
@@ -632,6 +659,7 @@ mod tests {
         assert_eq!(format_duration(Duration::from_secs(600)), "10 minutes");
         assert_eq!(format_duration(Duration::from_secs(5400)), "1h 30m");
         assert_eq!(describe_due(1000, 1000 + 5), "now");
+        assert!(describe_due(1000, 1000 + 7200).starts_with("was due "));
         assert_eq!(describe_due(1000 + 300, 1000), "in 5 minutes");
     }
 }

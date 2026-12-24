@@ -813,11 +813,15 @@ impl CapabilityEngine {
 
     /// Announce reminders whose time has come.
     pub fn tick_reminders(&self) -> Vec<String> {
-        let due = self.ctx.memory.reminders_take_due(kratos_core::unix_secs()).unwrap_or_default();
+        let now = kratos_core::unix_secs();
+        let due = self.ctx.memory.reminders_take_due(now).unwrap_or_default();
         let address = self.address();
         let mut said = Vec::new();
         for r in due {
-            let text = format!("Reminder, {address}: {}.", r.text.trim_end_matches('.'));
+            let mut text = format!("Reminder, {address}: {}.", r.text.trim_end_matches('.'));
+            if now - r.due_at > crate::timeparse::LATE_SECS {
+                text.push_str(&format!(" It {}.", crate::timeparse::describe_due(r.due_at, now)));
+            }
             self.ctx.bus.toast(ToastLevel::Warning, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Reminder", text.clone(), None, None);
             self.ctx.bus.emit(kratos_core::KratosEvent::Summon);

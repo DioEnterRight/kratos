@@ -354,16 +354,8 @@ fn reminders_part(open: kratos_memory::Result<Vec<kratos_memory::Reminder>>, now
             return Some(REMINDERS_UNAVAILABLE.into());
         }
     };
-    let horizon = now + 18 * 3600;
-    let soon: Vec<_> = reminders.iter().filter(|r| r.due_at <= horizon).collect();
-    let first = soon.first()?;
-    Some(format!(
-        "{} reminder{} ahead; next: {} {}.",
-        soon.len(),
-        if soon.len() == 1 { "" } else { "s" },
-        first.text,
-        crate::timeparse::describe_due(first.due_at, now)
-    ))
+    let soon: Vec<_> = reminders.iter().filter(|r| r.due_at <= now + 18 * 3600).collect();
+    crate::timeparse::reminders_line(&soon, now)
 }
 
 pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> String {
@@ -579,8 +571,13 @@ mod tests {
             done: false,
             notified: false,
         };
-        let line = reminders_part(Ok(vec![r]), now).expect("one reminder ahead");
+        let line = reminders_part(Ok(vec![r.clone()]), now).expect("one reminder ahead");
         assert!(line.starts_with("1 reminder ahead") && line.contains("call the plumber"), "{line}");
+        // one whose time has passed is not "ahead"
+        let old = kratos_memory::Reminder { text: "pay rent".into(), due_at: now - 7200, notified: true, ..r.clone() };
+        let line = reminders_part(Ok(vec![old, r]), now).unwrap();
+        assert!(line.starts_with("1 reminder ahead; next: call the plumber"), "{line}");
+        assert!(line.contains("1 reminder not marked done; latest: pay rent was due"), "{line}");
     }
 
     #[test]
