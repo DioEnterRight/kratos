@@ -3,7 +3,8 @@
 //! Durations: "10m", "90 seconds", "1h 30m", "an hour", "half an hour",
 //! "two minutes", "1.5 hours". Moments: "in 10 minutes", "at 5pm",
 //! "at 17:30", "tomorrow at 9", "tonight", "noon", "on friday at 10am",
-//! "2026-12-24 09:00". Everything works on naive local time so it can be
+//! "2026-12-24 09:00", "kal shaam 7 baje". A bare hour takes the half of the
+//! day the sentence names, or else the next time the clock shows it. Everything works on naive local time so it can be
 //! tested deterministically; callers convert with [`to_unix`].
 
 use chrono::{Datelike, Duration as CDuration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Weekday};
@@ -149,6 +150,60 @@ pub fn parse_clock(text: &str) -> Option<NaiveTime> {
     NaiveTime::from_hms_opt(hour, m, 0)
 }
 
+/// Part of the day named next to a clock time ("tonight at 9", "shaam 7 baje").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayPart {
+    Morning,
+    Afternoon,
+    Evening,
+    Night,
+}
+
+pub fn day_part(word: &str) -> Option<DayPart> {
+    Some(match word {
+        "morning" | "mornings" | "subah" => DayPart::Morning,
+        "afternoon" | "afternoons" | "dopahar" => DayPart::Afternoon,
+        "evening" | "evenings" | "shaam" | "sham" => DayPart::Evening,
+        "night" | "nights" | "raat" | "tonight" => DayPart::Night,
+        _ => return None,
+    })
+}
+
+/// True when a clock word fixes its half of the day itself: "5pm", "17:30", "09:00", "noon".
+pub fn says_half(word: &str) -> bool {
+    let w = word.trim().to_lowercase();
+    w.ends_with("am")
+        || w.ends_with("pm")
+        || w.starts_with('0')
+        || matches!(w.as_str(), "noon" | "midday" | "midnight")
+        || parse_clock(&w).is_some_and(|t| t.hour() > 12)
+}
+
+/// Move a bare clock time into the part of day named with it ("evening at 7" is 19:00).
+/// `explicit` times ([`says_half`]) stay as they are.
+pub fn shift(time: NaiveTime, part: Option<DayPart>, explicit: bool) -> NaiveTime {
+    let h = time.hour();
+    if explicit {
+        return time;
+    }
+    let h = match part {
+        Some(DayPart::Afternoon | DayPart::Evening) if h < 12 => h + 12,
+        Some(DayPart::Night) if (5..12).contains(&h) => h + 12,
+        Some(DayPart::Night) if h == 12 => 0,
+        _ => h,
+    };
+    time.with_hour(h).unwrap_or(time)
+}
+
+/// [`shift`] for a time without a "now" to compare with (every day, next
+/// Monday): with no part of day named, a bare 1 to 6 means the afternoon.
+pub fn usual(time: NaiveTime, part: Option<DayPart>, explicit: bool) -> NaiveTime {
+    if !explicit && part.is_none() && (1..=6).contains(&time.hour()) {
+        return time.with_hour(time.hour() + 12).unwrap_or(time);
+    }
+    shift(time, part, explicit)
+}
+
 fn weekday(word: &str) -> Option<Weekday> {
     Some(match word.trim_end_matches(['.', ',']) {
         "monday" | "mon" => Weekday::Mon,
@@ -171,6 +226,7 @@ fn known_time_word(word: &str) -> bool {
         || w.parse::<f64>().is_ok()
         || parse_clock(w).is_some()
         || weekday(w).is_some()
+        || day_part(w).is_some()
         || number_word(w).is_some()
         || unit_seconds(w).is_some()
     {
@@ -188,12 +244,13 @@ fn known_time_word(word: &str) -> bool {
             | "now"
             | "today"
             | "tomorrow"
-            | "tonight"
+            | "aaj"
+            | "kal"
+            | "parso"
+            | "baje"
+            | "bajey"
             | "this"
             | "next"
-            | "morning"
-            | "afternoon"
-            | "evening"
             | "noon"
             | "midday"
             | "midnight"
@@ -208,21 +265,27 @@ fn known_time_word(word: &str) -> bool {
     )
 }
 
-/// Find a clock time anywhere in the words ("at 5pm", "9 am", "17:30").
-fn find_clock(words: &[&str]) -> Option<NaiveTime> {
+/// Find a clock time anywhere in the words ("at 5pm", "9 am", "17:30", "7 baje"),
+/// and whether it says its half of the day.
+fn find_clock(words: &[&str]) -> Option<(NaiveTime, bool)> {
     for (i, w) in words.iter().enumerate() {
         let next = words.get(i + 1).copied().unwrap_or("");
         if matches!(next, "am" | "pm" | "a.m." | "p.m.") {
             if let Some(t) = parse_clock(&format!("{w}{}", next.replace('.', ""))) {
-                return Some(t);
+                return Some((t, true));
             }
         }
         let prev = if i > 0 { words[i - 1] } else { "" };
-        let looks_like_time =
-            w.contains(':') || w.ends_with("am") || w.ends_with("pm") || matches!(*w, "noon" | "midday" | "midnight") || prev == "at";
+        let looks_like_time = w.contains(':')
+            || w.ends_with("am")
+            || w.ends_with("pm")
+            || matches!(*w, "noon" | "midday" | "midnight")
+            || matches!(next, "baje" | "bajey" | "o'clock")
+            || prev == "at"
+            || day_part(prev).is_some();
         if looks_like_time {
             if let Some(t) = parse_clock(w) {
-                return Some(t);
+                return Some((t, says_half(w)));
             }
         }
     }
@@ -244,7 +307,12 @@ pub fn parse_when(text: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     if let Ok(d) = NaiveDate::parse_from_str(&lower, "%Y-%m-%d") {
         return d.and_hms_opt(9, 0, 0);
     }
-    let words: Vec<&str> = lower.split_whitespace().collect();
+    let lower = lower
+        .replace("in the morning", "morning")
+        .replace("in the afternoon", "afternoon")
+        .replace("in the evening", "evening")
+        .replace("at night", "night");
+    let words: Vec<&str> = lower.split_whitespace().map(|w| w.trim_end_matches([',', '!'])).collect();
     if !words.iter().all(|w| known_time_word(w)) {
         return None;
     }
@@ -262,51 +330,69 @@ pub fn parse_when(text: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     }
 
     let clock = find_clock(&words);
-    let mut day_offset: Option<i64> = None;
-    let mut default_time = NaiveTime::from_hms_opt(9, 0, 0)?;
-    if words.contains(&"tomorrow") {
-        day_offset = Some(1);
-    } else if words.contains(&"today") {
-        day_offset = Some(0);
-    }
-    if words.contains(&"tonight") {
-        day_offset.get_or_insert(0);
-        default_time = NaiveTime::from_hms_opt(20, 0, 0)?;
-    } else if lower.contains("this evening") || words.contains(&"evening") {
-        day_offset.get_or_insert(0);
-        default_time = NaiveTime::from_hms_opt(18, 0, 0)?;
-    } else if lower.contains("afternoon") {
-        day_offset.get_or_insert(0);
-        default_time = NaiveTime::from_hms_opt(15, 0, 0)?;
-    } else if words.contains(&"morning") {
-        default_time = NaiveTime::from_hms_opt(9, 0, 0)?;
-        if day_offset.is_none() {
-            day_offset = Some(if now.hour() < 9 { 0 } else { 1 });
-        }
-    }
-    if let Some(wd) = words.iter().find_map(|w| weekday(w)) {
-        let today = now.weekday().num_days_from_monday() as i64;
-        let target = wd.num_days_from_monday() as i64;
-        let mut delta = (target - today + 7) % 7;
-        if delta == 0 {
-            delta = 7;
-        }
-        day_offset = Some(delta);
-    }
+    let part = words.iter().find_map(|w| day_part(w));
+    let today = now.date();
+    let named_today = words.iter().any(|w| matches!(*w, "today" | "aaj"));
+    let days_ahead = if words.iter().any(|w| matches!(*w, "tomorrow" | "kal")) {
+        Some(1)
+    } else if words.contains(&"parso") {
+        Some(2)
+    } else {
+        None
+    };
+    // A bare hour with nothing that says which half of the day.
+    let vague = part.is_none() && clock.is_some_and(|(t, explicit)| !explicit && (1..12).contains(&t.hour()));
+    let time = match clock {
+        Some((t, explicit)) => shift(t, part, explicit),
+        None => NaiveTime::from_hms_opt(
+            match part {
+                Some(DayPart::Night) => 20,
+                Some(DayPart::Evening) => 18,
+                Some(DayPart::Afternoon) => 15,
+                Some(DayPart::Morning) | None => 9,
+            },
+            0,
+            0,
+        )?,
+    };
+    // "tomorrow night at 1" is the small hours after that night.
+    let past_midnight = part == Some(DayPart::Night) && time.hour() < 5;
+    let later_day = |days: i64| {
+        let time = if vague { usual(time, None, false) } else { time };
+        (today + CDuration::days(days + i64::from(past_midnight))).and_time(time)
+    };
+    // The first time today's clock still gets to show it.
+    let still_today = || {
+        let first = today.and_time(time);
+        [Some(first), vague.then(|| first + CDuration::hours(12))].into_iter().flatten().find(|dt| *dt > now)
+    };
 
-    match (day_offset, clock) {
-        (Some(offset), time) => {
-            let date = now.date() + CDuration::days(offset);
-            let dt = date.and_time(time.unwrap_or(default_time));
-            Some(if dt <= now { dt + CDuration::days(1) } else { dt })
+    if let Some(wd) = words.iter().find_map(|w| weekday(w)) {
+        let from = now.weekday().num_days_from_monday() as i64;
+        let delta = (wd.num_days_from_monday() as i64 - from + 7) % 7;
+        if delta > 0 {
+            return Some(later_day(delta));
         }
-        (None, Some(time)) => {
-            let dt = now.date().and_time(time);
-            // "at 9" in the evening means tomorrow morning.
-            Some(if dt <= now { dt + CDuration::days(1) } else { dt })
+        // Named today: it is still today's while the time lies ahead.
+        let today_counts = (clock.is_some() || part.is_some()) && !words.contains(&"next");
+        if today_counts && past_midnight {
+            return Some(later_day(0));
         }
-        (None, None) => None,
+        return still_today().filter(|_| today_counts).or_else(|| Some(later_day(7)));
     }
+    if let Some(days) = days_ahead {
+        return Some(later_day(days));
+    }
+    if clock.is_none() {
+        if part == Some(DayPart::Morning) && !named_today {
+            return Some((today + CDuration::days(i64::from(now.hour() >= 9))).and_time(time));
+        }
+        if part.is_none() && !named_today {
+            return None;
+        }
+    }
+    // "at 9" in the evening means tomorrow morning.
+    still_today().or_else(|| Some(today.and_time(time) + CDuration::days(1)))
 }
 
 /// Split "remind me to call mom in 10 minutes" into ("call mom", moment).
@@ -329,8 +415,26 @@ pub fn split_reminder(text: &str, now: NaiveDateTime) -> (String, Option<NaiveDa
             let first = words[start].to_lowercase();
             let anchored = matches!(
                 first.as_str(),
-                "in" | "at" | "on" | "tomorrow" | "tonight" | "today" | "after" | "this" | "next" | "noon" | "midnight"
-            ) || weekday(&first).is_some();
+                "in" | "at"
+                    | "on"
+                    | "tomorrow"
+                    | "tonight"
+                    | "today"
+                    | "after"
+                    | "this"
+                    | "next"
+                    | "noon"
+                    | "midnight"
+                    | "aaj"
+                    | "kal"
+                    | "parso"
+                    | "subah"
+                    | "dopahar"
+                    | "shaam"
+                    | "sham"
+                    | "raat"
+            ) || weekday(&first).is_some()
+                || words.get(start + 1).is_some_and(|w| matches!(w.to_lowercase().as_str(), "baje" | "bajey"));
             if !anchored {
                 continue;
             }
@@ -368,7 +472,8 @@ pub fn now_local() -> NaiveDateTime {
     Local::now().naive_local()
 }
 
-/// "in 5 minutes", "at 17:30 tomorrow" — short human description of a due time.
+/// "in 5 minutes", "at 5:30 PM", "tomorrow at 9:00 AM": a short description of a
+/// due time that always says which half of the day it means.
 pub fn describe_due(due_unix: i64, now_unix: i64) -> String {
     let delta = due_unix - now_unix;
     if delta <= 0 {
@@ -381,9 +486,11 @@ pub fn describe_due(due_unix: i64, now_unix: i64) -> String {
         return format!("in {} minutes", (delta + 30) / 60);
     }
     let when = Local.timestamp_opt(due_unix, 0).single();
+    let today = Local.timestamp_opt(now_unix, 0).single().map(|t| t.date_naive());
     match when {
-        Some(t) if delta < 20 * 3600 => format!("at {}", t.format("%H:%M")),
-        Some(t) => format!("on {}", t.format("%a %d %b at %H:%M")),
+        Some(t) if today == Some(t.date_naive()) => format!("at {}", t.format("%-I:%M %p")),
+        Some(t) if today.and_then(|d| d.succ_opt()) == Some(t.date_naive()) => format!("tomorrow at {}", t.format("%-I:%M %p")),
+        Some(t) => format!("on {}", t.format("%a %d %b at %-I:%M %p")),
         None => format!("in {} hours", delta / 3600),
     }
 }
@@ -445,6 +552,62 @@ mod tests {
         // 2026-12-18 is a Friday; "on monday" is three days later.
         assert_eq!(parse_when("on monday at 10am", now), Some(at(10, 0) + CDuration::days(3)));
         assert_eq!(parse_when("whenever", now), None);
+    }
+
+    #[test]
+    fn a_spoken_hour_lands_in_the_half_of_day_that_was_meant() {
+        let days = |n: i64| CDuration::days(n);
+        // no half named: the next time the clock shows it
+        assert_eq!(parse_when("at 5", at(14, 0)), Some(at(17, 0)));
+        assert_eq!(parse_when("at 9", at(8, 0)), Some(at(9, 0)));
+        assert_eq!(parse_when("at 9", at(21, 35)), Some(at(9, 0) + days(1)));
+        assert_eq!(parse_when("today at 5:30", at(14, 0)), Some(at(17, 30)));
+        // a named part of the day decides
+        assert_eq!(parse_when("tonight at 9", at(18, 0)), Some(at(21, 0)));
+        assert_eq!(parse_when("tonight at 12", at(18, 0)), Some(at(0, 0) + days(1)));
+        assert_eq!(parse_when("tomorrow evening at 8", at(18, 0)), Some(at(20, 0) + days(1)));
+        assert_eq!(parse_when("tomorrow night at 1", at(18, 0)), Some(at(1, 0) + days(2)));
+        assert_eq!(parse_when("this afternoon at 3", at(10, 0)), Some(at(15, 0)));
+        assert_eq!(parse_when("this morning at 11", at(9, 30)), Some(at(11, 0)));
+        assert_eq!(parse_when("at 5 in the morning", at(14, 0)), Some(at(5, 0) + days(1)));
+        assert_eq!(parse_when("at 9 at night", at(14, 0)), Some(at(21, 0)));
+        // another day has no "next": 1 to 6 are afternoon hours, 9 is the morning
+        assert_eq!(parse_when("tomorrow at 5", at(14, 0)), Some(at(17, 0) + days(1)));
+        assert_eq!(parse_when("tomorrow at 9", at(14, 0)), Some(at(9, 0) + days(1)));
+        // a time that says its half is never moved
+        assert_eq!(parse_when("at 05:00", at(14, 0)), Some(at(5, 0) + days(1)));
+        assert_eq!(parse_when("tomorrow at 5am", at(14, 0)), Some(at(5, 0) + days(1)));
+        assert_eq!(parse_when("tonight at 21:15", at(14, 0)), Some(at(21, 15)));
+    }
+
+    #[test]
+    fn todays_weekday_is_today_while_the_time_is_ahead() {
+        // 2026-12-18 is a Friday
+        assert_eq!(parse_when("on friday at 5pm", at(9, 0)), Some(at(17, 0)));
+        assert_eq!(parse_when("friday evening at 7", at(9, 0)), Some(at(19, 0)));
+        assert_eq!(parse_when("on friday at 5pm", at(18, 0)), Some(at(17, 0) + CDuration::days(7)));
+        assert_eq!(parse_when("next friday at 5pm", at(9, 0)), Some(at(17, 0) + CDuration::days(7)));
+        assert_eq!(parse_when("on friday", at(8, 0)), Some(at(9, 0) + CDuration::days(7)));
+    }
+
+    #[test]
+    fn hinglish_moments() {
+        assert_eq!(parse_when("5 baje", at(14, 0)), Some(at(17, 0)));
+        assert_eq!(parse_when("shaam 7 baje", at(14, 0)), Some(at(19, 0)));
+        assert_eq!(parse_when("kal subah", at(14, 0)), Some(at(9, 0) + CDuration::days(1)));
+        assert_eq!(parse_when("kal subah 6 baje", at(14, 0)), Some(at(6, 0) + CDuration::days(1)));
+        let (task, when) = split_reminder("remind me shaam 7 baje to call mum", at(14, 0));
+        assert_eq!((task.as_str(), when), ("call mum", Some(at(19, 0))));
+        let (task, when) = split_reminder("remind me tonight at 9 to lock up", at(18, 0));
+        assert_eq!((task.as_str(), when), ("lock up", Some(at(21, 0))));
+    }
+
+    #[test]
+    fn a_due_time_says_its_half_of_the_day() {
+        let now = to_unix(at(9, 0));
+        assert_eq!(describe_due(to_unix(at(17, 0)), now), "at 5:00 PM");
+        assert_eq!(describe_due(to_unix(at(5, 0) + CDuration::days(1)), now), "tomorrow at 5:00 AM");
+        assert_eq!(describe_due(to_unix(at(17, 30) + CDuration::days(3)), now), "on Mon 21 Dec at 5:30 PM");
     }
 
     #[test]

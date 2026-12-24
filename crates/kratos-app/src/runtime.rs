@@ -760,6 +760,7 @@ impl KratosRuntime {
                 actions: Vec::new(),
                 pending: self.gate.pending_view(),
                 halted: false,
+                failed: false,
                 elapsed_ms: 0.0,
             };
         }

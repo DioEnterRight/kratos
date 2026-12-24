@@ -292,6 +292,28 @@ fn slug(name: &str) -> String {
     normalize_name(name).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>().trim_matches('_').to_string()
 }
 
+/// The file of the skill called `name`: the one that holds it already, or a
+/// free name for it. A name the plain file name cannot carry (Devanagari, or
+/// "work-mode" next to "work mode") gets a short hash.
+fn file_for(dir: &std::path::Path, name: &str) -> PathBuf {
+    let name = normalize_name(name);
+    if let Ok(read) = std::fs::read_dir(dir) {
+        for path in read.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")) {
+            let held = std::fs::read_to_string(&path).ok().and_then(|t| parse(&t).ok());
+            if held.is_some_and(|s| normalize_name(&s.name) == name) {
+                return path;
+            }
+        }
+    }
+    let plain = slug(&name);
+    let path = dir.join(format!("{plain}.toml"));
+    if !plain.is_empty() && name.is_ascii() && !path.exists() {
+        return path;
+    }
+    let hash: String = Sha256::digest(name.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{}_{hash}.toml", if plain.is_empty() { "skill" } else { &plain }))
+}
+
 /// Parse a skill file.
 pub fn parse(text: &str) -> std::result::Result<Skill, String> {
     let skill: Skill = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -530,7 +552,7 @@ pub fn teach(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabili
     }
     let dir = use_engine_dir(e);
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.toml", slug(&skill.name)));
+    let path = file_for(&dir, &skill.name);
     let existed = path.exists();
     std::fs::write(&path, format!("# KRATOS skill — say \"{}\" to run it.\n{toml_text}", skill.name))?;
     reload();
@@ -565,7 +587,7 @@ pub fn show(a: &Args) -> Result<CapabilityOutcome> {
 pub fn delete(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let name = a.req("name")?;
     let s = find(&name).ok_or_else(|| KratosError::Denied(format!("no skill called \"{name}\"")))?;
-    let path = use_engine_dir(e).join(format!("{}.toml", slug(&s.name)));
+    let path = file_for(&use_engine_dir(e), &s.name);
     if !path.exists() {
         return Err(KratosError::Denied(format!("\"{}\" is a built-in skill; save your own version to override it", s.name)));
     }
@@ -727,6 +749,19 @@ mod tests {
         let shutdown = b.iter().find(|s| s.name == "shutdown routine").unwrap();
         assert!(shutdown.confirm, "the shutdown routine always asks first");
         assert!(resolve_name("Kaam Mode").as_deref() == Some("work mode"));
+    }
+
+    #[test]
+    fn every_skill_name_gets_its_own_loadable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut taken = std::collections::HashSet::new();
+        for name in ["work mode", "work-mode", "काम मोड", "घर मोड"] {
+            let path = file_for(dir.path(), name);
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("toml"), "{name}: {}", path.display());
+            assert!(taken.insert(path.clone()), "{name} would replace another skill");
+            std::fs::write(&path, format!("name = \"{name}\"\n[[step]]\nwait_ms = 300\n")).unwrap();
+            assert_eq!(file_for(dir.path(), name), path, "saved again, it is the same file");
+        }
     }
 
     #[test]

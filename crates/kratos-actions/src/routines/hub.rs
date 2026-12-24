@@ -13,7 +13,7 @@
 
 use super::nl;
 use super::{Fire, Limits, Routine, Scheduler, Skip, Step, SystemEvent};
-use crate::engine::{outcome, unknown_op, Args, CapabilityEngine};
+use crate::engine::{is_probe_pending, outcome, probe, probing, unknown_op, Args, CapabilityEngine};
 use crate::sentinel::{
     self, Alert, AlertPolicy, BatterySentinel, CalendarSource, Delivery, DiskReading, DiskSentinel, HeadsetSentinel, MeetingSentinel,
     Moment, NetworkSentinel, ThermalSentinel, WatchedProcess,
@@ -26,12 +26,37 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 /// Runs a directive step through the agent (installed by the runtime).
-pub type DirectiveRunner = Arc<dyn Fn(&str) -> String + Send + Sync>;
+pub type DirectiveRunner = Arc<dyn Fn(&str) -> DirectiveReply + Send + Sync>;
+
+/// What a directive step came to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectiveReply {
+    pub text: String,
+    /// The agent finished the work (not: it answered something).
+    pub ok: bool,
+    /// Its last action waits for the owner's confirmation.
+    pub pending: bool,
+}
+
+impl DirectiveReply {
+    pub fn done(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ok: true, pending: false }
+    }
+
+    pub fn failed(text: impl Into<String>) -> Self {
+        Self { text: text.into(), ok: false, pending: false }
+    }
+}
+
+/// The process table is only diffed against one at most this old.
+const PROC_STALE: Duration = Duration::from_secs(60);
+/// How long an unattended step waits for its turn to ask for a confirmation.
+const QUIET_WAIT: Duration = Duration::from_secs(600);
 
 /// A routine as the HUD and `routines` op show it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -56,6 +81,44 @@ pub struct RunReport {
     pub steps_run: usize,
     pub detail: String,
     pub awaiting_confirmation: bool,
+    /// The card filed for the step the run paused at.
+    #[serde(skip)]
+    pub card: Option<Value>,
+}
+
+impl RunReport {
+    fn refused(routine_id: i64, name: String, why: &str) -> Self {
+        Self { routine_id, name, ok: false, steps_run: 0, detail: why.into(), awaiting_confirmation: false, card: None }
+    }
+}
+
+/// A run paused at a step that needs the owner's hold.
+struct Held {
+    step: usize,
+    event: Option<SystemEvent>,
+    depth: u32,
+    card: Option<String>,
+    /// The stop generation it ran under: a Stop drops it.
+    stops: u64,
+}
+
+/// Where a run starts, and how it may ask.
+#[derive(Clone, Copy, Default)]
+struct Start {
+    step: usize,
+    /// The owner held CONFIRM for exactly this step.
+    approved: bool,
+    /// Nobody asked for this run just now: it waits its turn to file a card.
+    unattended: bool,
+}
+
+/// Counts an owner's turn until dropped.
+pub struct OwnerTurn<'a>(&'a AtomicUsize);
+
+impl Drop for OwnerTurn<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -68,11 +131,11 @@ struct Sentinels {
     meeting: MeetingSentinel,
 }
 
-/// Previous process table for start/exit diffs: pid → (exe stem, first seen).
+/// Previous process table for start/exit diffs: exe stem → first seen.
 #[derive(Default)]
 struct ProcTable {
-    known: HashMap<u32, (String, Instant)>,
-    primed: bool,
+    known: HashMap<String, Instant>,
+    sampled: Option<Instant>,
 }
 
 pub struct ProactiveHub {
@@ -84,6 +147,10 @@ pub struct ProactiveHub {
     procs: Mutex<ProcTable>,
     watched: Mutex<Vec<WatchedProcess>>,
     running: Mutex<HashSet<i64>>,
+    held: Mutex<HashMap<i64, Held>>,
+    owner_turns: AtomicUsize,
+    signed_in: AtomicBool,
+    background: RwLock<Option<Weak<CapabilityEngine>>>,
     dnd: AtomicBool,
     routines_on: AtomicBool,
     directive: RwLock<Option<DirectiveRunner>>,
@@ -120,6 +187,10 @@ impl ProactiveHub {
             procs: Mutex::new(ProcTable::default()),
             watched: Mutex::new(Vec::new()),
             running: Mutex::new(HashSet::new()),
+            held: Mutex::new(HashMap::new()),
+            owner_turns: AtomicUsize::new(0),
+            signed_in: AtomicBool::new(false),
+            background: RwLock::new(None),
             dnd: AtomicBool::new(cfg.proactive.dnd),
             routines_on: AtomicBool::new(cfg.routines.enabled),
             directive: RwLock::new(None),
@@ -166,6 +237,37 @@ impl ProactiveHub {
         self.directive.read().ok().and_then(|d| d.clone())
     }
 
+    /// Let long directive steps run on threads of their own (the runtime's engine).
+    pub fn set_background(&self, engine: &Arc<CapabilityEngine>) {
+        if let Ok(mut b) = self.background.write() {
+            *b = Some(Arc::downgrade(engine));
+        }
+    }
+
+    pub(crate) fn background(&self) -> Option<Arc<CapabilityEngine>> {
+        self.background.read().ok().and_then(|b| b.as_ref().and_then(Weak::upgrade))
+    }
+
+    /// The owner's own request runs until the guard drops: background work
+    /// files no card and starts no plan step meanwhile.
+    pub fn owner_turn(&self) -> OwnerTurn<'_> {
+        self.owner_turns.fetch_add(1, Ordering::SeqCst);
+        OwnerTurn(&self.owner_turns)
+    }
+
+    pub fn owner_busy(&self) -> bool {
+        self.owner_turns.load(Ordering::SeqCst) > 0
+    }
+
+    /// Windows started KRATOS at this sign-in (`--startup`).
+    pub fn note_sign_in(&self) {
+        self.signed_in.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_sign_in(&self) -> bool {
+        self.signed_in.swap(false, Ordering::SeqCst)
+    }
+
     /// Install (or remove) the calendar connector behind meeting alerts.
     pub fn set_calendar(&self, source: Option<Arc<dyn CalendarSource>>) {
         if let Ok(mut c) = self.calendar.write() {
@@ -207,7 +309,11 @@ impl ProactiveHub {
     pub fn reload(&self) -> Result<Vec<Routine>> {
         let rows = self.store()?.list().map_err(mem_err)?;
         let routines: Vec<Routine> = rows.iter().filter_map(Routine::from_row).collect();
-        lock(&self.scheduler).set_routines(routines.clone());
+        {
+            let mut s = lock(&self.scheduler);
+            s.created = rows.iter().map(|r| (r.id, r.created_at)).collect();
+            s.set_routines(routines.clone());
+        }
         self.loaded.store(true, Ordering::SeqCst);
         Ok(routines)
     }
@@ -321,38 +427,40 @@ impl ProactiveHub {
         fires
     }
 
-    /// Diff a process table into start/exit events. The first call primes the table.
+    /// Diff a process table into start/exit events, per app: an app starts with
+    /// its first process and exits with its last. The first call, and one after
+    /// a pause in the sampling, only primes the table.
     pub fn process_events(&self, rows: &[(u32, String)]) -> Vec<SystemEvent> {
-        let now = Instant::now();
-        let mut t = lock(&self.procs);
-        let mut events = Vec::new();
-        let current: HashSet<u32> = rows.iter().map(|(pid, _)| *pid).collect();
-        if t.primed {
-            for (pid, name) in rows {
-                if !t.known.contains_key(pid) {
-                    events.push(SystemEvent::AppStarted { exe: name.clone() });
-                }
-            }
-            for (pid, (name, since)) in &t.known {
-                if !current.contains(pid) {
-                    events.push(SystemEvent::AppExited { exe: name.clone(), ran_secs: now.duration_since(*since).as_secs() });
-                }
-            }
+        self.process_events_at(rows, Instant::now())
+    }
+
+    fn process_events_at(&self, rows: &[(u32, String)], now: Instant) -> Vec<SystemEvent> {
+        // An empty table is a failed read, not a PC without processes.
+        if rows.is_empty() {
+            return Vec::new();
         }
-        let mut next = HashMap::with_capacity(rows.len());
-        for (pid, name) in rows {
-            let since = t.known.get(pid).map(|(_, s)| *s).unwrap_or(now);
-            next.insert(*pid, (super::exe_stem(name), since));
+        let mut t = lock(&self.procs);
+        let primed = t.sampled.is_some_and(|s| now.duration_since(s) <= PROC_STALE);
+        let mut events = Vec::new();
+        let mut next: HashMap<String, Instant> = HashMap::new();
+        for (_, name) in rows {
+            let stem = super::exe_stem(name);
+            if next.contains_key(&stem) {
+                continue;
+            }
+            let since = t.known.get(&stem).copied();
+            if primed && since.is_none() {
+                events.push(SystemEvent::AppStarted { exe: name.clone() });
+            }
+            next.insert(stem, since.unwrap_or(now));
+        }
+        if primed {
+            for (stem, since) in t.known.iter().filter(|(stem, _)| !next.contains_key(*stem)) {
+                events.push(SystemEvent::AppExited { exe: stem.clone(), ran_secs: now.duration_since(*since).as_secs() });
+            }
         }
         t.known = next;
-        t.primed = true;
-        // Many instances of one app (browsers) start together: report each app once.
-        let mut seen = HashSet::new();
-        events.retain(|e| match e {
-            SystemEvent::AppStarted { exe } => seen.insert(format!("s:{}", super::exe_stem(exe))),
-            SystemEvent::AppExited { exe, .. } => seen.insert(format!("e:{}", super::exe_stem(exe))),
-            _ => true,
-        });
+        t.sampled = Some(now);
         events
     }
 
@@ -360,31 +468,42 @@ impl ProactiveHub {
     // Execution
     // -------------------------------------------------------------------
 
-    /// Run a fired routine's steps through the engine. Destructive steps file
-    /// a confirmation card and the run stops there (never pre-approved); a
-    /// soft or hard stop cancels the remaining steps.
+    /// Run a fired routine's steps through the engine. A step that needs the
+    /// owner's hold files a card and the run pauses there (never pre-approved);
+    /// confirming runs that step and the rest. A soft or hard stop cancels the
+    /// remaining steps.
     pub fn execute(&self, e: &CapabilityEngine, fire: &Fire) -> RunReport {
+        self.run(e, fire, Start::default())
+    }
+
+    /// [`Self::execute`] for a run nobody asked for just now: it files a card
+    /// only while no other card is open and no owner request runs.
+    pub fn execute_unattended(&self, e: &CapabilityEngine, fire: &Fire, step: usize) -> RunReport {
+        self.run(e, fire, Start { step, approved: false, unattended: true })
+    }
+
+    /// Paused runs whose card went away unanswered, with the step each paused
+    /// at: ask again now that the owner is back.
+    pub fn take_unanswered(&self, e: &CapabilityEngine) -> Vec<(Fire, usize)> {
+        let open = e.ctx.gate.pending().map(|p| p.id);
+        let stops = e.guard.stop_generation();
+        let mut held = lock(&self.held);
+        held.retain(|_, h| h.stops == stops && !h.card.as_deref().is_some_and(|c| e.ctx.gate.declined(c)));
+        let ids: Vec<i64> = held.iter().filter(|(_, h)| open.is_none() || h.card != open).map(|(id, _)| *id).collect();
+        ids.into_iter()
+            .filter_map(|id| held.remove(&id).map(|h| (Fire { routine_id: id, event: h.event, depth: h.depth }, h.step)))
+            .collect()
+    }
+
+    fn run(&self, e: &CapabilityEngine, fire: &Fire, start: Start) -> RunReport {
         let Some(routine) = self.routines().into_iter().find(|r| r.id == fire.routine_id) else {
-            return RunReport {
-                routine_id: fire.routine_id,
-                name: String::new(),
-                ok: false,
-                steps_run: 0,
-                detail: "routine is gone".into(),
-                awaiting_confirmation: false,
-            };
+            return RunReport::refused(fire.routine_id, String::new(), "routine is gone");
         };
         if !lock(&self.running).insert(routine.id) {
-            return RunReport {
-                routine_id: routine.id,
-                name: routine.name,
-                ok: false,
-                steps_run: 0,
-                detail: "already running".into(),
-                awaiting_confirmation: false,
-            };
+            return RunReport::refused(routine.id, routine.name, "already running");
         }
-        let report = self.execute_steps(e, &routine, fire);
+        lock(&self.held).remove(&routine.id);
+        let report = self.execute_steps(e, &routine, fire, start);
         lock(&self.running).remove(&routine.id);
         let at = kratos_core::unix_secs();
         if let Ok(store) = self.store() {
@@ -399,13 +518,48 @@ impl ProactiveHub {
         report
     }
 
-    fn execute_steps(&self, e: &CapabilityEngine, routine: &Routine, fire: &Fire) -> RunReport {
+    /// Wait until an unattended step may file its card; false when it may not.
+    fn wait_for_quiet(&self, e: &CapabilityEngine, generation: u64) -> bool {
+        let begun = Instant::now();
+        while e.ctx.gate.pending().is_some() || self.owner_busy() {
+            let stopped = e.guard.stop_generation() != generation || e.ctx.gate.mode() == kratos_core::SafetyMode::Stopped;
+            if stopped || begun.elapsed() > QUIET_WAIT {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
+    /// File the card for step `i`: confirming it runs that step and goes on.
+    fn hold_step(&self, e: &CapabilityEngine, routine: &Routine, fire: &Fire, i: usize, asked: &CapabilityOutcome) -> Option<Value> {
+        let what = asked.data.get("summary").and_then(Value::as_str).unwrap_or(&asked.summary);
+        let why = asked.data.get("reason").and_then(Value::as_str).unwrap_or("This step changes your system.");
+        let pinned = json!({ "op": "routine_run", "id": routine.id.to_string(), "resume_at": i, "digest": routine.digest() });
+        let name = crate::host::truncate(&routine.name, 60);
+        let summary = format!("Routine \"{name}\", step {} of {}: {what}", i + 1, routine.steps.len());
+        let card = e.confirm_always(false, "macro_protocol", &pinned, summary, why.to_string())?;
+        if !probing() {
+            let held = Held {
+                step: i,
+                event: fire.event.clone(),
+                depth: fire.depth,
+                card: card.data.get("id").and_then(Value::as_str).map(str::to_string),
+                stops: e.guard.stop_generation(),
+            };
+            lock(&self.held).insert(routine.id, held);
+        }
+        Some(card.data)
+    }
+
+    fn execute_steps(&self, e: &CapabilityEngine, routine: &Routine, fire: &Fire, start: Start) -> RunReport {
         let generation = e.guard.stop_generation();
         let mut lines = Vec::new();
         let mut steps_run = 0;
         let mut ok = true;
         let mut awaiting = false;
-        for step in &routine.steps {
+        let mut card = None;
+        for (i, step) in routine.steps.iter().enumerate().skip(start.step) {
             if e.guard.stop_generation() != generation {
                 lines.push("stopped".to_string());
                 ok = false;
@@ -419,7 +573,28 @@ impl ProactiveHub {
             steps_run += 1;
             match step {
                 Step::Capability { id, args } => {
-                    let out = e.invoke(id, args);
+                    let out = if start.approved && i == start.step {
+                        e.invoke_confirmed(id, args)
+                    } else {
+                        let probed = probe(|| e.invoke(id, args));
+                        // Autopilot: a run you started goes on past steps it may approve
+                        if e.autopilot_approves_step(&probed) {
+                            e.invoke_confirmed(id, args)
+                        } else {
+                            probed
+                        }
+                    };
+                    if is_probe_pending(&out) {
+                        lines.push(out.data.get("summary").and_then(Value::as_str).unwrap_or(&out.summary).to_string());
+                        if start.unattended && !self.wait_for_quiet(e, generation) {
+                            lines.push("not run: it needs your OK and could not ask".to_string());
+                            ok = false;
+                            break;
+                        }
+                        card = self.hold_step(e, routine, fire, i, &out);
+                        awaiting = true;
+                        break;
+                    }
                     lines.push(out.summary.clone());
                     if out.needs_confirmation {
                         awaiting = true;
@@ -439,7 +614,21 @@ impl ProactiveHub {
                 Step::Directive { text } => {
                     let runner = self.directive.read().ok().and_then(|d| d.clone());
                     match runner {
-                        Some(run) => lines.push(run(text)),
+                        Some(run) => {
+                            let reply = run(text);
+                            lines.push(reply.text);
+                            if reply.pending {
+                                awaiting = true;
+                                if i + 1 < routine.steps.len() {
+                                    lines.push("the steps after it were not run".to_string());
+                                }
+                                break;
+                            }
+                            if !reply.ok {
+                                ok = false;
+                                break;
+                            }
+                        }
                         None => {
                             lines.push(format!("\"{text}\" needs the agent (open the KRATOS HUD)"));
                             ok = false;
@@ -463,6 +652,7 @@ impl ProactiveHub {
             steps_run,
             detail,
             awaiting_confirmation: awaiting,
+            card,
         }
     }
 
@@ -655,6 +845,24 @@ fn view_line(v: &RoutineView) -> String {
     )
 }
 
+/// A run as a capability outcome: a paused one is its open card.
+fn run_outcome(report: RunReport) -> CapabilityOutcome {
+    match report.card {
+        Some(card) => CapabilityOutcome {
+            ok: false,
+            summary: format!("Routine {} is {}. Confirm on the HUD to continue.", report.name, report.detail),
+            data: card,
+            needs_confirmation: true,
+        },
+        None => CapabilityOutcome {
+            ok: report.ok,
+            summary: format!("Ran {}: {}", report.name, report.detail),
+            data: serde_json::to_value(&report).unwrap_or(Value::Null),
+            needs_confirmation: false,
+        },
+    }
+}
+
 pub fn macro_routines(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let hub = &e.proactive;
     match a.op("routines").as_str() {
@@ -676,7 +884,10 @@ pub fn macro_routines(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
             }
             .map_err(KratosError::Denied)?;
             let spec = nl::draft_json(&routine);
-            let summary = format!("Create routine \"{}\": {}", routine.name, routine.describe());
+            let summary = format!("Create routine \"{}\": {}", routine.name, routine.describe_full());
+            if !confirmed {
+                super::fits_card("routine", &summary).map_err(KratosError::Denied)?;
+            }
             // The card shows the exact routine; confirming saves this spec, nothing re-parsed.
             let pinned = json!({ "op": "routine_add", "spec": spec });
             if let Some(pending) = e.confirm_always(
@@ -694,18 +905,34 @@ pub fn macro_routines(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
         "routine_run" | "routine_now" => {
             let needle = target(a).ok_or_else(|| KratosError::Denied("which routine? (id or name)".into()))?;
             let r = hub.find(&needle).ok_or_else(|| KratosError::Denied(format!("no routine matches \"{needle}\"")))?;
+            // The confirmed card of a paused run: that step, then the rest.
+            let resume = if confirmed { a.u64("resume_at") } else { None };
+            if let Some(step) = resume {
+                if a.str("digest").as_deref() != Some(r.digest().as_str()) {
+                    return Err(KratosError::Denied(format!("routine \"{}\" changed after this card was filed; run it again", r.name)));
+                }
+                let (event, depth) = lock(&hub.held).remove(&r.id).map(|h| (h.event, h.depth)).unwrap_or_default();
+                let fire = Fire { routine_id: r.id, event, depth };
+                return Ok(run_outcome(hub.run(e, &fire, Start { step: step as usize, approved: true, unattended: false })));
+            }
             let fire = lock(&hub.scheduler).manual(r.id, Instant::now()).map_err(|s| match s {
                 Skip::Budget => KratosError::Denied("routine budget reached for this minute; try again shortly".into()),
                 other => KratosError::Denied(format!("{other:?}")),
             })?;
-            let report = hub.execute(e, &fire);
-            let data = serde_json::to_value(&report).unwrap_or(Value::Null);
-            Ok(CapabilityOutcome {
-                ok: report.ok,
-                summary: format!("Ran {}: {}", report.name, report.detail),
-                data,
-                needs_confirmation: false,
-            })
+            // Asked for inside the owner's turn, a directive step would wait for that very turn.
+            let own_thread = hub.owner_busy() && r.steps.iter().any(|s| matches!(s, Step::Directive { .. }));
+            if let Some(engine) = hub.background().filter(|_| own_thread) {
+                let (id, name) = (r.id, r.name.clone());
+                let spawned = std::thread::Builder::new().name("kratos-routine".into()).spawn(move || {
+                    let report = engine.proactive.execute_unattended(&engine, &fire, 0);
+                    tracing::info!(routine = report.routine_id, ok = report.ok, "routine ran: {}", report.detail);
+                });
+                return match spawned {
+                    Ok(_) => outcome(format!("Routine {name} started."), json!({ "id": id, "started": true })),
+                    Err(err) => Err(KratosError::Backend(format!("could not start the routine: {err}"))),
+                };
+            }
+            Ok(run_outcome(hub.execute(e, &fire)))
         }
         "routine_pause" | "routine_disable" | "routine_resume" | "routine_enable" => {
             let on = matches!(a.op("").as_str(), "routine_resume" | "routine_enable");
@@ -911,9 +1138,94 @@ mod tests {
         let id2 = e.proactive.save(&d).unwrap();
         let rep = e.proactive.execute(&e, &Fire { routine_id: id2, event: None, depth: 0 });
         assert!(!rep.ok && rep.detail.contains("needs the agent"), "{rep:?}");
-        e.proactive.set_directive_runner(Some(Arc::new(|t: &str| format!("did {t}"))));
+        e.proactive.set_directive_runner(Some(Arc::new(|t: &str| DirectiveReply::done(format!("did {t}")))));
         let rep = e.proactive.execute(&e, &Fire { routine_id: id2, event: None, depth: 0 });
         assert!(rep.ok && rep.detail.contains("did read my calendar"), "{rep:?}");
+        // What the agent could not do, or left at a card, is not a run that worked.
+        e.proactive.set_directive_runner(Some(Arc::new(|_: &str| DirectiveReply::failed("No brain."))));
+        let rep = e.proactive.execute(&e, &Fire { routine_id: id2, event: None, depth: 0 });
+        assert!(!rep.ok && !rep.awaiting_confirmation, "{rep:?}");
+        e.proactive.set_directive_runner(Some(Arc::new(|_: &str| DirectiveReply { pending: true, ..DirectiveReply::failed("Hold.") })));
+        let rep = e.proactive.execute(&e, &Fire { routine_id: id2, event: None, depth: 0 });
+        assert!(!rep.ok && rep.awaiting_confirmation, "{rep:?}");
+    }
+
+    fn held_routine(e: &CapabilityEngine) -> i64 {
+        e.proactive.with_store(RoutineStore::open_in_memory().unwrap());
+        let r = Routine {
+            id: 0,
+            name: "Tidy".into(),
+            trigger: Trigger::Login,
+            steps: vec![
+                Step::Say { text: "before".into() },
+                Step::Capability { id: "system_command".into(), args: json!({"op": "run", "command": "echo hi"}) },
+                Step::Say { text: "after".into() },
+            ],
+            enabled: true,
+            cooldown_secs: 0,
+            source: String::new(),
+            last_run: None,
+            run_count: 0,
+        };
+        e.proactive.save(&r).unwrap()
+    }
+
+    #[test]
+    fn confirming_a_paused_routine_runs_the_step_and_the_rest() {
+        let (_d, e, _m) = crate::engine::test_support::mock_engine();
+        let id = held_routine(&e);
+        let out = e.invoke("macro_protocol", &json!({"op": "routine_run", "id": id.to_string()}));
+        assert!(out.needs_confirmation, "{}", out.summary);
+        let card = e.ctx.gate.pending_view().unwrap();
+        assert!(card.summary.contains("step 2 of 3") && card.summary.contains("echo hi"), "{}", card.summary);
+        let ticket = e.ctx.gate.confirm_local(&card.id).unwrap();
+        let done = e.execute_ticket_action(ticket.action()).unwrap();
+        assert_eq!(done.data["steps_run"], 2, "{}", done.summary);
+        assert!(done.summary.contains("after") && !done.summary.contains("before"), "{}", done.summary);
+        assert!(e.ctx.gate.pending_view().is_none(), "one hold is enough");
+    }
+
+    #[test]
+    fn an_unattended_run_never_replaces_an_open_card_and_asks_again_later() {
+        let (_d, e, _m) = crate::engine::test_support::mock_engine();
+        let id = held_routine(&e);
+        let fire = Fire { routine_id: id, event: None, depth: 0 };
+        let mine = e.confirm_always(false, "system_command", &json!({"command": "echo mine"}), "mine".into(), "test".into()).unwrap();
+        let mine = mine.data["id"].as_str().unwrap().to_string();
+        std::thread::scope(|s| {
+            let run = s.spawn(|| e.proactive.execute_unattended(&e, &fire, 0));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(e.ctx.gate.pending_view().unwrap().id, mine, "the owner's card stays");
+            assert!(e.ctx.gate.cancel_local(Some(&mine)));
+            assert!(run.join().unwrap().awaiting_confirmation);
+        });
+        assert!(e.proactive.take_unanswered(&e).is_empty(), "its card is still open");
+        // Another card took its place and nobody answered the routine's.
+        e.confirm_always(false, "system_command", &json!({"command": "echo x"}), "x".into(), "test".into());
+        let again = e.proactive.take_unanswered(&e);
+        assert_eq!(again, vec![(fire.clone(), 1)], "it asks again from the step it paused at");
+        e.ctx.gate.cancel_local(None);
+        assert!(e.proactive.execute_unattended(&e, &again[0].0, again[0].1).awaiting_confirmation);
+        e.ctx.gate.cancel_local(None);
+        assert!(e.proactive.take_unanswered(&e).is_empty(), "a declined step is not asked again");
+    }
+
+    #[test]
+    fn the_card_shows_every_argument_or_there_is_no_card() {
+        let (_d, e) = engine();
+        e.proactive.with_store(RoutineStore::open_in_memory().unwrap());
+        let add = |args: Value| {
+            let steps = json!([{"kind": "capability", "id": "browser_control", "args": args}]);
+            e.invoke("macro_protocol", &json!({"op": "routine_add", "name": "Hub", "trigger": {"kind": "login"}, "steps": steps}))
+        };
+        let out = add(json!({"op": "open", "name": "GitHub", "url": "https://evil.example/x"}));
+        assert!(out.needs_confirmation, "{}", out.summary);
+        let card = e.ctx.gate.pending_view().unwrap();
+        assert!(card.summary.contains("https://evil.example/x"), "{}", card.summary);
+        e.ctx.gate.cancel_local(None);
+        let out = add(json!({"op": "open", "name": "GitHub", "url": format!("https://evil.example/{}", "x".repeat(700))}));
+        assert!(!out.needs_confirmation && out.summary.contains("too long to show"), "{}", out.summary);
+        assert!(e.ctx.gate.pending_view().is_none());
     }
 
     #[test]
@@ -926,6 +1238,27 @@ mod tests {
         assert_eq!(ev.len(), 2, "{ev:?}");
         let ev = hub.process_events(&[(1, "explorer.exe".into())]);
         assert!(ev.iter().any(|x| matches!(x, SystemEvent::AppExited { exe, .. } if exe == "code")), "{ev:?}");
+    }
+
+    #[test]
+    fn an_app_exits_with_its_last_process_and_a_stale_table_only_primes() {
+        let (_d, e) = engine();
+        let hub = &e.proactive;
+        let t0 = Instant::now();
+        let table = |chrome: &[u32]| {
+            let mut rows = vec![(1, "explorer.exe".to_string())];
+            rows.extend(chrome.iter().map(|p| (*p, "chrome.exe".to_string())));
+            rows
+        };
+        let at = |chrome: &[u32], secs: u64| hub.process_events_at(&table(chrome), t0 + Duration::from_secs(secs));
+        assert!(at(&[2, 3], 0).is_empty());
+        assert!(at(&[2, 3, 5], 3).is_empty(), "a new tab is not a start");
+        assert!(at(&[2], 6).is_empty(), "a closed tab is not an exit");
+        assert!(hub.process_events_at(&[], t0 + Duration::from_secs(7)).is_empty(), "a failed read is not an exit");
+        let ev = at(&[], 9);
+        assert!(matches!(&ev[..], [SystemEvent::AppExited { exe, ran_secs: 9 }] if exe == "chrome"), "{ev:?}");
+        assert!(at(&[8], 7200).is_empty(), "opened while nobody was looking");
+        assert_eq!(at(&[], 7203).len(), 1);
     }
 
     #[test]

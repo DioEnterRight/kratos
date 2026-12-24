@@ -184,6 +184,9 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
     // (the morning briefing follows once sign-in settles)
     let minimized = args.minimized || startup_launch;
     let greet = runtime.config.general.greet_on_start && !startup_launch;
+    if startup_launch {
+        runtime.engine.proactive.note_sign_in();
+    }
     runtime.start(command_rx, StartOptions { minimized, initial_mode: args.mode, greet });
     // keeps the Run entry current, runs the activity log and the wake-up sequence
     let _activity = crate::startup::begin(&runtime, startup_launch);

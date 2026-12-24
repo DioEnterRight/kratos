@@ -32,6 +32,8 @@ const CARD_GRACE_MS: i64 = 10_000;
 const VERIFY_EVERY_MS: i64 = 15_000;
 /// Longest pause before retrying a failed step.
 const MAX_RETRY_DELAY_MS: i64 = 60_000;
+/// A card gone this long before its time was replaced, not left to expire.
+const REPLACED_EARLY_MS: i64 = 2_000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -318,7 +320,7 @@ impl PlanHub {
         for i in 0..nodes.len() {
             let state = nodes[i].row.status.clone();
             match state.as_str() {
-                status::CONFIRM => moved += self.settle_card(store, &mut nodes[i], pending_card.as_deref(), now),
+                status::CONFIRM => moved += self.settle_card(e, store, &plan, &mut nodes[i], pending_card.as_deref(), now),
                 status::UNCERTAIN => moved += self.recheck(e, store, &mut nodes[i], now),
                 status::WATCHING => moved += self.poll(e, store, &plan, &mut nodes, i, &limits, now),
                 _ => {}
@@ -343,7 +345,7 @@ impl PlanHub {
                 ready = None;
             }
         }
-        let blocked = pending_card.is_some() || e.ctx.gate.mode() == SafetyMode::PausedPhysical;
+        let blocked = pending_card.is_some() || e.ctx.gate.mode() == SafetyMode::PausedPhysical || e.proactive.owner_busy();
         if let Some(i) = ready {
             if nodes[i].step.is_watch() {
                 self.arm(e, store, &plan, &mut nodes[i], now);
@@ -352,7 +354,13 @@ impl PlanHub {
                 ready = None;
             } else if !blocked {
                 let Node { row, step } = &nodes[i];
-                self.execute(e, store, &plan, row.clone(), step, false);
+                let apart = if matches!(step.action, StepAction::Directive { .. }) { e.proactive.background() } else { None };
+                match apart {
+                    Some(engine) => self.execute_apart(engine, plan.clone(), row.clone(), step.clone()),
+                    None => {
+                        self.execute(e, store, &plan, row.clone(), step, false);
+                    }
+                }
                 return moved + 1;
             }
         }
@@ -365,33 +373,62 @@ impl PlanHub {
         moved
     }
 
-    /// A step waiting for its confirmation card: when the card has left the
-    /// gate and the confirmation did not run the step, the plan stops there.
-    fn settle_card(&self, store: &PlanStore, n: &mut Node, pending: Option<&str>, now: i64) -> usize {
+    /// A step waiting for its confirmation card. A declined card ends the plan
+    /// there. One that another card replaced is filed again, and one nobody
+    /// answered waits for [`Self::owner_back`] (or the plan's time limit).
+    fn settle_card(&self, e: &CapabilityEngine, store: &PlanStore, plan: &PlanRow, n: &mut Node, pending: Option<&str>, now: i64) -> usize {
+        let filed = n.row.state.get("card_ms").and_then(Value::as_i64);
         let card = n.row.state.get("card").and_then(Value::as_str).map(str::to_string);
-        if card.is_some() && card.as_deref() == pending {
+        if (card.is_some() && card.as_deref() == pending) || n.row.state.get("unanswered").is_some() {
             return 0;
         }
-        let gone = n.row.state.get("card_gone_ms").and_then(Value::as_i64);
-        match gone {
-            None => {
-                n.row.state["card_gone_ms"] = json!(now);
-                Self::save(store, &n.row);
-                0
-            }
-            Some(t) if now - t >= CARD_GRACE_MS => {
-                if n.step.optional {
-                    n.row.status = status::SKIPPED.into();
-                } else {
-                    n.row.status = status::FAILED.into();
-                }
-                n.row.result = "the confirmation was declined, replaced or expired".into();
-                n.row.checkpoint_ms = Some(now);
-                Self::save(store, &n.row);
-                1
-            }
-            Some(_) => 0,
+        let Some(gone) = n.row.state.get("card_gone_ms").and_then(Value::as_i64) else {
+            n.row.state["card_gone_ms"] = json!(now);
+            Self::save(store, &n.row);
+            return 0;
+        };
+        if now - gone < CARD_GRACE_MS {
+            return 0;
         }
+        n.row.checkpoint_ms = Some(now);
+        if card.as_deref().is_some_and(|c| e.ctx.gate.declined(c)) {
+            n.row.status = if n.step.optional { status::SKIPPED } else { status::FAILED }.into();
+            n.row.result = "the confirmation was declined".into();
+            Self::save(store, &n.row);
+            return 1;
+        }
+        let life = (e.config().safety.confirm_ttl_secs as i64).saturating_mul(1000);
+        if filed.is_some_and(|filed| gone - filed < life - REPLACED_EARLY_MS) {
+            // Pending again: it asks as soon as no other card is open.
+            n.row.status = status::PENDING.into();
+            n.row.state = json!({});
+        } else {
+            n.row.state["unanswered"] = json!(true);
+            let line = format!("step {} still needs your OK: {}", n.row.key, n.row.result);
+            Self::feed(e, plan, format!("{line}. I will ask again when you are back, or when you ask for the plan's status."), None);
+        }
+        Self::save(store, &n.row);
+        1
+    }
+
+    /// The owner is back, or asked about the plans: steps whose card nobody
+    /// answered ask again. Returns how many.
+    pub fn owner_back(&self) -> usize {
+        if self.idle.load(Ordering::Acquire) {
+            return 0;
+        }
+        let Ok(store) = self.store() else { return 0 };
+        let mut again = 0;
+        for plan in store.active().unwrap_or_default() {
+            for mut row in store.steps(plan.id).unwrap_or_default() {
+                if row.status == status::CONFIRM && row.state.get("unanswered").is_some() {
+                    row.status = status::PENDING.into();
+                    row.state = json!({});
+                    again += usize::from(Self::save(&store, &row));
+                }
+            }
+        }
+        again
     }
 
     /// An uncertain step: look for its `verify` condition again.
@@ -525,9 +562,38 @@ impl PlanHub {
         1
     }
 
+    /// [`Self::execute`] on its own thread: an agent's work can take many
+    /// minutes, and the other plans' watches and time limits go on meanwhile.
+    fn execute_apart(&self, engine: Arc<CapabilityEngine>, plan: PlanRow, row: PlanStepRow, step: Step) {
+        let id = plan.id;
+        if !lock(&self.busy).insert(id) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("kratos-plan-step".into()).spawn(move || {
+            let hub = &engine.plans;
+            let _busy = Busy { hub, id };
+            if let Ok(store) = hub.store() {
+                hub.execute_claimed(&engine, &store, &plan, row, &step, false);
+            }
+        });
+        if let Err(err) = spawned {
+            lock(&self.busy).remove(&id);
+            tracing::warn!("could not start a plan step: {err}");
+        }
+    }
+
     /// Run one action step. The step is checkpointed as `running` before the
     /// side effect and with its result after it.
-    fn execute(
+    fn execute(&self, e: &CapabilityEngine, store: &PlanStore, plan: &PlanRow, row: PlanStepRow, step: &Step, confirmed: bool) -> String {
+        if !lock(&self.busy).insert(plan.id) {
+            return "another step of this plan is running".into();
+        }
+        let _busy = Busy { hub: self, id: plan.id };
+        self.execute_claimed(e, store, plan, row, step, confirmed)
+    }
+
+    /// [`Self::execute`] once the plan is marked busy.
+    fn execute_claimed(
         &self,
         e: &CapabilityEngine,
         store: &PlanStore,
@@ -536,10 +602,6 @@ impl PlanHub {
         step: &Step,
         confirmed: bool,
     ) -> String {
-        if !lock(&self.busy).insert(plan.id) {
-            return "another step of this plan is running".into();
-        }
-        let _busy = Busy { hub: self, id: plan.id };
         let generation = e.guard.stop_generation();
         let started = now_ms();
         row.status = status::RUNNING.into();
@@ -564,9 +626,19 @@ impl PlanHub {
             StepAction::Directive { text } => match e.proactive.directive_runner() {
                 Some(run) => {
                     let reply = run(text);
-                    row.status = status::DONE.into();
-                    row.result = short(&reply);
-                    reply
+                    if reply.pending {
+                        // What the card runs is not the whole step: looked at, never assumed.
+                        row.status = status::UNCERTAIN.into();
+                        row.result = short(&reply.text);
+                        row.evidence = "the agent stopped at an action that needs your OK".into();
+                        row.state = json!({ "next_ms": now_ms() + VERIFY_EVERY_MS });
+                    } else if reply.ok {
+                        row.result = short(&reply.text);
+                        self.accept(e, &mut row, step, None);
+                    } else {
+                        self.failed(&mut row, step, &reply.text);
+                    }
+                    reply.text
                 }
                 None => {
                     let why = format!("\"{text}\" needs the agent (open the KRATOS HUD)");
@@ -634,10 +706,31 @@ impl PlanHub {
         let card = e.confirm_always(false, "macro_protocol", &pinned, summary, reason);
         row.status = status::CONFIRM.into();
         row.result = short(&what);
-        row.state = json!({ "card": card.as_ref().and_then(|c| c.data.get("id")).cloned().unwrap_or(Value::Null) });
+        row.state = json!({ "card": card.as_ref().and_then(|c| c.data.get("id")).cloned().unwrap_or(Value::Null), "card_ms": now_ms() });
         row.checkpoint_ms = Some(now_ms());
         Self::save(store, row);
         Self::feed(e, plan, format!("step {} waits for your confirmation: {what}", row.key), None);
+    }
+
+    /// The step says it worked: done, unless its own `verify` does not show it yet.
+    fn accept(&self, e: &CapabilityEngine, row: &mut PlanStepRow, step: &Step, checked: Option<&str>) {
+        let look = step.verify.as_ref().map(|c| (c, watch::holds_now(e.ctx.hooks.as_ref(), c)));
+        row.status = match look {
+            Some((c, Some(true))) => {
+                row.evidence = format!("verified on screen: {}", c.describe());
+                status::DONE.into()
+            }
+            // A check exists and does not show it yet: re-looked at, never repeated.
+            Some((_, _)) => {
+                row.state = json!({ "next_ms": now_ms() + VERIFY_EVERY_MS });
+                status::UNCERTAIN.into()
+            }
+            None if checked == Some("uncertain") => {
+                row.evidence = "ran, but nothing visibly changed (unverified)".into();
+                status::DONE.into()
+            }
+            None => status::DONE.into(),
+        };
     }
 
     /// Turn a capability outcome into the step's state.
@@ -649,23 +742,7 @@ impl PlanHub {
             None => String::new(),
         };
         if out.ok {
-            let look = step.verify.as_ref().map(|c| (c, watch::holds_now(e.ctx.hooks.as_ref(), c)));
-            row.status = match look {
-                Some((c, Some(true))) => {
-                    row.evidence = format!("verified on screen: {}", c.describe());
-                    status::DONE.into()
-                }
-                // A check exists and does not show it yet: re-looked at, never repeated.
-                Some((_, _)) => {
-                    row.state = json!({ "next_ms": now_ms() + VERIFY_EVERY_MS });
-                    status::UNCERTAIN.into()
-                }
-                None if checked == Some("uncertain") => {
-                    row.evidence = "ran, but nothing visibly changed (unverified)".into();
-                    status::DONE.into()
-                }
-                None => status::DONE.into(),
-            };
+            self.accept(e, row, step, checked);
             return;
         }
         if out.summary.contains("input cancelled") {
@@ -755,7 +832,7 @@ impl PlanHub {
         let Ok(store) = self.store() else { return };
         let Ok(rows) = store.steps(id) else { return };
         if let Some(mut row) = rows.into_iter().find(|r| r.key == key && r.status == status::CONFIRM) {
-            row.state = json!({ "card": card });
+            row.state = json!({ "card": card, "card_ms": now_ms() });
             Self::save(&store, &row);
         }
     }
@@ -842,7 +919,13 @@ fn step_view(row: &PlanStepRow) -> Value {
 
 pub fn macro_plans(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let hub = &e.plans;
-    match a.op("plans").as_str() {
+    let op = a.op("plans");
+    // Asking about the plans brings back the cards nobody answered.
+    use kratos_core::autopilot::{current, Origin};
+    if matches!(op.as_str(), "plans" | "plan_list" | "plan_status" | "plan_show") && matches!(current(), Origin::Hud | Origin::Voice) {
+        hub.owner_back();
+    }
+    match op.as_str() {
         "plans" | "plan_list" | "plan_ls" => {
             let plans = hub.list(10)?;
             if plans.is_empty() {
@@ -857,13 +940,16 @@ pub fn macro_plans(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Ca
             let steps = super::parse_steps(raw).map_err(KratosError::Denied)?;
             validate(&steps).map_err(KratosError::Denied)?;
             let limits = PlanLimits::from_json(a.0);
-            let lines: Vec<String> = steps.iter().map(|s| format!("{}) {}", s.key, s.describe())).collect();
+            let lines: Vec<String> = steps.iter().map(|s| format!("{}) {}", s.key, s.describe_full())).collect();
             let summary = format!(
                 "Start long task \"{goal}\" (up to {}, at most {} loop(s)): {}",
                 super::human_secs(limits.max_secs),
                 limits.max_iterations,
                 lines.join("; ")
             );
+            if !confirmed {
+                crate::routines::fits_card("plan", &summary).map_err(KratosError::Denied)?;
+            }
             // The card shows the exact plan; confirming stores this spec, nothing re-parsed differently.
             let pinned = json!({
                 "op": "plan_create",
