@@ -694,7 +694,6 @@ const K_BRACKETS: f32 = 5.0;
 const K_TICKS: f32 = 6.0;
 const K_AREA: f32 = 7.0;
 const K_MIC: f32 = 8.0;
-const K_CHEVRON: f32 = 10.0;
 const K_HEX: f32 = 11.0;
 const K_ICON: f32 = 12.0;
 const K_DIAMOND: f32 = 13.0;
@@ -963,10 +962,6 @@ impl<'a> Painter<'a> {
 
     pub fn mic(&mut self, r: Rect, stroke: f32, filled: bool, color: [f32; 4]) {
         self.push(K_MIC, r, color, [0.0; 4], [stroke, if filled { 1.0 } else { 0.0 }, 0.0, 0.0], [0.0; 4], 0.0);
-    }
-
-    pub fn chevron(&mut self, r: Rect, width: f32, color: [f32; 4]) {
-        self.push(K_CHEVRON, r, color, [0.0; 4], [width * 0.5, 0.0, 0.0, 0.0], [0.0; 4], 0.0);
     }
 
     pub fn hex(&mut self, r: Rect, stroke: f32, filled: bool, color: [f32; 4], glow: f32) {
