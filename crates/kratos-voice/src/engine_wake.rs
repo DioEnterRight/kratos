@@ -6,7 +6,11 @@
 //! phrase is heard (and, with the voice lock on, the speaker is verified as
 //! the owner) the worker emits [`KratosEvent::Wake`], opens one listening
 //! turn and hands it the audio said right after the phrase, so "KRATOS, open
-//! YouTube" works in one breath. After the reply the spotter re-arms.
+//! YouTube" works in one breath (the Windows recognizer opens its own
+//! microphone, so on that route KRATOS says "Go ahead." when it is ready).
+//! With `barge_in` on the spotter also listens while KRATOS thinks, acts and
+//! speaks, so "KRATOS, stop" works hands-free; without it, it re-arms after
+//! the reply.
 
 use super::{is_test_mic, Worker};
 use crate::realtime::VoiceRoute;
@@ -54,18 +58,25 @@ impl WakeArm {
 }
 
 impl Worker {
-    /// The spotter should listen now: wake mode on, no turn, KRATOS silent, no hard stop.
+    /// The spotter should listen now: wake mode on, the microphone free, no
+    /// hard stop, and KRATOS idle (or `barge_in` allows talking over it).
     fn wake_wanted(&self) -> bool {
         self.wake.as_ref().is_some_and(|w| !w.held)
             && self.listen.is_none()
             && self.gate.mode() != SafetyMode::Stopped
             && !matches!(self.route, VoiceRoute::Unavailable { .. })
-            && !self.audio_active()
+            && (self.s.barge_in || self.wake_idle())
+    }
+
+    fn wake_idle(&self) -> bool {
+        !self.audio_active()
             && self.tts_inflight == 0
             && !self.turn.in_progress()
             && self.utterance.is_none()
             && self.utterance_queue.is_empty()
             && self.transcript_queue.is_empty()
+            && self.side_transcripts.is_empty()
+            && self.system_drain.is_none()
             && self.typed_inflight == 0
     }
 
@@ -142,6 +153,14 @@ impl Worker {
 
     fn on_wake(&mut self, hit: WakeHit) {
         tracing::info!(score = hit.score, threshold = hit.threshold, tail_ms = hit.tail.len() / 16, "wake word heard");
+        // KRATOS's own voice is in the room: only a clear match counts
+        let strict = self.s.wake.as_ref().map(|w| w.model.threshold(WakeSensitivity::Strict));
+        if self.audio_active() && strict.is_some_and(|bar| hit.score >= bar) {
+            if let Some(arm) = self.wake.as_mut() {
+                arm.spotter.reset();
+            }
+            return;
+        }
         if let Some(lock) = self.voice_lock.as_mut() {
             // voice lock: the phrase itself must come from the owner
             if lock.verify(&hit.word) != Verdict::Accept {
@@ -157,7 +176,9 @@ impl Worker {
             arm.spotter.reset();
         }
         self.bus.emit(KratosEvent::Wake { source: WakeSource::WakeWord });
-        self.bus.caption(Speaker::System, "Listening…", true);
+        // the Windows recognizer is not listening yet: "Go ahead." follows when it is
+        let system = matches!(self.route, VoiceRoute::SystemStt { .. });
+        self.bus.caption(Speaker::System, if system { "One moment…" } else { "Listening…" }, true);
         self.listen_start();
         match self.listen.as_mut() {
             Some(l) => {

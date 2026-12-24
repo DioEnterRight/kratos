@@ -204,6 +204,24 @@ pub fn request_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, 
     Ok(opened)
 }
 
+/// Direct3D 12 on Microsoft's software renderer, which every Windows PC and CI runner has.
+/// Creating a pipeline there runs the DX12 shader compiler (FXC): naga accepts shaders that FXC
+/// refuses, and a refused pipeline ends the HUD on every PC that draws it with DX12. wgpu
+/// panics on such an error, so the tests only have to build the pipelines.
+#[cfg(all(test, windows))]
+pub(super) fn dx12_software_device() -> (wgpu::Device, wgpu::Queue) {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    let options = wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::None,
+        force_fallback_adapter: true,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    };
+    let adapter = pollster::block_on(wgpu::Instance::new(desc).request_adapter(&options)).expect("the DX12 software adapter");
+    request_device(&adapter).expect("a DX12 device")
+}
+
 /// "NVIDIA GeForce RTX 4070 · Dx12"
 pub fn adapter_label(adapter: &wgpu::Adapter) -> String {
     let info = adapter.get_info();
@@ -633,5 +651,15 @@ mod tests {
         assert!(f.layers.iter().all(|l| l.prims.is_empty()));
         assert_eq!(f.heart.input.mode_weights[0], 1.0);
         assert_eq!(LAYER_WING_L + 1, LAYERS - 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_hud_pipeline_compiles_with_direct3d_12() {
+        let (device, queue) = dx12_software_device();
+        for format in [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Bgra8Unorm] {
+            Renderer::new(&device, format, 320, 200, 500);
+            TextRenderer::new(&device, &queue, format, 1);
+        }
     }
 }

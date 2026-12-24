@@ -259,6 +259,10 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
     if checked {
         e.effects.check_repeat(&action, target)?;
     }
+    // "Show me" is guide-only: no pointer or key input until "do it".
+    if !super::pointer::leads_for(&action).is_empty() {
+        e.guard.check_guide()?;
+    }
     // Bind this input to the epoch it was queued under (an outer turn's
     // fence wins). The motor re-checks it between chunks.
     let (_fence, _epoch) = kratos_core::fence::arm_now(&e.ctx.gate);
