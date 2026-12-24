@@ -2,8 +2,8 @@
 //!
 //! While the user is still talking, the voice layer runs the local intent
 //! matcher on the partial transcript and asks for a [`WarmPlan`]. Executing
-//! a plan never acts on the desktop: it resolves where a launch would go and
-//! pulls the executable into the file cache, resolves a URL's host (DNS), or
+//! a plan never acts on the desktop: it resolves where a launch would go (the
+//! first time that reads the Start menu), resolves a URL's host (DNS), or
 //! opens the pooled TLS connection to the brain. The real command still runs
 //! only after the final transcript, through the normal agent path, the safety
 //! gate and the guard.
@@ -12,13 +12,12 @@ use crate::brain::FallbackBrain;
 use crate::engine::CapabilityEngine;
 use crate::intent::{self, Intent, IntentContext};
 use serde_json::Value;
-use std::io::Read;
 use std::time::Instant;
 
 /// What a predicted command lets KRATOS prepare.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WarmKind {
-    /// Resolve the launch target and read the executable into the cache.
+    /// Resolve the launch target.
     App(String),
     /// Resolve the URL's host name.
     Url(String),
@@ -35,10 +34,6 @@ pub struct WarmPlan {
     pub key: String,
     pub kind: WarmKind,
 }
-
-/// Bytes of an executable read ahead (enough for the loader's first pages
-/// of most apps without thrashing the cache for huge binaries).
-const EXE_READ_AHEAD: usize = 16 * 1024 * 1024;
 
 /// The identity of an intent for speculation (same key = same command).
 pub fn intent_key(intent: &Intent) -> Option<String> {
@@ -92,10 +87,7 @@ pub fn execute(engine: &CapabilityEngine, brain: &FallbackBrain, kind: &WarmKind
     let started = Instant::now();
     let detail = match kind {
         WarmKind::App(name) => match engine.resolve_app_target(name) {
-            Some(target) => {
-                let read = read_ahead(&target);
-                format!("app {name} → {target} ({} KiB cached)", read / 1024)
-            }
+            Some(target) => format!("app {name} → {target}"),
             None => format!("app {name} not resolved"),
         },
         WarmKind::Url(url) => {
@@ -116,27 +108,6 @@ pub fn execute(engine: &CapabilityEngine, brain: &FallbackBrain, kind: &WarmKind
         WarmKind::Nothing => "nothing to prepare".into(),
     };
     (detail, started.elapsed().as_secs_f32() * 1000.0)
-}
-
-/// Read the start of an executable into the OS file cache. `.lnk` and
-/// non-files are skipped (the shell resolves those itself).
-fn read_ahead(target: &str) -> usize {
-    let path = std::path::Path::new(target);
-    let is_exe = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-    if !is_exe {
-        return 0;
-    }
-    let Ok(file) = std::fs::File::open(path) else { return 0 };
-    let mut reader = file.take(EXE_READ_AHEAD as u64);
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0;
-    while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        total += n;
-    }
-    total
 }
 
 #[cfg(test)]
@@ -177,16 +148,5 @@ mod tests {
             assert!(!detail.is_empty());
         }
         assert!(hooks.calls().is_empty(), "pre-warming made no platform call: {:?}", hooks.calls());
-    }
-
-    #[test]
-    fn read_ahead_skips_non_executables() {
-        let dir = tempfile::tempdir().unwrap();
-        let txt = dir.path().join("a.txt");
-        std::fs::write(&txt, b"hello").unwrap();
-        assert_eq!(read_ahead(&txt.to_string_lossy()), 0);
-        let exe = dir.path().join("tool.exe");
-        std::fs::write(&exe, vec![7u8; 300_000]).unwrap();
-        assert_eq!(read_ahead(&exe.to_string_lossy()), 300_000);
     }
 }

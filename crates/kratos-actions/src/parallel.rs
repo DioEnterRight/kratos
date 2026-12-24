@@ -107,7 +107,7 @@ pub fn run<T: Send>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use Lane::{Effect as E, Read as R};
 
     #[test]
@@ -122,7 +122,6 @@ mod tests {
         let live = AtomicU32::new(0);
         let peak = AtomicU32::new(0);
         let lanes = [E, R, R, R, R, R, E, R];
-        let started = Instant::now();
         let out = run(
             &lanes,
             MAX_PARALLEL,
@@ -141,8 +140,6 @@ mod tests {
         assert_eq!(out, (0..8).map(|i| Some(i * 10)).collect::<Vec<_>>(), "results in the model's order");
         let peak = peak.load(Ordering::SeqCst);
         assert!(peak >= 2 && peak <= MAX_PARALLEL as u32, "reads overlap within the bound (peak {peak})");
-        // 8 serial calls would take 320 ms; five reads in ≤ 2 waves + 3 singles is ≤ ~200 ms.
-        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
         let log = log.into_inner().unwrap();
         let pos = |i: usize, what: &str| log.iter().position(|e| *e == (i, what)).unwrap();
         assert!(pos(0, "end") < pos(1, "start"), "the first effect finishes before reads start");

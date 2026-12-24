@@ -15,7 +15,6 @@
 
 use kratos_core::{KratosError, Result};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -23,8 +22,6 @@ use std::time::{Duration, Instant};
 pub const POOL_IDLE: Duration = Duration::from_secs(90);
 /// Budget of one warm-up request.
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(4);
-
-static BUILDS: AtomicUsize = AtomicUsize::new(0);
 
 fn pools() -> &'static Mutex<HashMap<(bool, u64), reqwest::blocking::Client>> {
     static POOLS: OnceLock<Mutex<HashMap<(bool, u64), reqwest::blocking::Client>>> = OnceLock::new();
@@ -50,7 +47,6 @@ pub fn shared(loopback: bool, connect: Duration) -> Result<reqwest::blocking::Cl
         builder = builder.no_proxy();
     }
     let client = builder.build().map_err(|e| KratosError::Backend(format!("http client: {e}")))?;
-    BUILDS.fetch_add(1, Ordering::SeqCst);
     #[cfg(test)]
     {
         *profile_builds().lock().unwrap_or_else(|p| p.into_inner()).entry(key).or_insert(0) += 1;
@@ -59,16 +55,11 @@ pub fn shared(loopback: bool, connect: Duration) -> Result<reqwest::blocking::Cl
     Ok(client)
 }
 
-/// Builds per profile (tests run in parallel, so the global count moves under them).
+/// Clients built per profile.
 #[cfg(test)]
 fn profile_builds() -> &'static Mutex<HashMap<(bool, u64), usize>> {
     static BUILT: OnceLock<Mutex<HashMap<(bool, u64), usize>>> = OnceLock::new();
     BUILT.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// How many pooled clients this process has built (one per profile).
-pub fn builds() -> usize {
-    BUILDS.load(Ordering::SeqCst)
 }
 
 /// `scheme://host[:port]/` of an endpoint.
@@ -103,14 +94,12 @@ mod tests {
     #[test]
     fn clients_are_shared_per_profile() {
         let built = |ms: u64| profile_builds().lock().unwrap().get(&(true, ms)).copied().unwrap_or(0);
-        let before = builds();
         let a = shared(true, Duration::from_millis(1234)).unwrap();
         let _b = shared(true, Duration::from_millis(1234)).unwrap();
         let _c = shared(true, Duration::from_millis(1234)).unwrap();
         assert_eq!(built(1234), 1, "the same profile reuses its client");
         let _d = shared(true, Duration::from_millis(4321)).unwrap();
         assert_eq!(built(4321), 1, "a new profile builds one more");
-        assert!(builds() >= before + 2);
         drop(a);
     }
 
