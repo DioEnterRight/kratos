@@ -6,6 +6,8 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import app.kratos.mobile.link.ALL_DO_OPS
 import app.kratos.mobile.link.DEFAULT_DO_OPS
+import app.kratos.mobile.link.opsForNewPc
+import app.kratos.mobile.link.samePc
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -126,8 +128,10 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
         return sealed(j.toString().toByteArray(Charsets.UTF_8))
     }
 
-    /** From here on the phone belongs to this PC. */
+    /** From here on the phone belongs to this PC. One that was not here before starts without the clipboard and links. */
     fun adoptPaired(p: Paired, sealed: String) {
+        val old = _paired.value
+        if (old == null || !samePc(p.hosts, p.port, old.hosts, old.port)) update { it.copy(allowedOps = opsForNewPc(it.allowedOps)) }
         sp.edit().putString("paired", sealed).apply()
         _paired.value = p
     }

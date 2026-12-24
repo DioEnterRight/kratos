@@ -1,9 +1,13 @@
 package app.kratos.mobile
 
+import app.kratos.mobile.link.ALL_DO_OPS
+import app.kratos.mobile.link.DEFAULT_DO_OPS
 import app.kratos.mobile.link.LinkException
 import app.kratos.mobile.link.NOT_STORED
 import app.kratos.mobile.link.Pairing
 import app.kratos.mobile.link.PairingLink
+import app.kratos.mobile.link.opsForNewPc
+import app.kratos.mobile.link.samePc
 import app.kratos.mobile.store.Paired
 import java.security.ProviderException
 import kotlinx.coroutines.CompletableDeferred
@@ -25,6 +29,14 @@ class PairingTest {
     private var asks = 0
     private fun pairing(ask: suspend () -> Paired = { pc }, seal: suspend () -> String = { "sealed" }) =
         Pairing(scope, { asks++; ask() }, { seal() }, { p, s -> adopted += p.id + " " + s }).also { it.offer(code) }
+
+    /** The sheet says that the clipboard and links start switched off: true for every PC that was not here before. */
+    @Test fun anotherPcStartsWithoutTheClipboardAndLinks() {
+        val chosen = ALL_DO_OPS.toSet() - "ring"
+        assertEquals(DEFAULT_DO_OPS - "ring", opsForNewPc(chosen))
+        assertTrue(samePc(listOf("192.168.1.20"), 47815, listOf("192.168.1.20", "studio.local"), 47815))
+        assertFalse(samePc(listOf("192.168.1.20", "192.168.1.66"), 47815, listOf("192.168.1.20"), 47815))
+    }
 
     @Test fun nothingIsSentBeforeThePersonAgrees() {
         val p = pairing()

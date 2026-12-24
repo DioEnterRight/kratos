@@ -8,6 +8,7 @@ import app.kratos.mobile.link.LinkOps
 import app.kratos.mobile.link.LinkSession
 import app.kratos.mobile.link.PairingLink
 import app.kratos.mobile.link.PhoneHandshake
+import app.kratos.mobile.link.moreTelling
 import app.kratos.mobile.link.newLinkHttp
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -26,6 +27,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -45,7 +47,7 @@ class LinkSessionTest {
     }
 
     /** Answers the hello properly, then hands the test a sealed sender once the phone has authenticated. */
-    private fun pc(hello: ((WebSocket) -> Unit)? = null, mode: String = "device", id: String = "d1", linked: (send: (ByteArray) -> Unit) -> Unit = {}) {
+    private fun pc(hello: ((WebSocket) -> Unit)? = null, mode: String = "device", id: String = "d1", hangUp: Boolean = false, linked: (send: (ByteArray) -> Unit) -> Unit = {}) {
         val listener = object : WebSocketListener() {
             private var keys: FrameCipher? = null
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(1000, null) }
@@ -63,6 +65,7 @@ class LinkSessionTest {
                     webSocket.send(JSONObject().put("t", "hello").put("v", 1).put("epk", B64.enc(eph.epk)).put("n", B64.enc(nonce)).put("mac", B64.enc(k.pcMac)).toString())
                 } else {
                     linked { plain -> val f = keys!!.seal(plain); webSocket.send(f.toByteString(0, f.size)) }
+                    if (hangUp) webSocket.close(1000, null)
                 }
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = hungUp.countDown()
@@ -92,6 +95,31 @@ class LinkSessionTest {
         withTimeout(10_000) { heard.await() }
         assertFalse(s.proven)
         s.close()
+    }
+
+    /** The PC says why it hangs up in a message that answers no question. */
+    @Test fun aGoodbyeWithAReasonIsPassedOn() = runBlocking {
+        pc(hangUp = true) { send -> send("{\"t\":\"error\",\"code\":\"busy\"}".toByteArray()) }
+        val s = session()
+        assertEquals("busy", withTimeout(10_000) { s.closed.await() }?.code)
+    }
+
+    /** A link this phone dropped by itself is not blamed on the PC. */
+    @Test fun aCloseCanSayWhy() = runBlocking {
+        pc()
+        val s = session()
+        withTimeout(10_000) { s.ready.await() }
+        s.close(LinkException("net", "no network"))
+        assertEquals("no network", s.closed.await()?.message)
+    }
+
+    @Test fun theReasonOfThePcThatAnsweredStands() {
+        val away = LinkException("net", "away"); val unknown = LinkException("unknown", "pair again"); val closed = LinkException("closed", "closed")
+        assertSame(unknown, moreTelling(away, unknown))
+        assertSame(unknown, moreTelling(unknown, away))
+        assertSame(unknown, moreTelling(unknown, LinkException("expired", "old")))
+        assertSame(unknown, moreTelling(closed, unknown))
+        assertSame(closed, moreTelling(closed, away))
     }
 
     @Test fun aRealMessageProvesTheLink() = runBlocking {

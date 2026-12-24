@@ -101,6 +101,8 @@ class LinkSession(
     /** Set by close() and by any failure: whatever is still buffered is dropped, not acted on. */
     @Volatile private var dead = false
     private val budget = InputBudget()
+    /** An error that answers no question: the PC's reason when it hangs up right after it. */
+    @Volatile private var parting: LinkException? = null
 
     fun start() {
         val request = try {
@@ -144,7 +146,9 @@ class LinkSession(
                 if (bytes.size > MAX_FRAME) return fail(LinkException("auth", linkErrorText("")))
                 try {
                     val j = readJson(c.recv.openText(bytes.toByteArray()))
-                    if (j.optString("t") != "error") proven = true
+                    val error = j.optString("t") == "error"
+                    if (!error) proven = true
+                    parting = if (error && j.isNull("id")) j.optString("code", "error").let { LinkException(it, linkErrorText(it)) } else null
                     handler(j)
                 } catch (e: LinkException) {
                     fail(e)
@@ -155,13 +159,13 @@ class LinkSession(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                finish(null)
+                finish(parting)
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = finish(null)
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = finish(parting)
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                fail(LinkException("net", UNREACHABLE))
+                fail(parting ?: LinkException("net", UNREACHABLE))
             }
         })
     }
@@ -191,10 +195,11 @@ class LinkSession(
         }
     }
 
-    fun close() {
+    /** Hangs up. [why]: what to tell when it was not the PC's doing and nobody asked for it. */
+    fun close(why: LinkException? = null) {
         dead = true
         try { ws?.close(1000, null) } catch (_: Exception) {}
-        finish(null)
+        finish(why)
         ws?.cancel()
     }
 
@@ -227,9 +232,9 @@ object LinkOps {
                 // Only a PC that proved it holds the secret may end the search: anything else that
                 // answers on one of the addresses must not stop the real PC from being tried.
                 if (e.code != "net" && s.verified) throw e
-                if (last.code == "net") last = e
+                last = moreTelling(last, e)
             } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                last = LinkException("net", UNREACHABLE)
+                last = moreTelling(last, LinkException("net", UNREACHABLE))
             } finally {
                 s.close()
             }

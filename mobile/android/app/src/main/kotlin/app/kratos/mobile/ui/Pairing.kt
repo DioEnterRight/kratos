@@ -94,7 +94,7 @@ fun PairSheet(link: PairingLink, pairedWith: String?, samePc: Boolean, busy: Boo
                         "Your phone will be able to:",
                         listOf(
                             "Show notifications and read messages aloud", "Ring, set timers and alarms", "Use the torch, open apps, change the volume and read the battery level",
-                            "Start calls (you press Call)", "Open links and use the clipboard. These start switched off.",
+                            "Start calls (you press Call)", "Open links and use the clipboard. " + if (samePc) "These stay as you set them." else "These start switched off.",
                         ),
                         "You can switch each one off.",
                     )
