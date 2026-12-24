@@ -825,6 +825,7 @@ Do what is left of the request. If nothing is left, stay silent.)"
                 pending: self.gate.pending_view(),
                 halted: false,
                 failed: false,
+                acted: false,
                 elapsed_ms: 0.0,
             };
         }

@@ -313,7 +313,7 @@ pub fn run(rt: Arc<KratosRuntime>) {
         let now = Instant::now();
         if clock.due(now) {
             for fire in engine.proactive.due() {
-                run_fire(&engine, fire, 0);
+                run_fire(&engine, fire);
             }
         }
         if procs.due(now) && engine.proactive.wants_process_table() {
