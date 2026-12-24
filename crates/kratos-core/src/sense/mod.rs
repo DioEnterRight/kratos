@@ -93,13 +93,15 @@ impl SenseConfig {
         Ok(())
     }
 
-    /// Parse what was asked for one key. Volume takes `0.4` or `40` (percent).
+    /// Parse what was asked for one key. Volume takes percent (`40`, `40%`, `1`)
+    /// or a fraction written with a decimal point (`0.4`, `1.0`).
     pub fn value_for(key: &str, text: &str) -> std::result::Result<SenseValue, String> {
         let t = text.trim().trim_end_matches('%').trim().to_ascii_lowercase();
         match key {
             "sound_volume" => {
                 let n: f32 = t.parse().map_err(|_| "`sound_volume` takes a number from 0 to 100".to_string())?;
-                let n = if n > 1.0 { n / 100.0 } else { n };
+                let fraction = n <= 1.0 && t.contains('.') && !text.contains('%');
+                let n = if fraction { n } else { n / 100.0 };
                 Ok(SenseValue::Volume(n.clamp(0.0, 1.0)))
             }
             "away_after_mins" => {
@@ -171,6 +173,15 @@ mod tests {
         assert!(SenseConfig::value_for("sounds", "loud").is_err());
         assert!(SenseConfig::value_for("nope", "on").is_err());
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn one_percent_is_not_full_volume() {
+        for (text, volume) in
+            [("1%", 0.01), ("1", 0.01), ("0.5%", 0.005), ("40", 0.4), ("0.4", 0.4), ("1.0", 1.0), ("100", 1.0), ("0", 0.0)]
+        {
+            assert_eq!(SenseConfig::value_for("sound_volume", text), Ok(SenseValue::Volume(volume)), "{text}");
+        }
     }
 
     #[test]

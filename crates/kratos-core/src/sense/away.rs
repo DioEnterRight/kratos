@@ -28,7 +28,9 @@ impl AwayTracker {
     /// Input came back after `idle_secs` without any.
     pub fn returned(&mut self, idle_secs: i64, now: i64, at_least_secs: i64) -> Option<i64> {
         // typing the password on the lock screen is not yet "back"
-        if self.locked_at.is_some() {
+        if let Some(locked) = self.locked_at.as_mut() {
+            // Windows locked by itself after a while: the absence began with the last input
+            *locked = (*locked).min(now.saturating_sub(idle_secs));
             return None;
         }
         self.accept(now.saturating_sub(idle_secs), now, at_least_secs)
@@ -122,6 +124,14 @@ mod tests {
         assert_eq!(t.unlocked(1_905, 600), Some(1_000));
         assert_eq!(t.returned(900, 1_910, 600), None, "same return");
         assert_eq!(t.returned(700, 10_000, 600), Some(9_300));
+    }
+
+    #[test]
+    fn an_automatic_lock_does_not_shorten_the_absence() {
+        let mut t = AwayTracker::default();
+        t.locked(1_480); // eight idle minutes after the last input at 1_000
+        assert_eq!(t.returned(780, 1_780, 600), None);
+        assert_eq!(t.unlocked(1_785, 600), Some(1_000));
     }
 
     #[test]

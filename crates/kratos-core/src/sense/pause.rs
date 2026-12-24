@@ -156,7 +156,7 @@ pub fn merge(notices: &[Notice]) -> Option<Notice> {
     }
     if notices.len() > 2 {
         let more = notices.len() - 2;
-        text.push_str(&format!(" {more} more in Activity."));
+        text.push_str(&format!(" {more} more in the feed."));
     }
     Some(Notice { text, urgency: notices.iter().map(|n| n.urgency).max().unwrap_or(first.urgency), speak: notices.iter().any(|n| n.speak) })
 }
@@ -239,7 +239,7 @@ mod tests {
         assert_eq!(g.len(), 4, "the repeat was not queued");
         let (out, _) = g.poll(10, Signals { idle_ms: PAUSE_MS, ..Signals::default() }).unwrap();
         let one = merge(&out).unwrap();
-        assert_eq!(one.text, "Meeting in 10 minutes. Also: Build finished. 2 more in Activity.");
+        assert_eq!(one.text, "Meeting in 10 minutes. Also: Build finished. 2 more in the feed.");
         assert_eq!(one.urgency, Urgency::High);
         assert!(merge(&[]).is_none());
     }

@@ -135,6 +135,9 @@ pub const WORKING_AFTER_MS: u64 = 900;
 /// "Done" waits this long so a spoken reply can cancel it.
 pub const DONE_AFTER_MS: u64 = 350;
 
+/// Feed titles of a turn that was called off: it ends in Idle too, but nothing is done.
+const CALLED_OFF: [&str; 4] = ["Cancelled", "Confirmation unavailable", "STOP", "Stop"];
+
 /// Turns the event stream into cues.
 #[derive(Debug, Default)]
 pub struct CueMapper {
@@ -174,8 +177,8 @@ impl CueMapper {
                         play(Cue::Working, WORKING_AFTER_MS)
                     }
                     AssistantMode::Idle => {
-                        let done = std::mem::take(&mut self.executed) && !std::mem::take(&mut self.failed);
-                        if done {
+                        let (executed, failed) = (std::mem::take(&mut self.executed), std::mem::take(&mut self.failed));
+                        if executed && !failed {
                             play(Cue::Done, DONE_AFTER_MS)
                         } else {
                             Some(Heard::Hush)
@@ -192,6 +195,7 @@ impl CueMapper {
                 match entry.kind {
                     FeedKind::Error => self.failed = true,
                     FeedKind::Result => self.failed = false,
+                    FeedKind::Safety if CALLED_OFF.contains(&entry.title.as_str()) => self.executed = false,
                     _ => {}
                 }
                 None
@@ -293,6 +297,32 @@ mod tests {
         let _ = mode(&mut m, AssistantMode::Executing);
         assert_eq!(mode(&mut m, AssistantMode::Speaking), Some(Heard::Hush));
         assert_eq!(mode(&mut m, AssistantMode::Idle), Some(Heard::Hush));
+    }
+
+    #[test]
+    fn a_declined_card_and_a_stopped_task_are_not_done() {
+        let safety = |title: &str| KratosEvent::Feed {
+            entry: crate::events::FeedEntry {
+                kind: FeedKind::Safety,
+                title: title.into(),
+                detail: String::new(),
+                ok: Some(true),
+                elapsed_ms: None,
+                at_unix_ms: 0,
+            },
+        };
+        for title in ["Cancelled", "STOP", "Stop"] {
+            let mut m = CueMapper::default();
+            let _ = mode(&mut m, AssistantMode::Executing);
+            m.observe(&safety(title));
+            assert_eq!(mode(&mut m, AssistantMode::Idle), Some(Heard::Hush), "{title}");
+        }
+        // an approved card goes on and is done
+        let mut m = CueMapper::default();
+        let _ = mode(&mut m, AssistantMode::Executing);
+        m.observe(&KratosEvent::Confirm { pending: None });
+        m.observe(&safety("CONFIRMED"));
+        assert_eq!(mode(&mut m, AssistantMode::Idle), Some(Heard::Play { cue: Cue::Done, after_ms: DONE_AFTER_MS }));
     }
 
     #[test]

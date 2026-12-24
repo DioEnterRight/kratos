@@ -607,6 +607,7 @@ mod tests {
         assert_eq!(AssistantMode::parse("nonsense"), None);
         let codes: Vec<f32> = AssistantMode::ALL.iter().map(|m| m.code()).collect();
         let mut unique = codes.clone();
+        unique.sort_by(f32::total_cmp);
         unique.dedup();
         assert_eq!(codes.len(), unique.len());
         assert_eq!(AssistantMode::Halted.code(), 4.0);

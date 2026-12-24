@@ -21,7 +21,8 @@ const FILLER: &[&str] =
 pub fn normalize(text: &str) -> Option<String> {
     let lowered = text.to_lowercase();
     let words: Vec<&str> = lowered
-        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '.') || ('\u{0900}'..='\u{097F}').contains(&c)))
+        // Hindi vowel signs are part of a word; the danda (U+0964, U+0965) ends a sentence
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '.' | '\u{0900}'..='\u{0963}' | '\u{0966}'..='\u{097F}')))
         .map(|w| w.trim_matches('.'))
         .filter(|w| !w.is_empty() && !FILLER.contains(w))
         .collect();
@@ -76,10 +77,11 @@ pub enum Answer {
 /// "call it morning setup", "isko subah wala bolo", "no thanks". A bare "yes"
 /// or anything else is not an answer: the phrase has to be chosen.
 pub fn answer(text: &str) -> Option<Answer> {
-    let t = text.trim().to_lowercase();
-    let t = t.trim_end_matches(['.', '!', '?']);
-    let t = t.trim_start_matches("kratos").trim_start_matches([',', ' ']);
-    let t = ["yes ", "yes, ", "ok ", "okay ", "sure ", "haan ", "ha "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
+    // transcripts write "Okay, call it …" and "No, thanks."
+    let t = text.to_lowercase().replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = t.trim_end_matches(['.', '!', '?', '।']);
+    let t = t.trim_start_matches("kratos").trim_start();
+    let t = ["yes ", "ok ", "okay ", "sure ", "haan ", "ha "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
     if matches!(
         t,
         "no" | "no thanks"
@@ -96,16 +98,15 @@ pub fn answer(text: &str) -> Option<Answer> {
     ) {
         return Some(Answer::No);
     }
-    let name = ["call it ", "call that ", "call this ", "name it ", "name that ", "save it as ", "save that as ", "iska naam ", "isko "]
-        .iter()
-        .find_map(|p| {
-            let rest = t.strip_prefix(p)?;
-            match *p {
-                "iska naam " => ["rakho", "rakh do", "rakhdo"].iter().find_map(|s| rest.strip_suffix(s)),
-                "isko " => ["bolo", "bulao", "naam do"].iter().find_map(|s| rest.strip_suffix(s)),
-                _ => Some(rest),
-            }
-        })?;
+    // not "call this …" or "call that …": those ask for a phone call
+    let name = ["call it ", "name it ", "name that ", "save it as ", "save that as ", "iska naam ", "isko "].iter().find_map(|p| {
+        let rest = t.strip_prefix(p)?;
+        match *p {
+            "iska naam " => ["rakho", "rakh do", "rakhdo"].iter().find_map(|s| rest.strip_suffix(s)),
+            "isko " => ["bolo", "bulao", "naam do"].iter().find_map(|s| rest.strip_suffix(s)),
+            _ => Some(rest),
+        }
+    })?;
     let name = name.trim().trim_matches(['"', '\'']).trim();
     let words = name.split_whitespace().count();
     (name.chars().count() >= 2 && name.chars().count() <= 40 && words <= 5).then(|| Answer::Name(name.to_string()))
@@ -122,6 +123,7 @@ mod tests {
         assert_eq!(a, "open youtube and play lofi");
         assert_eq!(normalize("open chrome please"), None, "two words need no shortcut");
         assert!(normalize("यूट्यूब पर गाना चलाओ").is_some());
+        assert_eq!(normalize("यूट्यूब पर गाना चलाओ।"), normalize("यूट्यूब पर गाना चलाओ"));
     }
 
     #[test]
@@ -155,10 +157,14 @@ mod tests {
         assert_eq!(answer("yes call it \"study time\""), name("study time"));
         assert_eq!(answer("iska naam subah wala rakho"), name("subah wala"));
         assert_eq!(answer("isko kaam shuru bolo"), name("kaam shuru"));
-        for no in ["no", "No thanks.", "nahi", "rehne do"] {
+        assert_eq!(answer("Okay, call it morning setup."), name("morning setup"));
+        assert_eq!(answer("Kratos, haan, call it study time"), name("study time"));
+        for no in ["no", "No, thanks.", "No thanks.", "nahi", "rehne do"] {
             assert_eq!(answer(no), Some(Answer::No), "{no}");
         }
-        for other in ["yes", "open chrome", "isko delete karo", "call it", "no open the other one"] {
+        for other in
+            ["yes", "open chrome", "isko delete karo", "call it", "no open the other one", "call this number", "call that restaurant back"]
+        {
             assert_eq!(answer(other), None, "{other}");
         }
     }
