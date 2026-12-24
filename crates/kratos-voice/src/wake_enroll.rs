@@ -9,7 +9,8 @@ use crate::enroll::{TakeEvent, TakeRecorder};
 use crate::speaker::RATE;
 use crate::wake::{assess_wake_take, WakeModel, WakeTakeQuality, WAKE_TAKES};
 use kratos_core::voicelock::{EnrollPhase, EnrollStep, VoiceLockView};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -33,11 +34,18 @@ pub struct WakeEnrollFlow {
     pub index: usize,
     takes: Vec<Vec<f32>>,
     recorder: Option<TakeRecorder>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl WakeEnrollFlow {
     pub fn new(phrase: &str) -> Self {
-        Self { phrase: phrase.trim().to_string(), index: 0, takes: Vec::with_capacity(WAKE_TAKES), recorder: None }
+        Self {
+            phrase: phrase.trim().to_string(),
+            index: 0,
+            takes: Vec::with_capacity(WAKE_TAKES),
+            recorder: None,
+            cancelled: Arc::default(),
+        }
     }
 
     pub fn recording(&self) -> bool {
@@ -54,6 +62,7 @@ impl WakeEnrollFlow {
             t.fill(0.0);
         }
         self.takes.clear();
+        // the recorder overwrites its audio when it is dropped
         self.recorder = None;
     }
 
@@ -75,12 +84,14 @@ impl WakeEnrollFlow {
                 Some(rec) => self.take_done(rec, sink),
                 None => true,
             },
-            EnrollStep::Cancel => {
-                self.discard();
-                sink(WakeEnrollUpdate::View(self.view(EnrollPhase::Cancelled, "Wake word not set up.", false)));
-                false
-            }
+            EnrollStep::Cancel => self.cancel(sink),
         }
+    }
+
+    fn cancel(&mut self, sink: &WakeEnrollSink) -> bool {
+        self.discard();
+        sink(WakeEnrollUpdate::View(self.view(EnrollPhase::Cancelled, "Wake word not set up.", false)));
+        false
     }
 
     /// Captured 16 kHz audio. Returns false when the enrollment is over.
@@ -111,6 +122,9 @@ impl WakeEnrollFlow {
         sink(WakeEnrollUpdate::View(self.view(EnrollPhase::Training, "Building your wake word… (stays on this PC)", true)));
         let result = WakeModel::train(&self.phrase, &self.takes);
         self.discard();
+        if self.cancelled.load(Ordering::SeqCst) {
+            return self.cancel(sink);
+        }
         match result {
             Ok(model) => sink(WakeEnrollUpdate::Trained(Box::new(model))),
             Err(e) => {
@@ -126,6 +140,8 @@ impl WakeEnrollFlow {
 /// Dropping it cancels the enrollment and releases the microphone.
 pub struct WakeEnrollmentSession {
     tx: Sender<EnrollStep>,
+    /// Set together with [`EnrollStep::Cancel`]: training does not read the channel.
+    cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -133,59 +149,64 @@ impl WakeEnrollmentSession {
     /// Open `input_device` (substring; `None` = default) and ask for the first take of `phrase`.
     pub fn start(input_device: Option<String>, phrase: &str, sink: WakeEnrollSink) -> Result<Self, String> {
         let (tx, rx) = channel::<EnrollStep>();
-        let phrase = phrase.to_string();
+        let flow = WakeEnrollFlow::new(phrase);
+        let cancelled = flow.cancelled.clone();
         let thread = std::thread::Builder::new()
             .name("kratos-wake-enroll".into())
             .spawn(move || {
-                let mut flow = WakeEnrollFlow::new(&phrase);
-                let capture = match audio::start_capture(input_device.as_deref()) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        sink(WakeEnrollUpdate::View(flow.view(EnrollPhase::Failed, format!("Microphone unavailable: {e}"), false)));
-                        return;
-                    }
-                };
-                sink(WakeEnrollUpdate::View(flow.view(EnrollPhase::Ready, "", true)));
-                let mut downsampler = Downsampler::new(capture.sample_rate, RATE);
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(10)) {
-                        Ok(step) => {
-                            if !flow.command(step, &sink) {
-                                return;
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => {
-                            flow.discard();
-                            return;
-                        }
-                    }
-                    if capture.has_failed() {
-                        flow.discard();
-                        sink(WakeEnrollUpdate::View(flow.view(
-                            EnrollPhase::Failed,
-                            format!("Microphone lost: {}", capture.failure()),
-                            false,
-                        )));
-                        return;
-                    }
-                    while let Some((rate, data)) = capture.try_next_chunk() {
-                        if downsampler.from_rate() != rate {
-                            downsampler = Downsampler::new(rate, RATE);
-                        }
-                        let pcm = downsampler.process(&data);
-                        sink(WakeEnrollUpdate::Level(audio::meter(&data)));
-                        if !flow.audio(&pcm, &sink) {
-                            return;
-                        }
-                    }
-                }
+                Self::run(flow, input_device.as_deref(), &rx, &sink);
+                // the microphone is closed: the meter must not keep its last value
+                sink(WakeEnrollUpdate::Level(0.0));
             })
             .map_err(|e| format!("cannot start the wake word enrollment thread: {e}"))?;
-        Ok(Self { tx, thread: Some(thread) })
+        Ok(Self { tx, cancelled, thread: Some(thread) })
+    }
+
+    fn run(mut flow: WakeEnrollFlow, input_device: Option<&str>, rx: &Receiver<EnrollStep>, sink: &WakeEnrollSink) {
+        let capture = match audio::open_capture(input_device, false) {
+            Ok(c) => c,
+            Err(e) => {
+                sink(WakeEnrollUpdate::View(flow.view(EnrollPhase::Failed, format!("Microphone unavailable: {e}"), false)));
+                return;
+            }
+        };
+        sink(WakeEnrollUpdate::View(flow.view(EnrollPhase::Ready, capture.stand_in_note().unwrap_or_default(), true)));
+        let mut downsampler = Downsampler::new(capture.sample_rate, RATE);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(step) => {
+                    if !flow.command(step, sink) {
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    flow.discard();
+                    return;
+                }
+            }
+            if capture.has_failed() {
+                flow.discard();
+                sink(WakeEnrollUpdate::View(flow.view(EnrollPhase::Failed, format!("Microphone lost: {}", capture.failure()), false)));
+                return;
+            }
+            while let Some((rate, data)) = capture.try_next_chunk() {
+                if downsampler.from_rate() != rate {
+                    downsampler = Downsampler::new(rate, RATE);
+                }
+                let pcm = downsampler.process(&data);
+                sink(WakeEnrollUpdate::Level(audio::meter(&data)));
+                if !flow.audio(&pcm, sink) {
+                    return;
+                }
+            }
+        }
     }
 
     pub fn send(&self, step: EnrollStep) {
+        if matches!(step, EnrollStep::Cancel) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
         let _ = self.tx.send(step);
     }
 
@@ -196,7 +217,7 @@ impl WakeEnrollmentSession {
 
 impl Drop for WakeEnrollmentSession {
     fn drop(&mut self) {
-        let _ = self.tx.send(EnrollStep::Cancel);
+        self.send(EnrollStep::Cancel);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -255,6 +276,24 @@ mod tests {
         let model = log.iter().find_map(|u| if let WakeEnrollUpdate::Trained(m) = u { Some(m) } else { None }).expect("trained");
         assert_eq!(model.phrase, "KRATOS");
         assert_eq!(model.takes(), WAKE_TAKES);
+    }
+
+    #[test]
+    fn cancel_during_training_stores_nothing() {
+        let (sink, log) = collector();
+        let mut flow = WakeEnrollFlow::new("KRATOS");
+        for (i, take) in keyword_takes().iter().enumerate() {
+            if i + 1 == WAKE_TAKES {
+                // CANCEL pressed while the last take is being trained
+                flow.cancelled.store(true, Ordering::SeqCst);
+            }
+            flow.command(EnrollStep::Record, &sink);
+            feed(&mut flow, &sink, take);
+        }
+        let log = log.lock().unwrap();
+        assert!(log.iter().any(|u| matches!(u, WakeEnrollUpdate::View(v) if v.phase == EnrollPhase::Training)));
+        assert!(!log.iter().any(|u| matches!(u, WakeEnrollUpdate::Trained(_))));
+        assert!(matches!(log.last(), Some(WakeEnrollUpdate::View(v)) if v.phase == EnrollPhase::Cancelled));
     }
 
     #[test]
