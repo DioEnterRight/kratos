@@ -2119,6 +2119,8 @@ mod tests {
             // a trigger word may still name a capability for the model
             assert!(!is_reflex(&intent), "{said}: {intent:?}");
         }
+        // the one local answer to this is to call a shutdown off, never to start one
+        assert_eq!(p("don't restart the computer"), Intent::Capability { id: "power_controls", args: json!({ "op": "cancel_shutdown" }) });
     }
 
     #[test]
