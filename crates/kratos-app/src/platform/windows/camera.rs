@@ -14,8 +14,11 @@
 /// Native camera modes larger than this are skipped when a smaller one exists:
 /// conversion stays cheap and frames stay small enough for the vision paths.
 pub(super) const MAX_CAPTURE_SIZE: (u32, u32) = (1280, 720);
-/// Frames per request (bounds memory: 30 × 1280×720 RGB ≈ 80 MB worst case).
-pub(super) const MAX_FRAMES: u32 = 30;
+/// Frames per request. The gesture scan needs a smooth series for its whole time.
+pub(super) const MAX_FRAMES: u32 = 120;
+/// Pixels one request may keep in all: 30 frames of 1280×720, about 80 MB of
+/// RGB. Frames that would take more are kept smaller ([`shrink_step`]).
+const MAX_TOTAL_PIXELS: u64 = 30 * 1280 * 720;
 /// Longest spacing between kept frames.
 pub(super) const MAX_INTERVAL_MS: u64 = 5_000;
 /// Longest total capture window (first to last kept frame).
@@ -28,15 +31,40 @@ const WARMUP_MAX_FRAMES: u32 = 45;
 /// Modes at or above this rate count as smooth when choosing a format.
 const SMOOTH_FPS: f32 = 14.5;
 
-/// Frames and spacing actually used: at least one frame, bounded memory and a
-/// bounded capture window.
+/// Frames and spacing actually used: at least one frame, a bounded number of
+/// them and a bounded capture window. When frames are cut, the spacing grows,
+/// so the camera is watched for as long as the caller announced.
 pub(super) fn capture_plan(frames: u32, interval_ms: u64) -> (u32, u64) {
-    let frames = frames.clamp(1, MAX_FRAMES);
-    let mut interval = interval_ms.min(MAX_INTERVAL_MS);
+    let asked = frames.max(1);
+    let frames = asked.min(MAX_FRAMES);
+    let mut interval = interval_ms;
+    if asked > frames {
+        interval = interval.saturating_mul(u64::from(asked - 1)) / u64::from(frames - 1);
+    }
+    interval = interval.min(MAX_INTERVAL_MS);
     if frames > 1 && interval.saturating_mul(u64::from(frames - 1)) > MAX_WINDOW_MS {
         interval = MAX_WINDOW_MS / u64::from(frames - 1);
     }
     (frames, interval)
+}
+
+/// Keep every n-th pixel of a `width`×`height` frame (n = 1: all of them), so
+/// that `frames` of them stay within [`MAX_TOTAL_PIXELS`].
+pub(super) fn shrink_step(width: u32, height: u32, frames: u32) -> u32 {
+    let room = (MAX_TOTAL_PIXELS / u64::from(frames.max(1))).max(1);
+    let fits = |step: u32| u64::from(width.div_ceil(step)) * u64::from(height.div_ceil(step)) <= room;
+    (1..=64).find(|step| fits(*step)).unwrap_or(64)
+}
+
+/// `rgb` with every `step`-th pixel of every `step`-th row: (width, height, pixels).
+pub(super) fn shrink(width: u32, height: u32, rgb: Vec<u8>, step: u32) -> (u32, u32, Vec<u8>) {
+    if step <= 1 || width == 0 {
+        return (width, height, rgb);
+    }
+    let step = step as usize;
+    let small =
+        rgb.chunks_exact(width as usize * 3).step_by(step).flat_map(|row| row.chunks_exact(3).step_by(step)).flatten().copied().collect();
+    (width.div_ceil(step as u32), height.div_ceil(step as u32), small)
 }
 
 /// How long a caller waits: device start-up and warm-up, the capture window,
@@ -194,6 +222,7 @@ mod imp {
     use super::*;
     use kratos_actions::CameraFrame;
     use kratos_core::{KratosError, Result};
+    use std::sync::mpsc;
     use std::time::{Duration, Instant};
     use windows::core::{Interface, PWSTR};
     use windows::Win32::Media::MediaFoundation::{
@@ -318,6 +347,55 @@ mod imp {
         }
     }
 
+    /// Shuts the camera down when it is still open at `limit`. A driver that
+    /// stops delivering would otherwise hold `ReadSample`, and with it the open
+    /// device, for ever. Dropping the guard ends the watch.
+    struct Watchdog {
+        done: Option<mpsc::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    struct Watched(IMFMediaSource);
+
+    // SAFETY: Media Foundation sources may be called from any thread of the
+    // multithreaded apartment; the watchdog thread enters it first.
+    unsafe impl Send for Watched {}
+
+    impl Watched {
+        fn shut_down(&self) {
+            // SAFETY: documented to be callable at any time; pending reads then fail.
+            let _ = unsafe { self.0.Shutdown() };
+        }
+    }
+
+    impl Watchdog {
+        fn start(source: &IMFMediaSource, limit: Duration) -> Result<Self> {
+            let (done, ended) = mpsc::channel::<()>();
+            let watched = Watched(source.clone());
+            let thread = std::thread::Builder::new()
+                .name("kratos-camera-watch".into())
+                .spawn(move || {
+                    let _apartment = enter_mta();
+                    let watched = watched;
+                    if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+                        tracing::warn!("the camera stopped delivering frames; it is shut down");
+                        watched.shut_down();
+                    }
+                })
+                .map_err(|e| KratosError::Backend(format!("could not watch over the camera: {e}")))?;
+            Ok(Self { done: Some(done), thread: Some(thread) })
+        }
+    }
+
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.done = None;
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     struct FrameFormat {
         width: u32,
@@ -331,6 +409,8 @@ mod imp {
     }
 
     pub(super) fn capture(index: u32, frames: u32, interval_ms: u64) -> Result<Vec<CameraFrame>> {
+        // everything ends a little before the caller stops waiting
+        let deadline = Instant::now() + capture_timeout(frames, interval_ms).saturating_sub(Duration::from_secs(2));
         let _mf = MediaFoundation::start()?;
         let devices = Devices::enumerate()?;
         if devices.count == 0 {
@@ -344,12 +424,14 @@ mod imp {
         // SAFETY: activates the device object; `OpenCamera` shuts it down.
         let source: IMFMediaSource = unsafe { activate.ActivateObject() }.map_err(fault("opening the camera"))?;
         let camera = OpenCamera { activate, source };
+        let watchdog = Watchdog::start(&camera.source, deadline.saturating_duration_since(Instant::now()))?;
         let kept = {
             let reader = open_reader(&camera.source)?;
             let format = configure_rgb32(&reader)?;
-            read_frames(&reader, format, frames, interval_ms)?
+            read_frames(&reader, format, frames, interval_ms, deadline)?
             // The reader is released here, before the source shuts down.
         };
+        drop(watchdog);
         drop(camera);
         drop(devices);
         Ok(kept)
@@ -437,20 +519,30 @@ mod imp {
         Ok(FrameFormat { width, height, stride })
     }
 
-    fn read_frames(reader: &IMFSourceReader, mut format: FrameFormat, frames: u32, interval_ms: u64) -> Result<Vec<CameraFrame>> {
-        let (frames, interval_ms) = capture_plan(frames, interval_ms);
+    fn read_frames(
+        reader: &IMFSourceReader,
+        mut format: FrameFormat,
+        frames: u32,
+        interval_ms: u64,
+        deadline: Instant,
+    ) -> Result<Vec<CameraFrame>> {
         let interval = Duration::from_millis(interval_ms);
-        let budget = capture_timeout(frames, interval_ms).saturating_sub(Duration::from_secs(2));
         let started = Instant::now();
         let mut warmup_seen = 0u32;
         let mut next_due: Option<Instant> = None;
         let mut kept = Vec::with_capacity(frames as usize);
-        while kept.len() < frames as usize && started.elapsed() < budget {
+        while kept.len() < frames as usize && Instant::now() < deadline {
             let mut flags = 0u32;
             let mut sample: Option<IMFSample> = None;
             // SAFETY: out-pointers to locals; synchronous read of the selected stream.
-            unsafe { reader.ReadSample(STREAM, 0, None, Some(&mut flags as *mut u32), None, Some(&mut sample as *mut Option<IMFSample>)) }
-                .map_err(fault("reading a camera frame"))?;
+            let read = unsafe {
+                reader.ReadSample(STREAM, 0, None, Some(&mut flags as *mut u32), None, Some(&mut sample as *mut Option<IMFSample>))
+            };
+            if read.is_err() && Instant::now() >= deadline {
+                // the watchdog ended a read that never came back
+                break;
+            }
+            read.map_err(fault("reading a camera frame"))?;
             let flags = flags as i32;
             if flags & MF_SOURCE_READERF_ERROR.0 != 0 {
                 return Err(KratosError::Backend("the camera stream reported an error".into()));
@@ -472,7 +564,9 @@ mod imp {
             if next_due.is_some_and(|due| now < due) {
                 continue;
             }
-            kept.push(convert_sample(&sample, format)?);
+            let CameraFrame { width, height, rgb } = convert_sample(&sample, format)?;
+            let (width, height, rgb) = shrink(width, height, rgb, shrink_step(width, height, frames));
+            kept.push(CameraFrame { width, height, rgb });
             next_due = Some(now + interval);
         }
         if kept.is_empty() {
@@ -549,12 +643,33 @@ mod tests {
     fn plans_bounded_captures() {
         assert_eq!(capture_plan(0, 100), (1, 100));
         assert_eq!(capture_plan(6, 400), (6, 400));
-        assert_eq!(capture_plan(500, 100), (MAX_FRAMES, 100));
+        let covered = |(frames, interval): (u32, u64)| interval * u64::from(frames - 1);
+        // the default gesture scan (3 s) as asked; longer series keep their length with fewer frames
+        assert_eq!(capture_plan(46, 66), (46, 66));
+        for (frames, interval) in [(152, 66), (500, 100)] {
+            let plan = capture_plan(frames, interval);
+            assert_eq!(plan.0, MAX_FRAMES);
+            assert!(covered(plan) + u64::from(MAX_FRAMES) >= interval * u64::from(frames - 1), "{plan:?}");
+        }
         assert_eq!(capture_plan(3, 60_000), (3, MAX_INTERVAL_MS));
         let (frames, interval) = capture_plan(30, 5_000);
         assert!(interval * u64::from(frames - 1) <= MAX_WINDOW_MS);
         assert!(capture_timeout(6, 400) > Duration::from_millis(15_000 + 2_000));
         assert!(capture_timeout(u32::MAX, u64::MAX) >= Duration::from_secs(15));
+    }
+
+    #[test]
+    fn kept_frames_stay_within_the_memory_limit() {
+        assert_eq!(shrink_step(1280, 720, 30), 1);
+        assert_eq!(shrink_step(1920, 1080, 4), 1, "a few stills keep their detail");
+        for (w, h, frames) in [(1280, 720, 46), (1920, 1080, 30), (3840, 2160, MAX_FRAMES)] {
+            let step = shrink_step(w, h, frames);
+            assert!(u64::from(w.div_ceil(step)) * u64::from(h.div_ceil(step)) * u64::from(frames) <= MAX_TOTAL_PIXELS, "{w}x{h}: {step}");
+        }
+        // 3×3 pixels numbered 0..9, every second one of every second row
+        let rgb: Vec<u8> = (0..9u8).flat_map(|i| [i, i, i]).collect();
+        assert_eq!(shrink(3, 3, rgb.clone(), 2), (2, 2, vec![0, 0, 0, 2, 2, 2, 6, 6, 6, 8, 8, 8]));
+        assert_eq!(shrink(3, 3, rgb.clone(), 1), (3, 3, rgb));
     }
 
     #[test]
