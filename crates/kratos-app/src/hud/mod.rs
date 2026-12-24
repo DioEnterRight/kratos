@@ -1884,6 +1884,11 @@ mod tests {
         if let Some(m) = hindi.memory.as_mut() {
             m.items[0].content = "\u{938}\u{941}\u{92c}\u{939} \u{91b}\u{94b}\u{91f}\u{947} \u{91c}\u{935}\u{93e}\u{92c} \u{92a}\u{938}\u{902}\u{926} \u{939}\u{948}\u{902}".into();
         }
+        let mut pairing = fx::empty();
+        if let Some(view) = pairing.phone.as_mut() {
+            view.pairing = Some(fx::code(290));
+        }
+        shot("pairing", normal, pairing, Section::Phone, false, none);
         shot("devanagari", normal, hindi, Section::Memory, false, none);
         // the far end of the long sections, where the More rows are
         for section in [Section::General, Section::Voice, Section::Routines, Section::Appearance, Section::Accounts] {

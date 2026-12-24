@@ -432,6 +432,9 @@ impl KratosRuntime {
         if key == "safety.confirm_destructive" && value.as_bool() != Some(true) {
             return Err("Turning confirmations off needs your hold.".into());
         }
+        if key == "sense.clipboard_guard" && value.as_bool() != Some(true) {
+            return Err("Turning the clipboard guard off needs your hold.".into());
+        }
         if key == "voice.voice_mode" && value.as_str() == Some("wake_word") && !crate::wakeword::exists() {
             return Err("Record your wake phrase first.".into());
         }

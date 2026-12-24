@@ -817,6 +817,10 @@ pub const SETTINGS: &[Setting] = &[
     next_start("general.speak_on_start", ON),
     restart("weather.place", SettingKind::Name { max: 80 }),
     live("hud.pace", SettingKind::Choice(&crate::config::PACES)),
+    live("sense.sounds", ON),
+    live("sense.sound_volume", SettingKind::Float { min: 0.0, max: 1.0 }),
+    live("sense.etas", ON),
+    live("sense.habit_offers", ON),
     // Voice
     live("voice.enabled", ON),
     live("voice.voice_mode", SettingKind::Choice(&VOICE_MODES)),
@@ -892,10 +896,13 @@ pub const SETTINGS: &[Setting] = &[
     live("proactive.alert_process", ON),
     live("proactive.alert_heartbeat", ON),
     live("proactive.alert_routine", ON),
+    live("sense.natural_pause", ON),
+    live("sense.away_card", ON),
     // Phone
     live("phone.port", SettingKind::Int { min: 1, max: 65535 }),
     // Privacy and safety
     live("safety.confirm_destructive", ON),
+    live("sense.clipboard_guard", ON),
     live("general.activity_log", ON),
     restart("chronos.enabled", ON),
     next_start("hud.lock_on_start", ON),

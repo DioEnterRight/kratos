@@ -680,12 +680,12 @@ impl Hub {
                 let name = catalog::find(&s.cfg.name).map(|e| e.name.to_string()).unwrap_or_else(|| s.cfg.name.clone());
                 let needs = if s.cfg.is_http() {
                     if s.cfg.token_secret.is_empty() {
-                        "OAuth sign-in if asked".to_string()
+                        "you to sign in".to_string()
                     } else {
-                        format!("token {}", s.cfg.token_secret)
+                        format!("the token {}", s.cfg.token_secret)
                     }
                 } else {
-                    format!("local command `{}`", s.cfg.command)
+                    format!("`{}` installed", s.cfg.command)
                 };
                 items.push(ConnectorStatus {
                     id: s.cfg.name.clone(),

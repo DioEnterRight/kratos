@@ -4,11 +4,13 @@
 use super::layout::{self, Font, Frame, Measure, Placed, Screen};
 use super::rows::{id, Control, Do, Row, Target};
 use super::*;
+use crate::hud::state::{Effect, HudState};
 use kratos_core::connectors::{ConnState, ConnectorStatus, ConnectorsSnapshot};
 use kratos_core::memview::{MemoryItem, MemoryView};
-use kratos_core::phone::{PhoneRow, PhoneView};
+use kratos_core::phone::{PairingCode, PhoneCommand, PhoneRow, PhoneView};
 use kratos_core::proactive::{RoutineRowView, RoutinesView};
 use kratos_core::settings::{KeyStatus, LearningView, SettingsSnapshot, ACCOUNT_SLOTS};
+use kratos_core::{AssistantMode, KratosEvent};
 
 /// Fixed-pitch stand-in for the font: wider than the real faces on average.
 struct Mono(f32, f32);
@@ -55,6 +57,13 @@ pub(crate) fn panel() -> SettingsPanel {
     p
 }
 
+/// A pairing code as the phone link makes it, with `secs` left.
+pub(crate) fn code(secs: u64) -> PairingCode {
+    let link =
+        format!("kratos://pair?v=1&i=0123456789abcdef&k={}&p=47815&h=192.168.1.20,10.0.0.5,contoso-pc.local&n=CONTOSO-PC", "A".repeat(43));
+    PairingCode { link: SecretValue::new(link), expires_unix_ms: kratos_core::unix_ms() + secs * 1000 }
+}
+
 /// An ordinary day: a few keys, connectors, memories and routines.
 pub(crate) fn typical() -> SettingsPanel {
     let mut p = panel();
@@ -71,7 +80,12 @@ pub(crate) fn typical() -> SettingsPanel {
         kind: kind.into(),
         state,
         detail: String::new(),
-        needs: if tools == 0 { "a free Google client ID and secret".into() } else { String::new() },
+        needs: match id {
+            "google" => "a free Google client ID and secret",
+            "linear" | "notion" => "you to sign in",
+            _ => "",
+        }
+        .into(),
         tools,
     };
     p.connectors = Some(ConnectorsSnapshot {
@@ -245,7 +259,15 @@ pub(crate) fn stressed() -> SettingsPanel {
             .collect(),
         ..Default::default()
     });
-    p.phone = Some(PhoneView { enabled: true, listening: true, port: 47815, ..Default::default() });
+    p.phone = Some(PhoneView {
+        enabled: true,
+        listening: true,
+        port: 47815,
+        phones: vec![PhoneRow { id: "long".into(), name: "Phone of ".to_string() + &token, platform: "ios".into(), online: false }],
+        pairing: Some(code(290)),
+        error: Some("Port 47815 could not be opened. Close the program using it, or change the port.".into()),
+        ..Default::default()
+    });
     p.about = About { version: "0.2.5".into(), abilities: 53, plugins: 3, host: "CONTOSO-PC, Windows 11".into() };
     p
 }
@@ -340,7 +362,17 @@ fn every_section_fits_at_every_size_and_scale() {
                 for (a, b) in s.rows.iter().zip(s.rows.iter().skip(1)) {
                     assert!(b.rect.y + 0.5 >= a.rect.bottom(), "{at}: rows overlap");
                 }
+                // fields, steppers and switches all end on one line
+                let edge = s.column.right() - 12.0 * frame.unit;
                 for placed in &s.rows {
+                    let right = match rows[placed.row].control {
+                        Control::Field { .. } | Control::Multiline { .. } | Control::Stepper(_) => placed.frame.map(|f| f.right()),
+                        Control::Toggle(_) => placed.parts.first().map(|p| p.face.right()),
+                        _ => None,
+                    };
+                    if let Some(right) = right.filter(|_| s.column.w >= 520.0 * frame.unit) {
+                        assert!((right - edge).abs() < 1.0, "{at} {}: ends at {right}, not {edge}", rows[placed.row].label);
+                    }
                     check_row(&frame, &rows[placed.row], placed, &s.column, frame.unit, &at);
                 }
             }
@@ -567,6 +599,120 @@ fn typed_words_open_the_right_section() {
     assert_eq!(combo_label(true, false, true, false, "K").as_deref(), Some("Ctrl+Shift+K"));
     assert_eq!(combo_label(false, false, false, false, "K"), None);
     assert_eq!(combo_label(true, false, false, false, "Ctrl"), None);
+}
+
+fn phone_event(pairing: Option<PairingCode>, listening: bool) -> KratosEvent {
+    KratosEvent::Phone { view: Box::new(PhoneView { enabled: true, listening, port: 47815, pairing, ..Default::default() }), open: false }
+}
+
+fn phone_row(s: &HudState, name: &str) -> Option<Row> {
+    s.settings.rows().into_iter().find(|r| r.id == id(name))
+}
+
+/// The commands Settings sent to the runtime about the phone.
+fn phone_commands(s: &mut HudState) -> Vec<PhoneCommand> {
+    let sent = s.take_effects().into_iter();
+    sent.filter_map(|e| match e {
+        Effect::Command(HudCommand::Phone(c)) => Some(c),
+        _ => None,
+    })
+    .collect()
+}
+
+#[test]
+fn pairing_asks_for_a_code_draws_it_and_ends_it() {
+    let mut s = HudState::new(crate::link::HudInfo::default(), crate::hud::theme::Theme::ion(), true, AssistantMode::Idle);
+    s.open_settings_at(Some(Section::Phone));
+    assert_eq!(phone_commands(&mut s), [PhoneCommand::Open]);
+    s.apply(phone_event(None, true));
+    assert!(phone_row(&s, "phone.qr").is_none());
+
+    s.settings.click(SettingsHit::Row(id("phone.pair"), 0), 1.0);
+    s.drain_settings();
+    assert_eq!(phone_commands(&mut s), [PhoneCommand::Pair]);
+    let code = code(290);
+    s.apply(phone_event(Some(code.clone()), true));
+    assert_eq!(phone_row(&s, "phone.qr").unwrap().control, Control::Qr(code.link.expose().to_string()));
+    let row = phone_row(&s, "phone.pair").unwrap();
+    assert!(row.label.starts_with("Code expires in 4:"), "{}", row.label);
+    assert!(s.settings.animating(), "the clock keeps running");
+    s.settings.click(SettingsHit::Row(id("phone.pair"), 0), 2.0);
+    s.drain_settings();
+    assert_eq!(phone_commands(&mut s), [PhoneCommand::CopyLink]);
+
+    // a code that ran out is not drawn
+    s.apply(phone_event(Some(super::tests::code(0)), true));
+    assert!(phone_row(&s, "phone.qr").is_none());
+    assert_eq!(phone_row(&s, "phone.pair").unwrap().label, "Code expired, make a new one");
+
+    // leaving the section, or closing Settings, kills the code
+    s.apply(phone_event(Some(code.clone()), true));
+    s.settings.go(Section::Voice);
+    s.drain_settings();
+    assert_eq!(phone_commands(&mut s), [PhoneCommand::EndPairing]);
+    s.settings.go(Section::Phone);
+    s.drain_settings();
+    s.apply(phone_event(Some(code), true));
+    phone_commands(&mut s);
+    s.settings.hide();
+    s.drain_settings();
+    assert_eq!(phone_commands(&mut s), [PhoneCommand::EndPairing]);
+}
+
+#[test]
+fn a_phone_link_that_is_not_running_offers_no_dead_button() {
+    let mut p = panel();
+    p.go(Section::Phone);
+    p.apply_phone(PhoneView { enabled: true, listening: false, port: 47815, ..Default::default() }, false);
+    p.take();
+    let row = p.rows().into_iter().find(|r| r.id == id("phone.pair")).unwrap();
+    assert!(!row.enabled && !row.desc.is_empty());
+    p.click(SettingsHit::Row(row.id, 0), 1.0);
+    assert!(p.take().is_empty());
+}
+
+#[test]
+fn an_empty_section_says_so_and_offers_the_next_step() {
+    let mut p = empty();
+    for (section, name, words) in [
+        (Section::Accounts, "accounts.none", "No keys yet."),
+        (Section::Connectors, "connectors.none", "Nothing connected yet."),
+        (Section::Memory, "memory.empty", "Nothing learned yet."),
+        (Section::Routines, "routines.empty", "No routines yet."),
+        (Section::Phone, "phone.enabled", "No phone paired yet."),
+    ] {
+        p.go(section);
+        let rows = p.rows();
+        let row = rows.iter().find(|r| r.id == id(name)).unwrap_or_else(|| panic!("{} has no empty state", section.id()));
+        assert!(format!("{} {}", row.label, row.desc).contains(words), "{}: {row:?}", section.id());
+        assert!(rows.iter().all(|r| r.label != "Working"), "{} still says Working", section.id());
+    }
+    // the four examples go to the command field
+    p.go(Section::Routines);
+    p.take();
+    p.click(SettingsHit::Row(id("routines.empty"), 1), 1.0);
+    assert!(matches!(&p.take()[..], [.., PanelAction::Fill(text)] if text.starts_with("every day")));
+}
+
+#[test]
+fn connectors_say_what_they_need_and_wait_while_one_is_working() {
+    let mut p = typical();
+    p.go(Section::Connectors);
+    let row = |p: &SettingsPanel, name: &str| p.rows().into_iter().find(|r| r.id == id(name)).unwrap();
+    assert_eq!(row(&p, "connector.linear").desc, "Available. Needs you to sign in");
+    assert!(row(&p, "connector.github").enabled);
+    p.busy = true;
+    assert!(!row(&p, "connector.github").enabled, "a press would be ignored");
+}
+
+#[test]
+fn the_clipboard_guard_is_lowered_only_through_the_safety_gate() {
+    let mut p = panel();
+    p.go(Section::Privacy);
+    p.take();
+    assert!(p.on("sense.clipboard_guard"));
+    p.click(SettingsHit::Row(id("sense.clipboard_guard"), 0), 1.0);
+    assert_eq!(p.take(), [PanelAction::Command(HudCommand::SafetySwitch { key: "clipboard_guard".into(), on: false })]);
 }
 
 #[test]

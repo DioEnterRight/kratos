@@ -428,7 +428,7 @@ impl Paint<'_, '_> {
                     }
                 }
                 _ => {
-                    let look = if row.held(part.part) {
+                    let look = if row.dangerous(part.part) {
                         Look::Danger
                     } else if part.text.first().is_some_and(|t| t == "Save") || (row.primary && part.part == 0) {
                         Look::Primary
@@ -650,5 +650,30 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
         let y = s.column.y + (s.column.h - h) * (scroll / s.max_scroll).clamp(0.0, 1.0);
         let w = (3.0 * u).max(3.0);
         p.fill(Rect::new(s.column.right() + 6.0 * u, y, w, h), w * 0.5, rgba(PRIMARY, 0.08 * a));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast; the colours here are already linear light.
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let y = |c: Rgb| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] + 0.05;
+        (y(a) / y(b)).max(y(b) / y(a))
+    }
+
+    #[test]
+    fn every_text_colour_reads_on_the_sheet() {
+        for (name, color) in [
+            ("text", PRIMARY),
+            ("descriptions", SECONDARY),
+            ("placeholders and counters", FAINT),
+            ("errors", mix(DANGER, WHITE, 0.3)),
+            ("warnings", mix(WARN, WHITE, 0.2)),
+            ("saved", mix(GOOD, WHITE, 0.25)),
+        ] {
+            assert!(contrast(color, BACK) >= 4.5, "{name}: {:.1}", contrast(color, BACK));
+        }
     }
 }

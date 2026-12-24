@@ -147,6 +147,8 @@ pub struct Row {
     pub holds: u64,
     /// Bit `p` set = part `p` is a link, not a button.
     pub links: u64,
+    /// Bit `p` set = part `p` deletes with a press (its second one).
+    pub dangers: u64,
     /// Part 0 is the screen's main action.
     pub primary: bool,
     /// Read only: nothing here can be changed.
@@ -206,6 +208,7 @@ impl Row {
             act,
             holds: 0,
             links: 0,
+            dangers: 0,
             primary: false,
             quiet: false,
             note: None,
@@ -230,6 +233,16 @@ impl Row {
     fn hold(mut self, part: u8) -> Self {
         self.holds |= 1 << part.min(63);
         self
+    }
+
+    fn danger(mut self, part: u8, on: bool) -> Self {
+        self.dangers |= u64::from(on) << part.min(63);
+        self
+    }
+
+    /// Does part `part` delete something?
+    pub fn dangerous(&self, part: u8) -> bool {
+        part < 64 && (self.holds | self.dangers) & (1 << part) != 0
     }
 
     fn main(mut self) -> Self {
@@ -325,7 +338,7 @@ fn plain_route(route: &str) -> String {
 
 /// Words people type that the labels do not contain.
 fn keywords(row: u32) -> &'static str {
-    const WORDS: [(&str, &str); 14] = [
+    const WORDS: [(&str, &str); 18] = [
         ("general.hotkey", "shortcut hotkey open"),
         ("general.startup", "boot login autostart"),
         ("voice.ptt_hotkey", "shortcut hotkey push to talk ptt"),
@@ -340,6 +353,10 @@ fn keywords(row: u32) -> &'static str {
         ("gemini", "api key token password"),
         ("openai", "api key token password"),
         ("memory.wipe", "delete clear history"),
+        ("sense.sounds", "beep cue audio mute"),
+        ("sense.away_card", "summary back idle"),
+        ("sense.clipboard_guard", "copy paste payment wallet bank"),
+        ("phone.pair", "qr code scan link android iphone"),
     ];
     WORDS.iter().find(|(name, _)| id(name) == row).map_or("", |(_, w)| *w)
 }
@@ -579,6 +596,7 @@ impl Build<'_> {
         self.toggle("general.startup_briefing", "Morning briefing", "A short summary when KRATOS starts.");
         self.hotkey("general.hotkey", "Summon keys", "Opens KRATOS from anywhere.");
         self.text("general.honorific", "What to call you", "Used in spoken and written replies.", "No title");
+        self.toggle("sense.sounds", "Sounds", "Short cues for listening, done and needs you.");
         if PACE_ROW {
             self.choices(
                 "hud.pace",
@@ -593,6 +611,12 @@ impl Build<'_> {
             let greet = self.panel.on("general.greet_on_start");
             self.toggle_if(greet, "general.speak_on_start", "Say the greeting aloud", "Uses your chosen voice.");
             self.text("weather.place", "Weather location", "A city, or \u{201c}auto\u{201d}.", "Automatic");
+            if self.panel.on("sense.sounds") {
+                let volume: Vec<f64> = (0..=20).map(|i| round2(f64::from(i) * 0.05)).collect();
+                self.slider("sense.sound_volume", "Sound volume", "", &volume, false, |v| format!("{:.0}%", v * 100.0));
+            }
+            self.toggle("sense.etas", "Time estimates", "Says how long a task usually takes.");
+            self.toggle("sense.habit_offers", "Suggest short phrases", "Offers a phrase for something you ask often.");
         }
     }
 
@@ -1029,7 +1053,11 @@ impl Build<'_> {
             // the raw reason is under About, not in the list
             desc = "Not working. Try again, or see About.".into();
         } else if matches!(item.state, ConnState::Available | ConnState::NeedsSetup) && !item.needs.is_empty() {
-            desc.push_str(&format!(". Needs {}", item.needs));
+            if item.needs == "sign-in is optional" {
+                desc.push_str(". Sign-in is optional");
+            } else {
+                desc.push_str(&format!(". Needs {}", item.needs));
+            }
         }
         let mut buttons = vec![(label, act)];
         let removable = matches!(item.kind.as_str(), "stdio" | "http") || custom;
@@ -1040,7 +1068,8 @@ impl Build<'_> {
         if removable {
             row = row.hold(1);
         }
-        self.push(row);
+        // one request at a time: a press now would be ignored
+        self.push(row.dim(self.panel.busy));
     }
 
     fn connectors(&mut self) {
@@ -1084,6 +1113,10 @@ impl Build<'_> {
             for item in items {
                 self.connector(item);
             }
+        }
+        if !snapshot.items.iter().any(|c| c.kind == "catalog") {
+            self.push(Row::heading("connectors.available", "Available"));
+            self.push(Row::info("connectors.all", "", "Everything here is connected."));
         }
         if self.disclosed() {
             self.push(Row::heading("connectors.add", "Add a server"));
@@ -1153,7 +1186,8 @@ impl Build<'_> {
                     (pin, send(HudCommand::Memory(MemoryRequest::Pin { id: item.id, pinned: !item.pinned }))),
                     (forget, Do::Forget(item.id)),
                 ],
-            );
+            )
+            .danger(1, p.armed == Some(item.id));
             row.id = id(&format!("memory.{}", item.id));
             self.push(row);
         }
@@ -1235,14 +1269,12 @@ impl Build<'_> {
                         "every Monday at 10 open my calendar",
                         "every hour check the weather",
                     ];
-                    self.push(Row::info(
+                    self.push(Row::buttons(
                         "routines.empty",
                         "No routines yet.",
                         "Try \u{201c}every morning at 9 brief me\u{201d}, or pick one.",
+                        chips.map(|chip| (chip, Do::Fill(chip.into()))).to_vec(),
                     ));
-                    for (i, chip) in chips.iter().enumerate() {
-                        self.push(Row::buttons(&format!("routines.chip{i}"), "", "", vec![(chip, Do::Fill((*chip).into()))]));
-                    }
                 }
                 for r in &view.routines {
                     let next = r.next_run.as_ref().map_or_else(String::new, |t| format!(" Next {t}."));
@@ -1280,6 +1312,8 @@ impl Build<'_> {
                 .dim(!on),
             );
         }
+        self.toggle_if(on, "sense.natural_pause", "Wait for a pause", "Alerts hold until you stop typing. Critical ones never wait.");
+        self.toggle("sense.away_card", "While you were away", "One summary when you come back.");
         let shown = p.string("proactive.quiet_hours");
         let target = Target::Key("proactive.quiet_hours");
         let editing = p.editing(&target);
@@ -1348,9 +1382,11 @@ impl Build<'_> {
             Act::Parts(vec![send(HudCommand::Phone(PhoneCommand::Enable(!view.enabled)))]),
         ));
         if let Some(row) = self.rows.last_mut() {
-            // the headline says it once: the paired list below says the rest
-            if !view.enabled || view.phones.is_empty() {
-                row.desc = view.headline(now);
+            // said once: the paired list and the error say the rest
+            if !view.enabled {
+                row.desc = "Phone link is off. Turn it on to use your phone with this PC. Both need the same network.".into();
+            } else if view.error.is_none() && view.phones.is_empty() {
+                row.desc = format!("{}.", view.headline(now));
             }
             row.note = view.error.clone().map(|e| (Tone::Error, e));
         }
@@ -1363,7 +1399,7 @@ impl Build<'_> {
                     self.push(Row::buttons(
                         "phone.pair",
                         &clock,
-                        "Scan it with your phone\u{2019}s camera.",
+                        "Open KRATOS on your phone and scan the code. It works once.",
                         vec![
                             ("Copy link", send(HudCommand::Phone(PhoneCommand::CopyLink))),
                             ("Cancel", send(HudCommand::Phone(PhoneCommand::EndPairing))),
@@ -1372,9 +1408,15 @@ impl Build<'_> {
                 }
                 expired => {
                     let title = if expired.is_some() { "Code expired, make a new one" } else { "Add a phone" };
-                    self.push(
-                        Row::buttons("phone.pair", title, "", vec![("Pair a phone", send(HudCommand::Phone(PhoneCommand::Pair)))]).main(),
-                    );
+                    // without an open port there is nothing to pair with
+                    let desc = match (view.listening, &view.error) {
+                        (true, _) if expired.is_none() && view.phones.is_empty() => view.hint(now),
+                        (false, None) => "Starting the phone link.".into(),
+                        (false, Some(_)) => "Pairing works once the link is running.".into(),
+                        _ => String::new(),
+                    };
+                    let pair = vec![("Pair a phone", send(HudCommand::Phone(PhoneCommand::Pair)))];
+                    self.push(Row::buttons("phone.pair", title, &desc, pair).main().dim(!view.listening));
                 }
             }
         }
@@ -1460,6 +1502,13 @@ impl Build<'_> {
             "chronos.enabled",
             "Notice what I am working on",
             "Looks at what is in front right now to suggest help. The log above is separate.",
+        );
+        self.safety(
+            "sense.clipboard_guard",
+            "clipboard_guard",
+            p.on("sense.clipboard_guard"),
+            "Clipboard guard",
+            "Warns when a copied payment address is swapped. Nothing is stored. Turning it off takes a hold.",
         );
         if self.disclosed() {
             self.toggle("hud.lock_on_start", "Start locked", "Wake it with the keys or a click.");
