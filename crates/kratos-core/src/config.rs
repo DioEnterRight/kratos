@@ -24,6 +24,8 @@ pub struct KratosConfig {
     pub hud: HudConfig,
     pub orb: OrbConfig,
     pub persona: PersonaConfig,
+    /// Switches for rewind, receipts and the pointer trail: `[history]`.
+    pub history: crate::history::HistoryConfig,
     /// Proactive alerts, quiet hours and the heartbeat.
     pub proactive: crate::proactive::ProactiveConfig,
     /// Scheduled and event-triggered routines.
@@ -115,6 +117,15 @@ pub struct BrainConfig {
     pub provider: String,
     pub model: String,
     pub base_url: String,
+    /// Use a model served on this PC (Ollama) in the `auto` chain and as the
+    /// default fallback. Off: a local server is never contacted.
+    pub local_model: bool,
+    /// The Ollama model used when `local_model` is on and `model` is left at its
+    /// default. KRATOS never downloads it.
+    pub local_model_name: String,
+    /// A strong model for hard turns, "provider:model" or a model of
+    /// `provider`. Empty = none; used only when the owner sets it.
+    pub expert_model: String,
     pub api_key_env: String,
     pub api_key_credential: String,
     /// Optional fallback endpoint — e.g. local Ollama while Gemini is offline.
@@ -140,6 +151,9 @@ impl Default for BrainConfig {
             provider: "auto".into(),
             model: "llama3.2".into(),
             base_url: "http://127.0.0.1:11434/v1".into(),
+            local_model: false,
+            local_model_name: "qwen3.5:4b-q4_K_M".into(),
+            expert_model: String::new(),
             api_key_env: "KRATOS_API_KEY".into(),
             api_key_credential: "Kratos:api-key".into(),
             fallback_provider: "ollama".into(),
@@ -765,6 +779,7 @@ impl Default for KratosConfig {
             hud: HudConfig::default(),
             orb: OrbConfig::default(),
             persona: PersonaConfig::default(),
+            history: crate::history::HistoryConfig::default(),
             proactive: crate::proactive::ProactiveConfig::default(),
             routines: crate::proactive::RoutinesConfig::default(),
             sense: crate::sense::SenseConfig::default(),

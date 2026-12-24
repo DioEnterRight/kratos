@@ -138,6 +138,8 @@ pub struct CapabilityEngine {
     pub(crate) draw: draw::DrawState,
     /// Until when a shutdown or restart that KRATOS started can still be called off.
     pub(crate) power_due: Mutex<Option<Instant>>,
+    /// Rewind, pointing, desks, cloak and receipts.
+    pub signature: crate::signature::Signature,
 }
 
 /// Typed access to a JSON argument object.
@@ -353,6 +355,8 @@ impl CapabilityEngine {
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));
         let plans = crate::plans::PlanHub::new(ctx.config.resolved_memory_db(&ctx.config_path));
         let draw = draw::DrawState::new(&ctx.config.hud);
+        let signature = crate::signature::Signature::new(ctx.config.history);
+        crate::signature::pointing::attach(&signature.ears, &ctx.bus);
         let sense = crate::sense::Sense::new(ctx.config.sense.clone());
         Self {
             mind,
@@ -382,6 +386,7 @@ impl CapabilityEngine {
             phone_port: RwLock::new(None),
             confirm_destructive,
             draw,
+            signature,
         }
     }
 
@@ -564,7 +569,10 @@ impl CapabilityEngine {
             }
         }
         if id.trim() == kratos_core::autopilot::SETTINGS_TOOL {
-            return self.kratos_settings(&args, confirmed);
+            let mark = crate::signature::before(self, id.trim(), &args);
+            let out = self.kratos_settings(&args, confirmed);
+            crate::signature::after(self, mark, &args, &out);
+            return out;
         }
         let Some(cap) = crate::registry::find(id.trim()) else {
             return CapabilityOutcome::error(format!("Unknown capability `{id}`. Known ids: {}", crate::registry::ids().join(", ")));
@@ -597,6 +605,7 @@ impl CapabilityEngine {
         let watch = launching.and_then(|app| {
             self.ctx.hooks.watch_window(crate::verify::WindowExpect::for_app(&app), crate::verify::LAUNCH_DEADLINE).map(|w| (app, w))
         });
+        let mark = crate::signature::before(self, cap.id, &args);
         kratos_core::latency::mark(kratos_core::latency::Stage::ActionStart);
         let started = std::time::Instant::now();
         // "Stop" also ends a command, build or copy that is already running
@@ -662,6 +671,7 @@ impl CapabilityEngine {
                 }
             }
         }
+        crate::signature::after(self, mark, &args, &out);
         out
     }
 
@@ -706,6 +716,9 @@ impl CapabilityEngine {
             "iot_overlord" => web::iot(self, &a),
             "voice_matrix" => autonomy::voice_matrix(self, &a),
             "screen_processor" => desktop::screen(self, &a),
+            "macro_protocol" | "desktop_control" | "workspace_matrix" if crate::signature::is_op(id, &a) => {
+                crate::signature::run(self, id, &a, confirmed)
+            }
             "desktop_control" => desktop::desktop_control(self, &a, confirmed),
             "clipboard_control" => desktop::clipboard(self, &a),
             "file_controller" => knowledge::file_controller(self, &a, confirmed),

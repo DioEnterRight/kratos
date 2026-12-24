@@ -135,6 +135,7 @@ impl Driver for HookDriver<'_> {
             return Err(DriverError::Failed(format!("not pressing it: {why}")));
         }
         kratos_core::fence::check().map_err(|e| DriverError::Stopped(e.to_string()))?;
+        self.e.guard.check_guide().map_err(|e| DriverError::Stopped(e.to_string()))?;
         let reply = self.e.ctx.hooks.ui_act(&req).map_err(|e| DriverError::Failed(e.to_string()))?;
         if !reply.performed {
             let rect = if reply.rect[2] > 0 && reply.rect[3] > 0 { reply.rect } else { probe.rect };

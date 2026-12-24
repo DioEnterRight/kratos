@@ -105,6 +105,16 @@ impl UplinkLock {
         }
     }
 
+    /// Platform recognizer route: the microphone is closing, so the utterance
+    /// in progress is judged on what was heard of it.
+    pub fn settle(&mut self, now: Instant) {
+        if self.in_speech {
+            self.settled = Some((self.gate.gate.finish(), now));
+            self.in_speech = false;
+            self.gate.reset();
+        }
+    }
+
     /// Platform recognizer route: whether a phrase recognized now came from the owner.
     pub fn recognized_ok(&self, now: Instant) -> bool {
         if self.in_speech && self.gate.verdict() == Verdict::Accept {

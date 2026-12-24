@@ -71,6 +71,13 @@ pub fn status_problem(status: i32) -> Option<String> {
     })
 }
 
+/// Whether starting the recognizer again can help. Privacy switches, languages
+/// and a blocked microphone need the user; the rest (network, a device that
+/// dropped out, a quiet session that ended) passes.
+pub fn is_temporary(problem: &str) -> bool {
+    ![PRIVACY_HINT, LANGUAGE_HINT, MICROPHONE_HINT].iter().any(|hint| problem.contains(hint))
+}
+
 /// Reading of `HKCU\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy\HasAccepted`:
 /// `Some(1)` accepted, `Some(0)` declined, `None` never answered (also off).
 pub fn privacy_accepted(value: Option<u32>) -> bool {
@@ -207,7 +214,15 @@ mod imp {
         rx.recv_timeout(PROBE_TIMEOUT).unwrap_or_else(|_| Err("Windows speech did not answer".into()))
     }
 
-    /// Stops the recognition thread when dropped.
+    fn ended(problem: String) -> SystemSttEvent {
+        if is_temporary(&problem) {
+            SystemSttEvent::Lost(problem)
+        } else {
+            SystemSttEvent::Failed(problem)
+        }
+    }
+
+    /// Stops listening when dropped; what was already said is still reported.
     struct Session {
         _stop: mpsc::Sender<()>,
     }
@@ -223,7 +238,7 @@ mod imp {
             .spawn(move || {
                 let _mta = Mta::enter();
                 if let Err(e) = run(&language, events.clone(), stop_rx) {
-                    events(SystemSttEvent::Failed(e));
+                    events(ended(e));
                 }
             })
             .map_err(|e| format!("cannot start the speech thread: {e}"))?;
@@ -300,7 +315,7 @@ mod imp {
                     // 5 = cancelled (our own stop); anything else unexpected ends listening with its reason
                     if status != 5 {
                         if let Some(problem) = status_problem(status) {
-                            done(SystemSttEvent::Failed(problem));
+                            done(ended(problem));
                         }
                     }
                     Ok(())
@@ -319,8 +334,7 @@ mod imp {
         // Park until the guard is dropped (the sender disconnects).
         let _ = stop.recv();
         let _ = session.RemoveCompleted(completed_token);
-        let _ = session.RemoveResultGenerated(result_token);
-        let _ = recognizer.RemoveHypothesisGenerated(hyp_token);
+        // StopAsync finishes the words already heard: their result still has to arrive
         if let Ok(op) = session.StopAsync() {
             let stopped: Result<(), String> = wait_async!(op, Instant::now() + Duration::from_secs(2));
             if stopped.is_err() {
@@ -329,6 +343,8 @@ mod imp {
                 }
             }
         }
+        let _ = session.RemoveResultGenerated(result_token);
+        let _ = recognizer.RemoveHypothesisGenerated(hyp_token);
         Ok(())
     }
 }
@@ -346,6 +362,12 @@ mod tests {
         assert!(status_problem(0).is_none());
         assert!(status_problem(10).unwrap().contains("Online speech recognition"));
         assert!(status_problem(1).unwrap().contains("speech language"));
+        for passing in [4, 6, 7, 8, 9] {
+            assert!(is_temporary(&status_problem(passing).unwrap()), "status {passing}");
+        }
+        for lasting in [hint_for(HR_PRIVACY, ""), hint_for(HR_LANGUAGE, ""), hint_for(HR_ACCESS_DENIED, ""), status_problem(10).unwrap()] {
+            assert!(!is_temporary(&lasting), "{lasting}");
+        }
     }
 
     #[test]

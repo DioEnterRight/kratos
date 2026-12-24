@@ -670,6 +670,11 @@ mod tests {
         let done = e.execute_ticket_action(ticket.action()).expect("capability action");
         assert!(done.ok, "{}", done.summary);
         assert_eq!(fake.calls.lock().unwrap()[0], ("gmail_send".to_string(), json!({"to": "a@example.com"})));
+        // "what did you change" names the send, without the address
+        let listed = crate::signature::with_journal(&e, |j| crate::signature::rewind::changes(j, 5));
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["undoable"], false);
+        assert!(!listed[0]["what"].as_str().unwrap().contains("example.com"), "{listed:?}");
     }
 
     #[test]

@@ -108,4 +108,6 @@ windows = { version = "0.61", features = [
   "Win32_System_Ole",
   "Win32_System_Variant",
   "Win32_UI_Accessibility",
+  # IShellWindows: the folder an Explorer window shows (desks, "this file")
+  "Win32_UI_Shell",
 ] }

@@ -505,6 +505,7 @@ fn past_tense(action: UiAction) -> &'static str {
 pub(crate) fn ui_act(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let started = Instant::now();
     let generation = e.guard.stop_generation();
+    e.guard.check_guide()?;
     let action = parse_ui_action(a)?;
     let text = a.raw_str("text").or_else(|| a.raw_str("value"));
     if action.needs_text() && text.is_none() {

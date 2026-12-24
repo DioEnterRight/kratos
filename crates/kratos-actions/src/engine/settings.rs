@@ -49,6 +49,9 @@ pub const SETTABLE: &[&str] = &[
     "ptt_hotkey",
     "agent_cursor",
     "patience_ms",
+    "rewind_history",
+    "receipts",
+    "pointer_trail",
     // [sense]
     "natural_pause",
     "sounds",
@@ -104,6 +107,9 @@ fn canonical(key: &str) -> String {
         "hotkey" | "push_to_talk_hotkey" => "ptt_hotkey".into(),
         "onecore_voice" | "windows_voice" => "tts_voice".into(),
         "ghost_cursor" | "cursor" => "agent_cursor".into(),
+        "rewind" | "undo_history" => "rewind_history".into(),
+        "receipt" | "receipt_history" => "receipts".into(),
+        "pointing" | "this_and_there" => "pointer_trail".into(),
         "sound" | "cues" => "sounds".into(),
         "volume_of_sounds" | "cue_volume" => "sound_volume".into(),
         _ => k,
@@ -272,6 +278,9 @@ impl CapabilityEngine {
             "voice_lock": snap.voice_lock,
             "sense": self.sense.config(),
             "keys_set": keys,
+            "rewind_history": self.signature.history().rewind,
+            "receipts": self.signature.history().receipts,
+            "pointer_trail": self.signature.history().pointer,
             "settable": SETTABLE,
         });
         let summary = format!(
@@ -325,6 +334,24 @@ impl CapabilityEngine {
                     }
                     data.insert(key.clone(), json!(self.mind.mode().as_str()));
                     said.push(out.summary);
+                }
+                "rewind_history" | "receipts" | "pointer_trail" => {
+                    let on = bool_of(value).ok_or_else(|| KratosError::Denied(format!("`{key}` takes on or off")))?;
+                    // switching the record of what was done off is the owner's call alone
+                    if !on && key != "pointer_trail" {
+                        // a held card runs without an origin: the hold itself was local
+                        if !confirmed && !autopilot::current().is_local_user() {
+                            return Err(KratosError::Denied(format!("only you, at this PC, can turn {key} off")));
+                        }
+                        let card = json!({ "op": "set", "key": key, "value": false });
+                        let summary = format!("Turn {} off", key.replace('_', " "));
+                        let reason = "What I do from then on can't be undone or shown.".to_string();
+                        if let Some(p) = self.confirm_always(confirmed, kratos_core::autopilot::SETTINGS_TOOL, &card, summary, reason) {
+                            return Ok(p);
+                        }
+                    }
+                    said.push(self.history_switch(&key, on)?);
+                    data.insert(key.clone(), json!(on));
                 }
                 k if kratos_core::sense::KEYS.contains(&k) => {
                     if let Some(held) = self.sense_hold(k, value, confirmed)? {
