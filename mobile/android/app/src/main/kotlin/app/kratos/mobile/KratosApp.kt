@@ -7,6 +7,7 @@ import app.kratos.mobile.brain.Gemini
 import app.kratos.mobile.brain.Listener
 import app.kratos.mobile.brain.Speaker
 import app.kratos.mobile.brain.tool
+import app.kratos.mobile.control.Control
 import app.kratos.mobile.link.LinkManager
 import app.kratos.mobile.link.Pairing
 import app.kratos.mobile.store.Store
@@ -26,6 +27,7 @@ class KratosApp : Application() {
     lateinit var speaker: Speaker
     lateinit var listener: Listener
     lateinit var device: Device
+    lateinit var control: Control
     lateinit var link: LinkManager
     lateinit var pairing: Pairing
     lateinit var mind: Gemini
@@ -43,7 +45,9 @@ class KratosApp : Application() {
                 else -> "This phone has no working voice."
             }
         }
-        link = LinkManager(this, store, device, scope)
+        control = Control(this, scope, device)
+        link = LinkManager(this, store, device, control, scope)
+        control.stopPc = { link.cancel() }
         pairing = Pairing(scope, link::askPairing, link::sealPairing, link::adoptPairing)
         mind = Gemini({ store.geminiKey() }, { n, a -> device.tool(n, a) }, { store.hasGeminiKey.value })
         val brain = Brain(device::run, mind, link) { store.paired.value != null }

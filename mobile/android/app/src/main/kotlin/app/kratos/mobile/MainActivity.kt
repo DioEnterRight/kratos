@@ -78,6 +78,7 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> intent.dataString?.let { incoming.value = it }
             Intent.ACTION_ASSIST, ACTION_TALK -> { goTo.value = TAB_HOME; app.assistant.talkRequest.value = true }
             ACTION_PC -> goTo.value = TAB_PC
+            ACTION_CONTROL -> goTo.value = TAB_SETTINGS
             Intent.ACTION_SEND -> quote(app, intent.getCharSequenceExtra(Intent.EXTRA_TEXT))
             Intent.ACTION_PROCESS_TEXT -> quote(app, intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT))
         }
@@ -108,6 +109,8 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val ACTION_TALK = "app.kratos.mobile.TALK"
         const val ACTION_PC = "app.kratos.mobile.PC"
+        /** To the switch that lets the PC use this phone. */
+        const val ACTION_CONTROL = "app.kratos.mobile.CONTROL"
     }
 }
 

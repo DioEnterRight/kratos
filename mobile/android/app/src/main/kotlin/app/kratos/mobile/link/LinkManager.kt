@@ -4,14 +4,20 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
+import android.os.PowerManager
 import android.os.SystemClock
 import app.kratos.mobile.BuildConfig
 import app.kratos.mobile.brain.Device
+import app.kratos.mobile.brain.Outcome
 import app.kratos.mobile.brain.PcLink
 import app.kratos.mobile.brain.clipTo
+import app.kratos.mobile.control.CONTROL_OPS
+import app.kratos.mobile.control.Control
+import app.kratos.mobile.control.OPENING_OPS
 import app.kratos.mobile.store.Paired
 import app.kratos.mobile.store.Store
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,6 +48,10 @@ sealed interface LinkStatus {
 
 const val NO_PICTURE = "The picture from the PC did not open. Try again."
 
+/** A link that was not used for a while gets this long to prove that it still works. */
+private const val PROOF_MS = 6_000L
+/** The longest one request may keep a sleeping phone awake. */
+private const val AWAKE_MS = 20_000L
 /** The PC answers every stop with its state at once; no word within this time means it did not hear. */
 private const val STOP_HEARD_MS = 3_000L
 private const val NETWORK_LOST = "This phone lost its network connection."
@@ -51,6 +61,7 @@ class LinkManager(
     private val ctx: Context,
     private val store: Store,
     private val device: Device,
+    private val control: Control,
     private val scope: CoroutineScope,
 ) : PcLink {
     private val http: OkHttpClient = newLinkHttp()
@@ -79,7 +90,7 @@ class LinkManager(
     private val deviceName: String get() = (Build.MODEL ?: "Android").take(40)
 
     /** The app is on screen: keep the link up. */
-    fun onForeground() { idleStop?.cancel(); start() }
+    fun onForeground() { idleStop?.cancel(); store.paused = false; start(); check() }
 
     /**
      * The app left the screen without the background service: hang up, but not at once, so a PC
@@ -94,11 +105,24 @@ class LinkManager(
     }
 
     /** Skips the backoff wait. */
-    fun retry() { start(); wake.trySend(Unit) }
+    fun retry() { store.paused = false; hurry() }
+
+    private fun hurry() { start(); wake.trySend(Unit) }
+
+    /** After a sleep: try again at once when there is no link, and drop one that no longer answers. */
+    fun check() {
+        val s = session ?: return hurry()
+        scope.launch(Dispatchers.IO) {
+            val heard = s.lastRx
+            s.send(Msg.ping())
+            delay(PROOF_MS)
+            if (session === s && s.lastRx == heard) s.close(LinkException("net", WENT_QUIET))
+        }
+    }
 
     fun start() {
         registerNetwork()
-        if (store.paired.value == null || loop?.isActive == true) return
+        if (store.paired.value == null || store.paused || loop?.isActive == true) return
         loop = scope.launch(Dispatchers.IO) { runLoop() }
         if (settingsJob == null) settingsJob = scope.launch { store.settings.collect { if (_status.value is LinkStatus.Online) sendHi() } }
     }
@@ -119,6 +143,7 @@ class LinkManager(
 
     fun unpair() {
         stop()
+        control.withdraw()
         hardStop.withdraw()
         store.forgetPaired()
         _status.value = LinkStatus.Unpaired
@@ -202,7 +227,8 @@ class LinkManager(
 
     private fun sendHi() {
         val can = ALL_DO_OPS.filter { it in store.settings.value.allowedOps }
-        session?.send(Msg.hi(deviceName, "android", BuildConfig.VERSION_NAME, can))
+        // always listed: a PC then knows that this app can be used from there, and says what to switch on when it is off
+        session?.send(Msg.hi(deviceName, "android", BuildConfig.VERSION_NAME, can + CONTROL_OPS))
     }
 
     private fun handle(pairedAs: String, m: JSONObject) {
@@ -221,23 +247,36 @@ class LinkManager(
             // said about this pairing: it must not undo a newer one that was made in the meantime
             "unpaired" -> scope.launch(Dispatchers.Main) { if (store.paired.value?.id == pairedAs) unpair() }
             "do" -> if (!doing.tryAcquire()) session?.send(Msg.did(m.optInt("id"), false, "The phone is still busy with the last requests.")) else scope.launch(Dispatchers.Default) {
-                val id = m.optInt("id")
-                val op = m.optString("op")
-                val r = try {
-                    // the microphone is opened on the main thread: speech is decided there too, so the two never overlap
-                    withContext(if (op == "say") Dispatchers.Main else Dispatchers.Default) {
-                        device.doOp(op, m.optJSONObject("args") ?: JSONObject(), store.settings.value.allowedOps)
-                    }
-                } catch (e: Exception) {
-                    app.kratos.mobile.brain.Outcome(false, "That did not work on the phone.")
+                // held only while this request runs, so a phone in a pocket finishes what it began
+                val awake = ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kratos:request")
+                awake.setReferenceCounted(false)
+                awake.acquire(AWAKE_MS)
+                try {
+                    val r = carryOut(m.optString("op"), m.optJSONObject("args") ?: JSONObject())
+                    session?.send(Msg.did(m.optInt("id"), r.ok, r.text, r.data))
                 } finally {
                     doing.release()
+                    awake.release()
                 }
-                session?.send(Msg.did(id, r.ok, r.text, r.data))
             }
             "pong" -> {}
+            // the PC asks whether this phone is still there: its message wakes a sleeping phone, a timer in here would not
+            "ping" -> session?.send(Msg.pong())
             else -> asks.answer(m)
         }
+    }
+
+    private suspend fun carryOut(op: String, args: JSONObject): Outcome = try {
+        if (op in CONTROL_OPS) control.run(op, args)
+        else {
+            // the microphone is opened on the main thread: speech is decided there too, so the two never overlap
+            val r = withContext(if (op == "say") Dispatchers.Main else Dispatchers.Default) { device.doOp(op, args, store.settings.value.allowedOps) }
+            if (r.ok && op in OPENING_OPS) control.shown(r) else r
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Outcome(false, "That did not work on the phone.")
     }
 
     /** Sends a request and waits for the reply with the same id. */
@@ -297,6 +336,8 @@ class LinkManager(
     /** Main thread. A stop meant for the old PC must not reach the new one. */
     fun adoptPairing(p: Paired, sealed: String) {
         hardStop.withdraw()
+        // switched on for the PC before: a different one has to be allowed again, by the person, in Android's settings
+        store.paired.value?.let { if (!samePc(p.hosts, p.port, it.hosts, it.port)) control.withdraw() }
         store.adoptPaired(p, sealed)
         restart()
     }

@@ -58,7 +58,8 @@ data class Settings(
     val accent: Int = 0,
     val spoken: Boolean = true,
     val lang: String = "system", // system | en | hi
-    val background: Boolean = false,
+    /** The link stays up while the app is closed. On unless the person says otherwise: without it Android ends the link after seconds. */
+    val background: Boolean = true,
     val allowedOps: Set<String> = DEFAULT_DO_OPS,
 )
 
@@ -86,7 +87,8 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
             accent = sp.getInt("accent2", 0).coerceIn(0, Accents.colors.size - 1),
             spoken = sp.getBoolean("spoken", true),
             lang = sp.getString("lang", "system") ?: "system",
-            background = sp.getBoolean("background", false),
+            // a new name: the old one was written as "off" by any change of another setting, whoever chose it or not
+            background = sp.getBoolean("stay_linked", true),
             allowedOps = ops,
         )
     }
@@ -95,10 +97,15 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
         val s = f(_settings.value)
         sp.edit()
             .putInt("accent2", s.accent).putBoolean("spoken", s.spoken).putString("lang", s.lang)
-            .putBoolean("background", s.background).putString("ops", s.allowedOps.joinToString(","))
+            .putBoolean("stay_linked", s.background).putString("ops", s.allowedOps.joinToString(","))
             .apply()
         _settings.value = s
     }
+
+    /** "Disconnect" in the notification: no link until the app is opened again, also not after a restart. */
+    var paused: Boolean
+        get() = sp.getBoolean("paused", false)
+        set(on) = sp.edit().putBoolean("paused", on).apply()
 
     private fun readSecret(name: String): ByteArray? {
         val raw = sp.getString(name, null) ?: return null

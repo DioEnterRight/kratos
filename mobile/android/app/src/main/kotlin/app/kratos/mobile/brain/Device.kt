@@ -58,6 +58,8 @@ class Device(private val ctx: Context, private val speaker: (String) -> String?)
     private var player: MediaPlayer? = null
     private var alarmVolumeBefore: Int? = null
     private val autoStop = Runnable { stopRing() }
+    /** Opens an activity while the app is not on screen; false when this phone does not let it. */
+    var starter: (Intent) -> Boolean = { false }
     private val _ringing = MutableStateFlow(false)
     /** True while this phone is ringing, so the UI can offer to stop it. */
     val ringing: StateFlow<Boolean> = _ringing
@@ -109,6 +111,8 @@ class Device(private val ctx: Context, private val speaker: (String) -> String?)
         return try {
             if (AppVisibility.visible || Build.VERSION.SDK_INT < 29) {
                 ctx.startActivity(i); Outcome(true, done)
+            } else if (starter(i)) {
+                Outcome(true, done)
             } else {
                 val n = notify(title, tapText, i)
                 if (n.ok) Outcome(false, "Not done yet. Tap the notification on the phone to finish.", JSONObject().put("waiting", true)) else Outcome(false, "Open KRATOS first, or turn on its notifications.")
@@ -156,7 +160,8 @@ class Device(private val ctx: Context, private val speaker: (String) -> String?)
         val i = Intents.bestApp(labels, name) ?: return Outcome(false, "I could not find an app called $name.")
         // the icon that was matched: one package can have several
         val icon = list[i].activityInfo
-        return launch(Intent(icons).setClassName(icon.packageName, icon.name), "Opening ${labels[i]}.", "Open ${labels[i]}")
+        val out = launch(Intent(icons).setClassName(icon.packageName, icon.name), "Opening ${labels[i]}.", "Open ${labels[i]}")
+        return if (out.ok) out.copy(data = JSONObject().put("package", icon.packageName)) else out
     }
 
     fun openSettings(page: String): Outcome {

@@ -277,6 +277,7 @@ object Msg {
     fun clipSet(id: Int, text: String): String = JSONObject().put("t", "clip_set").put("id", id).put("text", text).toString()
     fun clipGet(id: Int): String = JSONObject().put("t", "clip_get").put("id", id).toString()
     fun ping(): String = JSONObject().put("t", "ping").toString()
+    fun pong(): String = JSONObject().put("t", "pong").toString()
 
     fun did(id: Int, ok: Boolean, text: String, data: JSONObject? = null): String {
         val o = JSONObject().put("t", "did").put("id", id).put("ok", ok).put("text", text)

@@ -1,7 +1,9 @@
 package app.kratos.mobile.ui
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +11,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
@@ -39,6 +43,7 @@ import androidx.lifecycle.compose.currentStateAsState
 import app.kratos.mobile.KratosApp
 import app.kratos.mobile.brain.sensitiveClip
 import app.kratos.mobile.brain.clipTo
+import app.kratos.mobile.control.ControlService
 import app.kratos.mobile.link.LinkException
 import app.kratos.mobile.link.LinkStatus
 import app.kratos.mobile.link.NO_PICTURE
@@ -56,6 +61,27 @@ private fun granted(ctx: Context, permission: String) = ContextCompat.checkSelfP
 
 private fun openAppSettings(ctx: Context) =
     ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null)))
+
+/**
+ * The page of KRATOS control itself where this Android lets an app open it, else the list it is in with its
+ * row marked, else the settings.
+ */
+private fun openControlSettings(ctx: Context) {
+    val name = ComponentName(ctx, ControlService::class.java).flattenToString()
+    val list = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).putExtra(":settings:fragment_args_key", name)
+        .putExtra(":settings:show_fragment_args", Bundle().apply { putString(":settings:fragment_args_key", name) })
+    val page = Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS").putExtra(Intent.EXTRA_COMPONENT_NAME, name)
+    for (i in listOf(page, list, Intent(Settings.ACTION_SETTINGS))) if (runCatching { ctx.startActivity(i) }.isSuccess) break
+}
+
+/** One tap on "Allow" in Android's own question; where it was allowed already, the list to take it back. */
+@SuppressLint("BatteryLife") // a link that must answer at any time is what the exemption is for
+private fun askForSleep(ctx: Context, allowed: Boolean) {
+    val ask = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.fromParts("package", ctx.packageName, null))
+    val list = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+    for (i in if (allowed) listOf(list) else listOf(ask, list)) if (runCatching { ctx.startActivity(i) }.isSuccess) return
+    openAppSettings(ctx)
+}
 
 private fun light(paired: Boolean, status: LinkStatus): PcLight = when {
     !paired -> PcLight.None
@@ -295,6 +321,9 @@ fun SettingsRoute(app: KratosApp, askNotifications: () -> Unit, onPair: () -> Un
     // read again on every return: the person may have changed them in the system settings
     val mic = remember(life) { granted(ctx, Manifest.permission.RECORD_AUDIO) }
     val notifications = remember(life) { app.device.canNotify() }
+    val unlimited = remember(life) { ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName) }
+    val control by ControlService.on.collectAsState()
+    val pc by app.link.pc.collectAsState()
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         // refused for good: Android no longer asks, so only its settings can change it
         if (!ok && activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)) openAppSettings(ctx)
@@ -302,6 +331,7 @@ fun SettingsRoute(app: KratosApp, askNotifications: () -> Unit, onPair: () -> Un
     SettingsScreen(
         SettingsUi(
             settings = s, pcName = paired?.pcName, hasKey = hasKey, mic = mic, notifications = notifications,
+            control = control, oldPc = pc?.let { "control" !in it.can } == true, unlimited = unlimited, restricts = Build.VERSION.SDK_INT >= 33,
             pcLine = when (val st = status) {
                 is LinkStatus.Online -> "Linked"
                 is LinkStatus.Offline -> st.reason
@@ -326,6 +356,9 @@ fun SettingsRoute(app: KratosApp, askNotifications: () -> Unit, onPair: () -> Un
                 val page = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
                 if (runCatching { ctx.startActivity(page) }.isFailure) openAppSettings(ctx)
             },
+            control = { openControlSettings(ctx) },
+            appInfo = { openAppSettings(ctx) },
+            unlimited = { askForSleep(ctx, unlimited) },
             saveKey = { k -> app.store.setGeminiKey(k).also { if (it) app.mind.forget() } },
             getKey = { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))) } },
         ),

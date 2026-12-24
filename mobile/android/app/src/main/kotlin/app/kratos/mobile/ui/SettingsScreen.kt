@@ -61,6 +61,14 @@ data class SettingsUi(
     val hasKey: Boolean = false,
     val mic: Boolean = false,
     val notifications: Boolean = false,
+    /** KRATOS control is switched on in Android's accessibility settings. */
+    val control: Boolean = false,
+    /** The paired PC is connected and too old to use this phone. */
+    val oldPc: Boolean = false,
+    /** Android lets the app run while the phone sleeps. */
+    val unlimited: Boolean = false,
+    /** This Android holds back such switches for apps that were installed from a file. */
+    val restricts: Boolean = false,
 )
 
 class SettingsActions(
@@ -71,6 +79,9 @@ class SettingsActions(
     val assistant: () -> Unit = {},
     val mic: () -> Unit = {},
     val notifications: () -> Unit = {},
+    val control: () -> Unit = {},
+    val appInfo: () -> Unit = {},
+    val unlimited: () -> Unit = {},
     /** False: this phone could not store it. */
     val saveKey: (String?) -> Boolean = { true },
     val getKey: () -> Unit = {},
@@ -98,11 +109,27 @@ fun SettingsScreen(ui: SettingsUi, act: SettingsActions, scroll: ScrollState = r
                     Text(ui.pcLine, color = K.sub, style = T.small)
                 }
                 HorizontalDivider(color = K.hairline)
-                ToggleRow("Stay linked in the background", "Your PC can ring or notify this phone while KRATOS is closed. Shows a notification.", s.background, act.background)
+                ToggleRow("Stay linked in the background", "Your PC reaches this phone while KRATOS is closed. Shows a quiet notification.", s.background, act.background)
                 HorizontalDivider(color = K.hairline)
+                if (s.background) {
+                    LinkRow("Stay linked while the phone sleeps", act.unlimited, sub = "Lets KRATOS run without Android's battery limit.", value = if (ui.unlimited) "On" else "Off", glyph = Glyph.External)
+                    HorizontalDivider(color = K.hairline)
+                }
                 LinkRow("Pair a different PC", act.pair)
                 HorizontalDivider(color = K.hairline)
                 LinkRow("Unpair", { unpairDialog = true }, color = K.bad, glyph = Glyph.Unlink)
+            }
+        }
+
+        if (ui.pcName != null) Section("KRATOS control") {
+            LinkRow(
+                "Use the apps on this phone", act.control,
+                sub = if (ui.oldPc) "Your PC needs a newer KRATOS for this." else "Your PC reads the screen, taps and types here when you ask it to. Never passwords or bank apps, never while the phone is locked.",
+                value = if (ui.control) "On" else "Off", glyph = Glyph.External,
+            )
+            if (!ui.control && ui.restricts) {
+                HorizontalDivider(color = K.hairline)
+                LinkRow("Android says \"Restricted setting\"?", act.appInfo, sub = "Close that message and tap here for App info. Tap the three dots at the top, then \"Allow restricted settings\". Then turn it on again.", glyph = Glyph.External)
             }
         }
 

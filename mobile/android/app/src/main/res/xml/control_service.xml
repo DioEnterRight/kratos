@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- An assistant, not an accessibility tool: isAccessibilityTool stays false, so apps can hide what they marked as sensitive. -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/control_about"
+    android:notificationTimeout="50"
+    android:settingsActivity="app.kratos.mobile.MainActivity"
+    android:summary="@string/control_summary" />
