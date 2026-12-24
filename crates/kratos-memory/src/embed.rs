@@ -18,7 +18,7 @@ pub const VECTOR_DIM: usize = 384;
 pub const MIN_VECTOR_DIM: usize = 64;
 pub const MAX_VECTOR_DIM: usize = 2048;
 /// Bumped whenever the feature set changes; stored vectors are rebuilt on open.
-pub const EMBED_VERSION: i64 = 4;
+pub const EMBED_VERSION: i64 = 5;
 /// Width of the SimHash prefilter codes.
 pub const CODE_BITS: usize = 256;
 pub type Code = [u64; 4];
@@ -133,15 +133,63 @@ pub(crate) fn normalize(v: &mut [f32]) {
 // Tokens and normalised text
 // ---------------------------------------------------------------------------
 
-/// Lower-cased word tokens: Unicode alphanumerics (plus `_`), stop words
-/// removed, single characters dropped unless they are digits, long runs
+/// Signs that belong to the word they follow although Unicode does not class
+/// them as letters: combining accents, and the virama, nukta and tone marks of
+/// Indic and South-East Asian scripts. Cutting there would turn the name
+/// "प्रिया" (Priya) into "रिया" (Riya).
+pub(crate) fn is_word_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{093C}'
+            | '\u{094D}'
+            | '\u{0951}'..='\u{0954}'
+            | '\u{09BC}'
+            | '\u{09CD}'
+            | '\u{0A3C}'
+            | '\u{0A4D}'
+            | '\u{0ABC}'
+            | '\u{0ACD}'
+            | '\u{0B3C}'
+            | '\u{0B4D}'
+            | '\u{0BCD}'
+            | '\u{0C3C}'
+            | '\u{0C4D}'
+            | '\u{0CBC}'
+            | '\u{0CCD}'
+            | '\u{0D3B}'..='\u{0D3C}'
+            | '\u{0D4D}'
+            | '\u{0DCA}'
+            | '\u{0E47}'..='\u{0E4E}'
+            | '\u{0EC8}'..='\u{0ECD}'
+            | '\u{1037}'
+            | '\u{1039}'..='\u{103A}'
+            | '\u{17C9}'..='\u{17D3}'
+    )
+}
+
+/// A character of the Indic scripts (Devanagari to Sinhala).
+pub(crate) fn is_indic(c: char) -> bool {
+    matches!(c, '\u{0900}'..='\u{0DFF}')
+}
+
+/// Zero-width (non-)joiners only choose a glyph shape inside an Indic word.
+fn is_silent_joiner(prev: Option<char>, c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}') && prev.is_some_and(is_indic)
+}
+
+/// Lower-cased word tokens: Unicode alphanumerics with their combining marks
+/// (plus `_`), stop words removed, single Latin letters dropped, long runs
 /// truncated to 40 characters.
 pub(crate) fn tokens(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut cur_chars = 0usize;
     for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
+        if is_silent_joiner(cur.chars().next_back(), ch) {
+            continue;
+        }
+        if ch.is_alphanumeric() || ch == '_' || (!cur.is_empty() && is_word_mark(ch)) {
             if cur_chars < MAX_TOKEN_CHARS {
                 cur.extend(ch.to_lowercase());
                 cur_chars += 1;
@@ -166,7 +214,8 @@ fn push_token(out: &mut Vec<String>, cur: &mut String) {
     let first = chars.next();
     let multi = chars.next().is_some();
     let keep = match first {
-        Some(c) => (multi || c.is_ascii_digit()) && !is_stop_word(&tok),
+        // One letter says nothing in Latin script but can be a word elsewhere.
+        Some(c) => (multi || c.is_ascii_digit() || c > '\u{024F}') && !is_stop_word(&tok),
         None => false,
     };
     if keep {
@@ -174,23 +223,124 @@ fn push_token(out: &mut Vec<String>, cur: &mut String) {
     }
 }
 
-/// Distinct content tokens, used to decide whether two near-identical
-/// memories carry the same information.
+/// Distinct content tokens (stop words removed): what a memory is about, not
+/// what it says about it. Compare statements with [`statement_words`].
 pub(crate) fn token_set(text: &str) -> BTreeSet<String> {
     tokens(text, 4096).into_iter().collect()
 }
 
 /// Case-, punctuation- and whitespace-insensitive form of a memory, used for
-/// exact-duplicate detection. Stop words are kept: "the cat" ≠ "cat".
+/// exact-duplicate detection. Stop words are kept: "the cat" ≠ "cat". So are
+/// the symbols that carry meaning: "C++" ≠ "C#", "-5" ≠ "5", "3.5" ≠ "3 5",
+/// "$5" ≠ "€5". "don't" becomes "dont".
 pub(crate) fn normalized_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut in_word = false;
+    let mut prev: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        let number_follows = next.is_some_and(|n| n.is_ascii_digit());
+        let after_digit = prev.is_some_and(|p| p.is_ascii_digit());
+        let keep = if c.is_alphanumeric() {
+            true
+        } else if in_word {
+            if is_silent_joiner(prev, c) || (matches!(c, '\'' | '\u{2019}') && next.is_some_and(char::is_alphabetic)) {
+                continue;
+            }
+            match c {
+                '+' | '#' => prev.is_some_and(|p| p.is_alphabetic() || matches!(p, '+' | '#')),
+                '.' | ',' => after_digit && number_follows,
+                '%' => after_digit,
+                _ => is_word_mark(c),
+            }
+        } else {
+            number_follows
+                && matches!(c, '-' | '\u{2212}' | '$' | '€' | '£' | '¥' | '₹')
+                && prev.is_none_or(|p| p.is_whitespace() || p == '(')
+        };
+        if keep {
+            if !in_word && !out.is_empty() {
+                out.push(' ');
+            }
+            if c == '\u{2212}' {
+                out.push('-');
+            } else {
+                out.extend(c.to_lowercase());
+            }
         }
-        out.extend(word.chars().flat_map(char::to_lowercase));
+        in_word = keep;
+        prev = Some(c);
     }
     out
+}
+
+/// Words that turn a statement around, as [`normalized_text`] writes them
+/// (English, Hinglish, Hindi).
+const NEGATIONS: &[&str] = &[
+    "not",
+    "no",
+    "never",
+    "without",
+    "nor",
+    "neither",
+    "none",
+    "nobody",
+    "nothing",
+    "nowhere",
+    "cannot",
+    "cant",
+    "dont",
+    "doesnt",
+    "didnt",
+    "isnt",
+    "arent",
+    "wasnt",
+    "werent",
+    "wont",
+    "wouldnt",
+    "shouldnt",
+    "couldnt",
+    "hasnt",
+    "havent",
+    "hadnt",
+    "aint",
+    "mustnt",
+    "neednt",
+    "hardly",
+    "barely",
+    "rarely",
+    "except",
+    "unless",
+    "anymore",
+    "nahi",
+    "nahin",
+    "nahee",
+    "nai",
+    "mat",
+    "bina",
+    "नहीं",
+    "नही",
+    "मत",
+    "न",
+    "ना",
+    "बिना",
+];
+
+pub(crate) fn is_negation(word: &str) -> bool {
+    NEGATIONS.contains(&word)
+}
+
+/// How many negating words `text` has. Two texts with different counts never
+/// say the same thing, however alike the rest reads.
+pub(crate) fn negations(text: &str) -> usize {
+    normalized_text(text).split(' ').filter(|w| is_negation(w)).count()
+}
+
+/// Every word of a statement in order, without the few that never change what
+/// it says. Unlike [`tokens`] this keeps "not", "from", "to" and single letters.
+pub(crate) fn statement_words(text: &str) -> Vec<String> {
+    normalized_text(text).split(' ').filter(|w| !matches!(*w, "" | "the" | "an" | "please")).map(str::to_string).collect()
 }
 
 /// 63-bit hash of [`normalized_text`], stored in `memories.content_hash`.
@@ -492,6 +642,48 @@ mod tests {
         assert_ne!(content_hash("Dexter ships on Fridays"), content_hash("Dexter ships on Mondays"));
         assert_eq!(normalized_text("Hello,   World!"), "hello world");
         assert!(content_hash("anything") >= 0);
+    }
+
+    #[test]
+    fn normalized_text_keeps_symbols_that_carry_meaning() {
+        for (a, b) in [
+            ("The backend team uses C++", "The backend team uses C#"),
+            ("The backend team uses C++", "The backend team uses C"),
+            ("the offset is 5", "the offset is -5"),
+            ("the ratio is 3.5", "the ratio is 3 5"),
+            ("the fee is $5", "the fee is €5"),
+            ("the discount is 5", "the discount is 5%"),
+        ] {
+            assert_ne!(content_hash(a), content_hash(b), "{a} / {b}");
+        }
+        assert_eq!(normalized_text("I don't use C++, F# or 'quotes' (-5 to 1,000)."), "i dont use c++ f# or quotes -5 to 1,000");
+        assert_eq!(normalized_text("due 2026-12-24 #work - now"), "due 2026 12 24 work now");
+    }
+
+    #[test]
+    fn hindi_words_stay_whole() {
+        assert_eq!(tokens("प्रिया को चाय पसंद है।", 10), vec!["प्रिया", "को", "चाय", "पसंद", "है"]);
+        assert_eq!(tokens("पत्नी", 10), vec!["पत्नी"]);
+        assert_eq!(tokens("क्\u{200D}ष", 10), tokens("क्ष", 10), "a joiner only changes the glyph");
+        assert_ne!(token_set("प्रिया"), token_set("रिया"));
+        assert_eq!(normalized_text("प्रिया, पत्नी!"), "प्रिया पत्नी");
+        assert_eq!(tokens("cafe\u{301} bar", 10).len(), 2, "a combining accent does not cut a word");
+    }
+
+    #[test]
+    fn negations_are_counted_in_three_languages() {
+        for text in [
+            "it is not locked",
+            "it isn't locked",
+            "it isn’t locked",
+            "never lock it",
+            "chai nahi chahiye",
+            "मुझे चाय नहीं चाहिए",
+            "lock mat karo",
+        ] {
+            assert_eq!(negations(text), 1, "{text}");
+        }
+        assert_eq!(negations("the note about another knot"), 0);
     }
 
     #[test]

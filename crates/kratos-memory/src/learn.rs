@@ -13,6 +13,7 @@
 //! subject and lesson (a subject named in the task counts most), nudged by use
 //! count and recency. Nothing leaves the machine from here.
 
+use crate::embed::{is_indic, is_word_mark, negations, normalized_text};
 use crate::{unix_secs, Cerebro, MemoryError, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -62,34 +63,194 @@ pub fn clean_line(text: &str, max: usize) -> String {
 }
 
 const STOP: &[&str] = &[
-    "the", "and", "for", "with", "this", "that", "from", "into", "onto", "your", "you", "have", "has", "was", "are", "not", "but", "can",
-    "how", "what", "when", "where", "who", "why", "please", "open", "send", "message", "tell", "want", "need", "then", "them", "him",
-    "her", "his", "its", "app", "use", "using", "used", "now", "just", "guy", "some", "any", "all", "get", "make", "do", "did", "will",
-    "would", "could", "should", "about", "there", "here", "out", "our", "one", "two", "kratos",
+    "the",
+    "and",
+    "for",
+    "with",
+    "this",
+    "that",
+    "from",
+    "into",
+    "onto",
+    "your",
+    "you",
+    "have",
+    "has",
+    "was",
+    "are",
+    "not",
+    "but",
+    "can",
+    "how",
+    "what",
+    "when",
+    "where",
+    "who",
+    "why",
+    "please",
+    "open",
+    "send",
+    "message",
+    "tell",
+    "want",
+    "need",
+    "then",
+    "them",
+    "him",
+    "her",
+    "his",
+    "its",
+    "app",
+    "use",
+    "using",
+    "used",
+    "now",
+    "just",
+    "guy",
+    "some",
+    "any",
+    "all",
+    "get",
+    "make",
+    "do",
+    "did",
+    "will",
+    "would",
+    "could",
+    "should",
+    "about",
+    "there",
+    "here",
+    "out",
+    "our",
+    "one",
+    "two",
+    "kratos",
+    // Hinglish and Hindi function words
+    "hai",
+    "hain",
+    "hoon",
+    "tha",
+    "thi",
+    "par",
+    "mein",
+    "aur",
+    "bhi",
+    "toh",
+    "kya",
+    "kar",
+    "karo",
+    "kare",
+    "karna",
+    "yeh",
+    "woh",
+    "mera",
+    "meri",
+    "mere",
+    "mujhe",
+    "aap",
+    "tum",
+    "hum",
+    "koi",
+    "kuch",
+    "raha",
+    "rahi",
+    "rahe",
+    "jab",
+    "agar",
+    "liye",
+    "nahi",
+    "है",
+    "हैं",
+    "हूँ",
+    "हो",
+    "था",
+    "थी",
+    "थे",
+    "पर",
+    "में",
+    "का",
+    "की",
+    "के",
+    "को",
+    "से",
+    "ने",
+    "और",
+    "भी",
+    "तो",
+    "ही",
+    "क्या",
+    "कर",
+    "करो",
+    "करें",
+    "करना",
+    "यह",
+    "ये",
+    "वह",
+    "वो",
+    "इस",
+    "उस",
+    "एक",
+    "मेरा",
+    "मेरी",
+    "मेरे",
+    "मुझे",
+    "मैं",
+    "आप",
+    "तुम",
+    "हम",
+    "कोई",
+    "कुछ",
+    "रहा",
+    "रही",
+    "रहे",
+    "जब",
+    "अगर",
+    "लिए",
+    "नहीं",
+    "मत",
+    "ना",
 ];
 
-/// Lowercase alphanumeric words of 3+ characters (or any CJK-like single non-ASCII letter run), minus filler words.
+/// Scripts written without spaces, where one character can be a word and a name has no word boundary (Thai, Lao, CJK).
+fn is_unspaced(c: char) -> bool {
+    matches!(c, '\u{0E00}'..='\u{0EFF}') || c >= '\u{2E80}'
+}
+
+/// Lowercase words of 3+ ASCII characters or 2+ others (one is enough in CJK-like scripts), minus filler words.
 fn words(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let flush = |cur: &mut String, out: &mut Vec<String>| {
         if !cur.is_empty() {
             let w = std::mem::take(cur);
-            let keep = w.chars().count() >= 3 || !w.is_ascii();
+            let keep = w.chars().count() >= if w.is_ascii() { 3 } else { 2 } || w.chars().any(is_unspaced);
             if keep && !STOP.contains(&w.as_str()) && !out.contains(&w) {
                 out.push(w);
             }
         }
     };
     for c in text.chars() {
-        if c.is_alphanumeric() {
+        if c.is_alphanumeric() || (!cur.is_empty() && is_word_mark(c)) {
             cur.extend(c.to_lowercase());
+        } else if matches!(c, '\u{200C}' | '\u{200D}') && cur.chars().next_back().is_some_and(is_indic) {
+            // a joiner inside an Indic word only picks the glyph
         } else {
             flush(&mut cur, &mut out);
         }
     }
     flush(&mut cur, &mut out);
     out
+}
+
+/// Whether `text` names `subject` as a word of its own: "Ram" is not in "program".
+fn names(text: &str, subject: &str) -> bool {
+    let word = |c: char| (c.is_alphanumeric() || is_word_mark(c)) && !is_unspaced(c);
+    let glued = |a: Option<char>, b: Option<char>| a.is_some_and(word) && b.is_some_and(word);
+    text.match_indices(subject).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + subject.len()..]);
+        !glued(before.chars().next_back(), subject.chars().next()) && !glued(subject.chars().next_back(), after.chars().next())
+    })
 }
 
 /// Relevance of `entry` to a task text (0 = unrelated).
@@ -101,7 +262,7 @@ pub fn relevance(entry: &Learning, query_words: &[String], query_lower: &str) ->
     let subject_words = words(&subject);
     let lesson_words = words(&entry.lesson);
     let mut score = 0.0;
-    if !subject.is_empty() && subject.chars().count() >= 3 && query_lower.contains(&subject) {
+    if !subject.is_empty() && subject.chars().count() >= 3 && names(query_lower, &subject) {
         score += 4.0;
     }
     score += subject_words.iter().filter(|w| query_words.contains(w)).count() as f32 * 2.0;
@@ -113,14 +274,30 @@ pub fn relevance(entry: &Learning, query_words: &[String], query_lower: &str) ->
     score + (entry.uses.min(10) as f32) * 0.05
 }
 
+/// The short words, letters, numbers and key combinations of a lesson, in
+/// order: "Ctrl+K" against "Ctrl+F" is the whole lesson.
+fn details(lesson: &str) -> Vec<String> {
+    const FILLER: &[&str] =
+        &["a", "an", "as", "at", "be", "by", "do", "he", "i", "if", "in", "is", "it", "me", "my", "of", "or", "so", "to", "us", "we"];
+    normalized_text(lesson)
+        .split(' ')
+        .filter(|w| !FILLER.contains(w))
+        .filter(|w| (w.is_ascii() && w.len() < 3) || w.chars().any(|c| c.is_ascii_digit() || matches!(c, '+' | '#')))
+        .map(str::to_string)
+        .collect()
+}
+
 fn same_entry(a: &Learning, subject: &str, lesson: &str) -> bool {
     let norm = |s: &str| s.to_lowercase();
     if norm(&a.subject) != norm(subject) {
         return false;
     }
     let (x, y) = (norm(&a.lesson), norm(lesson));
-    if x == y {
+    if x == y || normalized_text(&x) == normalized_text(&y) {
         return true;
+    }
+    if negations(&x) != negations(&y) || details(&x) != details(&y) {
+        return false;
     }
     // near duplicate: nearly all words shared
     let (wx, wy) = (words(&x), words(&y));
@@ -171,7 +348,9 @@ impl Cerebro {
         if let Some(existing) = list.iter_mut().find(|e| same_entry(e, &subject, &lesson)) {
             existing.updated_at = now;
             existing.uses = existing.uses.saturating_add(1);
-            if lesson.chars().count() > existing.lesson.chars().count() {
+            // the owner's own wording is only replaced by the owner
+            let may_rewrite = existing.source != "user" || source == "user";
+            if may_rewrite && lesson.chars().count() > existing.lesson.chars().count() {
                 existing.lesson = lesson;
             }
             let id = existing.id;
@@ -323,6 +502,50 @@ mod tests {
         let before = c.learn_list().unwrap();
         c.learn_relevant("create a pivot table in Excel", 3, false).unwrap();
         assert_eq!(before, c.learn_list().unwrap());
+    }
+
+    #[test]
+    fn a_correction_is_a_new_lesson() {
+        let c = store();
+        for (old, new) in [
+            ("Press Ctrl+K to search", "Press Ctrl+F to search"),
+            ("Do not send with Enter", "Send with Enter"),
+            ("Press F5 to refresh", "Press F6 to refresh"),
+            ("एंटर से भेजो", "एंटर से मत भेजो"),
+        ] {
+            assert!(c.learn_save("Slack", old, "model").unwrap().created, "{old}");
+            assert!(c.learn_save("Slack", new, "model").unwrap().created, "{new}");
+            assert!(!c.learn_save("Slack", new, "model").unwrap().created, "{new} again");
+        }
+    }
+
+    #[test]
+    fn the_owners_edit_is_not_undone() {
+        let c = store();
+        let original = "Click the gear icon, choose Devices, pick Headset, press Connect twice, wait until the green lamp blinks slowly.";
+        let id = c.learn_save("Mixer", original, "model").unwrap().id;
+        let edited = original.replace(" twice", "");
+        assert!(c.learn_edit(id, None, &edited).unwrap());
+        assert_eq!(c.learn_save("Mixer", original, "model").unwrap(), Saved { id, created: false });
+        let e = c.learn_list().unwrap().remove(0);
+        assert_eq!((e.lesson.as_str(), e.source.as_str()), (edited.as_str(), "user"));
+        c.learn_save("Mixer", original, "user").unwrap();
+        assert_eq!(c.learn_list().unwrap()[0].lesson, original, "the owner may change it again");
+    }
+
+    #[test]
+    fn a_name_inside_another_word_is_not_a_match() {
+        let c = store();
+        c.learn_save("Ram", "Prefers voice notes.", "model").unwrap();
+        c.learn_save("राम", "छोटे संदेश पसंद करता है पर देर रात नहीं", "model").unwrap();
+        assert!(c.learn_relevant("open the program settings", 3, false).unwrap().is_empty());
+        for task in ["message Ram", "ram, are you there", "what is Ram's number"] {
+            assert_eq!(c.learn_relevant(task, 3, false).unwrap().len(), 1, "{task}");
+        }
+        assert!(c.learn_relevant("मौसम कैसा है पर बाहर", 3, false).unwrap().is_empty(), "function words are not a topic");
+        assert_eq!(c.learn_relevant("राम को बताओ", 3, false).unwrap().len(), 1);
+        assert!(names("微信里打开聊天", "微信"), "no word boundaries without spaces");
+        assert_eq!(words("प्रिया क ख"), vec!["प्रिया"]);
     }
 
     #[test]

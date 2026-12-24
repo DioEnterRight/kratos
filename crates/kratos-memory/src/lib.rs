@@ -14,8 +14,9 @@
 //!   at 25 000 memories (see `examples/recall_bench.rs`).
 //! * **Self-maintaining** — near-duplicate merge on remember, auto-tagging,
 //!   score-based pruning that never drops pinned memories, FTS merges,
-//!   `PRAGMA optimize`, conditional `VACUUM`, versioned JSON export/import and
-//!   transactional, idempotent schema migrations (v1/v2 → v3 → v4).
+//!   `PRAGMA optimize`, conditional `VACUUM` and transactional, idempotent
+//!   schema migrations (v1/v2 → v3 → v4). A versioned JSON export/import exists
+//!   as library calls only; nothing in the app offers it yet.
 //!
 //! No Python, no model files, no network.
 
@@ -67,6 +68,15 @@ pub const SCHEMA_VERSION: i64 = schema::SCHEMA_VERSION;
 /// Graph association needed for a memory with no lexical or semantic match
 /// to be recalled purely through the entity graph.
 const GRAPH_ONLY_MIN: f32 = 1.0;
+/// Cosine a memory needs to be offered for deletion when it does not contain
+/// every word of the request.
+const FORGET_MIN_COSINE: f32 = 0.35;
+/// Words that only point at something ("forget that one", "wo sab bhool jao").
+/// They never select a memory to delete.
+const FORGET_VAGUE: &str = "one ones thing things stuff something anything everything memory memories he him his she her hers us \
+    mine yours these those here now again any some ye yeh yah wo woh vo voh sab baat ise use isko usko \
+    mujhe mera meri mere ko ka ki ke hai यह ये वह वो सब बात इसे उसे इसको उसको मुझे मेरा मेरी मेरे को का \
+    की के है";
 /// Document-frequency filtering of very common query terms starts here.
 const DF_FILTER_MIN_DOCS: usize = 2000;
 /// Deferred access-count writes are flushed after this many hits or this long.
@@ -463,23 +473,38 @@ const MIN_CONTAINED_TOKENS: usize = 4;
 /// "especially at night" to a 7-word fact costs ~0.12 cosine.
 const CONTAINMENT_SLACK: f32 = 0.15;
 
+/// Whether every word of `short` occurs in `long` in the same order.
+fn is_subsequence(short: &[String], long: &[String]) -> bool {
+    let mut rest = long.iter();
+    short.iter().all(|w| rest.any(|x| x == w))
+}
+
+/// Compares what two texts say, word by word and in order, with stop words:
+/// the embedding ignores "not", single letters and most of the word order.
+/// When in doubt the answer is `Different`, which keeps both memories.
 fn overlap(new: &str, old: &str) -> Overlap {
-    let a = embed::token_set(new);
-    let b = embed::token_set(old);
+    // "The door is locked" and "the door is not locked" are never one memory.
+    if embed::negations(new) != embed::negations(old) {
+        return Overlap::Different;
+    }
+    let a = embed::statement_words(new);
+    let b = embed::statement_words(old);
     if a == b {
         return Overlap::Equal;
     }
     // Numbers are facts: "note 35 … priority 0" contains every word of
-    // "note 0 … priority 0" but is a different note.
-    let numbers = |set: &std::collections::BTreeSet<String>| -> Vec<String> {
-        set.iter().filter(|t| t.chars().any(|c| c.is_ascii_digit())).cloned().collect()
+    // "note 0 … priority 0" but is a different note. So are single letters
+    // ("vitamin B", "drawer C").
+    let details = |words: &[String]| -> std::collections::BTreeSet<String> {
+        let letter = |w: &str| w.len() == 1 && !matches!(w, "a" | "i");
+        words.iter().filter(|w| letter(w) || w.chars().any(|c| c.is_ascii_digit())).cloned().collect()
     };
-    if numbers(&a) != numbers(&b) || a.len().min(b.len()) < MIN_CONTAINED_TOKENS {
+    if details(&a) != details(&b) || embed::token_set(new).len().min(embed::token_set(old).len()) < MIN_CONTAINED_TOKENS {
         return Overlap::Different;
     }
-    if a.is_superset(&b) {
+    if is_subsequence(&b, &a) {
         Overlap::NewSuperset
-    } else if a.is_subset(&b) {
+    } else if is_subsequence(&a, &b) {
         Overlap::NewSubset
     } else {
         Overlap::Different
@@ -504,6 +529,8 @@ struct Inner {
     /// id → (extra accesses, latest use) not yet written to disk.
     pending_touch: HashMap<i64, (u32, i64)>,
     last_touch_flush: Instant,
+    /// The last flush failed (another process holds the write lock).
+    touch_blocked: bool,
     opened: OpenReport,
 }
 
@@ -513,12 +540,21 @@ impl Inner {
     fn ensure_index(&mut self) -> Result<()> {
         let dv = schema::data_version(&self.conn)?;
         if dv != self.data_version {
-            self.flush_touches()?;
+            // Counters that cannot be written now stay pending; they are no
+            // reason to fail the caller.
+            let _ = self.flush_touches();
             self.index = None;
             self.data_version = dv;
         }
         if self.index.is_none() {
-            self.index = Some(load_index(&self.conn, self.opts.vector_dim)?);
+            let mut index = load_index(&self.conn, self.opts.vector_dim)?;
+            for (id, (count, at)) in &self.pending_touch {
+                if let Some(m) = index.meta_mut(*id) {
+                    m.access_count = m.access_count.saturating_add(*count);
+                    m.last_used = m.last_used.max(*at);
+                }
+            }
+            self.index = Some(index);
         }
         Ok(())
     }
@@ -527,29 +563,29 @@ impl Inner {
         self.index.as_mut()
     }
 
+    /// Write the deferred access counts. On an error they stay pending.
     fn flush_touches(&mut self) -> Result<()> {
+        self.last_touch_flush = Instant::now();
         if self.pending_touch.is_empty() {
-            self.last_touch_flush = Instant::now();
             return Ok(());
         }
-        let pending: Vec<(i64, (u32, i64))> = self.pending_touch.drain().collect();
+        self.touch_blocked = true;
         let tx = self.conn.transaction()?;
         {
             let mut stmt =
                 tx.prepare_cached("UPDATE memories SET access_count = access_count + ?2, last_used = MAX(last_used, ?3) WHERE id = ?1")?;
-            for (id, (count, at)) in &pending {
+            for (id, (count, at)) in &self.pending_touch {
                 stmt.execute(params![id, i64::from(*count), at])?;
             }
         }
         tx.commit()?;
-        self.last_touch_flush = Instant::now();
+        self.pending_touch.clear();
+        self.touch_blocked = false;
         Ok(())
     }
 
-    fn touch(&mut self, ids: &[i64], now: i64) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
-        }
+    /// Count a use of each memory. Bookkeeping only: it never fails a recall.
+    fn touch(&mut self, ids: &[i64], now: i64) {
         for id in ids {
             let e = self.pending_touch.entry(*id).or_insert((0, now));
             e.0 = e.0.saturating_add(1);
@@ -559,10 +595,12 @@ impl Inner {
                 m.last_used = m.last_used.max(now);
             }
         }
-        if self.pending_touch.len() >= TOUCH_FLUSH_HITS || self.last_touch_flush.elapsed() >= TOUCH_FLUSH_EVERY {
-            self.flush_touches()?;
+        // After a failed flush only the timer retries, so a long lock does not
+        // slow down every recall.
+        let full = self.pending_touch.len() >= TOUCH_FLUSH_HITS && !self.touch_blocked;
+        if !ids.is_empty() && (full || self.last_touch_flush.elapsed() >= TOUCH_FLUSH_EVERY) {
+            let _ = self.flush_touches();
         }
-        Ok(())
     }
 
     fn forget_pending(&mut self, id: i64) {
@@ -620,6 +658,7 @@ impl Cerebro {
                 writes_since_merge: 0,
                 pending_touch: HashMap::new(),
                 last_touch_flush: Instant::now(),
+                touch_blocked: false,
                 opened,
             }),
         })
@@ -819,9 +858,10 @@ impl Cerebro {
     ///
     /// De-duplication is conservative: an exact duplicate (ignoring case,
     /// punctuation and spacing) always merges; a near duplicate (cosine ≥
-    /// `dedupe_threshold`) merges only when one text's words contain the
-    /// other's, so "note 1 …" and "note 2 …" stay separate while a richer
-    /// restatement replaces the older, shorter one.
+    /// `dedupe_threshold`) merges only when one text contains the other word
+    /// for word and in order, so "note 1 …" and "note 2 …", or a statement and
+    /// its negation, stay separate while a richer restatement replaces the
+    /// older, shorter one.
     pub fn remember_with(&self, new: NewMemory) -> Result<RememberReport> {
         let content = new.content.trim();
         if content.is_empty() {
@@ -1014,15 +1054,22 @@ impl Cerebro {
             ranked
         };
 
+        // FTS5 cuts Indic words at their vowel signs, so it finds "रिया" inside
+        // "प्रिया"; such a hit counts only when a whole word matches.
+        let indic = terms.iter().all(|t| t.chars().any(embed::is_indic));
         let mut hits = Vec::with_capacity(ranked.len());
         {
             let mut stmt = inner.conn.prepare_cached(&format!("SELECT {RECORD_COLUMNS} FROM memories WHERE id = ?1"))?;
             for (id, score, c, mut ex) in ranked {
                 let Some(rec) = stmt.query_row(params![id], record_row).optional()? else { continue };
+                let lexical = c.lexical && (!indic || !query::matched_terms(&terms, &rec.content).is_empty());
+                if c.lexical && !lexical && (opts.require_lexical || (c.cos.max(0.0) < min_semantic && c.graph < GRAPH_ONLY_MIN)) {
+                    continue;
+                }
                 if opts.explain {
                     ex.matched_terms = query::matched_terms(&terms, &rec.content);
                 }
-                let mut hit = hit_from_record(rec, score, c.lexical, c.cos);
+                let mut hit = hit_from_record(rec, score, lexical, c.cos);
                 if let Some(m) = inner.index.as_ref().and_then(|ix| ix.meta(id)) {
                     hit.access_count = m.access_count;
                 }
@@ -1034,7 +1081,7 @@ impl Cerebro {
         }
         if opts.touch {
             let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
-            inner.touch(&ids, now)?;
+            inner.touch(&ids, now);
         }
         Ok(hits)
     }
@@ -1086,9 +1133,11 @@ impl Cerebro {
         Ok(out)
     }
 
-    /// Prompt block that fits in `budget_chars`: pinned core facts first,
-    /// then memories relevant to `query`, then related topics from the entity
-    /// graph. Empty string when there is nothing worth saying.
+    /// Prompt block that fits in `budget_chars`, in this order: the last
+    /// conversation (at most two fifths of the budget), pinned core facts,
+    /// memories relevant to `query`, other known facts when few are relevant,
+    /// and related topics from the entity graph. Empty string when there is
+    /// nothing worth saying.
     pub fn summary_bundle(&self, query: &str, budget_chars: usize) -> Result<String> {
         let budget = budget_chars.max(120);
         let pinned = self.pinned(8)?;
@@ -1321,7 +1370,9 @@ impl Cerebro {
         let inner = &mut *guard;
         let json = format!("[{}]", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
         let tx = inner.conn.transaction()?;
+        let entities = linked_entities(&tx, &json)?;
         let removed = tx.prepare_cached("DELETE FROM memories WHERE id IN (SELECT value FROM json_each(?1))")?.execute(params![json])?;
+        drop_unsupported_links(&tx, &entities)?;
         tx.commit()?;
         for id in ids {
             inner.forget_pending(*id);
@@ -1334,10 +1385,23 @@ impl Cerebro {
     }
 
     /// What `forget_matching(query, limit, false)` would delete. Matching is
-    /// stricter than recall (lexical match or cosine ≥ 0.35) so a vague query
-    /// cannot sweep up unrelated memories.
+    /// stricter than recall: a memory must contain every content word of the
+    /// query or reach cosine 0.35, and a query without content words ("that",
+    /// "me") finds nothing. A negated query never lists the positive statement.
     pub fn forget_preview(&self, query: &str, limit: usize) -> Result<ForgetPreview> {
-        let candidates = self.recall(query, &RecallOptions::new(limit.clamp(1, 100)).no_touch().min_semantic(0.35))?;
+        let mut terms = query::query_terms(query);
+        terms.retain(|t| !FORGET_VAGUE.split(' ').any(|v| v == t) && !embed::is_negation(t));
+        let mut candidates = if terms.is_empty() {
+            Vec::new()
+        } else {
+            self.recall(query, &RecallOptions::new(100).no_touch().min_semantic(FORGET_MIN_COSINE))?
+        };
+        let negated = embed::negations(query) > 0;
+        candidates.retain(|h| {
+            let about = h.vector_similarity >= FORGET_MIN_COSINE || query::matched_terms(&terms, &h.content).len() == terms.len();
+            about && (!negated || embed::negations(&h.content) > 0)
+        });
+        candidates.truncate(limit.clamp(1, 100));
         let ids = candidates.iter().filter(|h| !h.pinned).map(|h| h.id).collect();
         let pinned = candidates.iter().filter(|h| h.pinned).count();
         Ok(ForgetPreview { query: query.trim().to_string(), candidates, ids, pinned })
@@ -1379,6 +1443,8 @@ impl Cerebro {
         let mut guard = self.lock()?;
         let inner = &mut *guard;
         let pruned = prune_locked(inner, max_entries)?;
+        // Links left behind by versions that did not clean up on forget.
+        inner.conn.execute(&format!("DELETE FROM relations WHERE {NO_SHARED_MEMORY}"), [])?;
         let orphan_entities = inner.conn.execute(
             "DELETE FROM entities WHERE mentions <= 0
                AND NOT EXISTS (SELECT 1 FROM memory_entities me WHERE me.entity_id = entities.id)",
@@ -1412,8 +1478,8 @@ impl Cerebro {
     // Export / import
     // -----------------------------------------------------------------------
 
-    /// Everything durable: memories (without vectors), reminders and
-    /// key/value state. The conversation log is not exported.
+    /// Memories (without vectors), reminders and key/value state. Not a full
+    /// backup: the conversation log, routines and plans are not included.
     pub fn export(&self) -> Result<CerebroExport> {
         let mut guard = self.lock()?;
         let inner = &mut *guard;
@@ -1745,14 +1811,47 @@ fn merge_into(
     Ok(merged_tags)
 }
 
-/// Upsert the memory's entities, link them to it and to each other.
+/// The entities the given memories (a JSON array of ids) mention, as a JSON array.
+fn linked_entities(conn: &Connection, memory_ids: &str) -> Result<String> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT json_group_array(DISTINCT entity_id) FROM memory_entities WHERE memory_id IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_row(params![memory_ids], |r| r.get(0))?)
+}
+
+/// SQL condition on `relations`: no memory mentions both ends any more.
+const NO_SHARED_MEMORY: &str = "NOT EXISTS (
+    SELECT 1 FROM memory_entities a JOIN memory_entities b ON b.memory_id = a.memory_id
+     WHERE a.entity_id = relations.from_entity AND b.entity_id = relations.to_entity)";
+
+/// After memories were deleted or rewritten: drop the links and words among
+/// `entities` (see [`linked_entities`]) that no remaining memory supports, so
+/// a forgotten sentence does not live on as "Related: priya ↔ divorce".
+fn drop_unsupported_links(conn: &Connection, entities: &str) -> Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM relations WHERE from_entity IN (SELECT value FROM json_each(?1))
+            AND to_entity IN (SELECT value FROM json_each(?1)) AND {NO_SHARED_MEMORY}"
+    ))?
+    .execute(params![entities])?;
+    conn.prepare_cached(
+        "DELETE FROM entities WHERE id IN (SELECT value FROM json_each(?1))
+            AND NOT EXISTS (SELECT 1 FROM memory_entities me WHERE me.entity_id = entities.id)",
+    )?
+    .execute(params![entities])?;
+    Ok(())
+}
+
 /// Replace a memory's entity links after its text changed, so the graph stops
 /// associating it with words it no longer contains.
 fn relink_entities(conn: &Connection, memory_id: i64, content: &str, now: i64) -> Result<()> {
+    let before = linked_entities(conn, &format!("[{memory_id}]"))?;
     conn.prepare_cached("DELETE FROM memory_entities WHERE memory_id = ?1")?.execute(params![memory_id])?;
-    link_entities(conn, memory_id, content, now)
+    link_entities(conn, memory_id, content, now)?;
+    drop_unsupported_links(conn, &before)
 }
 
+/// Upsert the memory's entities, link them to it and to each other.
 fn link_entities(conn: &Connection, memory_id: i64, content: &str, now: i64) -> Result<()> {
     let entities = extract_entities(content);
     if entities.is_empty() {
@@ -1991,7 +2090,8 @@ fn recent_filtered(conn: &Connection, opts: &RecallOptions, limit: usize) -> Res
 fn prune_locked(inner: &mut Inner, max_entries: u64) -> Result<u64> {
     inner.flush_touches()?;
     let total: i64 = inner.conn.query_row("SELECT COUNT(*) FROM memories", [], |r| r.get(0))?;
-    let excess = total - max_entries.max(1) as i64;
+    // u64::MAX means "no limit"
+    let excess = total - i64::try_from(max_entries.max(1)).unwrap_or(i64::MAX);
     if excess <= 0 {
         return Ok(0);
     }
@@ -2022,7 +2122,9 @@ fn prune_locked(inner: &mut Inner, max_entries: u64) -> Result<u64> {
     }
     let json = format!("[{}]", doomed.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
     let tx = inner.conn.transaction()?;
+    let entities = linked_entities(&tx, &json)?;
     let removed = tx.execute("DELETE FROM memories WHERE id IN (SELECT value FROM json_each(?1))", params![json])?;
+    drop_unsupported_links(&tx, &entities)?;
     tx.commit()?;
     for id in &doomed {
         inner.forget_pending(*id);
@@ -2056,9 +2158,11 @@ fn hit_line(hit: &SearchHit, max_chars: usize) -> String {
     if hit.pinned {
         meta.push_str(" · pinned");
     }
-    if !hit.tags.is_empty() {
+    // slot tags are lookup keys, not topics
+    let topics: Vec<&str> = hit.tags.iter().map(String::as_str).filter(|t| !t.starts_with(pipeline::SLOT_TAG)).take(3).collect();
+    if !topics.is_empty() {
         meta.push_str(" · #");
-        meta.push_str(&hit.tags.iter().take(3).cloned().collect::<Vec<_>>().join(" #"));
+        meta.push_str(&topics.join(" #"));
     }
     format!("- [{meta}] {}", one_line(&hit.content, max_chars))
 }

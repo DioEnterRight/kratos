@@ -170,7 +170,8 @@ impl PlanStore {
         )?;
         drop(conn);
         if is_terminal(status) {
-            self.prune(MAX_FINISHED_PLANS)?;
+            // its result is still about to be read, whatever its age
+            self.prune_keeping(MAX_FINISHED_PLANS, Some(id))?;
         }
         Ok(changed > 0)
     }
@@ -204,13 +205,20 @@ impl PlanStore {
         Ok(())
     }
 
-    /// Keep the newest `keep` finished plans; older ones and their steps go.
+    /// Keep the `keep` most recently finished plans; older ones and their steps go.
     pub fn prune(&self, keep: i64) -> Result<usize> {
+        self.prune_keeping(keep, None)
+    }
+
+    /// [`prune`](Self::prune), with `just_closed` counted as the newest.
+    fn prune_keeping(&self, keep: i64, just_closed: Option<i64>) -> Result<usize> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let doomed = "SELECT id FROM plans WHERE status IN ('done', 'failed', 'cancelled') ORDER BY id DESC LIMIT -1 OFFSET ?1";
-        tx.execute(&format!("DELETE FROM plan_steps WHERE plan_id IN ({doomed})"), [keep])?;
-        let gone = tx.execute(&format!("DELETE FROM plans WHERE id IN ({doomed})"), [keep])?;
+        let doomed = "SELECT id FROM plans WHERE status IN ('done', 'failed', 'cancelled')
+             ORDER BY id = ?2 DESC, COALESCE(finished_at, updated_at) DESC, id DESC LIMIT -1 OFFSET ?1";
+        let which = [keep, just_closed.unwrap_or(-1)];
+        tx.execute(&format!("DELETE FROM plan_steps WHERE plan_id IN ({doomed})"), which)?;
+        let gone = tx.execute(&format!("DELETE FROM plans WHERE id IN ({doomed})"), which)?;
         tx.commit()?;
         Ok(gone)
     }
@@ -317,5 +325,10 @@ mod tests {
         assert_eq!(all.len() as i64, MAX_FINISHED_PLANS + 1);
         assert!(all.iter().any(|p| p.id == live), "active plans are never pruned");
         assert!(store.steps(2).unwrap().is_empty(), "pruned plans lose their steps too");
+        // the oldest plan finishes last: its result must still be there to read
+        assert!(store.set_status(live, "done", "they answered").unwrap());
+        assert_eq!(store.get(live).unwrap().unwrap().detail, "they answered");
+        assert_eq!(store.steps(live).unwrap().len(), 2);
+        assert_eq!(store.list(1000, false).unwrap().len() as i64, MAX_FINISHED_PLANS);
     }
 }
