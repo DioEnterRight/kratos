@@ -127,6 +127,9 @@ pub enum Command {
         /// Then wake the model with this JPEG, as the screen watch does
         #[arg(long, requires = "say", value_name = "FILE")]
         wake: Option<PathBuf>,
+        /// And show this JPEG once the model has pressed a key
+        #[arg(long, requires = "wake", value_name = "FILE")]
+        after: Option<PathBuf>,
     },
     /// Release a hard stop latched by double-Esc or STOP in any KRATOS process of this session
     Resume,

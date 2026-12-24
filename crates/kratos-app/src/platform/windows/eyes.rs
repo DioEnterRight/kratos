@@ -4,7 +4,7 @@
 //! Pixels stay in caller-owned memory. Nothing here writes or logs one.
 
 use super::{capture, windows_mgmt};
-use crate::look::{Screen, Shot};
+use crate::look::{Line, Screen, Shot};
 use kratos_eyes::pixels::Rect;
 use kratos_eyes::{Shown, WindowFacts};
 use std::collections::HashMap;
@@ -184,6 +184,15 @@ impl Screen for Desktop {
             windows: [before, after],
             own,
         })
+    }
+
+    fn read(&self, bgra: &[u8], width: u32, height: u32) -> Option<Vec<Line>> {
+        let read = super::ocr::recognize_bgra(bgra, width, height).map_err(|e| tracing::debug!("reading the watched window: {e}")).ok()?;
+        let line = |l: &serde_json::Value| {
+            let at = |k: &str| l[k].as_i64().unwrap_or(0) as i32;
+            Some(Line { text: l["text"].as_str()?.to_string(), x: at("x") + at("w") / 2, y: at("y") + at("h") / 2 })
+        };
+        Some(read["lines"].as_array()?.iter().filter_map(line).collect())
     }
 
     fn step_aside(&self) {

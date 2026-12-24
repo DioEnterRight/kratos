@@ -58,6 +58,8 @@ pub struct Spoken {
     /// A turn of KRATOS's own, sent once the first answer is over: what it
     /// says and the JPEG it shows from then on.
     pub then: Option<(String, Vec<u8>)>,
+    /// The JPEG it shows once the model has pressed a key in that turn.
+    pub after: Option<Vec<u8>>,
     /// The real answer of a tool, where the made-up one would mislead.
     pub answer: fn(&str, &Value) -> Option<Value>,
 }
@@ -111,6 +113,9 @@ async fn converse(
                         } else {
                             "CPU 12 percent, memory 41 percent."
                         };
+                        if then.is_none() && spoken.after.is_some() && args.to_string().to_lowercase().contains("enter") {
+                            picture = spoken.after.as_deref();
+                        }
                         let result = (spoken.answer)(&name, &args).unwrap_or_else(|| serde_json::json!({ "ok": true, "summary": summary }));
                         sink.send_tool_responses(&[(id, name, result)], picture).await?;
                     }

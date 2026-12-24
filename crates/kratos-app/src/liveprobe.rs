@@ -143,6 +143,18 @@ fn sentence(text: &str, cfg: &KratosConfig) -> Result<Vec<u8>> {
     Ok(pcm.flat_map(i16::to_le_bytes).collect())
 }
 
+/// What the screen watch would call new between two JPEGs.
+fn new_words(old: &[u8], new: &[u8]) -> Option<Vec<String>> {
+    let open = |jpeg: &[u8]| {
+        let mut rgba = image::load_from_memory(jpeg).ok()?.to_rgba8();
+        rgba.pixels_mut().for_each(|p| p.0.swap(0, 2));
+        let (w, h) = rgba.dimensions();
+        Some((rgba.into_raw(), w, h))
+    };
+    let ((a, aw, ah), (b, bw, bh)) = (open(old)?, open(new)?);
+    crate::look::words_between(crate::platform::screen().as_ref(), (&a, aw, ah), (&b, bw, bh))
+}
+
 /// `kratos live-check`: does a live session open, with the real tool list, and
 /// what does the service answer?
 pub fn check(
@@ -152,13 +164,22 @@ pub fn check(
     say: Option<&str>,
     picture: Option<&std::path::Path>,
     wake: Option<&std::path::Path>,
+    after: Option<&std::path::Path>,
 ) -> Result<ExitCode> {
     let spoken = match say {
         Some(text) => {
-            let then = wake.map(std::fs::read).transpose()?.map(|jpeg| (crate::look::wake_text(text, "chat"), jpeg));
+            let then = match wake.map(std::fs::read).transpose()? {
+                Some(jpeg) => {
+                    let new = picture.map(std::fs::read).transpose()?.and_then(|old| new_words(&old, &jpeg));
+                    crate::commands::emit(&format!("new words: {new:?}\n"));
+                    Some((crate::look::wake_text(text, "chat", new.as_deref()), jpeg))
+                }
+                None => None,
+            };
+            let after = after.map(std::fs::read).transpose()?;
             let answer = |name: &str, args: &Value| (name == crate::look::WATCH).then(|| crate::look::watch_answer(args));
             let picture = picture.map(std::fs::read).transpose()?;
-            Some(kratos_voice::check::Spoken { pcm: sentence(text, cfg)?, picture, then, answer })
+            Some(kratos_voice::check::Spoken { pcm: sentence(text, cfg)?, picture, then, after, answer })
         }
         None => None,
     };
