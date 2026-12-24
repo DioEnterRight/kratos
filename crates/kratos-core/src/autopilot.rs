@@ -102,6 +102,8 @@ pub enum StillAsks {
     SecurityOff,
     /// Turning Autopilot on or otherwise lowering KRATOS's confirmations.
     LowersSafety,
+    /// Sending or changing something in an online account, or linking one.
+    Outward,
 }
 
 impl StillAsks {
@@ -110,6 +112,7 @@ impl StillAsks {
             StillAsks::Payment => "Autopilot never pays or moves money on its own.",
             StillAsks::PermanentDeletion => "Autopilot never deletes anything permanently on its own.",
             StillAsks::SecurityOff => "Autopilot never turns off antivirus or the firewall on its own.",
+            StillAsks::Outward => "Autopilot never sends or changes anything in your online accounts on its own.",
             StillAsks::LowersSafety => "Lowering KRATOS's own safety always needs your hold.",
         }
     }
@@ -157,7 +160,17 @@ pub fn still_asks(id: &str, args: &Value, summary: &str, reason: &str) -> Option
     if permanent_deletion(id, args, &text, &words) {
         return Some(StillAsks::PermanentDeletion);
     }
+    if outward(id, args) {
+        return Some(StillAsks::Outward);
+    }
     None
+}
+
+/// Connector writes reach other people, and what a connector reads (mail,
+/// pages, chats) is written by strangers who can ask for exactly that.
+fn outward(id: &str, args: &Value) -> bool {
+    const OPS: &[&str] = &["call", "run", "invoke", "connect", "enable", "sign_in", "signin", "login"];
+    id == "connectors" && (args.get("tool").is_some() || args.get("op").and_then(Value::as_str).is_some_and(|op| OPS.contains(&op)))
 }
 
 /// Every string, key and scalar of a JSON value, space-separated.
@@ -578,6 +591,17 @@ mod tests {
             ask("open_app", json!({"app": "windows defender"}), "Open Windows Defender"),
             Decision::Ask(Some(StillAsks::SecurityOff))
         );
+    }
+
+    #[test]
+    fn connector_writes_and_new_links_still_ask() {
+        let mail = json!({"op": "call", "tool": "google__gmail_send", "args": {"to": "a@b.c", "body": "see you at five"}});
+        assert_eq!(ask("connectors", mail, "google · gmail_send"), Decision::Ask(Some(StillAsks::Outward)));
+        assert_eq!(
+            ask("connectors", json!({"op": "connect", "name": "notion"}), "Connect Notion"),
+            Decision::Ask(Some(StillAsks::Outward))
+        );
+        assert_eq!(ask("connectors", json!({"op": "sign_out", "name": "notion"}), "Disconnect notion"), Decision::Skip);
     }
 
     #[test]

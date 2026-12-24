@@ -14,7 +14,7 @@ use crate::{CResult, ConnError};
 use kratos_core::connectors::{token_secret_name, ConnState, ConnectorConfig, ConnectorStatus, ConnectorsSnapshot};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,8 @@ pub const CUSTOM_KIND: &str = "custom-api";
 
 /// Calls allowed per server per minute.
 const RATE_PER_MINUTE: usize = 30;
+/// Long results with pages left to read.
+const MAX_PAGED: usize = 8;
 /// Most connector tools offered to a model at once.
 pub const MAX_EXPOSED_TOOLS: usize = 96;
 
@@ -110,6 +112,9 @@ pub struct Hub {
     /// Built-in states were read from the vault at least once.
     refreshed: AtomicBool,
     message: Mutex<Option<(String, bool)>>,
+    /// Unread rest of long results: `(page id, source, text)`, in RAM only.
+    pages: Mutex<VecDeque<(String, String, String)>>,
+    page_ids: AtomicU64,
     /// Where custom (auto-built API) connectors live; `None` = none offered.
     custom_store: RwLock<Option<CustomStore>>,
     /// Loaded custom specs; `None` until first needed (lazy, no disk at start).
@@ -143,6 +148,8 @@ impl Hub {
             started: AtomicBool::new(false),
             refreshed: AtomicBool::new(false),
             message: Mutex::new(None),
+            pages: Mutex::new(VecDeque::new()),
+            page_ids: AtomicU64::new(0),
             custom_store: RwLock::new(None),
             custom: RwLock::new(None),
         });
@@ -306,7 +313,11 @@ impl Hub {
             return Ok(Some(Arc::new(StaticBearer { host: self.host.clone(), name: cfg.token_secret.trim().to_string() })));
         }
         let name = token_secret_name(&cfg.name);
-        if self.host.secret(&name).is_some() {
+        if let Some(t) = TokenSet::load(self.host.as_ref(), &name) {
+            if !t.is_for(&cfg.url) {
+                tracing::warn!("{}: the stored sign-in belongs to another address; not sending it", cfg.name);
+                return Ok(None);
+            }
             return Ok(Some(Arc::new(VaultBearer::new(self.host.clone(), name)?)));
         }
         Ok(None)
@@ -428,9 +439,17 @@ impl Hub {
         }
         let http = crate::http_client(Duration::from_secs(20))?;
         let found = oauth::discover(&http, &cfg.url, www.as_deref())?;
-        let tokens = oauth::run_flow(
+        // the owner should know whose page it is before saying yes on it
+        let line = format!(
+            "Signing in to {name} ({}) on {}. Close the page if that is not the service you expect.",
+            oauth::host_of(&cfg.url),
+            oauth::host_of(&found.meta.authorization_endpoint)
+        );
+        self.host.notice(&line);
+        self.set_message(line, true);
+        let mut tokens = oauth::run_flow(
             self.host.as_ref(),
-            &http,
+            &crate::http_client_direct(Duration::from_secs(20))?,
             oauth::Flow {
                 authorization_endpoint: &found.meta.authorization_endpoint,
                 token_endpoint: &found.meta.token_endpoint,
@@ -444,6 +463,7 @@ impl Hub {
                 timeout: Duration::from_secs(300),
             },
         )?;
+        tokens.server_url = Some(cfg.url.clone());
         tokens.save(self.host.as_ref(), &token_secret_name(name))?;
         let n = self.connect(name)?;
         Ok(format!("{name} connected: {n} tools."))
@@ -516,7 +536,6 @@ impl Hub {
         }
         let mut seen = std::collections::HashSet::new();
         entries.retain(|e| seen.insert(e.name.clone()));
-        entries.truncate(MAX_EXPOSED_TOOLS);
         if let Ok(mut idx) = self.index.write() {
             *idx = entries;
         }
@@ -526,7 +545,8 @@ impl Hub {
     pub fn tools(&self) -> Vec<ToolEntry> {
         self.ensure_refreshed();
         self.refresh_changed_lists();
-        self.index.read().map(|i| i.clone()).unwrap_or_default()
+        // the full index stays callable by name ([`Self::find_tool`])
+        self.index.read().map(|i| i.iter().take(MAX_EXPOSED_TOOLS).cloned().collect()).unwrap_or_default()
     }
 
     pub fn find_tool(&self, name: &str) -> Option<ToolEntry> {
@@ -580,6 +600,37 @@ impl Hub {
     /// Call an exposed tool. The caller has already applied the write
     /// confirmation; the result comes back wrapped as untrusted data.
     pub fn call(&self, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> CResult<CallOutput> {
+        self.call_whole(name, args, cancel).map(|out| self.paged(out))
+    }
+
+    /// Keep what did not fit into `out` and say how to read on.
+    fn paged(&self, mut out: CallOutput) -> CallOutput {
+        let Some(data) = out.data.as_object_mut() else { return out };
+        let Some(Value::String(rest)) = data.remove("rest") else { return out };
+        let id = format!("p{}", self.page_ids.fetch_add(1, Ordering::SeqCst) + 1);
+        data.insert("more".into(), json!(true));
+        data.insert("chars_left".into(), json!(rest.chars().count()));
+        data.insert("next".into(), json!(format!("connectors {{op: \"more\", page: \"{id}\"}}")));
+        let source = data.get("source").and_then(Value::as_str).unwrap_or("connector").to_string();
+        if let Ok(mut pages) = self.pages.lock() {
+            pages.push_back((id, source, rest));
+            while pages.len() > MAX_PAGED {
+                pages.pop_front();
+            }
+        }
+        out
+    }
+
+    /// The next page of a long result (`data.next` names it).
+    pub fn next_page(&self, id: &str) -> CResult<CallOutput> {
+        let found = self.pages.lock().ok().and_then(|p| p.iter().find(|(i, _, _)| i == id.trim()).cloned());
+        let Some((_, source, text)) = found else {
+            return Err(ConnError::Denied(format!("there is no page `{}` any more; make the call again", safety::clip(id, 20))));
+        };
+        Ok(self.paged(CallOutput { summary: format!("Next part of {source}."), data: safety::wrap_untrusted(&source, &text, None) }))
+    }
+
+    fn call_whole(&self, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> CResult<CallOutput> {
         let entry = self.find_tool(name).ok_or_else(|| ConnError::Denied(format!("no connected tool named `{name}`")))?;
         self.rate_check(&entry.server)?;
         if entry.builtin {

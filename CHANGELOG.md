@@ -7,6 +7,9 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 ## 0.2.5 — 2026-12-21
 
 ### Added
+- Memory: "off the record" now writes nothing at all, forgetting also removes the sentences that said it and everything still queued, and ordinary speech ("call me when it is done", "I moved to Chrome") no longer overwrites your name, home or work.
+- Connectors: an outage no longer signs you out, a server cannot collect another service's sign-in, unknown tools count as writes, the card names every recipient, long results come in pages, and Autopilot never sends, changes or links anything online on its own.
+- Settings: every change to kratos.toml goes through one locked, crash-safe writer that keeps `kratos.toml.bak`; a file that cannot be read is never replaced.
 - Every click, key and type is checked (UI Automation, a 16×16 pixel probe, then OCR): results say "Checked:" or "Unverified:", and an unverified step is never repeated blind.
 - Show-then-do: KRATOS marks the control on screen (`ui_show`) and acts when you say "do it".
 - Approve from the orb: hold the orb 0.9 s to confirm, right-click / Esc / flick to deny; injected presses are refused. The orb stays topmost and never takes focus.
