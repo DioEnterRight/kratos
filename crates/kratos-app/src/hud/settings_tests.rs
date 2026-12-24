@@ -94,7 +94,7 @@ pub(crate) fn typical() -> SettingsPanel {
             item("notion", "Notion", "http", ConnState::NeedsSignIn, 0),
             item("shop", "Contoso orders", "custom-api", ConnState::Connected, 4),
             item("excel", "Excel", "ui", ConnState::Connected, 6),
-            item("google", "Google", "catalog", ConnState::NeedsSetup, 0),
+            item("google", "Google", "builtin", ConnState::NeedsSetup, 0),
             item("linear", "Linear", "catalog", ConnState::Available, 0),
         ],
         ..Default::default()
@@ -699,7 +699,7 @@ fn connectors_say_what_they_need_and_wait_while_one_is_working() {
     let mut p = typical();
     p.go(Section::Connectors);
     let row = |p: &SettingsPanel, name: &str| p.rows().into_iter().find(|r| r.id == id(name)).unwrap();
-    assert_eq!(row(&p, "connector.linear").desc, "Available. Needs you to sign in");
+    assert_eq!(row(&p, "connector.linear").desc, "Available. Needs you to sign in.");
     assert!(row(&p, "connector.github").enabled);
     p.busy = true;
     assert!(!row(&p, "connector.github").enabled, "a press would be ignored");

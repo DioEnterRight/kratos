@@ -17,12 +17,19 @@ use crate::hud::ui::BuildOutput;
 // alphas for hairlines and washes are far smaller than they would be in sRGB.
 pub(super) const BACK: Rgb = [0.0030, 0.0036, 0.0070];
 pub(super) const PRIMARY: Rgb = [0.87, 0.89, 0.955];
-pub(super) const SECONDARY: Rgb = [0.42, 0.46, 0.57];
-pub(super) const FAINT: Rgb = [0.24, 0.26, 0.34];
+pub(super) const SECONDARY: Rgb = [0.34, 0.38, 0.48];
+pub(super) const FAINT: Rgb = [0.225, 0.245, 0.315];
 // Meaning has its own colours; the accent never says that something is wrong.
 pub(super) const DANGER: Rgb = [1.0, 0.11, 0.09];
 pub(super) const GOOD: Rgb = [0.10, 0.70, 0.32];
 pub(super) const WARN: Rgb = [1.0, 0.50, 0.06];
+
+/// A colour for text: the text renderer takes sRGB, everything else here is
+/// linear light.
+pub(super) fn words(c: Rgb, a: f32) -> [f32; 4] {
+    let up = |v: f32| if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.min(1.0).powf(1.0 / 2.4) - 0.055 };
+    [up(c[0]), up(c[1]), up(c[2]), a]
+}
 
 fn alpha(c: &Ctx) -> f32 {
     c.st.settings.appear.value.clamp(0.0, 1.0)
@@ -131,22 +138,22 @@ impl Paint<'_, '_> {
     }
 
     fn lines(&self, ink: &mut Ink, lines: &[String], rect: Rect, font: Font, color: Rgb, alpha: f32) {
-        let mut st = self.style(ink, font, rgba(color, 1.0));
+        let mut st = self.style(ink, font, words(color, 1.0));
         let lh = ink.lh(&st);
         for (i, line) in lines.iter().enumerate() {
             let y = rect.y + lh * i as f32;
-            st.color = rgba(color, alpha * self.a * self.fade.at(y, lh));
+            st.color = words(color, alpha * self.a * self.fade.at(y, lh));
             ink.put(line, rect.x, y, &st);
         }
     }
 
     fn centred(&self, ink: &mut Ink, lines: &[String], rect: Rect, font: Font, color: Rgb, alpha: f32) {
-        let mut st = self.style(ink, font, rgba(color, 1.0));
+        let mut st = self.style(ink, font, words(color, 1.0));
         let lh = ink.lh(&st);
         let top = rect.cy() - lh * lines.len() as f32 * 0.5;
         for (i, line) in lines.iter().enumerate() {
             let y = top + lh * i as f32;
-            st.color = rgba(color, alpha * self.a * self.fade.at(y, lh));
+            st.color = words(color, alpha * self.a * self.fade.at(y, lh));
             ink.put_center(line, rect.cx(), y, &st);
         }
     }
@@ -184,6 +191,7 @@ impl Paint<'_, '_> {
             p.fill(Rect::new(face.x, face.y, (face.w * held).max(radius), face.h), radius, rgba(DANGER, 0.55 * a));
         }
         p.ring_rect(face, radius, 1.0_f32.max(self.u), edge);
+        let words = if held > 0.0 { PRIMARY } else { words };
         self.centred(ink, text, face, Font::Button, words, dim);
     }
 
@@ -228,7 +236,7 @@ impl Paint<'_, '_> {
             };
             self.lines(ink, &b.lines, b.rect, b.font, color, 1.0);
         }
-        if !heading {
+        if !heading && !matches!(row.control, Control::Disclosure(_)) {
             let y = r.bottom() - 0.5;
             p.rule(r.x + 12.0 * u, y, r.right() - 12.0 * u, y, 1.0, rgba(PRIMARY, 0.012 * self.a * self.fade.at(y, 1.0)), 0.0);
         }
@@ -297,8 +305,8 @@ impl Paint<'_, '_> {
                     p.ring(knob, f.cy(), size * 0.5 + 4.0 * u, (2.0 * u).max(2.0), rgba(PRIMARY, 0.85 * self.a), 0.0);
                 }
                 if let Some(b) = &placed.value {
-                    let mut st = self.style(ink, b.font, rgba(PRIMARY, 1.0));
-                    st.color = rgba(PRIMARY, dim * self.a * self.fade.at(b.rect.y, b.rect.h));
+                    let mut st = self.style(ink, b.font, words(PRIMARY, 1.0));
+                    st.color = words(PRIMARY, dim * self.a * self.fade.at(b.rect.y, b.rect.h));
                     for line in &b.lines {
                         ink.put_right(line, b.rect.right(), b.rect.y, &st);
                     }
@@ -368,11 +376,11 @@ impl Paint<'_, '_> {
                         p.ring(f.cx(), f.cy(), f.w * 0.5 + 4.0 * u, 1.0_f32.max(u), rgba(PRIMARY, 0.3 * hv * a), 0.0);
                     }
                     let below = Rect::new(part.rect.x, f.bottom() + 6.0 * u, part.rect.w, part.rect.bottom() - f.bottom() - 6.0 * u);
-                    let mut st = self.style(ink, Font::Desc, rgba(PRIMARY, 1.0));
+                    let mut st = self.style(ink, Font::Desc, words(PRIMARY, 1.0));
                     let lh = ink.lh(&st);
                     for (n, line) in part.text.iter().enumerate() {
                         let y = below.y + lh * n as f32;
-                        st.color = rgba(if chosen { PRIMARY } else { SECONDARY }, dim * self.a * self.fade.at(y, lh));
+                        st.color = words(if chosen { PRIMARY } else { SECONDARY }, dim * self.a * self.fade.at(y, lh));
                         ink.put_center(line, below.cx(), y, &st);
                     }
                     if focused {
@@ -392,13 +400,14 @@ impl Paint<'_, '_> {
                 }
                 Control::Disclosure(open) => {
                     let col = mix(SECONDARY, PRIMARY, hv);
-                    let mut st = self.style(ink, Font::Button, rgba(col, 1.0));
+                    let mut st = self.style(ink, Font::Button, words(col, 1.0));
                     let lh = ink.lh(&st);
                     let y = part.rect.cy() - lh * 0.5;
-                    st.color = rgba(col, self.a * self.fade.at(y, lh));
+                    let seen = self.a * self.fade.at(y, lh);
+                    st.color = words(col, seen);
                     let w = part.text.first().map_or(0.0, |t| ink.put(t, part.rect.x, y, &st)[0]);
                     let dir = if *open { [0.0, -1.0] } else { [0.0, 1.0] };
-                    self.chevron(p, part.rect.x + w + 14.0 * u, part.rect.cy(), dir, st.color);
+                    self.chevron(p, part.rect.x + w + 14.0 * u, part.rect.cy(), dir, rgba(col, seen));
                     if focused {
                         self.focus_ring(p, part.rect.inset(4.0 * u), 10.0 * u);
                     }
@@ -421,15 +430,17 @@ impl Paint<'_, '_> {
                     }
                 }
                 _ if row.linked(part.part) => {
-                    let mut st = self.style(ink, Font::Button, rgba(self.accent, 1.0));
+                    let mut st = self.style(ink, Font::Button, words(self.accent, 1.0));
                     let lh = ink.lh(&st);
                     let top = part.face.cy() - lh * part.text.len() as f32 * 0.5;
                     for (n, line) in part.text.iter().enumerate() {
                         let y = top + lh * n as f32;
-                        st.color = rgba(mix(self.accent, PRIMARY, hv), self.a * self.fade.at(y, lh));
+                        let (col, seen) = (mix(self.accent, PRIMARY, hv), self.a * self.fade.at(y, lh));
+                        st.color = words(col, seen);
                         let w = ink.measure(line, &st)[0];
-                        ink.put_center(line, part.face.cx(), y, &st);
-                        p.line(part.face.cx() - w * 0.5, y + lh * 0.9, part.face.cx() + w * 0.5, y + lh * 0.9, 1.0, st.color);
+                        // starts where the words above it start
+                        ink.put(line, part.face.x, y, &st);
+                        p.line(part.face.x, y + lh * 0.9, part.face.x + w, y + lh * 0.9, 1.0, rgba(col, seen));
                     }
                     if focused {
                         self.focus_ring(p, part.face, 8.0 * u);
@@ -472,9 +483,10 @@ impl Paint<'_, '_> {
 
     fn qr(&self, p: &mut Painter, link: &str, f: Rect) {
         let Ok(code) = qrcodegen::QrCode::encode_text(link, qrcodegen::QrCodeEcc::Medium) else { return };
-        p.fill(f, 12.0 * self.u, rgba(WHITE, self.a));
         let n = code.size();
-        let cell = (f.w / (n + 8) as f32).floor().max(1.0);
+        // the layout made the square a whole number of pixels per module
+        let cell = (f.w / (n + 8) as f32).round().max(1.0);
+        p.fill(f, 12.0 * self.u, rgba(WHITE, self.a));
         let origin = [(f.cx() - cell * n as f32 * 0.5).round(), (f.cy() - cell * n as f32 * 0.5).round()];
         for y in 0..n {
             // one rectangle per run of dark modules
@@ -494,7 +506,7 @@ impl Paint<'_, '_> {
         }
     }
 
-    /// A line of light with one tick per section; the chosen tick glows and slides.
+    /// A line with one tick per section; the chosen one is lit and slides.
     fn rail(&self, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput, s: &Screen) {
         let (c, u, panel) = (self.c, self.u, &self.c.st.settings);
         let searching = !panel.search.is_empty();
@@ -510,10 +522,9 @@ impl Paint<'_, '_> {
             let chosen = index == panel.section.index() && !searching;
             p.rule(x, r.cy(), x + 7.0 * u, r.cy(), 1.0, rgba(PRIMARY, (0.07 + 0.2 * hv) * self.a), 0.0);
             let color = if chosen { PRIMARY } else { mix(SECONDARY, PRIMARY, hv) };
-            let mut st = self.style(ink, Font::Rail, rgba(color, self.a));
+            let st = self.style(ink, Font::Rail, words(color, self.a));
             let lh = ink.lh(&st);
             let top = r.cy() - lh * lines.len() as f32 * 0.5;
-            st.color = rgba(color, self.a);
             for (n, line) in lines.iter().enumerate() {
                 ink.put(line, x + 22.0 * u, top + lh * n as f32, &st);
             }
@@ -529,8 +540,8 @@ impl Paint<'_, '_> {
             if let Some((here, _)) = s.tabs.get(i) {
                 let next = s.tabs.get(i + 1).map_or(here.cy(), |(r, _)| r.cy());
                 let y = here.cy() + (next - here.cy()) * t;
-                p.rule(x, y, x + 15.0 * u, y, (2.0 * u).max(2.0), rgba(mix(c.acc, WHITE, 0.3), self.a), 3.0 * u);
-                p.rule(x, y - 9.0 * u, x, y + 9.0 * u, (2.0 * u).max(2.0), rgba(c.acc, self.a), 3.0 * u);
+                p.line(x, y, x + 13.0 * u, y, (2.0 * u).max(2.0), rgba(mix(c.acc, WHITE, 0.3), self.a));
+                p.line(x, y - 9.0 * u, x, y + 9.0 * u, (2.0 * u).max(2.0), rgba(mix(c.acc, WHITE, 0.3), self.a));
             }
         }
         p.clip(None);
@@ -607,7 +618,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let (edge, col) = if searching { (0.9, c.acc) } else { (0.05 + 0.15 * paint.hover(SettingsHit::Search), PRIMARY) };
     p.ring_rect(field, field.h * 0.5, 1.0_f32.max(u), rgba(col, edge * a));
     let shown = if searching { panel.search.clone() } else { "Type to find a setting".to_string() };
-    let st = paint.style(ink, Font::Label, rgba(if searching { PRIMARY } else { FAINT }, a));
+    let st = paint.style(ink, Font::Label, words(if searching { PRIMARY } else { FAINT }, a));
     let text_x = field.x + 16.0 * u;
     let fitted = ink.fit(&shown, &st, field.w - 32.0 * u - if searching { field.h } else { 0.0 });
     let lh = ink.lh(&st);
@@ -672,7 +683,19 @@ mod tests {
     }
 
     #[test]
+    fn text_colours_reach_the_renderer_as_srgb() {
+        // #A66BFF in linear light comes back as itself
+        let violet = words([linear(0xA6), linear(0x6B), 1.0], 0.5);
+        for (got, want) in violet.iter().zip([0.651, 0.4196, 1.0, 0.5]) {
+            assert!((got - want).abs() < 0.002, "{violet:?}");
+        }
+    }
+
+    #[test]
     fn every_text_colour_reads_on_the_sheet() {
+        // a field is a little lighter than the sheet
+        let field = BACK.map(|v| v + 0.005);
+        assert!(contrast(FAINT, field) >= 4.5, "placeholder: {:.1}", contrast(FAINT, field));
         for (name, color) in [
             ("text", PRIMARY),
             ("descriptions", SECONDARY),

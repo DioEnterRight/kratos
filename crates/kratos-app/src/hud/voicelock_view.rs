@@ -6,7 +6,7 @@
 use super::super::settings::layout::Font;
 use super::super::settings::SettingsHit;
 use super::super::voicelock::EnrollHit;
-use super::settings_view::{self, style, BACK, DANGER, FAINT, GOOD, PRIMARY, SECONDARY, WARN};
+use super::settings_view::{self, style, words, BACK, DANGER, FAINT, GOOD, PRIMARY, SECONDARY, WARN};
 use super::{rgba, Ctx, GlassList, Icon, Ink, Painter, Rect, WHITE};
 use crate::hud::frame::{glass_kind, GlassShape};
 use crate::hud::input::Region;
@@ -92,7 +92,7 @@ pub(super) fn denied(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     p.arc_dashed(cx, cy, r + 9.0 * k, 1.2 * k, 0.0, TAU, 36.0, 0.5, rgba(c.alert, 0.5 * f));
     p.glow(cx, cy, r * 0.9, rgba(c.alert, 0.22 * f));
     padlock(p, cx, cy - 6.0 * k, 34.0 * k, rgba(mix(c.alert, WHITE, 0.25), f), 0.0, 3.0 * k);
-    let st = style(ink, l.dpi, Font::Label, rgba(mix(c.alert, WHITE, 0.4), f));
+    let st = style(ink, l.dpi, Font::Label, words(mix(c.alert, WHITE, 0.4), f));
     ink.put_center("That voice isn\u{2019}t recognised", cx, cy + r + 16.0 * k, &st);
 }
 
@@ -123,8 +123,8 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let wake = view.kind == EnrollKind::WakeWord;
 
     // title, one line about privacy, close
-    let title = style(ink, dpi, Font::Title, rgba(mix(c.acc, WHITE, 0.16), a));
-    let note = style(ink, dpi, Font::Desc, rgba(SECONDARY, a));
+    let title = style(ink, dpi, Font::Title, words(mix(c.acc, WHITE, 0.16), a));
+    let note = style(ink, dpi, Font::Desc, words(SECONDARY, a));
     let mut y = s.y + 22.0 * u;
     ink.put(if wake { "Wake phrase" } else { "Only my voice" }, s.x + pad, y, &title);
     y += ink.lh(&title);
@@ -170,7 +170,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
         EnrollPhase::Failed | EnrollPhase::Cancelled => ("Recording stopped", view.message.as_str()),
     };
     let speaking = matches!(view.phase, EnrollPhase::Ready | EnrollPhase::Recording | EnrollPhase::Idle);
-    let (small, large) = (rgba(SECONDARY, a), rgba(PRIMARY, a));
+    let (small, large) = (words(SECONDARY, a), words(PRIMARY, a));
     let head = style(ink, dpi, if speaking { Font::Desc } else { Font::Heading }, if speaking { small } else { large });
     let mut y = dy + 24.0 * u;
     ink.put_center(prompt, s.cx(), y, &head);
@@ -205,7 +205,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     }
     if !view.message.is_empty() && !matches!(view.phase, EnrollPhase::Failed | EnrollPhase::Cancelled) {
         let color = if view.ok { SECONDARY } else { mix(WARN, WHITE, 0.2) };
-        let st = style(ink, dpi, Font::Desc, rgba(color, a));
+        let st = style(ink, dpi, Font::Desc, words(color, a));
         let fitted = ink.fit(&view.message, &st, inner);
         ink.put_center(&fitted, s.cx(), message_y, &st);
     }

@@ -734,7 +734,7 @@ impl Build<'_> {
             self.text("voice.whisper_url", "Server address", "A Whisper-compatible server you run.", "http://");
         }
 
-        self.push(Row::heading("voice.lock_head", "Only my voice"));
+        self.push(Row::heading("voice.lock_head", "Who can talk to KRATOS"));
         let locked = p.on("voice.voice_lock");
         let status = if locked {
             "On. Checked on this PC before audio is sent."
@@ -1054,9 +1054,9 @@ impl Build<'_> {
             desc = "Not working. Try again, or see About.".into();
         } else if matches!(item.state, ConnState::Available | ConnState::NeedsSetup) && !item.needs.is_empty() {
             if item.needs == "sign-in is optional" {
-                desc.push_str(". Sign-in is optional");
+                desc.push_str(". Sign-in is optional.");
             } else {
-                desc.push_str(&format!(". Needs {}", item.needs));
+                desc.push_str(&format!(". Needs {}.", item.needs));
             }
         }
         let mut buttons = vec![(label, act)];
@@ -1091,15 +1091,14 @@ impl Build<'_> {
                 c.kind != "catalog" && c.kind != "ui" && matches!(c.state, ConnState::Connected | ConnState::Connecting)
             }),
             ("connectors.attention", "Needs attention", |c| {
-                c.kind != "catalog"
-                    && c.kind != "ui"
-                    && matches!(c.state, ConnState::Error | ConnState::NeedsSignIn | ConnState::NeedsSetup)
+                c.kind != "catalog" && c.kind != "ui" && matches!(c.state, ConnState::Error | ConnState::NeedsSignIn)
             }),
             ("connectors.off", "Off", |c| {
                 c.kind != "catalog" && c.kind != "ui" && matches!(c.state, ConnState::Disabled | ConnState::Available)
             }),
             ("connectors.learned", "Apps KRATOS learned", |c| c.kind == "ui"),
-            ("connectors.available", "Available", |c| c.kind == "catalog"),
+            // never set up is not a problem to look at, only something to pick
+            ("connectors.available", "Available", |c| c.kind == "catalog" || (c.kind != "ui" && c.state == ConnState::NeedsSetup)),
         ];
         if !snapshot.items.iter().any(|c| c.state == ConnState::Connected) {
             self.push(Row::info("connectors.none", "Nothing connected yet.", "Pick one below."));
@@ -1114,7 +1113,7 @@ impl Build<'_> {
                 self.connector(item);
             }
         }
-        if !snapshot.items.iter().any(|c| c.kind == "catalog") {
+        if !snapshot.items.iter().any(|c| c.kind == "catalog" || c.state == ConnState::NeedsSetup) {
             self.push(Row::heading("connectors.available", "Available"));
             self.push(Row::info("connectors.all", "", "Everything here is connected."));
         }
@@ -1158,8 +1157,13 @@ impl Build<'_> {
         if view.reminders_open > 0 {
             stored.push_str(&format!(" {}.", plural(view.reminders_open, "open reminder", "open reminders")));
         }
-        self.push(Row::info("memory.stored", "What is stored", &stored));
-        self.field(Target::MemorySearch, "memory.search", "Search memories", "", view.query.clone(), "Type, then press Enter");
+        // on a new PC the empty line below says it all
+        if view.memories > 0 || view.reminders_open > 0 {
+            self.push(Row::info("memory.stored", "What is stored", &stored));
+        }
+        if view.memories > 0 || !view.query.is_empty() {
+            self.field(Target::MemorySearch, "memory.search", "Search memories", "", view.query.clone(), "Type, then press Enter");
+        }
         if !view.message.is_empty() {
             let tone = if view.ok { Tone::Good } else { Tone::Error };
             self.rows.last_mut().into_iter().for_each(|r| r.note = Some((tone, view.message.clone())));
@@ -1277,8 +1281,8 @@ impl Build<'_> {
                     ));
                 }
                 for r in &view.routines {
-                    let next = r.next_run.as_ref().map_or_else(String::new, |t| format!(" Next {t}."));
-                    let desc = format!("{}. {}.{next}", r.trigger, r.steps);
+                    let next = r.next_run.as_ref().map_or_else(String::new, |t| format!(" Next: {t}."));
+                    let desc = format!("{}: {}.{next}", r.trigger, r.steps);
                     let pause = if r.enabled { "Pause" } else { "Resume" };
                     let row = Row::buttons(
                         &format!("routine.{}", r.id),
@@ -1297,7 +1301,7 @@ impl Build<'_> {
             }
         }
         self.push(Row::heading("alerts.head", "Alerts"));
-        self.toggle("proactive.enabled", "Alerts", "KRATOS tells you when something needs you.");
+        self.toggle("proactive.enabled", "Alerts on", "KRATOS tells you when something needs you.");
         self.toggle_if(on, "proactive.speak", "Say alerts aloud", "Off shows them silently.");
         if let Some(view) = &p.routines {
             let dnd = view.dnd;

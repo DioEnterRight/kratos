@@ -14,6 +14,8 @@ const GAP: f32 = 16.0;
 const SIDE_BY_SIDE: f32 = 520.0;
 /// Widest a description runs (about 64 characters).
 const DESC_MAX: f32 = 440.0;
+/// A line of its own, with no control beside it, may run longer.
+const INFO_MAX: f32 = 570.0;
 /// Text never goes under this many px, times the display scale.
 pub const MIN_TEXT: f32 = 12.0;
 
@@ -231,7 +233,7 @@ fn beside(m: &mut dyn Measure, frame: &Frame, control: &Control) -> Option<f32> 
         Control::Stepper(_) => Some(150.0 * u + 2.0 * t),
         Control::Buttons(labels) => {
             let total: f32 = labels.iter().map(|l| (m.width(l, Font::Button) + 36.0 * u).max(t) + 4.0 * u).sum();
-            (total <= 300.0 * u).then_some(total)
+            (total <= 330.0 * u).then_some(total)
         }
         _ => None,
     }
@@ -280,7 +282,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
         None if link => inner - 24.0 * u,
         None => inner,
     };
-    let desc_w = words.min(DESC_MAX * u);
+    let desc_w = words.min(if row.control == Control::Info { INFO_MAX } else { DESC_MAX } * u);
     if !row.label.is_empty() {
         let lines = wrap(m, &row.label, Font::Label, words);
         let b = block(m, lines, Font::Label, x0, cy, words);
@@ -377,12 +379,8 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
                 None if text.is_empty() => placeholder.clone(),
                 None => text.clone(),
             };
-            let shown = if *editing && secret.is_none() {
-                if text.is_empty() {
-                    String::new()
-                } else {
-                    tail(m, &shown, Font::Desc, room)
-                }
+            let shown = if *editing && secret.is_none() && !text.is_empty() {
+                tail(m, &shown, Font::Desc, room)
             } else if *path {
                 middle(m, &shown, Font::Desc, room)
             } else {
@@ -405,7 +403,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
         Control::Multiline { text, placeholder, editing, counter, offset, buttons: labels } => {
             let room = inner - 24.0 * u;
             let line = m.line(Font::Desc);
-            let all = wrap(m, if text.is_empty() && !*editing { placeholder } else { text }, Font::Desc, room);
+            let all = wrap(m, if text.is_empty() { placeholder } else { text }, Font::Desc, room);
             // ten lines at a time; the wheel moves through the rest
             let count = all.len().min(10);
             let start = (*offset).min(all.len() - count);
@@ -462,8 +460,11 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
             }
             bottom = ry;
         }
-        Control::Qr(_) => {
-            let size = (220.0 * u).min(inner);
+        Control::Qr(link) => {
+            // whole pixels per module, plus the quiet zone a scanner needs
+            let code = qrcodegen::QrCode::encode_text(link, qrcodegen::QrCodeEcc::Medium);
+            let modules = code.map_or(61, |c| c.size() + 8) as f32;
+            let size = ((264.0 * u).min(inner) / modules).floor().max(1.0) * modules;
             out.frame = Some(Rect::new(x0, below, size, size));
             bottom = below + size;
         }
