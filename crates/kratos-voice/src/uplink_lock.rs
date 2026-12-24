@@ -117,8 +117,13 @@ impl UplinkLock {
 
     /// Platform recognizer route: whether a phrase recognized now came from the owner.
     pub fn recognized_ok(&self, now: Instant) -> bool {
-        if self.in_speech && self.gate.verdict() == Verdict::Accept {
-            return true;
+        if self.in_speech {
+            match self.gate.verdict() {
+                Verdict::Accept => return true,
+                // someone else is speaking: the owner's last phrase does not cover them
+                Verdict::Reject => return false,
+                Verdict::Pending => {}
+            }
         }
         matches!(self.settled, Some((Verdict::Accept, at)) if now.duration_since(at) <= RECOGNIZER_GRACE)
     }
@@ -188,6 +193,26 @@ mod tests {
         }
         assert!(!l.recognized_ok(now));
         assert!(!l.partial_ok());
+    }
+
+    #[test]
+    fn the_owners_last_phrase_does_not_cover_a_guest_still_speaking() {
+        let mut l = lock(false);
+        let now = Instant::now();
+        for frame in synth(SPEAKER_A, &[1, 3, 0, 2, 4, 1, 0, 3], 31).chunks(320) {
+            l.observe(frame, now);
+        }
+        for frame in vec![0.0f32; 16_000].chunks(320) {
+            l.observe(frame, now);
+        }
+        assert!(l.recognized_ok(now));
+        let guest = synth(SPEAKER_B, &[1, 3, 0, 2, 4, 1, 0, 3], 31);
+        // without the silence that ends the phrase
+        for frame in guest[..guest.len() - 4_800].chunks(320) {
+            l.observe(frame, now);
+        }
+        assert!(l.in_speech, "the guest is still speaking");
+        assert!(!l.recognized_ok(now));
     }
 
     #[test]
