@@ -476,9 +476,11 @@ pub struct Scheduler {
     network: Option<(bool, Option<String>)>,
     /// Idle routines that already fired during the current idle stretch.
     idle_fired: Vec<i64>,
-    /// When each routine was made (unix seconds): the start of its schedule
-    /// until it has run once.
-    pub created: HashMap<i64, i64>,
+    /// When each routine was made, resumed or changed (unix seconds): times
+    /// before that are none of its business.
+    pub since: HashMap<i64, i64>,
+    /// When the clock last started each routine.
+    fired: HashMap<i64, chrono::DateTime<chrono::Utc>>,
     pub skipped: Vec<(i64, Skip)>,
 }
 
@@ -494,7 +496,8 @@ impl Scheduler {
             battery: None,
             network: None,
             idle_fired: Vec::new(),
-            created: HashMap::new(),
+            since: HashMap::new(),
+            fired: HashMap::new(),
             skipped: Vec::new(),
         }
     }
@@ -506,7 +509,8 @@ impl Scheduler {
         // A changed schedule must be recomputed.
         for r in &routines {
             if let Some(old) = self.routines.iter().find(|o| o.id == r.id) {
-                if old.trigger != r.trigger {
+                // One resumed after a pause starts afresh: what it was paused over is gone.
+                if old.trigger != r.trigger || old.enabled != r.enabled {
                     self.next.remove(&r.id);
                 }
             }
@@ -577,7 +581,8 @@ impl Scheduler {
     }
 
     /// Clock tick: scheduled routines whose time has come. A fire missed by
-    /// more than the grace period (the PC was off) is skipped, not replayed.
+    /// more than the grace period (the PC was off) is skipped, not replayed;
+    /// of several missed ones, one inside the grace period still runs, once.
     pub fn tick<Tz: chrono::TimeZone>(&mut self, tz: &Tz, now_utc: chrono::DateTime<chrono::Utc>, now: Instant) -> Vec<Fire> {
         self.prune(now);
         let mut due = Vec::new();
@@ -590,17 +595,18 @@ impl Scheduler {
                 _ => None,
             })
             .collect();
+        let grace = chrono::Duration::from_std(self.limits.missed_grace).unwrap_or_else(|_| chrono::Duration::zero());
+        let utc = |t: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(t, 0);
         for (id, schedule, last_run) in scheduled {
-            let last = last_run.and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(t, 0));
-            let next = match self.next.get(&id) {
+            let last = last_run.and_then(utc);
+            // `None` is before any time.
+            let start = last.max(self.since.get(&id).copied().and_then(utc)).max(self.fired.get(&id).copied());
+            let mut next = match self.next.get(&id) {
                 Some(n) => *n,
                 None => {
                     // First sight: resume from the last run so a fire missed
                     // while KRATOS was closed can still run within the grace.
-                    let made = self.created.get(&id).filter(|_| !self.last_fire.contains_key(&id));
-                    let made = made.and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(*t, 0));
-                    let from = last.or(made).unwrap_or(now_utc);
-                    match schedule.next_after(tz, from, last) {
+                    match schedule.next_after(tz, start.unwrap_or(now_utc), last) {
                         Some(n) => {
                             self.next.insert(id, n);
                             n
@@ -612,10 +618,24 @@ impl Scheduler {
             if next > now_utc {
                 continue;
             }
+            if now_utc - next > grace {
+                // Too late for this one; a later one may have come due since.
+                let floor = now_utc - grace - chrono::Duration::seconds(1);
+                if let Some(n) = schedule.next_after(tz, start.map_or(floor, |s| s.max(floor)), last) {
+                    next = n;
+                }
+                if next > now_utc {
+                    self.next.insert(id, next);
+                    continue;
+                }
+            }
             let late = (now_utc - next).to_std().unwrap_or_default();
             if late <= self.limits.missed_grace {
                 match self.admit(id, None, None, now) {
-                    Some(fire) => due.push(fire),
+                    Some(fire) => {
+                        self.fired.insert(id, now_utc);
+                        due.push(fire);
+                    }
                     // Too many runs this minute: still due at the next tick.
                     None if self.skipped.last() == Some(&(id, Skip::Budget)) => {
                         self.skipped.pop();
@@ -835,9 +855,38 @@ mod tests {
         assert_eq!(rest.len(), 2, "the runs over the budget happen a minute later");
         // made last night, KRATOS started five minutes late: inside the grace
         let mut s = sched(vec![routine(1, day())]);
-        s.created.insert(1, (nine - chrono::Duration::hours(11)).timestamp());
+        s.since.insert(1, (nine - chrono::Duration::hours(11)).timestamp());
         assert_eq!(s.tick(&chrono::Utc, nine + chrono::Duration::minutes(5), t0).len(), 1);
         assert!(s.tick(&chrono::Utc, nine + chrono::Duration::minutes(6), t0 + Duration::from_secs(60)).is_empty(), "once");
+    }
+
+    #[test]
+    fn after_a_weekend_off_only_mondays_run_is_caught_up() {
+        use chrono::{Duration as Span, TimeZone as _};
+        let cron = Schedule::Cron { expr: "0 9 * * *".into() };
+        let monday = chrono::Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
+        let t0 = Instant::now();
+        for schedule in [Schedule::Day { at: "09:00".into() }, Schedule::Week { days: vec![0, 4, 5], at: "09:00".into() }, cron] {
+            let trigger = Trigger::Schedule { schedule };
+            // Last run on Friday, KRATOS started again on Monday.
+            let mut r = routine(1, trigger.clone());
+            r.last_run = Some((monday - Span::days(3)).timestamp());
+            let mut s = sched(vec![r]);
+            assert_eq!(s.tick(&chrono::Utc, monday + Span::minutes(5), t0).len(), 1, "{trigger:?}");
+            assert!(s.tick(&chrono::Utc, monday + Span::minutes(7), t0 + Duration::from_secs(120)).is_empty(), "once");
+            // Made on Friday, asleep over the weekend with Saturday's time still noted.
+            let mut s = sched(vec![routine(1, trigger)]);
+            s.since.insert(1, (monday - Span::days(3) + Span::hours(1)).timestamp());
+            assert!(s.tick(&chrono::Utc, monday - Span::days(3) + Span::hours(2), t0).is_empty());
+            assert_eq!(s.next_fire(1), Some(monday - Span::days(2)));
+            assert_eq!(s.tick(&chrono::Utc, monday + Span::minutes(5), t0).len(), 1);
+        }
+        // Outside the grace period nothing is replayed.
+        let mut r = routine(1, Trigger::Schedule { schedule: Schedule::Day { at: "09:00".into() } });
+        r.last_run = Some((monday - Span::days(3)).timestamp());
+        let mut s = sched(vec![r]);
+        assert!(s.tick(&chrono::Utc, monday + Span::hours(3), t0).is_empty());
+        assert_eq!(s.next_fire(1), Some(monday + Span::days(1)));
     }
 
     #[test]

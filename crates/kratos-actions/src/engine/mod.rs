@@ -329,6 +329,46 @@ pub(crate) fn is_probe_pending(out: &CapabilityOutcome) -> bool {
     out.needs_confirmation && out.data.get("probe").and_then(Value::as_bool) == Some(true)
 }
 
+/// The call a probed step wants confirmed, exactly as its own card would run
+/// it. A macro or skill pins here where it goes on, so confirming the step
+/// means running this call, never the step's first arguments again.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Ask {
+    pub id: String,
+    pub args: Value,
+    pub summary: String,
+    pub reason: String,
+}
+
+impl Ask {
+    /// What the pending outcome of `id` with `args` asks for.
+    pub(crate) fn of(out: &CapabilityOutcome, id: &str, args: &Value) -> Self {
+        let text = |key: &str| out.data.get(key).and_then(Value::as_str);
+        Self {
+            id: text("id").unwrap_or(id).to_string(),
+            args: out.data.get("args").unwrap_or(args).clone(),
+            summary: text("summary").unwrap_or(&out.summary).to_string(),
+            reason: text("reason").unwrap_or("").to_string(),
+        }
+    }
+
+    /// The probe-mode marker again, without asking the capability.
+    pub(crate) fn outcome(&self) -> CapabilityOutcome {
+        CapabilityOutcome {
+            ok: false,
+            summary: format!("Needs your confirmation: {}", self.summary),
+            data: json!({ "probe": true, "id": self.id, "args": self.args, "summary": self.summary, "reason": self.reason }),
+            needs_confirmation: true,
+        }
+    }
+
+    /// Run it after the owner's hold. A further held step inside it comes back
+    /// as the next question instead of filing a card of its own.
+    pub(crate) fn run(&self, e: &CapabilityEngine) -> CapabilityOutcome {
+        probe(|| e.invoke_confirmed(&self.id, &self.args))
+    }
+}
+
 impl CapabilityEngine {
     pub fn new(ctx: EngineContext) -> Self {
         let data_dir = kratos_core::config::user_data_dir();

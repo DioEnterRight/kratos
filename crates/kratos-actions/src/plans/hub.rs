@@ -16,7 +16,7 @@
 
 use super::watch::{self, WatchState};
 use super::{status, validate, OnTimeout, PlanLimits, Step, StepAction, MAX_ACTIONS, MAX_ACTIVE_PLANS};
-use crate::engine::{is_probe_pending, outcome, probe, unknown_op, Args, CapabilityEngine};
+use crate::engine::{is_probe_pending, outcome, probe, unknown_op, Args, Ask, CapabilityEngine};
 use kratos_core::{CapabilityOutcome, FeedKind, KratosError, Result, SafetyMode, ToastLevel};
 use kratos_memory::{PlanRow, PlanStepRow, PlanStore};
 use serde_json::{json, Value};
@@ -49,6 +49,11 @@ fn now_ms() -> i64 {
 
 fn short(text: &str) -> String {
     crate::host::truncate(text, 300)
+}
+
+/// The state of a step that will ask again: only what its card is to run.
+fn keep_ask(state: &Value) -> Value {
+    state.get("ask").map_or_else(|| json!({}), |ask| json!({ "ask": ask }))
 }
 
 /// A stored step with its parsed definition.
@@ -169,7 +174,7 @@ impl PlanHub {
                     }
                     status::CONFIRM => {
                         n.row.status = status::PENDING.into();
-                        n.row.state = json!({});
+                        n.row.state = keep_ask(&n.row.state);
                     }
                     _ => continue,
                 }
@@ -401,7 +406,7 @@ impl PlanHub {
         if filed.is_some_and(|filed| gone - filed < life - REPLACED_EARLY_MS) {
             // Pending again: it asks as soon as no other card is open.
             n.row.status = status::PENDING.into();
-            n.row.state = json!({});
+            n.row.state = keep_ask(&n.row.state);
         } else {
             n.row.state["unanswered"] = json!(true);
             let line = format!("step {} still needs your OK: {}", n.row.key, n.row.result);
@@ -423,7 +428,7 @@ impl PlanHub {
             for mut row in store.steps(plan.id).unwrap_or_default() {
                 if row.status == status::CONFIRM && row.state.get("unanswered").is_some() {
                     row.status = status::PENDING.into();
-                    row.state = json!({});
+                    row.state = keep_ask(&row.state);
                     again += usize::from(Self::save(&store, &row));
                 }
             }
@@ -602,6 +607,13 @@ impl PlanHub {
         step: &Step,
         confirmed: bool,
     ) -> String {
+        let ask = row.state.get("ask").and_then(|a| serde_json::from_value::<Ask>(a.clone()).ok());
+        if let Some(ask) = ask.as_ref().filter(|_| !confirmed) {
+            // Its card went away unanswered: the same question again. Asking the
+            // step itself would repeat what a macro did before the held call.
+            self.request_card(e, store, plan, &mut row, ask);
+            return ask.outcome().summary;
+        }
         let generation = e.guard.stop_generation();
         let started = now_ms();
         row.status = status::RUNNING.into();
@@ -615,9 +627,16 @@ impl PlanHub {
         }
         let line = match &step.action {
             StepAction::Capability { id, args } => {
-                let out = if confirmed { e.invoke_confirmed(id, args) } else { probe(|| e.invoke(id, args)) };
+                let out = match &ask {
+                    Some(ask) => ask.run(e),
+                    None if confirmed => probe(|| e.invoke_confirmed(id, args)),
+                    None => probe(|| e.invoke(id, args)),
+                };
                 if is_probe_pending(&out) {
-                    self.request_card(e, store, plan, &mut row, &out);
+                    // It waits for the owner: this was not an attempt.
+                    row.attempts -= 1;
+                    row.started_ms = None;
+                    self.request_card(e, store, plan, &mut row, &Ask::of(&out, id, args));
                     return out.summary;
                 }
                 self.record(e, &mut row, step, &out);
@@ -635,6 +654,12 @@ impl PlanHub {
                     } else if reply.ok {
                         row.result = short(&reply.text);
                         self.accept(e, &mut row, step, None);
+                    } else if reply.acted && step.side_effect {
+                        // Part of it was done: never repeated blind.
+                        row.status = status::UNCERTAIN.into();
+                        row.result = short(&reply.text);
+                        row.evidence = "the agent did part of it and did not finish".into();
+                        row.state = json!({ "next_ms": now_ms() + VERIFY_EVERY_MS });
                     } else {
                         self.failed(&mut row, step, &reply.text);
                     }
@@ -693,20 +718,17 @@ impl PlanHub {
     }
 
     /// File the plan's own card for a step that needs a confirmation. The
-    /// card runs `plan_step_confirm`, which runs exactly that step.
-    fn request_card(&self, e: &CapabilityEngine, store: &PlanStore, plan: &PlanRow, row: &mut PlanStepRow, probe_out: &CapabilityOutcome) {
-        // Nothing ran: this was not an attempt.
-        row.attempts -= 1;
-        row.started_ms = None;
-        let what = probe_out.data.get("summary").and_then(Value::as_str).unwrap_or(&probe_out.summary).to_string();
-        let why = probe_out.data.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+    /// card runs `plan_step_confirm`, which runs exactly `ask` (kept with the step).
+    fn request_card(&self, e: &CapabilityEngine, store: &PlanStore, plan: &PlanRow, row: &mut PlanStepRow, ask: &Ask) {
+        let (what, why) = (&ask.summary, &ask.reason);
         let pinned = json!({ "op": "plan_step_confirm", "id": plan.id, "step": row.key });
         let summary = format!("Plan #{} \"{}\", step {}: {what}", plan.id, crate::host::truncate(&plan.goal, 80), row.key);
         let reason = format!("A long task wants to run a step that needs your OK. {why}").trim().to_string();
         let card = e.confirm_always(false, "macro_protocol", &pinned, summary, reason);
         row.status = status::CONFIRM.into();
-        row.result = short(&what);
-        row.state = json!({ "card": card.as_ref().and_then(|c| c.data.get("id")).cloned().unwrap_or(Value::Null), "card_ms": now_ms() });
+        row.result = short(what);
+        let card = card.as_ref().and_then(|c| c.data.get("id")).cloned().unwrap_or(Value::Null);
+        row.state = json!({ "card": card, "card_ms": now_ms(), "ask": ask });
         row.checkpoint_ms = Some(now_ms());
         Self::save(store, row);
         Self::feed(e, plan, format!("step {} waits for your confirmation: {what}", row.key), None);
@@ -832,7 +854,9 @@ impl PlanHub {
         let Ok(store) = self.store() else { return };
         let Ok(rows) = store.steps(id) else { return };
         if let Some(mut row) = rows.into_iter().find(|r| r.key == key && r.status == status::CONFIRM) {
-            row.state = json!({ "card": card, "card_ms": now_ms() });
+            row.state = keep_ask(&row.state);
+            row.state["card"] = json!(card);
+            row.state["card_ms"] = json!(now_ms());
             Self::save(&store, &row);
         }
     }

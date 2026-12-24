@@ -432,6 +432,69 @@ fn a_card_nobody_answered_waits_and_a_replaced_one_is_filed_again() {
 }
 
 #[test]
+fn a_held_step_inside_a_macro_goes_on_where_it_stopped() {
+    let (dir, desk, e) = setup(Desk::default());
+    let steps = json!([
+        {"id": "clipboard_control", "args": {"op": "write", "text": "one"}},
+        {"id": "system_command", "args": {"command": "echo hi"}},
+        {"id": "system_command", "args": {"command": "echo ho"}},
+        {"id": "clipboard_control", "args": {"op": "write", "text": "two"}},
+    ]);
+    let record = json!({"op": "record", "name": "deploy", "steps": steps});
+    assert!(e.invoke("macro_protocol", &record).ok);
+    let run = json!({"kind": "capability", "id": "macro_protocol", "args": {"op": "run", "name": "deploy"}});
+    let id = create(&e, json!({"goal": "ship", "steps": [run, clip("three")]}));
+    let t0 = now_ms();
+    let confirm = |e: &CapabilityEngine, text: &str| {
+        let card = e.ctx.gate.pending_view().expect("a card");
+        assert!(card.summary.contains(text), "{}", card.summary);
+        let ticket = e.ctx.gate.confirm_local(&card.id).unwrap();
+        assert!(e.execute_ticket_action(ticket.action()).unwrap().ok);
+    };
+    e.plans.tick_at(&e, t0);
+    // Another card takes its place, then the plan asks again.
+    e.confirm_always(false, "system_command", &json!({"command": "echo mine"}), "echo mine".into(), "test".into());
+    e.ctx.gate.cancel_local(None);
+    run_for(&e, id, t0 + 1_000, 30);
+    assert_eq!(clipboard(&desk), ["one"], "asking again repeats nothing");
+    confirm(&e, "echo hi");
+    assert_eq!(desk.shells.lock().unwrap().clone(), ["echo hi"]);
+    // KRATOS restarts while the second card is open.
+    drop(e);
+    let (_d, e) = restart(dir.path(), &desk);
+    assert!(e.invoke("macro_protocol", &record).ok, "the macro is still known");
+    e.plans.tick_at(&e, t0 + 60_000);
+    confirm(&e, "echo ho");
+    run_for(&e, id, t0 + 70_000, 10);
+    assert_eq!(plan(&e, id).0.status, "done", "{}", plan(&e, id).0.detail);
+    assert_eq!(desk.shells.lock().unwrap().clone(), ["echo hi", "echo ho"]);
+    assert_eq!(clipboard(&desk), ["one", "two", "three"]);
+}
+
+#[test]
+fn a_directive_that_did_part_of_its_work_is_not_repeated() {
+    let (_d, _desk, e) = setup(Desk::default());
+    let runs = Arc::new(Mutex::new(0));
+    let run_with = |acted: bool, step: Value| {
+        *runs.lock().unwrap() = 0;
+        let count = runs.clone();
+        e.proactive.set_directive_runner(Some(Arc::new(move |_: &str| {
+            *count.lock().unwrap() += 1;
+            DirectiveReply { acted, ..DirectiveReply::failed("the screen could not be read") }
+        })));
+        let id = create(&e, json!({"goal": "post", "steps": [step]}));
+        run_for(&e, id, now_ms(), 200);
+        let ran = *runs.lock().unwrap();
+        (ran, step_status(&e, id, "1"))
+    };
+    let step = json!({"kind": "directive", "text": "post it", "retries": 2});
+    assert_eq!(run_with(true, step.clone()), (1, "uncertain".to_string()));
+    assert_eq!(run_with(false, step), (3, "failed".to_string()), "nothing was done: tried again");
+    let read = json!({"kind": "directive", "text": "read it", "retries": 1, "side_effect": false});
+    assert_eq!(run_with(true, read), (2, "failed".to_string()));
+}
+
+#[test]
 fn a_long_directive_does_not_hold_up_the_other_plans() {
     let (_d, desk, e) = setup(Desk::default());
     let e = Arc::new(e);
