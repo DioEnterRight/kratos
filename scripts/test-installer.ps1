@@ -44,9 +44,12 @@ $desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'KRATOS.lnk'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $arpKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B0E5C52-3A1F-4C8B-9D6E-2F4A8C91D5E3}_is1'
 
+# One run shows every failed check; the script fails at its end when there was one.
+$failed = [System.Collections.Generic.List[string]]::new()
 function Assert([bool]$condition, [string]$message) {
-    if (-not $condition) { throw "installer test failed: $message" }
-    Write-Host "  ok: $message"
+    if ($condition) { Write-Host "  ok: $message"; return }
+    $failed.Add($message)
+    Write-Host "::error::installer test failed: $message"
 }
 function Invoke-Setup([string]$path, [string]$log, [string[]]$extra = @()) {
     $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$LogDir\$log`"") + $extra
@@ -146,8 +149,14 @@ $service.Connect()
 $sddl = $service.GetFolder('\KRATOS').GetTask('FullAccess').GetSecurityDescriptor(5)
 $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Write-Host "  task rights $sddl"
-Assert ($sddl.StartsWith('O:BA') -and $sddl -match "\(A;;(FRFX|0x1200a9);;;$sid\)") 'the account may look at the task and start it'
-Assert (-not ($sddl -match "\(A;;(FA|GA|0x1f01ff)[^)]*;;;(?!BA|SY)")) 'nobody else controls it'
+# By number: the text form writes well-known accounts as letters (the runner's own account is "LA").
+$rights = [System.Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+$allowed = @($rights.DiscretionaryAcl | Where-Object { "$($_.AceType)" -like 'AccessAllowed*' })
+$look = 0x1200a9 # read and start
+Assert ($rights.Owner.Value -eq 'S-1-5-32-544') 'Administrators own the task'
+Assert (@($allowed | Where-Object { $_.SecurityIdentifier.Value -eq $sid -and ($_.AccessMask -band $look) -eq $look }).Count -gt 0) 'the account may look at the task and start it'
+$others = @($allowed | Where-Object { $_.SecurityIdentifier.Value -notin 'S-1-5-18', 'S-1-5-32-544' -and ($_.AccessMask -band (-bnot $look)) -ne 0 })
+Assert ($rights.DiscretionaryAcl -and $others.Count -eq 0) "nobody else controls it $($others.SecurityIdentifier.Value -join ', ')"
 Assert ((Full-Access 'status').Out -match '^full access: on') 'on'
 
 Write-Host '== what a program with normal rights can do with it'
@@ -251,5 +260,6 @@ $left = if (Test-Path $data) { (Get-ChildItem -Recurse -Force $data | ForEach-Ob
 Assert (-not (Test-Path $data)) "KRATOS data removed $left"
 $rescued = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Files deleted with KRATOS'
 Assert ((Get-Content (Join-Path $rescued '20261223-letter.txt')) -eq 'dear reader') 'files deleted with KRATOS were moved to the desktop, not destroyed'
+if ($failed.Count) { throw "installer test: $($failed.Count) failed: $($failed -join '; ')" }
 Write-Host 'installer: install, upgrade and uninstall passed'
 exit 0
