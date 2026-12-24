@@ -21,8 +21,8 @@
 //!   lookalikes. Strict / normal / relaxed pick a threshold between them.
 //!
 //! Cost: ~25 k multiply-adds for the front end plus `templates × frames × 40`
-//! for the DTW per 10 ms of speech, nothing during silence — well under 1 % of
-//! one core in release builds (pinned by a test).
+//! for the DTW per 10 ms of speech, nothing during silence — under 1 % of one
+//! core in release builds (pinned by a test).
 
 // The DTW and feature loops index several parallel fixed-size arrays by
 // position; index loops read clearer there than zipped iterators.
@@ -48,10 +48,19 @@ const WARP_PENALTY: f32 = 0.2;
 const PREROLL_SAMPLES: usize = RATE as usize / 5;
 /// The gate stays open this many quiet hops after speech (350 ms).
 const HANGOVER_HOPS: usize = 35;
-/// Longest utterance buffered for one detection (6 s); older audio is dropped.
+/// Longest utterance buffered for one detection (6 s). Past it the oldest second
+/// is dropped; the detector itself runs on, so a phrase across that moment counts.
 const MAX_UTTERANCE: usize = RATE as usize * 6;
-/// Frames the score may keep falling after it first crosses the threshold.
-const SETTLE_FRAMES: usize = 18;
+const DROP_STEP: usize = RATE as usize;
+/// Highest noise floor (dB) the front end keeps in an utterance that long.
+const LONG_UTTERANCE_FLOOR_DB: f32 = -45.0;
+/// Voiced frames whose position is remembered (a template is at most 500 frames
+/// and a path at most twice as long).
+const POSITIONS_KEPT: usize = 1_024;
+/// Audio kept in front of the wake word for the voice lock (100 ms).
+const WORD_LEAD_IN: usize = RATE as usize / 10;
+/// Fewest voiced frames handed to the voice lock, which rejects shorter audio unheard.
+const WORD_MIN_FRAMES: usize = crate::speaker::MIN_VOICED + 5;
 /// Rising frames after the minimum that confirm the word ended.
 const RISE_FRAMES: usize = 5;
 const MAGIC: &[u8; 4] = b"KWW1";
@@ -100,6 +109,8 @@ impl WakeSensitivity {
 pub enum WakeTrainError {
     TooFewTakes(usize),
     BadTake(usize, WakeTakeQuality),
+    /// Some takes are more than twice as long as others: they cannot be matched.
+    UnevenTakes,
 }
 
 impl fmt::Display for WakeTrainError {
@@ -107,6 +118,7 @@ impl fmt::Display for WakeTrainError {
         match self {
             Self::TooFewTakes(n) => write!(f, "{n} good takes; at least {MIN_WAKE_TAKES} are needed"),
             Self::BadTake(i, q) => write!(f, "take {} is unusable: {}", i + 1, q.advice()),
+            Self::UnevenTakes => write!(f, "the takes differ too much in length; say it at the same speed every time"),
         }
     }
 }
@@ -264,6 +276,9 @@ impl WakeModel {
                 .collect();
             lookalikes.push(best_stream_score(&model.templates, &others, &reversed));
             lookalikes.push(best_stream_score(&model.templates, &others, &block_shuffle(take, 7)));
+        }
+        if owner.iter().any(|v| !v.is_finite()) {
+            return Err(WakeTrainError::UnevenTakes);
         }
         let (m, s) = mean_std(&owner);
         model.owner_mean = m;
@@ -471,6 +486,11 @@ impl Sdtw {
         self.next_cost.fill(f32::INFINITY);
     }
 
+    /// Stream frame at which the best path that ends the template now began.
+    fn path_start(&self) -> usize {
+        self.start.last().copied().unwrap_or(0) as usize
+    }
+
     /// Advance by one stream frame (index `t`); returns the score of the best
     /// path that ends the template at this frame (cost per stream frame of its
     /// worse half). Every step consumes one stream frame and moves 0, 1 or 2
@@ -528,7 +548,7 @@ pub struct WakeHit {
     /// Decision score (lower = closer to the owner's takes).
     pub score: f32,
     pub threshold: f32,
-    /// Audio of the utterance up to the end of the wake word (for the voice lock).
+    /// Audio of the wake word itself, without what was said before it (for the voice lock).
     pub word: Vec<f32>,
     /// Audio after the wake word already heard (the start of the command).
     pub tail: Vec<f32>,
@@ -546,6 +566,14 @@ pub struct SpotterStats {
     pub detections: u64,
 }
 
+/// The best match so far below the threshold; positions count from the utterance's start.
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    score: f32,
+    start: usize,
+    end: usize,
+}
+
 /// Streaming wake word detector.
 #[derive(Debug, Clone)]
 pub struct WakeSpotter {
@@ -556,16 +584,18 @@ pub struct WakeSpotter {
     /// Pending samples not yet a whole hop.
     pending: Vec<f32>,
     preroll: VecDeque<f32>,
-    /// Samples of the open utterance (pre-roll included).
+    /// Samples of the open utterance (pre-roll included), without the oldest `dropped`.
     utterance: Vec<f32>,
-    /// Voiced frames scored in this utterance.
+    dropped: usize,
+    /// Voiced frames scored in this utterance, and where the latest of them begin.
     frames: usize,
+    positions: VecDeque<usize>,
     floor_db: f32,
     loud_run: usize,
     quiet_run: usize,
     open: bool,
-    /// Best score so far below threshold: (score, end sample, frames since).
-    candidate: Option<(f32, usize, usize)>,
+    candidate: Option<Candidate>,
+    /// Frames since the candidate's score, all of them worse.
     rising: usize,
     pub stats: SpotterStats,
 }
@@ -583,7 +613,9 @@ impl WakeSpotter {
             pending: Vec::with_capacity(HOP * 2),
             preroll: VecDeque::with_capacity(PREROLL_SAMPLES + HOP),
             utterance: Vec::with_capacity(RATE as usize * 2),
+            dropped: 0,
             frames: 0,
+            positions: VecDeque::new(),
             floor_db: -70.0,
             loud_run: 0,
             quiet_run: 0,
@@ -617,6 +649,8 @@ impl WakeSpotter {
     fn close_utterance(&mut self) {
         self.open = false;
         self.utterance.clear();
+        self.dropped = 0;
+        self.positions.clear();
         self.fx.reset();
         for d in self.dtws.iter_mut() {
             d.reset();
@@ -686,7 +720,12 @@ impl WakeSpotter {
         if hit.is_some() {
             return hit;
         }
-        if self.quiet_run >= HANGOVER_HOPS || self.utterance.len() >= MAX_UTTERANCE {
+        if self.utterance.len() >= MAX_UTTERANCE {
+            self.utterance.drain(..DROP_STEP);
+            self.dropped += DROP_STEP;
+            self.fx.cap_noise_floor(LONG_UTTERANCE_FLOOR_DB);
+        }
+        if self.quiet_run >= HANGOVER_HOPS {
             // the utterance ended: settle a pending candidate, else forget it
             let settled = self.flush_candidate();
             self.close_utterance();
@@ -713,45 +752,48 @@ impl WakeSpotter {
             self.frames += 1;
             self.stats.scored_frames += 1;
             let mut scores: Vec<f32> = self.model.templates.iter().zip(self.dtws.iter_mut()).map(|(tpl, d)| d.step(tpl, &f, t)).collect();
+            // the word begins where the best template's path does
+            let best = (0..scores.len()).min_by(|a, b| scores[*a].total_cmp(&scores[*b]));
+            let began = best.map_or(t, |i| self.dtws[i].path_start()).min((t + 1).saturating_sub(WORD_MIN_FRAMES));
             let score = combine(&mut scores);
-            // end of the analysis frame centred here, in utterance samples
-            let end = (center * HOP + crate::speaker::FRAME_LEN).min(self.utterance.len());
-            if let Some(h) = self.track(score, end) {
+            if self.positions.len() >= POSITIONS_KEPT {
+                self.positions.pop_front();
+            }
+            self.positions.push_back(center * HOP);
+            let oldest = self.frames - self.positions.len();
+            let start = self.positions[began.saturating_sub(oldest)].saturating_sub(WORD_LEAD_IN);
+            // end of the analysis frame centred here
+            let end = center * HOP + crate::speaker::FRAME_LEN;
+            if let Some(h) = self.track(Candidate { score, start, end }) {
                 return Some(h);
             }
         }
         None
     }
 
-    fn track(&mut self, score: f32, end: usize) -> Option<WakeHit> {
+    fn track(&mut self, now: Candidate) -> Option<WakeHit> {
         match self.candidate {
-            None if score < self.threshold => {
-                self.candidate = Some((score, end, 0));
-                self.rising = 0;
-                None
-            }
-            None => None,
-            Some((best, best_end, age)) => {
-                if score < best {
-                    self.candidate = Some((score, end, 0));
-                    self.rising = 0;
-                    return None;
-                }
+            None if now.score >= self.threshold => return None,
+            Some(best) if now.score >= best.score => {
                 self.rising += 1;
-                self.candidate = Some((best, best_end, age + 1));
-                if self.rising >= RISE_FRAMES || age + 1 >= SETTLE_FRAMES {
+                if self.rising >= RISE_FRAMES {
                     return self.flush_candidate();
                 }
-                None
+            }
+            _ => {
+                self.candidate = Some(now);
+                self.rising = 0;
             }
         }
+        None
     }
 
     fn flush_candidate(&mut self) -> Option<WakeHit> {
-        let (score, end, _) = self.candidate.take()?;
-        let end = end.min(self.utterance.len());
+        let Candidate { score, start, end } = self.candidate.take()?;
+        let end = end.saturating_sub(self.dropped).min(self.utterance.len());
+        let start = start.saturating_sub(self.dropped).min(end);
         self.stats.detections += 1;
-        Some(WakeHit { score, threshold: self.threshold, word: self.utterance[..end].to_vec(), tail: self.utterance[end..].to_vec() })
+        Some(WakeHit { score, threshold: self.threshold, word: self.utterance[start..end].to_vec(), tail: self.utterance[end..].to_vec() })
     }
 }
 
@@ -834,6 +876,26 @@ pub(crate) mod tests {
         let mut bad = keyword_takes();
         bad[1] = vec![0.0; 16_000];
         assert!(matches!(WakeModel::train("KRATOS", &bad), Err(WakeTrainError::BadTake(1, WakeTakeQuality::TooQuiet))));
+    }
+
+    #[test]
+    fn takes_of_very_different_length_are_refused() {
+        let mut takes = keyword_takes();
+        // under half as long as the others, but long enough to pass on its own
+        takes[1] = say(SPEAKER_A, &KEYWORD[..2], 5, 0.75);
+        assert_eq!(assess_wake_take(&takes[1]), WakeTakeQuality::Good);
+        assert_eq!(WakeModel::train("KRATOS", &takes), Err(WakeTrainError::UnevenTakes), "an unusable file must not replace a good one");
+    }
+
+    #[test]
+    fn a_phrase_across_the_buffer_limit_is_heard_and_cut_out() {
+        // 5.2 s of another sound, a gap too short to close the gate, then the phrase across the 6 s mark
+        let other = synth(SPEAKER_A, &[1; 29], 7);
+        let mut audio = other[..other.len() - 4_800].to_vec();
+        audio.extend_from_slice(&say(SPEAKER_A, &KEYWORD, 21, 1.0)[1_600..]);
+        let hit = spot(&audio).expect("the phrase is heard");
+        // 0.72 s of phrase, the lead-in and the last frame; none of the 5 s before it
+        assert!((6_400..=20_000).contains(&hit.word.len()), "{} samples", hit.word.len());
     }
 
     #[test]
@@ -920,23 +982,31 @@ pub(crate) mod tests {
 
     #[test]
     fn stays_within_the_cpu_budget() {
-        // 20 s of continuous speech-like audio (the worst case: the gate never closes)
+        // 12 s of continuous speech-like audio (the worst case: the gate never closes)
         let mut audio = Vec::new();
         let mut i = 0u32;
-        while audio.len() < RATE as usize * 20 {
+        while audio.len() < RATE as usize * 12 {
             audio.extend(say(SPEAKER_A, &OTHERS[(i % 5) as usize], 100 + i, 1.0));
             i += 1;
         }
-        let mut sp = WakeSpotter::new(trained(), WakeSensitivity::Normal);
-        let t0 = std::time::Instant::now();
-        for chunk in audio.chunks(320) {
-            let _ = sp.push(chunk);
-        }
         let secs = audio.len() as f64 / f64::from(RATE);
-        let share = t0.elapsed().as_secs_f64() / secs;
-        assert!(sp.stats.scored_frames > 500, "the DTW ran: {:?}", sp.stats);
-        // release builds: < 2 % of one core; unoptimised test builds get a looser bound
-        let budget = if cfg!(debug_assertions) { 0.25 } else { 0.02 };
+        // release builds: < 1 % of one core; unoptimised test builds get a looser bound
+        let budget = if cfg!(debug_assertions) { 0.25 } else { 0.01 };
+        // the fastest of several runs: a pause by the scheduler is not the spotter's cost
+        let mut share = f64::INFINITY;
+        for _ in 0..5 {
+            let mut sp = WakeSpotter::new(trained(), WakeSensitivity::Normal);
+            let t0 = std::time::Instant::now();
+            for chunk in audio.chunks(320) {
+                let _ = sp.push(chunk);
+            }
+            share = share.min(t0.elapsed().as_secs_f64() / secs);
+            assert!(sp.stats.scored_frames > 500, "the DTW ran: {:?}", sp.stats);
+            assert!(sp.stats.scored_frames <= sp.stats.hops, "every frame is scored once: {:?}", sp.stats);
+            if share < budget {
+                break;
+            }
+        }
         assert!(share < budget, "wake spotting used {:.2} % of a core", share * 100.0);
         // silence never reaches the MFCC front end
         let mut quiet = WakeSpotter::new(trained(), WakeSensitivity::Normal);

@@ -199,12 +199,15 @@ impl Worker {
     }
 }
 
-/// A wake-word turn on the Live route ends this long after the user stops talking.
+/// The voice activity detector says the user stopped once their patience
+/// (`[voice].patience_ms`) has passed in silence. The service normally ends the
+/// turn itself then; it gets this much longer before the turn is closed here.
 const WAKE_END_SILENCE: Duration = Duration::from_millis(800);
 
 impl Worker {
     /// Live route: a wake-word turn has no key to release; close it once the
-    /// user has spoken and gone quiet (the model then answers).
+    /// user has spoken and been quiet for their patience plus
+    /// [`WAKE_END_SILENCE`] (the model then answers).
     pub(super) fn wake_check_turn(&mut self, now: Instant) {
         if !matches!(self.route, VoiceRoute::GeminiLive { .. }) {
             return;
