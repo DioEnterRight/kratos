@@ -1950,7 +1950,21 @@ impl AppVoiceHost {
         };
         let mut result = match &placed {
             Some(call) => self.run("capability", call),
-            None => self.run(name, args),
+            None => {
+                let mut said: Vec<String> = Vec::new();
+                let mut last = Value::Null;
+                for step in self.look.steps(name, args) {
+                    last = self.run(name, &step);
+                    said.extend(last["summary"].as_str().map(str::to_string));
+                    if last["ok"] != true || last["needs_confirmation"] == true {
+                        break;
+                    }
+                }
+                if said.len() > 1 {
+                    last["summary"] = json!(said.join(" "));
+                }
+                last
+            }
         };
         self.look.after(before, &mut result, eyes, notice);
         if result.pointer("/screen/picture").and_then(Value::as_str) == Some("sent with this result") {
@@ -2038,7 +2052,7 @@ impl VoiceHost for AppVoiceHost {
             }
             look::WATCH => {
                 bus.task_step("Watching the screen");
-                self.look.watch(args, &eyes, &mut notice, &stopped)
+                self.look.watch(args, &eyes, &mut notice)
             }
             _ => match look::step(name, args) {
                 look::Step::Other => self.run(name, args),
@@ -2062,9 +2076,39 @@ impl VoiceHost for AppVoiceHost {
         self.look.take_picture()
     }
 
+    fn watching(&self) -> Option<String> {
+        self.look.watching()
+    }
+
+    fn watch(&self, what: Option<&str>) -> bool {
+        match what {
+            Some(what) => self.look.start_watching(what, &self.agent.live_config().eyes),
+            None => {
+                self.look.stop_watching();
+                false
+            }
+        }
+    }
+
+    fn next_change(&self, over: &dyn Fn() -> bool) -> Option<(String, Vec<u8>)> {
+        let mut notice = look::Notice::default();
+        let bus = &self.agent.engine.ctx.bus;
+        let tell = |line: String| {
+            bus.toast(kratos_core::ToastLevel::Info, line);
+        };
+        let change = self.look.next_change(&self.agent.live_config().eyes, &mut notice, over, &tell);
+        self.announce(notice);
+        change.map(|c| (c.text, c.jpeg))
+    }
+
+    fn missed_change(&self) {
+        self.look.missed_change();
+    }
+
     fn tool_declarations(&self) -> Vec<Value> {
         // The agent's tools, the eyes, every connected connector tool (`<server>__<tool>`) and the memory tools.
         let mut decls = tool_declarations();
+        look::on_picture(&mut decls);
         decls.extend(look::declarations());
         let connectors = kratos_actions::agent::connector_tools(self.agent.engine.connectors());
         decls.extend(connectors.iter().map(kratos_actions::brain::gemini_declaration));
@@ -2089,7 +2133,7 @@ impl VoiceHost for AppVoiceHost {
     }
 
     fn stop_now(&self, heard: &str, hard: bool) {
-        self.look.wake();
+        self.look.stop_watching();
         if hard {
             // "halt" and friends latch the hard stop exactly like typed input.
             self.agent.handle(heard, Source::Voice);
@@ -2100,7 +2144,6 @@ impl VoiceHost for AppVoiceHost {
 
     fn tool_policy(&self, user_turn: &str, name: &str, args: &Value) -> Option<Value> {
         let engine = &self.agent.engine;
-        self.look.wake();
         self.look.heard(user_turn);
         engine.guard.set_utterance(user_turn);
         engine.guard.owner_said(user_turn);
@@ -2117,8 +2160,6 @@ impl VoiceHost for AppVoiceHost {
     }
 
     fn speculate(&self, partial: &str) {
-        // the owner speaks: a running watch gives way
-        self.look.wake();
         crate::speculate::observe_partial(&self.agent, partial);
     }
 

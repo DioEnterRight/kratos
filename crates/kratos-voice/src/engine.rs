@@ -173,6 +173,21 @@ pub trait VoiceHost: Send + Sync + 'static {
     fn take_picture(&self) -> Option<Vec<u8>> {
         None
     }
+    /// What KRATOS watches the screen for between the turns. `None`: nothing.
+    fn watching(&self) -> Option<String> {
+        None
+    }
+    /// Start (`Some`: what for) or end the watch. False: it is not on.
+    fn watch(&self, _what: Option<&str>) -> bool {
+        false
+    }
+    /// Wait until the watched window shows something the model has not seen:
+    /// the turn to wake it with and a JPEG. `None` once `over` says so.
+    fn next_change(&self, _over: &dyn Fn() -> bool) -> Option<(String, Vec<u8>)> {
+        None
+    }
+    /// The last change could not be shown to the model.
+    fn missed_change(&self) {}
     /// Gemini `functionDeclarations` offered to the Live model.
     fn tool_declarations(&self) -> Vec<Value>;
     fn system_prompt(&self) -> String;
@@ -1657,6 +1672,11 @@ enum Msg {
         session: u64,
         event: SystemSttEvent,
     },
+    /// The screen watch `id` saw something new, or ended without it.
+    Change {
+        id: u64,
+        change: Option<(String, Vec<u8>)>,
+    },
     /// Whether the Whisper server on this PC answers now.
     WhisperProbe(bool),
     /// Test-only microphone: 16 kHz samples fed as if captured.
@@ -1690,6 +1710,8 @@ enum LinkIn {
     /// call is pending: any text sent then cancels the call, and the model
     /// asks for it again.
     Note(String),
+    /// A turn KRATOS writes, with a JPEG of the screen.
+    Shown(String, Vec<u8>),
     StreamEnd,
     /// The session will not be carried on: the service can forget it.
     Finish,
@@ -1837,6 +1859,7 @@ async fn forward(sink: &mut LiveSink, msg: LinkIn) -> Result<(), String> {
     match msg {
         LinkIn::Audio(pcm) => sink.send_audio(&pcm, STREAM_RATE).await,
         LinkIn::Text(text) | LinkIn::Note(text) => sink.send_text(&text).await,
+        LinkIn::Shown(text, jpeg) => sink.send_shown(&text, &jpeg).await,
         LinkIn::StreamEnd => sink.end_audio_stream().await,
         LinkIn::Finish => sink.finish().await,
         LinkIn::CancelTools | LinkIn::Close => Ok(()),
@@ -2416,6 +2439,10 @@ struct LiveTurn {
     tools_running: usize,
     /// A tool ran in this turn (so its reply is not an announce-only promise).
     tool_used: bool,
+    /// One of them was more than a look at the screen.
+    acted: bool,
+    /// A change on the screen started this turn, not the owner.
+    woken: bool,
     awaiting_reply: bool,
     reply_deadline: Option<Instant>,
     /// Hands-free: no transcript of the utterance yet; by then it was noise.
@@ -2607,6 +2634,8 @@ struct Worker {
     last_tool_at: Option<Instant>,
     /// Typed directives the host is answering (no session could take them).
     typed_inflight: usize,
+    /// The screen watch between the turns.
+    vigil: vigil::Vigil,
     // live spectra
     spectra: Spectra,
     // bookkeeping
@@ -2731,6 +2760,7 @@ impl Worker {
             resumed_session: false,
             last_tool_at: None,
             typed_inflight: 0,
+            vigil: vigil::Vigil::default(),
             spectra: Spectra::new(now),
             last_mode: Some(AssistantMode::Idle),
             halt_latched: false,
@@ -2855,6 +2885,7 @@ impl Worker {
                 }
             }
             Msg::WhisperProbe(up) => self.on_whisper_probe(up),
+            Msg::Change { id, change } => self.on_change(id, change),
             #[cfg(test)]
             Msg::TestMic(samples) => {
                 if self.listen.is_some() || self.wake_listening() {
@@ -3129,6 +3160,7 @@ impl Worker {
         self.turn = LiveTurn::default();
         self.pending_typed.clear();
         self.end_task();
+        self.host.watch(None);
         self.request.clear();
         self.drop_gap_audio();
         self.utterance = None;
@@ -3303,6 +3335,7 @@ impl Worker {
             self.recycle_live();
         }
         self.watch_task(now);
+        self.keep_watch(now);
         if self.listen.is_none()
             && self.live.is_some()
             && !self.task_running()
@@ -3322,8 +3355,11 @@ impl Worker {
         if self.turn.awaiting_reply && self.turn.reply_deadline.is_some_and(|d| now >= d) {
             self.turn.awaiting_reply = false;
             self.turn.reply_deadline = None;
+            if std::mem::take(&mut self.turn.woken) {
+                // nobody spoke: the screen is simply shown again
+                self.host.missed_change();
             // with a task open the watchdog asks again instead
-            if self.turn.tools_running == 0 && !self.turn.responding && !self.task_running() {
+            } else if self.turn.tools_running == 0 && !self.turn.responding && !self.task_running() {
                 self.report_error("No reply", "the voice model did not answer in time");
                 self.bus.caption(Speaker::System, "No answer. Say it again.", false);
             }
@@ -4752,6 +4788,7 @@ impl Worker {
             LiveOut::ToolStarted { name } => {
                 self.turn.tools_running += 1;
                 self.turn.tool_used = true;
+                self.turn.acted |= !matches!(name.as_str(), "watch_screen" | "look");
                 self.turn.awaiting_reply = false;
                 self.ensure_task();
                 self.voice_event(format!("executing {name}"));
@@ -5033,17 +5070,25 @@ impl Worker {
             }
             self.host.on_live_turn(&user, &reply);
         }
+        self.mind_watch(&user, &reply, cut);
+        let watching = self.host.watching().is_some();
         // "On it" with no tool call is a promise, not a result: push the model to act (twice at most)
         let tool_just_ran = self.last_tool_at.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
         let nudge = !cut
             && !self.turn.tool_used
             && !tool_just_ran
+            && !watching
             && self.turn.tools_running == 0
             && self.live_nudges < 2
             && kratos_core::announce::promises_action(&reply);
         self.live_nudges = if nudge { self.live_nudges + 1 } else { 0 };
-        if !cut && self.turn.tools_running == 0 && !reply.is_empty() {
-            self.settle_task(&reply);
+        if !cut && self.turn.tools_running == 0 {
+            if watching && !reply.trim_end().ends_with('?') {
+                // what is left to do waits for the screen, not for a nudge
+                self.end_task();
+            } else if !reply.is_empty() {
+                self.settle_task(&reply);
+            }
         }
         let carry_on = !cut && !self.turn.tool_used && kratos_core::task::is_resume_request(&user);
         if kratos_core::task::is_drop_request(&user) {
@@ -5105,6 +5150,7 @@ impl Worker {
     }
 
     fn on_live_closed(&mut self, error: Option<String>) {
+        self.wake_lost();
         let was_ready = self.live.as_ref().is_some_and(|l| l.ready);
         if let Some(link) = self.live.take() {
             // calls it had queued must not run behind a Stop's back
@@ -5260,6 +5306,9 @@ impl Worker {
     }
 }
 
+#[path = "engine_vigil.rs"]
+mod vigil;
+
 #[cfg(test)]
 #[path = "engine_flow_tests.rs"]
 mod flow_tests;
@@ -5295,11 +5344,34 @@ mod tests {
         pub(super) stops: Mutex<Vec<(String, bool)>>,
         /// The picture of the next tool call.
         pub(super) picture: Mutex<Option<Vec<u8>>>,
+        /// What is watched, and what the next looks will see.
+        pub(super) watched: Mutex<Option<String>>,
+        pub(super) changes: Mutex<VecDeque<(String, Vec<u8>)>>,
+        pub(super) missed: AtomicUsize,
     }
 
     impl VoiceHost for MockHost {
         fn take_picture(&self) -> Option<Vec<u8>> {
             self.picture.lock().unwrap().take()
+        }
+        fn watching(&self) -> Option<String> {
+            self.watched.lock().unwrap().clone()
+        }
+        fn watch(&self, what: Option<&str>) -> bool {
+            *self.watched.lock().unwrap() = what.map(str::to_string);
+            what.is_some()
+        }
+        fn next_change(&self, over: &dyn Fn() -> bool) -> Option<(String, Vec<u8>)> {
+            while !over() {
+                if let Some(change) = self.changes.lock().unwrap().pop_front() {
+                    return Some(change);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        }
+        fn missed_change(&self) {
+            self.missed.fetch_add(1, Ordering::SeqCst);
         }
         fn handle_utterance(&self, text: &str) -> String {
             self.utterances.lock().unwrap().push(text.to_string());

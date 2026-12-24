@@ -32,6 +32,7 @@ pub mod settings;
 pub mod task;
 pub mod tool_lane;
 pub mod types;
+pub mod vigil;
 pub mod voicelock;
 pub mod wakeprefs;
 

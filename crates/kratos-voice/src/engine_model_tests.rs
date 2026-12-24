@@ -334,3 +334,95 @@ fn the_settings_choose_qwen_only_when_it_is_complete() {
     assert!(s.live_key().is_none(), "what was meant for Qwen never goes to Google instead");
     assert!(!format!("{s:?}").contains("q-key"));
 }
+
+/// The words a model likes best, with nothing behind them: KRATOS does it.
+#[test]
+fn a_claim_to_watch_becomes_a_watch_that_wakes_the_model_until_the_owner_stops_it() {
+    let host = Arc::new(MockHost::default());
+    let (mut w, msgs, mut link, _events) = worker_with_link(host.clone());
+    let say = |w: &mut Worker, who, text: &str| w.on_live(LiveOut::Transcript { who, text: text.into() });
+    let shown = |link: &mut tokio::sync::mpsc::UnboundedReceiver<LinkIn>| {
+        super::tests::link_messages(link).into_iter().filter(|m| matches!(m, LinkIn::Shown(..))).count()
+    };
+    say(&mut w, TranscriptSource::User, "answer Sam for me");
+    say(&mut w, TranscriptSource::Model, "I am monitoring the chat, sir.");
+    w.on_live(LiveOut::TurnComplete);
+    assert_eq!(host.watching().as_deref(), Some("answer Sam for me"));
+    assert!(!super::tests::link_messages(&mut link).iter().any(|m| matches!(m, LinkIn::Note(_))), "waiting is no broken promise");
+
+    // something changes, again and again: each time the model is woken after its turn
+    for round in 0..2 {
+        host.changes.lock().unwrap().push_back(("look".into(), vec![0xff, 0xd8]));
+        w.keep_watch(Instant::now());
+        run_until(&mut w, &msgs, |w| w.turn.woken);
+        assert_eq!(shown(&mut link), 1, "round {round}");
+        w.keep_watch(Instant::now());
+        assert!(!w.vigil.looks(), "one thing at a time");
+        w.on_live(LiveOut::ToolStarted { name: "desktop_action".into() });
+        w.on_live(LiveOut::ToolFinished { name: "desktop_action".into(), ok: true });
+        w.on_live(LiveOut::TurnComplete);
+        assert!(!w.task_running() && host.watching().is_some());
+    }
+
+    // a change that comes while the owner talks is shown afterwards
+    host.changes.lock().unwrap().push_back(("look".into(), vec![0xff, 0xd8]));
+    w.keep_watch(Instant::now());
+    say(&mut w, TranscriptSource::User, "and be nice");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.missed.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline);
+        if let Ok(msg) = msgs.recv_timeout(Duration::from_millis(20)) {
+            w.handle(msg);
+        }
+    }
+    assert_eq!(shown(&mut link), 0);
+    say(&mut w, TranscriptSource::Model, "Of course.");
+    w.on_live(LiveOut::TurnComplete);
+
+    // a stop ends the look that runs
+    w.keep_watch(Instant::now());
+    assert!(w.vigil.looks());
+    w.local_stop("stop", false, true);
+    assert!(host.watching().is_none());
+    w.keep_watch(Instant::now());
+    assert!(!w.vigil.looks());
+}
+
+#[test]
+fn a_change_opens_a_session_when_none_is_open() {
+    let (endpoint, seen) = service(|_, v| if v.get("setup").is_some() { vec![json!({ "setupComplete": {} })] } else { Vec::new() });
+    let host = Arc::new(MockHost::default());
+    let (mut w, msgs, _link, _events) = worker_with_link(host.clone());
+    w.s.live_endpoint = endpoint;
+    w.route = VoiceRoute::GeminiLive { model: DUPLEX.into(), voice: "Charon".into() };
+    w.live = None;
+    host.watch(Some("the chat"));
+    host.changes.lock().unwrap().push_back(("something new".into(), vec![0xff, 0xd8, 0xff]));
+    w.keep_watch(Instant::now());
+    let turn = || {
+        frames(&seen)
+            .iter()
+            .find_map(|(_, v)| v.pointer("/clientContent/turns/0/parts").filter(|p| p[1]["text"] == "something new").cloned())
+    };
+    run_until(&mut w, &msgs, |_| turn().is_some());
+    assert_eq!(turn().unwrap()[0]["inlineData"], json!({ "mimeType": "image/jpeg", "data": "/9j/" }));
+    assert!(!w.listens_only, "a model that takes text");
+}
+
+#[test]
+fn changes_that_lead_to_nothing_come_less_often() {
+    let host = Arc::new(MockHost::default());
+    let (mut w, msgs, _link, _events) = worker_with_link(host.clone());
+    host.watch(Some("the chat"));
+    host.changes.lock().unwrap().push_back(("look".into(), vec![0xff, 0xd8]));
+    let now = Instant::now();
+    w.keep_watch(now);
+    run_until(&mut w, &msgs, |w| w.turn.woken);
+    w.on_live(LiveOut::ToolStarted { name: "watch_screen".into() });
+    w.on_live(LiveOut::ToolFinished { name: "watch_screen".into(), ok: true });
+    w.on_live(LiveOut::TurnComplete);
+    w.keep_watch(Instant::now());
+    assert!(!w.vigil.looks(), "a short rest");
+    w.keep_watch(Instant::now() + Duration::from_secs(2));
+    assert!(w.vigil.looks());
+}

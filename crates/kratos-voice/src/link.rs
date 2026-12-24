@@ -93,6 +93,22 @@ impl LiveSink {
         each!(self, s => s.send_text(text).await)
     }
 
+    /// A turn KRATOS writes itself that shows the screen as it is now. Only for
+    /// models that take text ([`crate::models::takes_text`]).
+    pub async fn send_shown(&mut self, text: &str, jpeg: &[u8]) -> Result<(), String> {
+        if jpeg.is_empty() {
+            return self.send_text(text).await;
+        }
+        match self {
+            Self::Bidi(s) => s.send_json(realtime::shown_turn_message(text, jpeg)).await,
+            Self::Duplex(s) => s.send_text(text).await,
+            Self::Omni(s) => {
+                s.send_video(jpeg).await?;
+                s.send_text(text).await
+            }
+        }
+    }
+
     /// Answer tool calls. `picture` (a JPEG) shows the screen after the last one.
     pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)], picture: Option<&[u8]>) -> Result<(), String> {
         each!(self, s => s.send_tool_responses(responses, picture).await)

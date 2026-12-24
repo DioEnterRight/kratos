@@ -124,6 +124,9 @@ pub enum Command {
         /// A JPEG to show with the result of each tool call
         #[arg(long, requires = "say", value_name = "FILE")]
         picture: Option<PathBuf>,
+        /// Then wake the model with this JPEG, as the screen watch does
+        #[arg(long, requires = "say", value_name = "FILE")]
+        wake: Option<PathBuf>,
     },
     /// Release a hard stop latched by double-Esc or STOP in any KRATOS process of this session
     Resume,

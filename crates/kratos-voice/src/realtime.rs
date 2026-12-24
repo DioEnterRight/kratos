@@ -212,6 +212,17 @@ pub fn audio_chunk_message(pcm16le: &[u8], rate: u32) -> Value {
     })
 }
 
+/// A turn KRATOS writes itself, with a JPEG of the screen in it.
+pub fn shown_turn_message(text: &str, jpeg: &[u8]) -> Value {
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    json!({
+        "clientContent": {
+            "turns": [{ "role": "user", "parts": [{ "inlineData": { "mimeType": "image/jpeg", "data": data } }, { "text": text }] }],
+            "turnComplete": true
+        }
+    })
+}
+
 /// Tells the server the user finished speaking so it can answer immediately.
 pub fn audio_stream_end_message() -> Value {
     json!({ "realtimeInput": { "audioStreamEnd": true } })

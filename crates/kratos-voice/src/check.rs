@@ -55,6 +55,11 @@ pub struct Spoken {
     pub pcm: Vec<u8>,
     /// A JPEG that goes out with the result of each tool call.
     pub picture: Option<Vec<u8>>,
+    /// A turn of KRATOS's own, sent once the first answer is over: what it
+    /// says and the JPEG it shows from then on.
+    pub then: Option<(String, Vec<u8>)>,
+    /// The real answer of a tool, where the made-up one would mislead.
+    pub answer: fn(&str, &Value) -> Option<Value>,
 }
 
 /// Peak of a chunk, to tell speech from the silence some models stream all the time.
@@ -76,6 +81,8 @@ async fn converse(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut loud = false;
     let (mut turns, mut calls) = (0, 0);
+    let mut picture = spoken.picture.as_deref();
+    let mut then = spoken.then.as_ref();
     while started.elapsed() < CONVERSE {
         let at = format!("{:5.1} s", started.elapsed().as_secs_f32());
         tokio::select! {
@@ -99,18 +106,24 @@ async fn converse(
                     LiveEvent::ToolCall { id, name, args } => {
                         say(format!("{at} got: call {name} {args}"));
                         calls += 1;
-                        let summary = if spoken.picture.is_some() {
+                        let summary = if picture.is_some() {
                             "Done. The picture that came with this result shows the screen."
                         } else {
                             "CPU 12 percent, memory 41 percent."
                         };
-                        let result = serde_json::json!({ "ok": true, "summary": summary });
-                        sink.send_tool_responses(&[(id, name, result)], spoken.picture.as_deref()).await?;
+                        let result = (spoken.answer)(&name, &args).unwrap_or_else(|| serde_json::json!({ "ok": true, "summary": summary }));
+                        sink.send_tool_responses(&[(id, name, result)], picture).await?;
                     }
                     LiveEvent::Closed => return Err("closed by the service".into()),
                     LiveEvent::TurnComplete => {
                         say(format!("{at} got: the turn is over"));
                         turns += 1;
+                        if let Some((text, jpeg)) = then.take() {
+                            sink.send_shown(text, jpeg).await?;
+                            picture = Some(jpeg);
+                            turns = 0;
+                            say(format!("{at} sent: \"{text}\" with a picture"));
+                        }
                     }
                     other => say(format!("{at} got: {}", event_line(&other))),
                 }

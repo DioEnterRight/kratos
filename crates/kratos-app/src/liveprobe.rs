@@ -151,9 +151,15 @@ pub fn check(
     model: Option<&str>,
     say: Option<&str>,
     picture: Option<&std::path::Path>,
+    wake: Option<&std::path::Path>,
 ) -> Result<ExitCode> {
     let spoken = match say {
-        Some(text) => Some(kratos_voice::check::Spoken { pcm: sentence(text, cfg)?, picture: picture.map(std::fs::read).transpose()? }),
+        Some(text) => {
+            let then = wake.map(std::fs::read).transpose()?.map(|jpeg| (crate::look::wake_text(text, "chat"), jpeg));
+            let answer = |name: &str, args: &Value| (name == crate::look::WATCH).then(|| crate::look::watch_answer(args));
+            let picture = picture.map(std::fs::read).transpose()?;
+            Some(kratos_voice::check::Spoken { pcm: sentence(text, cfg)?, picture, then, answer })
+        }
         None => None,
     };
     let settings = VoiceSettings::from_config(cfg, secrets);
@@ -171,6 +177,7 @@ pub fn check(
     }));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let mut tools = crate::runtime::tool_declarations();
+    crate::look::on_picture(&mut tools);
     tools.extend(crate::look::declarations());
     let answered = rt.block_on(kratos_voice::check::run(&settings, model, tools, spoken.as_ref(), |line| shown(&line)));
     Ok(if answered { ExitCode::SUCCESS } else { ExitCode::FAILURE })

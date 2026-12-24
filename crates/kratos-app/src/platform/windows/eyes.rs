@@ -18,7 +18,7 @@ use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DW
 use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    IsWindowVisible, ShowWindowAsync, GWL_EXSTYLE, SW_MINIMIZE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 /// `WS_EX_NOREDIRECTIONBITMAP`: the window is composed elsewhere and may be see-through.
@@ -122,10 +122,13 @@ impl Desktop {
         Some(name)
     }
 
-    fn windows(&self) -> Result<Vec<Shown>, String> {
+    /// The visible windows, front first, and where KRATOS's own ones are that
+    /// show in a picture.
+    fn windows(&self) -> Result<(Vec<Shown>, Vec<Rect>), String> {
         // SAFETY: returns null when nothing is in front.
         let front = unsafe { GetForegroundWindow() } as isize;
         let mut out: Vec<Shown> = Vec::new();
+        let mut ours: Vec<Rect> = Vec::new();
         // KRATOS's own window in front: the owner means the app behind it
         let mut behind_own = false;
         for h in visible()? {
@@ -149,6 +152,9 @@ impl Desktop {
             let see_through = style & (WS_EX_LAYERED | WS_EX_TRANSPARENT | NO_REDIRECTION) != 0;
             let own = pid == std::process::id();
             behind_own |= own && h == front;
+            if own && !left_out_of_captures(hwnd) {
+                ours.push(rect);
+            }
             let foreground = !own && !title.is_empty() && (h == front || std::mem::take(&mut behind_own));
             out.push(Shown {
                 opaque: !see_through && !title.is_empty() && !left_out_of_captures(hwnd),
@@ -157,7 +163,7 @@ impl Desktop {
                 facts: WindowFacts { exe, title, accessible },
             });
         }
-        Ok(out)
+        Ok((out, ours))
     }
 }
 
@@ -166,9 +172,9 @@ impl Screen for Desktop {
         if secure_desktop() {
             return Err("the PC is locked or Windows asks for permission".into());
         }
-        let before = self.windows()?;
+        let (before, _) = self.windows()?;
         let frame = capture::capture_monitor(windows_mgmt::front_monitor(), false).map_err(|e| e.to_string())?;
-        let after = self.windows()?;
+        let (after, own) = self.windows()?;
         Ok(Shot {
             x: frame.origin.0,
             y: frame.origin.1,
@@ -176,7 +182,27 @@ impl Screen for Desktop {
             height: frame.height,
             bgra: frame.bgra,
             windows: [before, after],
+            own,
         })
+    }
+
+    fn step_aside(&self) {
+        // SAFETY: returns null when nothing is in front.
+        let front = unsafe { GetForegroundWindow() };
+        for h in visible().unwrap_or_default() {
+            let hwnd = h as SysHwnd;
+            let mut pid = 0u32;
+            // SAFETY: `pid` is a plain out value; a dead handle answers zero.
+            let style = unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+            };
+            // the main window has a taskbar button; the orb stays
+            if pid == std::process::id() && (style & WS_EX_APPWINDOW != 0 || hwnd == front) {
+                // SAFETY: only posts a request to a window of this process.
+                unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) };
+            }
+        }
     }
 }
 
