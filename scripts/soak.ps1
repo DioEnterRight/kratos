@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     Starts `kratos.exe run` without API keys and repeats one cycle until -Minutes are over:
-    open the HUD (Alt+Space, or a second launch), ask something the offline engine answers, save
-    the settings, now and then a hard stop with resume and an offscreen snapshot, close the HUD to
+    open the HUD (Alt+Space, or a second launch), ask something the offline engine answers, flip
+    a switch in Settings, now and then a hard stop with resume and an offscreen snapshot, close the HUD to
     the orb. Every action is checked for its effect, so a HUD that ignored the script cannot pass.
 
     Handles, GDI and USER objects, threads, private bytes and CPU of the HUD process are sampled
@@ -180,6 +180,12 @@ function Get-AnswerCount {
 # A crashed HUD keeps its process while the crash message is on screen, so look for the report too.
 function Test-Ended { $hud.HasExited -or (Test-Path (Join-Path $data 'logs\crash-*.log')) }
 
+# A second launch only brings the running HUD to the front and ends.
+function Start-SecondLaunch {
+    $second = Start-Process -FilePath $Exe -ArgumentList 'run' -PassThru
+    if (-not $second.WaitForExit(20000)) { $second.Kill(); $problems.Add("cycle ${cycle}: the second launch did not exit") }
+}
+
 $samples = [System.Collections.Generic.List[object]]::new()
 $actions = [System.Collections.Generic.List[object]]::new()
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -240,8 +246,7 @@ try {
         if ($cycle -gt 1) {
             $way = if ($cycle % 2) { 'second launch' } else { 'Alt+Space' }
             if ($cycle % 2) {
-                $second = Start-Process -FilePath $Exe -ArgumentList 'run' -PassThru
-                if (-not $second.WaitForExit(20000)) { $second.Kill(); $problems.Add("cycle ${cycle}: the second launch did not exit") }
+                Start-SecondLaunch
             } else { Send-Key $vk.Space $vk.Alt }
             Add-Action $cycle "open: $way" (Wait-For { [Soak]::Front() })
             Start-Sleep -Seconds 2
@@ -252,7 +257,7 @@ try {
                 # Before anything is typed: a typed 'settings' would summon the HUD and hide a broken close.
                 [void][Soak]::Close()
                 Add-Action $cycle 'close right after a second launch' (Wait-For { -not [Soak]::Visible() })
-                Start-Process -FilePath $Exe -ArgumentList 'run' -Wait
+                Start-SecondLaunch
                 Add-Action $cycle "open: $way" (Wait-For { [Soak]::Front() })
                 Start-Sleep -Seconds 1
             }
@@ -263,9 +268,13 @@ try {
         Add-Action $cycle 'ask' (Wait-For { (Get-AnswerCount) -gt $answered })
         Start-Sleep -Seconds 2
 
+        # A save that changes nothing does not touch the file, so flip a switch that does nothing in
+        # this session: the search finds its row, the first Enter goes there, the second flips it.
         $saved = (Get-Item $env:KRATOS_CONFIG).LastWriteTimeUtc
         Send-Line 'settings'
         Start-Sleep -Seconds 2
+        Send-Line 'greet me on start'
+        Start-Sleep -Milliseconds 500
         if ($cycle -le 2) { Save-Screen "cycle$cycle-settings" }
         Send-Key $vk.Enter
         Add-Action $cycle 'save settings' (Wait-For { (Get-Item $env:KRATOS_CONFIG).LastWriteTimeUtc -ne $saved })

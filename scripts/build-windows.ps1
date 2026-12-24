@@ -351,14 +351,20 @@ if ($wantStartup) {
 $onPath = ($env:Path -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ieq $dist.TrimEnd('\')) }).Count -gt 0
 if ($AddToPath) {
     Write-Step 'Adding dist\ to your user PATH'
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    # Read and written as it is stored: [Environment] would replace every %VARIABLE% by its value.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    $userPath = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
     $entries = @($userPath -split ';' | Where-Object { $_ })
-    if ($entries | Where-Object { $_.TrimEnd('\') -ieq $dist.TrimEnd('\') }) {
+    if ($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $dist.TrimEnd('\') }) {
         Write-Note "already on your user PATH: $dist"
     } else {
-        [Environment]::SetEnvironmentVariable('Path', (($entries + $dist) -join ';'), 'User')
+        $key.SetValue('Path', (($entries + $dist) -join ';'), 'ExpandString')
+        # Setting and removing a variable tells running programs that the environment changed.
+        [Environment]::SetEnvironmentVariable('KRATOS_PATH_CHANGED', '1', 'User')
+        [Environment]::SetEnvironmentVariable('KRATOS_PATH_CHANGED', $null, 'User')
         Write-Note "added $dist (new terminals pick it up; 'kratos' then runs kratos.com from anywhere)"
     }
+    $key.Dispose()
     $env:Path = "$env:Path;$dist"
     $onPath = $true
 }
