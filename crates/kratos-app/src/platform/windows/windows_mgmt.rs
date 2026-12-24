@@ -330,8 +330,10 @@ pub fn input_target(arg: &Value) -> Result<Value> {
     };
     let behind = if window.kratos { front_app_window().map(surface) } else { None };
     let wanted = arg.get("control").and_then(Value::as_bool) == Some(true) && !window.kratos;
-    let control = if wanted { super::uia::control_at(point).ok().flatten() } else { None };
-    Ok(serde_json::to_value(InputTarget { window, behind, control })?)
+    // the first question often only wakes an app's accessibility, so ask twice
+    let control = wanted.then(|| super::uia::control_at(point, false).or_else(|_| super::uia::control_at(point, true)));
+    let unanswered = matches!(control, Some(Err(_)));
+    Ok(serde_json::to_value(InputTarget { window, behind, control: control.and_then(Result::ok), unanswered })?)
 }
 
 /// Put one window in front, or the dialog it has open. The caller checks the result.

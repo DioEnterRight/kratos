@@ -24,7 +24,8 @@ use std::cell::Cell;
 // ---------------------------------------------------------------------------
 
 /// What makes a step need the owner's hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Risk {
     /// Speaks for the owner: a message, a post, a submitted form.
     Sending,
@@ -109,6 +110,12 @@ pub struct Control {
     pub name: String,
     #[serde(default)]
     pub role: String,
+    /// What a field holds now; `None` when it does not say (a password, no field).
+    #[serde(default)]
+    pub value: Option<String>,
+    /// A field where Enter only starts a new line.
+    #[serde(default)]
+    pub multiline: bool,
 }
 
 /// Backend answer to "where would this input go right now?".
@@ -120,6 +127,9 @@ pub struct InputTarget {
     pub behind: Option<Surface>,
     #[serde(default)]
     pub control: Option<Control>,
+    /// The app was asked for the control and did not answer.
+    #[serde(default)]
+    pub unanswered: bool,
 }
 
 /// Everything known about the place an action lands. `None` = the backend could not say.
@@ -128,11 +138,13 @@ pub struct Scene<'a> {
     pub origin: Origin,
     pub window: Option<&'a Surface>,
     pub control: Option<&'a Control>,
+    /// Nobody knows which control it is: the app did not answer.
+    pub unanswered: bool,
 }
 
 impl Scene<'_> {
     pub fn unknown(origin: Origin) -> Self {
-        Scene { origin, window: None, control: None }
+        Scene { origin, window: None, control: None, unanswered: false }
     }
 }
 
@@ -255,6 +267,10 @@ const MAIL_TITLES: &[&str] = &["gmail", "outlook", "proton mail", "yahoo mail", 
 
 const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "opera_gx", "vivaldi", "arc", "chromium", "zen", "librewolf"];
 
+/// Programs that carry a terminal inside their own window.
+const EDITORS: &[&str] =
+    &["code", "code - insiders", "cursor", "windsurf", "vscodium", "devenv", "idea64", "pycharm64", "rustrover64", "zed"];
+
 fn stem(process: &str) -> String {
     let name = process.replace('/', "\\").to_lowercase();
     let name = name.rsplit('\\').next().unwrap_or("").trim();
@@ -299,6 +315,16 @@ impl Surface {
         } else {
             app
         }
+    }
+
+    fn is_editor(&self) -> bool {
+        EDITORS.contains(&stem(&self.process).as_str())
+    }
+
+    /// Enter can press a page's or a dialog's own button here. A document that
+    /// is only called "Payment terms" has none.
+    fn submits_by_enter(&self) -> bool {
+        BROWSERS.contains(&stem(&self.process).as_str()) || self.class.trim() == "#32770"
     }
 
     /// The window shows a page or dialog where one step pays, signs or grants.
@@ -462,13 +488,22 @@ fn judge_chord(c: &Chord, shown: &str, scene: &Scene) -> Verdict {
     if place == Place::Terminal || terminal_pane(scene) {
         return if harmless_in_terminal(c) { Verdict::Free } else { runs_commands(window, scene.origin) };
     }
+    if window.is_editor() && scene.unanswered && !harmless_in_terminal(c) {
+        return runs_commands(window, scene.origin);
+    }
     if place == Place::Launcher && (c.is_enter() || c.pastes()) {
         return runs_commands(window, scene.origin);
+    }
+    if place == Place::Files && c.is_enter() {
+        if let Some(hold) = enters_a_path(scene).or_else(|| opens_a_file(&format!("{shown} runs"), focused_name(scene), scene)) {
+            return Verdict::Confirm(hold);
+        }
     }
     // Enter and Space press the button that has the keyboard
     if c.plain() && (c.only(VK_RETURN) || c.only(VK_SPACE)) {
         if let Some(control) = scene.control.filter(|x| is_button(&x.role)) {
-            return judge_control(&control.name, scene);
+            // Space only selects a row
+            return if c.only(VK_SPACE) { judge_select(&control.name, scene) } else { judge_control(&control.name, scene) };
         }
     }
     let sends = match place {
@@ -479,23 +514,76 @@ fn judge_chord(c: &Chord, shown: &str, scene: &Scene) -> Verdict {
     if sends {
         return confirm(Risk::Sending, format!("{shown} sends what is written in {}.", window.name()));
     }
-    if place == Place::Files && c.is_enter() {
-        if let Some(control) = scene.control.filter(|x| crate::safety::looks_like_executable_payload(&x.name)) {
-            return confirm(Risk::Command, format!("{shown} runs \"{}\".", clip(&control.name)));
-        }
+    if scene.unanswered && (c.is_enter() || (c.plain() && c.only(VK_SPACE))) {
+        return presses_the_unseen(scene.origin);
     }
     if place == Place::Files && ((c.plain() && c.only(VK_DELETE)) || (c.ctrl && c.only(u16::from(b'D')))) {
         return confirm(Risk::Reversible, format!("{shown} moves the selected files to the Recycle Bin."));
     }
-    if place == Place::Files && c.is_enter() && opens_the_unknown(scene) {
-        return confirm(Risk::Command, "Enter opens the selected file, which may be a program.");
-    }
     if c.is_enter() && !c.shift {
-        if let Some(hold) = window.sensitive() {
+        if let Some(hold) = line_break_hold(window, scene) {
             return Verdict::Confirm(hold);
         }
     }
     Verdict::Free
+}
+
+/// Whether the verdict on these keys depends on the control that has the
+/// keyboard, so the backend has to look it up first.
+pub fn needs_control(action: &Action, window: &Surface) -> bool {
+    let chord = match action {
+        Action::Key { key } => Chord::parse(std::slice::from_ref(key)).ok(),
+        Action::Hotkey { keys } => Chord::parse(keys).ok(),
+        Action::Type { text } => {
+            let place = window.place();
+            let asks = matches!(place, Place::Chat | Place::Files) || (window.submits_by_enter() && window.sensitive().is_some());
+            return window.is_editor() || (asks && text.contains(['\n', '\r']));
+        }
+        _ => None,
+    };
+    window.is_editor() || chord.is_some_and(|c| c.is_enter() || c.only(VK_RETURN) || c.only(VK_SPACE))
+}
+
+/// The app did not say what is there, so any button may be.
+fn presses_the_unseen(origin: Origin) -> Verdict {
+    if is_remote(origin) {
+        return Verdict::Refused("the app did not say what is there, so I pressed nothing; try again in a moment".into());
+    }
+    confirm(Risk::Commit, "The app did not say what is there, so I cannot tell what this presses.")
+}
+
+/// Enter or a typed line break where the page or dialog itself takes money or
+/// grants access, unless it only searches or starts a new line.
+fn line_break_hold(window: &Surface, scene: &Scene) -> Option<Hold> {
+    let writes = scene.control.is_some_and(|c| c.multiline || c.role == "document");
+    if !window.submits_by_enter() || writes || in_search(scene) {
+        return None;
+    }
+    window.sensitive()
+}
+
+fn focused_name<'a>(scene: &Scene<'a>) -> &'a str {
+    scene.control.map_or("", |c| c.name.as_str())
+}
+
+/// A field of Explorer that is not its search box: the address bar.
+fn in_address_bar(scene: &Scene) -> bool {
+    scene.control.is_some_and(|c| matches!(c.role.as_str(), "edit" | "combobox")) && !in_search(scene)
+}
+
+/// Enter in Explorer's address bar runs whatever stands there, except a folder.
+fn enters_a_path(scene: &Scene) -> Option<Hold> {
+    let folder = scene.control.and_then(|c| c.value.as_deref()).is_some_and(is_folder);
+    (in_address_bar(scene) && !folder).then(|| Hold::new(Risk::Command, ADDRESS_BAR))
+}
+
+const ADDRESS_BAR: &str = "Explorer's address bar runs what is typed there.";
+
+/// The full path of a folder on a drive of this PC, nothing around it.
+fn is_folder(text: &str) -> bool {
+    let text = text.trim();
+    let drive = matches!(text.as_bytes(), [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic());
+    drive && std::path::Path::new(text).is_dir()
 }
 
 fn is_button(role: &str) -> bool {
@@ -505,7 +593,8 @@ fn is_button(role: &str) -> bool {
 fn in_search(scene: &Scene) -> bool {
     scene.control.is_some_and(|c| {
         let words = label_words(&c.name);
-        ["search", "suche", "suchen", "buscar", "rechercher", "cerca", "खोजें"].iter().any(|w| words.iter().any(|x| x == w))
+        const SEARCH: &[&str] = &["search", "suche", "suchen", "suchleiste", "durchsuchen", "buscar", "rechercher", "cerca", "खोजें"];
+        SEARCH.iter().any(|w| words.iter().any(|x| x == w))
     })
 }
 
@@ -528,20 +617,22 @@ fn judge_typing(text: &str, scene: &Scene) -> Verdict {
         Place::Kratos => return Verdict::Refused("that would type into my own window; only you can do that".into()),
         // a finished line runs at once, an unfinished one with the next key
         Place::Terminal | Place::Launcher => return runs_commands(window, scene.origin),
-        _ if terminal_pane(scene) => return runs_commands(window, scene.origin),
+        _ if terminal_pane(scene) || (window.is_editor() && scene.unanswered) => return runs_commands(window, scene.origin),
         Place::Chat if enters && !in_search(scene) => {
             return confirm(Risk::Sending, format!("The line break sends it in {}.", window.name()));
         }
-        // Explorer's address bar runs commands
-        Place::Files if text.lines().any(starts_a_program) => {
-            return confirm(Risk::Command, "Explorer's address bar runs what is typed there.");
+        Place::Files if text.lines().any(starts_a_program) => return confirm(Risk::Command, ADDRESS_BAR),
+        // the line break opens the row that was found or runs the address
+        Place::Files if enters && !in_search(scene) => {
+            let before = scene.control.and_then(|c| c.value.as_deref()).unwrap_or("");
+            let goes_to_a_folder = in_address_bar(scene) && is_folder(text) && (before.trim().is_empty() || is_folder(before));
+            if !goes_to_a_folder {
+                return confirm(Risk::Command, "The line break opens or runs what is typed in Explorer.");
+            }
         }
         _ => {}
     }
-    match window.sensitive() {
-        Some(hold) if enters => Verdict::Confirm(hold),
-        _ => Verdict::Free,
-    }
+    line_break_hold(window, scene).filter(|_| enters).map_or(Verdict::Free, Verdict::Confirm)
 }
 
 fn starts_a_program(line: &str) -> bool {
@@ -573,9 +664,26 @@ pub fn judge(action: &Action, scene: &Scene) -> Verdict {
     }
 }
 
-/// Explorer hides extensions, so a remote caller may be opening a program.
-fn opens_the_unknown(scene: &Scene) -> bool {
-    is_remote(scene.origin) && scene.control.is_none_or(|c| !c.name.contains('.'))
+/// Opening the Explorer row called `name`: a program needs the hold. Explorer
+/// hides extensions, so for a remote caller any row may be one.
+fn opens_a_file(runs: &str, name: &str, scene: &Scene) -> Option<Hold> {
+    const NOT_A_FILE: &[&str] =
+        &["button", "splitbutton", "menuitem", "link", "hyperlink", "tabitem", "checkbox", "radio", "treeitem", "headeritem"];
+    scene.window.filter(|w| w.place() == Place::Files)?;
+    if scene.control.is_some_and(|c| NOT_A_FILE.contains(&c.role.as_str())) {
+        return None;
+    }
+    if crate::safety::looks_like_executable_payload(name) {
+        return Some(Hold::new(Risk::Command, format!("{runs} \"{}\".", clip(name))));
+    }
+    (is_remote(scene.origin) && !shows_its_type(name)).then(|| Hold::new(Risk::Command, "This opens a file, which may be a program."))
+}
+
+/// `report.pdf`, not `setup`, `setup 1.2` or `v1.2 installer`.
+fn shows_its_type(name: &str) -> bool {
+    name.trim().rsplit_once('.').is_some_and(|(_, ext)| {
+        (1..=8).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()) && ext.chars().any(|c| c.is_ascii_alphabetic())
+    })
 }
 
 fn judge_press(button: Button, double: bool, scene: &Scene) -> Verdict {
@@ -585,25 +693,62 @@ fn judge_press(button: Button, double: bool, scene: &Scene) -> Verdict {
             // right and middle click paste there
             Place::Terminal if button != Button::Left => return runs_commands(w, scene.origin),
             Place::Files if double => {
-                if let Some(c) = scene.control.filter(|c| crate::safety::looks_like_executable_payload(&c.name)) {
-                    return confirm(Risk::Command, format!("A double click runs \"{}\".", clip(&c.name)));
-                }
-                if opens_the_unknown(scene) {
-                    return confirm(Risk::Command, "A double click opens a file, which may be a program.");
+                if let Some(hold) = opens_a_file("A double click runs", focused_name(scene), scene) {
+                    return Verdict::Confirm(hold);
                 }
             }
             _ => {}
         }
     }
     match (button, scene.control) {
-        (Button::Left, Some(c)) => judge_control(&c.name, scene),
+        (Button::Left, _) if scene.unanswered => presses_the_unseen(scene.origin),
+        (Button::Left, Some(c)) => judge_select(&c.name, scene),
         _ => Verdict::Free,
     }
 }
 
-/// Pressing the control called `name` (a click, Invoke, Enter on it).
+/// Labels up to this many words name what a row, link or text does; longer
+/// ones are somebody's sentence, title or message.
+const SHORT_LABEL: usize = 4;
+
+fn is_short(label: &str) -> bool {
+    label_words(&without_shortcut(label)).len() <= SHORT_LABEL
+}
+
+/// [`label_hold`] for a control of a known kind. A button's words say what it
+/// does; the name of a field, a page or a chat row is only what it is about.
+fn pressed_hold(name: &str, scene: &Scene) -> Option<Hold> {
+    let hold = label_hold(name)?;
+    let holds = match scene.control.map_or("", |c| c.role.as_str()) {
+        "edit" | "document" | "pane" | "window" | "list" => false,
+        "listitem" | "dataitem" | "treeitem" if scene.window.is_some_and(|w| w.place() == Place::Files) => false,
+        // a page's own buttons are often nothing but a text or a group
+        "listitem" | "dataitem" | "treeitem" | "link" | "hyperlink" | "text" | "group" | "custom" | "image" => is_short(name),
+        _ => true,
+    };
+    holds.then_some(hold)
+}
+
+/// The name a caller gave the spot it wants to press. It counts even where the
+/// app shows only a blank surface, but not for a field or a row known to be one.
+pub fn judge_target(name: &str, scene: &Scene) -> Verdict {
+    let known =
+        matches!(scene.control.map_or("", |c| c.role.as_str()), "edit" | "listitem" | "dataitem" | "treeitem" | "link" | "hyperlink");
+    let hold = if known { pressed_hold(name, scene) } else { label_hold(name) };
+    hold.map_or(Verdict::Free, Verdict::Confirm)
+}
+
+/// Pressing the control called `name` (a double click, Invoke, Enter on it).
 pub fn judge_control(name: &str, scene: &Scene) -> Verdict {
-    if let Some(hold) = label_hold(name) {
+    match opens_a_file("This runs", name, scene) {
+        Some(hold) => Verdict::Confirm(hold),
+        None => judge_select(name, scene),
+    }
+}
+
+/// [`judge_control`] for one click or Space, which only select a file.
+pub fn judge_select(name: &str, scene: &Scene) -> Verdict {
+    if let Some(hold) = pressed_hold(name, scene) {
         return Verdict::Confirm(hold);
     }
     let Some(window) = scene.window else { return Verdict::Free };
@@ -643,11 +788,15 @@ pub struct WebElement {
     pub submits: bool,
     /// Where that form goes, or the link's address.
     pub target: String,
+    /// A plain link to another page.
+    pub link: bool,
 }
 
 /// The verdict on a click on a web element.
 pub fn judge_web(el: &WebElement) -> Verdict {
-    if let Some(hold) = el.labels.iter().find_map(|l| label_hold(l)) {
+    // "How to transfer photos" is the title of a page, "Buy now" is a button
+    let title = |l: &str| el.link && !el.submits && !is_short(l);
+    if let Some(hold) = el.labels.iter().filter(|l| !title(l)).find_map(|l| label_hold(l)) {
         return Verdict::Confirm(hold);
     }
     let shown = el.labels.iter().find(|l| !l.trim().is_empty()).map_or_else(|| "a button without a name".to_string(), |l| clip(l));
@@ -1161,7 +1310,7 @@ mod tests {
     }
 
     fn on(action: &Action, w: &Surface, origin: Origin) -> Verdict {
-        judge(action, &Scene { origin, window: Some(w), control: None })
+        judge(action, &Scene { origin, window: Some(w), control: None, unanswered: false })
     }
 
     fn risk(v: Verdict) -> Option<Risk> {
@@ -1223,14 +1372,20 @@ mod tests {
                 }
             }
             assert_eq!(on(&key("esc"), w, Origin::Mcp), Verdict::Free);
-            assert_eq!(risk(judge_fill("calc", &Scene { origin: Origin::Hud, window: Some(w), control: None })), Some(Risk::Command));
+            assert_eq!(
+                risk(judge_fill("calc", &Scene { origin: Origin::Hud, window: Some(w), control: None, unanswered: false })),
+                Some(Risk::Command)
+            );
         }
         let run = &places[2];
-        assert_eq!(risk(judge_control("OK", &Scene { origin: Origin::Hud, window: Some(run), control: None })), Some(Risk::Command));
-        let pane = Control { name: "Terminal 1, pwsh".into(), role: "edit".into() };
+        assert_eq!(
+            risk(judge_control("OK", &Scene { origin: Origin::Hud, window: Some(run), control: None, unanswered: false })),
+            Some(Risk::Command)
+        );
+        let pane = Control { name: "Terminal 1, pwsh".into(), role: "edit".into(), ..Control::default() };
         let code = window("Code.exe", "Chrome_WidgetWin_1", "main.rs");
         assert_eq!(
-            risk(judge(&typed("x"), &Scene { origin: Origin::Hud, window: Some(&code), control: Some(&pane) })),
+            risk(judge(&typed("x"), &Scene { origin: Origin::Hud, window: Some(&code), control: Some(&pane), unanswered: false })),
             Some(Risk::Command)
         );
         assert_eq!(on(&typed("fn main() {}\n"), &code, Origin::Mcp), Verdict::Free);
@@ -1248,15 +1403,18 @@ mod tests {
         assert_eq!(risk(on(&typed("hi\n"), &chat, Origin::Voice)), Some(Risk::Sending));
         assert_eq!(on(&typed("hi"), &chat, Origin::Voice), Verdict::Free);
         assert_eq!(on(&key("shift+enter"), &chat, Origin::Voice), Verdict::Free);
-        let search = Control { name: "Search or start a new chat".into(), role: "edit".into() };
-        assert_eq!(judge(&key("enter"), &Scene { origin: Origin::Hud, window: Some(&chat), control: Some(&search) }), Verdict::Free);
+        let search = Control { name: "Search or start a new chat".into(), role: "edit".into(), ..Control::default() };
+        assert_eq!(
+            judge(&key("enter"), &Scene { origin: Origin::Hud, window: Some(&chat), control: Some(&search), unanswered: false }),
+            Verdict::Free
+        );
         let mail = window("OUTLOOK.EXE", "rctrl_renwnd32", "Message");
         assert_eq!(on(&key("enter"), &mail, Origin::Voice), Verdict::Free);
         assert_eq!(risk(on(&key("ctrl+enter"), &mail, Origin::Voice)), Some(Risk::Sending));
-        let send = Control { name: "Delete".into(), role: "button".into() };
+        let send = Control { name: "Delete".into(), role: "button".into(), ..Control::default() };
         let app = window("app.exe", "", "App");
         for k in ["enter", "space"] {
-            let v = judge(&key(k), &Scene { origin: Origin::Hud, window: Some(&app), control: Some(&send) });
+            let v = judge(&key(k), &Scene { origin: Origin::Hud, window: Some(&app), control: Some(&send), unanswered: false });
             assert_eq!(risk(v), Some(Risk::PermanentDeletion), "{k}");
         }
     }
@@ -1266,14 +1424,14 @@ mod tests {
         let app = window("app.exe", "", "App");
         let click = Action::Click { x: 1, y: 2, button: Button::Left };
         let at = |name: &str| {
-            let c = Control { name: name.into(), role: "button".into() };
-            risk(judge(&click, &Scene { origin: Origin::Hud, window: Some(&app), control: Some(&c) }))
+            let c = Control { name: name.into(), role: "button".into(), ..Control::default() };
+            risk(judge(&click, &Scene { origin: Origin::Hud, window: Some(&app), control: Some(&c), unanswered: false }))
         };
         assert_eq!(at("Send"), Some(Risk::Sending));
         assert_eq!(at("Open"), None);
         let files = window("explorer.exe", "CabinetWClass", "Downloads");
-        let setup = Control { name: "setup.exe".into(), role: "listitem".into() };
-        let scene = Scene { origin: Origin::Hud, window: Some(&files), control: Some(&setup) };
+        let setup = Control { name: "setup.exe".into(), role: "listitem".into(), ..Control::default() };
+        let scene = Scene { origin: Origin::Hud, window: Some(&files), control: Some(&setup), unanswered: false };
         assert_eq!(risk(judge(&Action::DoubleClick { x: 1, y: 2, button: Button::Left }, &scene)), Some(Risk::Command));
         let term = window("cmd.exe", "ConsoleWindowClass", "cmd");
         assert_eq!(risk(on(&Action::Click { x: 1, y: 2, button: Button::Right }, &term, Origin::Hud)), Some(Risk::Command));
@@ -1335,7 +1493,8 @@ mod tests {
             assert_eq!(label_hold(name), None, "{name}");
         }
         let dialog = window("app.exe", "#32770", "Delete file");
-        let yes = |w: &Surface| risk(judge_control("Yes", &Scene { origin: Origin::Hud, window: Some(w), control: None }));
+        let yes =
+            |w: &Surface| risk(judge_control("Yes", &Scene { origin: Origin::Hud, window: Some(w), control: None, unanswered: false }));
         assert_eq!(yes(&dialog), Some(Risk::PermanentDeletion));
         assert_eq!(yes(&window("app.exe", "#32770", "Tips")), None);
     }
@@ -1347,6 +1506,7 @@ mod tests {
             labels: vec![label.into()],
             submits,
             target: String::new(),
+            link: false,
         };
         let shop = "https://shop.test/cart";
         assert_eq!(risk(judge_web(&el("Place your order", shop, false))), Some(Risk::Payment));
@@ -1370,5 +1530,144 @@ mod tests {
             assert!(!std::thread::spawn(approved).join().unwrap(), "only this thread");
         }
         assert!(!approved() && expected_window().is_none());
+    }
+
+    fn with(w: &Surface, name: &str, role: &str, value: Option<&str>, origin: Origin, f: impl Fn(&Scene) -> Verdict) -> Verdict {
+        let c = Control { name: name.into(), role: role.into(), value: value.map(str::to_string), multiline: false };
+        f(&Scene { origin, window: Some(w), control: Some(&c), unanswered: false })
+    }
+
+    #[test]
+    fn enter_on_a_program_in_explorer_is_held_like_a_double_click() {
+        let files = window("explorer.exe", "CabinetWClass", "Downloads");
+        for origin in [Origin::Hud, Origin::Mcp] {
+            for role in ["listitem", "dataitem"] {
+                let v = with(&files, "setup.exe", role, None, origin, |s| judge(&key("enter"), s));
+                assert_eq!(risk(v), Some(Risk::Command), "{role} {origin:?}");
+                let v = with(&files, "setup.exe", role, None, origin, |s| judge_control("setup.exe", s));
+                assert_eq!(risk(v), Some(Risk::Command), "invoke {role} {origin:?}");
+            }
+        }
+        // extensions are hidden: a remote caller may be opening a program
+        for name in ["setup", "setup 1.2", "v1.2 installer"] {
+            assert_eq!(risk(with(&files, name, "listitem", None, Origin::Mcp, |s| judge(&key("enter"), s))), Some(Risk::Command), "{name}");
+        }
+        assert_eq!(with(&files, "report.pdf", "listitem", None, Origin::Mcp, |s| judge(&key("enter"), s)), Verdict::Free);
+        assert_eq!(with(&files, "Back", "button", None, Origin::Mcp, |s| judge(&key("enter"), s)), Verdict::Free);
+        // one click and Space only select it, whatever the file is called
+        let click = Action::Click { x: 1, y: 2, button: Button::Left };
+        for name in ["setup.exe", "Transfer notes.docx"] {
+            assert_eq!(with(&files, name, "listitem", None, Origin::Hud, |s| judge(&click, s)), Verdict::Free, "{name}");
+            assert_eq!(with(&files, name, "listitem", None, Origin::Hud, |s| judge(&key("space"), s)), Verdict::Free, "{name}");
+        }
+    }
+
+    #[test]
+    fn explorers_address_bar_is_judged_by_what_stands_in_it() {
+        let files = window("explorer.exe", "CabinetWClass", "Downloads");
+        let folder = std::env::temp_dir().to_string_lossy().to_string();
+        let enter = |value: Option<&str>| risk(with(&files, "Address Bar", "edit", value, Origin::Hud, |s| judge(&key("enter"), s)));
+        // however it got there: pasted, or typed in pieces that say nothing
+        assert_eq!(enter(Some("powershell -c calc")), Some(Risk::Command));
+        assert_eq!(enter(Some("calc")), Some(Risk::Command));
+        assert_eq!(enter(Some(&format!("cmd /c {folder}"))), Some(Risk::Command));
+        assert_eq!(enter(None), Some(Risk::Command));
+        assert_eq!(enter(Some(&folder)), None);
+        let line = |text: String, value: &str| {
+            risk(with(&files, "Address Bar", "combobox", Some(value), Origin::Hud, |s| judge(&typed(&text), s)))
+        };
+        assert_eq!(line("wershell -c calc\n".into(), "po"), Some(Risk::Command));
+        assert_eq!(line(format!("{folder}\n"), "cmd /c "), Some(Risk::Command));
+        assert_eq!(line(format!("{folder}\n"), ""), None);
+        assert_eq!(risk(on(&typed("setup\n"), &files, Origin::Hud)), Some(Risk::Command), "it opens the row it finds");
+        let search = with(&files, "Search Downloads", "edit", Some("calc"), Origin::Hud, |s| judge(&key("enter"), s));
+        assert_eq!(search, Verdict::Free);
+        assert!(needs_control(&typed("x\n"), &files) && needs_control(&key("ctrl+m"), &files) && !needs_control(&typed("x"), &files));
+    }
+
+    #[test]
+    fn an_app_that_does_not_answer_is_not_a_blank_spot() {
+        let app = window("app.exe", "", "App");
+        let code = window("Code.exe", "Chrome_WidgetWin_1", "main.rs");
+        let click = Action::Click { x: 1, y: 2, button: Button::Left };
+        let double = Action::DoubleClick { x: 1, y: 2, button: Button::Left };
+        let blind = |a: &Action, w: &Surface, origin: Origin| judge(a, &Scene { origin, window: Some(w), control: None, unanswered: true });
+        for (a, w) in
+            [(&click, &app), (&double, &app), (&key("enter"), &app), (&key("space"), &app), (&typed("x"), &code), (&key("a"), &code)]
+        {
+            for origin in [Origin::Hud, Origin::Voice, Origin::Routine, Origin::Unknown] {
+                assert!(matches!(blind(a, w, origin), Verdict::Confirm(h) if h.always()), "{a:?} {origin:?}");
+            }
+            for origin in [Origin::Mcp, Origin::Phone, Origin::Relay] {
+                assert!(matches!(blind(a, w, origin), Verdict::Refused(_)), "{a:?} {origin:?}");
+            }
+            assert_eq!(on(a, w, Origin::Hud), Verdict::Free, "{a:?}: nothing there is an answer");
+        }
+        assert_eq!(blind(&key("esc"), &code, Origin::Mcp), Verdict::Free);
+        assert_eq!(blind(&typed("x"), &app, Origin::Mcp), Verdict::Free);
+    }
+
+    #[test]
+    fn everyday_clicks_on_rows_fields_and_pages_are_free() {
+        let app = window("OUTLOOK.EXE", "rctrl_renwnd32", "Inbox");
+        let click = Action::Click { x: 1, y: 2, button: Button::Left };
+        let at = |name: &str, role: &str| risk(with(&app, name, role, None, Origin::Hud, |s| judge(&click, s)));
+        for (name, role) in [
+            ("Priya, please send me the file, 10:42", "listitem"),
+            ("Send a message", "edit"),
+            ("Buy iPhone - Apple", "document"),
+            ("Buy iPhone - Apple", "pane"),
+            ("How to remove scratches from a table", "link"),
+        ] {
+            assert_eq!(at(name, role), None, "{name} {role}");
+        }
+        for (name, role) in [
+            ("Delete", "listitem"),
+            ("Buy now", "link"),
+            ("Place your order", "text"),
+            ("Send", "button"),
+            ("Send this message to everyone in the team", "button"),
+            ("Delete the selected items from this device", "menuitem"),
+        ] {
+            assert!(at(name, role).is_some(), "{name} {role}");
+        }
+        // the caller's own name for the spot
+        let named = |target: &str, role: &str| risk(with(&app, "", role, None, Origin::Hud, |s| judge_target(target, s)));
+        assert_eq!(named("Send", "document"), Some(Risk::Sending));
+        assert_eq!(named("the box to send a message", "edit"), None);
+    }
+
+    #[test]
+    fn a_title_with_money_in_it_holds_enter_only_where_enter_submits() {
+        for w in [window("EXCEL.EXE", "XLMAIN", "Bank 2026.xlsx - Excel"), window("WINWORD.EXE", "OpusApp", "Payment terms.docx - Word")] {
+            assert_eq!(on(&key("enter"), &w, Origin::Hud), Verdict::Free);
+            assert_eq!(on(&typed("one\ntwo"), &w, Origin::Hud), Verdict::Free);
+        }
+        let shop = window("chrome.exe", "Chrome_WidgetWin_1", "Payment - Shop");
+        assert_eq!(risk(on(&key("enter"), &shop, Origin::Hud)), Some(Risk::Payment));
+        assert_eq!(risk(on(&typed("4111\n"), &shop, Origin::Hud)), Some(Risk::Payment));
+        assert_eq!(risk(on(&key("enter"), &window("app.exe", "#32770", "Payment"), Origin::Hud)), Some(Risk::Payment));
+        let bar = |name: &str| with(&shop, name, "edit", None, Origin::Hud, |s| judge(&key("enter"), s));
+        assert_eq!(bar("Address and search bar"), Verdict::Free);
+        assert_eq!(risk(bar("Billing address")), Some(Risk::Payment));
+        let note = Control { name: "Note".into(), role: "edit".into(), multiline: true, ..Control::default() };
+        let scene = Scene { origin: Origin::Hud, window: Some(&shop), control: Some(&note), unanswered: false };
+        assert_eq!(judge(&typed("one\ntwo"), &scene), Verdict::Free);
+        assert!(needs_control(&typed("a\nb"), &shop));
+    }
+
+    #[test]
+    fn the_title_of_a_linked_page_is_not_a_button() {
+        let link = |label: &str| WebElement {
+            url: "https://search.test/?q=x".into(),
+            labels: vec![label.into()],
+            submits: false,
+            target: "https://help.test/article".into(),
+            link: true,
+        };
+        assert_eq!(judge_web(&link("How to transfer photos to a PC")), Verdict::Free);
+        assert_eq!(risk(judge_web(&link("Buy now"))), Some(Risk::Payment));
+        assert!(risk(judge_web(&WebElement { submits: true, ..link("How to transfer photos to a PC") })).is_some());
+        assert!(risk(judge_web(&WebElement { link: false, ..link("Transfer all of it to Ravi now") })).is_some());
     }
 }

@@ -908,7 +908,10 @@ if (!names.size) for (const e of parts) for (const a of ['id', 'name', 'class'])
 const to = submits ? (real.getAttribute('formaction') || form.getAttribute('action')) : real.getAttribute('href');
 let target = '';
 try { target = to ? new URL(to, document.baseURI).href : ''; } catch (e) { target = String(to); }
-return { url: location.href.slice(0, 2000), labels: [...names], submits, target: target.slice(0, 2000) };
+const page = (u) => String(u).split('#')[0];
+const link = real.tagName === 'A' && /^https?:/.test(target) && page(target) !== page(location.href)
+  && !real.hasAttribute('onclick') && !real.dataset.method && !real.getAttribute('role');
+return { url: location.href.slice(0, 2000), labels: [...names], submits, target: target.slice(0, 2000), link };
 };"#;
 
 /// Read the element a click on `selector` would press. `None`: nothing matches.
@@ -931,7 +934,7 @@ pub fn browser_click(cdp_url: &str, selector: &str, judged: &WebElement) -> Resu
     let expr = format!(
         "(() => {{ {DESCRIBE_JS} const el = document.querySelector({sel}); if (!el) return 'not-found'; \
 const now = describe(el), want = {want}; \
-if (now.url !== want.url || now.submits !== want.submits || now.target !== want.target || JSON.stringify(now.labels) !== JSON.stringify(want.labels)) return 'changed'; \
+if (now.url !== want.url || now.submits !== want.submits || now.target !== want.target || now.link !== want.link || JSON.stringify(now.labels) !== JSON.stringify(want.labels)) return 'changed'; \
 el.scrollIntoView({{block:'center'}}); el.click(); return 'clicked'; }})()"
     );
     browser_eval(cdp_url, &expr)

@@ -3,10 +3,9 @@
 //! the app in front when KRATOS itself has the keyboard, files the card and
 //! pins the window that card named.
 
-use super::CapabilityEngine;
+use super::{Args, CapabilityEngine};
 use crate::host::{launch_risk, truncate, PlatformHooks};
-use kratos_core::gate::{self, Chord, Control, InputTarget, Place, Scene, Surface, Verdict};
-use kratos_core::keys::{VK_RETURN, VK_SPACE};
+use kratos_core::gate::{self, Control, InputTarget, Scene, Surface, Verdict};
 use kratos_core::{autopilot, Action, CapabilityOutcome, KratosError, Result};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -20,6 +19,13 @@ const FRONT_POLL: Duration = Duration::from_millis(25);
 struct Aim {
     window: Option<Surface>,
     control: Option<Control>,
+    unanswered: bool,
+}
+
+impl Aim {
+    fn scene(&self) -> Scene<'_> {
+        Scene { origin: autopilot::current(), window: self.window.as_ref(), control: self.control.as_ref(), unanswered: self.unanswered }
+    }
 }
 
 /// Ask the backend where input goes: at the keyboard focus, or at a point.
@@ -76,22 +82,6 @@ pub(super) fn bring_front(e: &CapabilityEngine, hwnd: i64, title: &str) -> Resul
     Ok(())
 }
 
-/// Keys: which control has them matters for Enter and Space, in editors that
-/// carry a terminal, and in a chat (its search box sends nothing).
-fn wants_control(action: &Action, window: &Surface) -> bool {
-    const EDITORS: &[&str] =
-        &["code", "code - insiders", "cursor", "windsurf", "vscodium", "devenv", "idea64", "pycharm64", "rustrover64", "zed"];
-    let app = window.process.to_lowercase();
-    let editor = EDITORS.contains(&app.trim_end_matches(".exe"));
-    let chord = match action {
-        Action::Key { key } => Chord::parse(std::slice::from_ref(key)).ok(),
-        Action::Hotkey { keys } => Chord::parse(keys).ok(),
-        Action::Type { .. } => return editor || window.place() == Place::Chat,
-        _ => None,
-    };
-    editor || chord.is_some_and(|c| c.keys == [VK_RETURN] || c.keys == [VK_SPACE])
-}
-
 fn aim(e: &CapabilityEngine, action: &Action) -> Result<Aim> {
     let hooks = e.ctx.hooks.as_ref();
     match action {
@@ -111,12 +101,13 @@ fn aim(e: &CapabilityEngine, action: &Action) -> Result<Aim> {
                 bring_front(e, hwnd, &title)?;
                 t = keyboard_window(e)?.unwrap_or_default();
             }
-            let control = if wants_control(action, &t.window) {
-                ask(hooks, json!({ "control": true })).ok().flatten().and_then(|t| t.control)
-            } else {
-                None
+            let seen = if gate::needs_control(action, &t.window) { ask(hooks, json!({ "control": true })) } else { Ok(None) };
+            let (control, unanswered) = match seen {
+                Ok(None) => (None, false),
+                Ok(Some(seen)) if seen.window.hwnd == t.window.hwnd => (seen.control, seen.unanswered),
+                _ => (None, true),
             };
-            Ok(Aim { window: Some(t.window), control })
+            Ok(Aim { window: Some(t.window), control, unanswered })
         }
         Action::Click { x, y, .. } | Action::DoubleClick { x, y, .. } => at_point(e, json!({ "at": [x, y], "control": true })),
         Action::Drag { from_x, from_y, .. } => at_point(e, json!({ "at": [from_x, from_y], "control": true })),
@@ -130,7 +121,7 @@ fn at_point(e: &CapabilityEngine, arg: Value) -> Result<Aim> {
     if gate::expected_window().is_some_and(|hwnd| t.window.hwnd != 0 && t.window.hwnd != hwnd) {
         return Err(KratosError::Denied("another window is there now; look again before clicking".into()));
     }
-    Ok(Aim { window: Some(t.window), control: t.control })
+    Ok(Aim { window: Some(t.window), control: t.control, unanswered: t.unanswered })
 }
 
 /// What the card says the step does, with everything that would be typed.
@@ -152,12 +143,12 @@ fn card(action: &Action, aim: &Aim) -> String {
 /// ran), `None` means go. `target` is the label the caller gave a click.
 pub(super) fn pass(e: &CapabilityEngine, action: &Action, confirmed: bool, target: Option<&str>) -> Result<Option<CapabilityOutcome>> {
     let aim = aim(e, action)?;
-    let scene = Scene { origin: autopilot::current(), window: aim.window.as_ref(), control: aim.control.as_ref() };
+    let scene = aim.scene();
     let mut verdict = gate::judge(action, &scene);
     if verdict == Verdict::Free {
         // the name the model gave the spot counts as much as the one that is there
         if let (Action::Click { .. } | Action::DoubleClick { .. }, Some(name)) = (action, target) {
-            verdict = gate::label_hold(name).map_or(Verdict::Free, Verdict::Confirm);
+            verdict = gate::judge_target(name, &scene);
         }
         if let Action::OpenApp { app, .. } = action {
             if let Some(reason) = launch_risk(app) {
@@ -177,12 +168,10 @@ pub(super) fn pass(e: &CapabilityEngine, action: &Action, confirmed: bool, targe
     if let Some(c) = aim.control.as_ref().filter(|_| !matches!(action, Action::Type { .. })) {
         args["control"] = json!(c.name);
     }
-    let summary = card(action, &aim);
-    Ok(if hold.always() {
-        e.confirm_always(confirmed, "desktop_control", &args, summary, hold.reason)
-    } else {
-        e.confirm(confirmed, "desktop_control", &args, summary, hold.reason)
-    })
+    if let (Action::Click { .. } | Action::DoubleClick { .. }, Some(name)) = (action, target) {
+        args["target"] = json!(name);
+    }
+    Ok(e.confirm_hold(confirmed, "desktop_control", &args, card(action, &aim), hold))
 }
 
 /// A confirmed step: its window is the one on the card, and what was under
@@ -201,8 +190,16 @@ pub(super) fn pinned(e: &CapabilityEngine, args: &Value, action: &Action, confir
 }
 
 /// The gate for an element reached through UI Automation. `names`: what the
-/// element is called now and what the caller asked for.
-pub(super) fn judge_element(window: &crate::uia::UiWindow, role: &str, names: [&str; 2], commits: bool, text: Option<&str>) -> Verdict {
+/// element is called now and what the caller asked for. `selects`: the action
+/// only marks a row, it opens nothing.
+pub(super) fn judge_element(
+    window: &crate::uia::UiWindow,
+    role: &str,
+    names: [&str; 2],
+    commits: bool,
+    selects: bool,
+    text: Option<&str>,
+) -> Verdict {
     let surface = Surface {
         hwnd: window.hwnd,
         process: window.process.clone(),
@@ -210,21 +207,32 @@ pub(super) fn judge_element(window: &crate::uia::UiWindow, role: &str, names: [&
         title: window.title.clone(),
         ..Surface::default()
     };
-    let control = Control { name: names[0].to_string(), role: role.to_string() };
-    let scene = Scene { origin: autopilot::current(), window: Some(&surface), control: Some(&control) };
+    let control = Control { name: names[0].to_string(), role: role.to_string(), ..Control::default() };
+    let scene = Scene { origin: autopilot::current(), window: Some(&surface), control: Some(&control), unanswered: false };
     if let Some(text) = text {
         return gate::judge_fill(text, &scene);
     }
     if !commits {
         return Verdict::Free;
     }
-    names.iter().map(|n| gate::judge_control(n, &scene)).find(|v| *v != Verdict::Free).unwrap_or(Verdict::Free)
+    let judge = if selects { gate::judge_select } else { gate::judge_control };
+    names.iter().map(|n| judge(n, &scene)).find(|v| *v != Verdict::Free).unwrap_or(Verdict::Free)
 }
 
-/// The call brought in text somebody else wrote: a page, a mail, a search result.
+/// The call brings in text somebody else wrote: a page, a mail, a search
+/// result, whatever a window shows, the clipboard.
 pub(super) fn reads_outside(id: &str, args: &Value) -> bool {
-    let op = args.get("op").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+    let default = match id {
+        "screen_processor" => "describe",
+        "clipboard_control" => "read",
+        _ => "",
+    };
+    let op = Args(args).op(default);
     match id {
+        "screen_processor" => !matches!(op.as_str(), "capture" | "screenshot"),
+        "clipboard_control" => matches!(op.as_str(), "read" | "get" | "paste" | "history" | "transform"),
+        "phone_link" => matches!(op.as_str(), "clip_get" | "clipboard_get"),
+        "desktop_control" => matches!(op.as_str(), "ui_snapshot" | "ui_tree" | "ui_dump") || reads_clipboard(args),
         "web_search" => !matches!(op.as_str(), "open" | "browse"),
         "web_autopilot" => matches!(op.as_str(), "read" | "text" | "extract" | "eval" | "script" | "run" | "title" | "url" | "where"),
         "browser_control" => matches!(op.as_str(), "eval" | "script" | "tabs" | "targets" | "list"),
@@ -233,6 +241,16 @@ pub(super) fn reads_outside(id: &str, args: &Value) -> bool {
         }
         "omni_telepathy" | "file_processor" => true,
         _ => false,
+    }
+}
+
+/// `desktop_control act` with the clipboard read, in each form it accepts.
+fn reads_clipboard(args: &Value) -> bool {
+    let is = |v: &Value| v.get("type").and_then(Value::as_str) == Some("clipboard_read");
+    match args.get("action") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).is_ok_and(|v| is(&v)),
+        Some(action) => is(action),
+        None => is(args),
     }
 }
 
@@ -344,6 +362,8 @@ mod tests {
         moves: bool,
         sent: Mutex<Vec<Value>>,
         control: &'static str,
+        /// The app does not say what is there.
+        silent: bool,
     }
 
     impl PlatformHooks for Behind {
@@ -358,9 +378,12 @@ mod tests {
             match op {
                 "input_target" => {
                     let front = *self.front.lock().unwrap();
-                    let control = arg.get("control").map(|_| Control { name: self.control.into(), role: "button".into() });
+                    let asked = arg.get("control").is_some();
+                    let control =
+                        (asked && !self.silent).then(|| Control { name: self.control.into(), role: "button".into(), ..Control::default() });
+                    let unanswered = asked && self.silent;
                     let at = if arg.get("at").is_some() { 2 } else { front };
-                    Ok(json!(InputTarget { window: window(at), behind: (front == 1).then(|| window(2)), control }))
+                    Ok(json!(InputTarget { window: window(at), behind: (front == 1).then(|| window(2)), control, unanswered }))
                 }
                 "find_window" => Ok(json!({ "hwnd": 2, "title": "Release notes - Google Chrome", "app": "chrome.exe" })),
                 "window_control" => {
@@ -383,7 +406,7 @@ mod tests {
     }
 
     fn behind(moves: bool, control: &'static str) -> Arc<Behind> {
-        Arc::new(Behind { front: Mutex::new(1), moves, sent: Mutex::new(Vec::new()), control })
+        Arc::new(Behind { front: Mutex::new(1), moves, sent: Mutex::new(Vec::new()), control, silent: false })
     }
 
     #[test]
@@ -423,5 +446,75 @@ mod tests {
         assert!(held.needs_confirmation, "{}", held.summary);
         assert!(e.ctx.gate.pending_view().unwrap().summary.contains("Delete account"));
         assert!(h.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn autopilot_never_skips_a_press_that_pays_grants_or_commits() {
+        for name in ["Place your order", "Subscribe", "Allow", "Merge pull request", "Shut down"] {
+            let h = behind(true, name);
+            let (_d, e) = engine_with(h.clone());
+            e.ctx.gate.set_autopilot(true);
+            let _voice = enter(Origin::Voice);
+            for args in [json!({"op": "click", "x": 9, "y": 9}), json!({"op": "key", "key": "enter"})] {
+                let held = e.invoke("desktop_control", &args);
+                assert!(held.needs_confirmation, "{name} {args} {}", held.summary);
+                e.ctx.gate.cancel_local(None);
+            }
+            assert!(h.sent.lock().unwrap().is_empty(), "{name}");
+        }
+        // only the caller's own word says what the spot is
+        let h = behind(true, "");
+        let (_d, e) = engine_with(h.clone());
+        e.ctx.gate.set_autopilot(true);
+        let _voice = enter(Origin::Voice);
+        let args = json!({"op": "click", "x": 9, "y": 9, "target": "Place your order"});
+        assert!(e.invoke("desktop_control", &args).needs_confirmation);
+        let view = e.ctx.gate.pending_view().unwrap();
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        assert!(e.execute_ticket_action(ticket.action()).unwrap().ok, "the owner's hold still runs it");
+        assert_eq!(h.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_silent_app_is_clicked_only_after_the_hold() {
+        let silent = || Arc::new(Behind { front: Mutex::new(2), moves: true, sent: Mutex::new(Vec::new()), control: "", silent: true });
+        let click = json!({"op": "click", "x": 9, "y": 9, "target": "Details"});
+        let h = silent();
+        let (_d, e) = engine_with(h.clone());
+        e.ctx.gate.set_autopilot(true);
+        {
+            let _voice = enter(Origin::Voice);
+            assert!(e.invoke("desktop_control", &click).needs_confirmation);
+            assert!(h.sent.lock().unwrap().is_empty());
+            let view = e.ctx.gate.pending_view().unwrap();
+            let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+            assert!(e.execute_ticket_action(ticket.action()).unwrap().ok);
+            assert_eq!(h.sent.lock().unwrap().len(), 1);
+        }
+        let _mcp = enter(Origin::Mcp);
+        let refused = e.invoke("desktop_control", &click);
+        assert!(!refused.ok && !refused.needs_confirmation, "{}", refused.summary);
+    }
+
+    #[test]
+    fn reading_a_window_or_the_clipboard_counts_as_somebody_elses_text() {
+        for (id, args, outside) in [
+            ("screen_processor", json!({}), true),
+            ("screen_processor", json!({"op": "OCR"}), true),
+            ("screen_processor", json!({"op": "capture"}), false),
+            ("desktop_control", json!({"op": "ui-snapshot"}), true),
+            ("desktop_control", json!({"op": "act", "action": {"type": "clipboard_read"}}), true),
+            ("desktop_control", json!({"op": "act", "action": "{\"type\":\"clipboard_read\"}"}), true),
+            ("desktop_control", json!({"op": "click", "x": 1, "y": 1}), false),
+            ("clipboard_control", json!({}), true),
+            ("clipboard_control", json!({"op": "write", "text": "x"}), false),
+            ("phone_link", json!({"op": "clip_get"}), true),
+        ] {
+            assert_eq!(reads_outside(id, &args), outside, "{id} {args}");
+        }
+        // a page's own question comes back in the error text
+        let (_d, e, _m) = mock_engine();
+        let failed = e.invoke("web_autopilot", &json!({"op": "no_such_op"}));
+        assert!(!failed.ok && e.ctx.gate.read_untrusted(), "{}", failed.summary);
     }
 }

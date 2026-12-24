@@ -122,7 +122,7 @@ impl StillAsks {
             StillAsks::Command => "Autopilot only runs commands that read; this one can change things.",
             StillAsks::Payment => "Autopilot never pays or moves money on its own.",
             StillAsks::PermanentDeletion => "Autopilot never deletes anything permanently on its own.",
-            StillAsks::SecurityOff => "Autopilot never turns off antivirus or the firewall on its own.",
+            StillAsks::SecurityOff => "Autopilot never turns off a protection or grants access on its own.",
             StillAsks::Outward => "Autopilot never sends or changes anything in your online accounts on its own.",
             StillAsks::LowersSafety => "Lowering KRATOS's own safety always needs your hold.",
         }
@@ -179,9 +179,14 @@ pub fn still_asks(id: &str, args: &Value, summary: &str, reason: &str) -> Option
         return Some(StillAsks::Outward);
     }
     // the name on the control decides like it does for the card itself
-    let label = ["/name", "/pin/name", "/label"].iter().find_map(|p| args.pointer(p)).and_then(Value::as_str);
-    if let Some(risk) = label.and_then(gate::label_hold).map(|h| h.risk).and_then(asks_for) {
-        return Some(risk);
+    let labels = ["/name", "/pin/name", "/label", "/control"].iter().filter_map(|p| args.pointer(p)).filter_map(Value::as_str);
+    if let Some(kind) = labels.filter_map(gate::label_hold).find_map(|h| asks_for(h.risk)) {
+        return Some(kind);
+    }
+    // what the gate itself found; it can only add a hold, never lift one
+    let judged = args.get("risk").and_then(|r| serde_json::from_value::<Risk>(r.clone()).ok()).and_then(asks_for);
+    if let Some(kind) = judged.filter(|k| *k != StillAsks::Command) {
+        return Some(kind);
     }
     // a click on a page is only held when it can pay, send or grant something
     let web_click = id == "web_autopilot" && args.get("op").and_then(Value::as_str) == Some("click");
@@ -191,7 +196,7 @@ pub fn still_asks(id: &str, args: &Value, summary: &str, reason: &str) -> Option
     match command {
         Some(Some(line)) if gate::read_only_command(&line) => None,
         Some(_) => Some(StillAsks::Command),
-        None => None,
+        None => judged,
     }
 }
 
@@ -640,6 +645,32 @@ mod tests {
             assert_eq!(ask(id, args, summary), Decision::Ask(Some(StillAsks::Payment)), "{summary}");
         }
         assert_eq!(ask("open_app", json!({"app": "display settings"}), "Open display settings"), Decision::Skip, "`display` is not `pay`");
+    }
+
+    #[test]
+    fn a_press_the_gate_held_for_a_reason_is_never_skipped() {
+        let click = json!({"type": "click", "x": 5, "y": 5, "button": "left"});
+        for name in
+            ["Place your order", "Subscribe", "Book now", "Confirm booking", "Jetzt kaufen", "Merge pull request", "Shut down", "Allow"]
+        {
+            let args = json!({"op": "act", "action": click, "control": name});
+            assert!(matches!(ask("desktop_control", args, "Click it"), Decision::Ask(Some(_))), "{name}");
+        }
+        for (risk, kind) in [
+            ("payment", StillAsks::Payment),
+            ("sending", StillAsks::Sending),
+            ("commit", StillAsks::Sending),
+            ("permanent_deletion", StillAsks::PermanentDeletion),
+            ("security", StillAsks::SecurityOff),
+            ("command", StillAsks::Command),
+        ] {
+            let args = json!({"op": "act", "action": click, "risk": risk});
+            assert_eq!(ask("desktop_control", args, "Click it"), Decision::Ask(Some(kind)), "{risk}");
+        }
+        let args = json!({"op": "act", "action": {"type": "key", "key": "alt+f4"}, "risk": "reversible"});
+        assert_eq!(ask("desktop_control", args, "Press alt+f4"), Decision::Skip);
+        let args = json!({"op": "act", "action": {"type": "shell", "command": "git status"}, "risk": "command"});
+        assert_eq!(ask("desktop_control", args, "Run: git status"), Decision::Skip, "it only reads");
     }
 
     #[test]
