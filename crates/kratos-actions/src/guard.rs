@@ -8,10 +8,14 @@
 //!   [`APP_COOLDOWN`], at most [`LAUNCH_BURST`] launches per
 //!   [`LAUNCH_WINDOW`] — unless the user's own utterance asked for N copies.
 //! - **Runaway detector:** more than [`RUNAWAY_MAX`] identical calls (same
-//!   capability and arguments) inside [`RUNAWAY_WINDOW`] trips a halt.
+//!   capability and arguments) inside [`RUNAWAY_WINDOW`] trips a halt. Looking
+//!   and input are told apart from launches and other effects: a look never
+//!   halts, and input counts only while nothing else happens in between. Both
+//!   are refused first, so the model can take another route.
 //! - **Stop generation:** a counter bumped by every soft or hard stop, so
 //!   work queued before a stop can tell it is stale.
 
+use kratos_core::tool_lane::{capability_lane, Lane};
 use kratos_core::{KratosError, Result};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -29,6 +33,12 @@ pub const LAUNCH_BURST: usize = 3;
 pub const RUNAWAY_WINDOW: Duration = Duration::from_secs(60);
 /// Identical calls allowed inside [`RUNAWAY_WINDOW`]; one more halts.
 pub const RUNAWAY_MAX: usize = 3;
+/// The same input (Tab, scroll, one click) in a row with nothing in between
+/// before it is refused; [`INPUT_PATIENCE`] refusals later everything halts.
+pub const INPUT_STREAK: usize = 10;
+pub const INPUT_PATIENCE: usize = 5;
+/// The same look inside [`RUNAWAY_WINDOW`] before it is refused.
+pub const LOOKS_MAX: usize = 30;
 
 /// What the guard decided about one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +46,8 @@ pub enum Verdict {
     Allow,
     /// A repeat launch was refused; the text goes back to the model.
     BlockedLaunch(String),
+    /// The same look or input once too often: not run, the model is told.
+    Repeat(String),
     /// The same call keeps coming: halt everything.
     Runaway(String),
 }
@@ -181,12 +193,53 @@ impl ActionGuard {
             s.calls.pop_front();
         }
         s.calls.push_back((now, key.clone()));
+        if capability_lane(id, args) == Lane::Read {
+            drop(s);
+            return self.check_look(&key);
+        }
+        if id == "media_controller" || crate::repeat::input_kind(id, args).is_some() {
+            let streak = s.calls.iter().rev().take_while(|(_, k)| *k == key).count();
+            if streak > INPUT_STREAK + INPUT_PATIENCE {
+                s.calls.clear();
+                return Verdict::Runaway(format!("the same {id} input came {streak} times in a row"));
+            }
+            if streak > INPUT_STREAK {
+                return Verdict::Repeat(format!(
+                    "Not run: the same input came {streak} times in a row. Look at the screen, then take another route or say what blocks you."
+                ));
+            }
+            return Verdict::Allow;
+        }
         let same = s.calls.iter().filter(|(_, k)| *k == key).count();
         if same > RUNAWAY_MAX {
             s.calls.clear();
             return Verdict::Runaway(format!("the same {id} call came {same} times in {} s", RUNAWAY_WINDOW.as_secs()));
         }
         Verdict::Allow
+    }
+
+    /// A read the model already made many times in the window.
+    fn check_look(&self, key: &str) -> Verdict {
+        let same = self.state.lock().map(|s| s.calls.iter().filter(|(_, k)| k == key).count()).unwrap_or(0);
+        if same > LOOKS_MAX {
+            return Verdict::Repeat(format!(
+                "Not run: you looked {same} times in {} s. To wait for something, make a plan with a watch_until step.",
+                RUNAWAY_WINDOW.as_secs()
+            ));
+        }
+        Verdict::Allow
+    }
+
+    /// A read whose lane only the caller knows (a connector tool).
+    pub fn note_look(&self, id: &str, args: &Value, now: Instant) -> Verdict {
+        let key = format!("{id}|{args}");
+        if let Ok(mut s) = self.state.lock() {
+            while s.calls.front().is_some_and(|(t, _)| now.duration_since(*t) > RUNAWAY_WINDOW) {
+                s.calls.pop_front();
+            }
+            s.calls.push_back((now, key.clone()));
+        }
+        self.check_look(&key)
     }
 
     /// Launch rate limiter, applied to every launch whatever asked for it.
@@ -301,6 +354,37 @@ mod tests {
         }
         let gen = g.stop_generation();
         assert_eq!(g.stopped(), gen + 1);
+    }
+
+    #[test]
+    fn looking_and_scrolling_never_latch_the_stop_at_a_normal_pace() {
+        let g = ActionGuard::new();
+        let t = Instant::now();
+        let look = json!({ "op": "ui_snapshot" });
+        let scroll = json!({ "op": "act", "action": { "type": "scroll", "x": 0, "y": 0, "dx": 0, "dy": -360 } });
+        for i in 0..8 {
+            let at = t + Duration::from_secs(i * 5);
+            assert_eq!(g.check_runaway("desktop_control", &look, at), Verdict::Allow, "look {i}");
+            assert_eq!(g.check_runaway("desktop_control", &scroll, at), Verdict::Allow, "scroll {i}");
+        }
+        // blind repeats are refused first, and halt only when the refusals change nothing
+        let g = ActionGuard::new();
+        let verdicts: Vec<Verdict> =
+            (0..INPUT_STREAK + INPUT_PATIENCE + 1).map(|_| g.check_runaway("desktop_control", &scroll, t)).collect();
+        assert!(verdicts[..INPUT_STREAK].iter().all(|v| *v == Verdict::Allow));
+        assert!(verdicts[INPUT_STREAK..INPUT_STREAK + INPUT_PATIENCE].iter().all(|v| matches!(v, Verdict::Repeat(_))));
+        assert!(matches!(verdicts.last(), Some(Verdict::Runaway(_))));
+        let g = ActionGuard::new();
+        let looks: Vec<Verdict> = (0..LOOKS_MAX * 2).map(|_| g.check_runaway("desktop_control", &look, t)).collect();
+        assert_eq!(looks[LOOKS_MAX - 1], Verdict::Allow);
+        assert!(looks[LOOKS_MAX..].iter().all(|v| matches!(v, Verdict::Repeat(_))), "a look is refused, never a halt");
+        // launches keep the old brake
+        let raw = json!({ "op": "act", "action": { "type": "open_app", "app": "chrome" } });
+        let g = ActionGuard::new();
+        for _ in 0..RUNAWAY_MAX {
+            assert_eq!(g.check_runaway("desktop_control", &raw, t), Verdict::Allow);
+        }
+        assert!(matches!(g.check_runaway("desktop_control", &raw, t), Verdict::Runaway(_)));
     }
 
     #[test]

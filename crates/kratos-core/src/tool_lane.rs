@@ -28,7 +28,7 @@ const READ_ONLY: &[(&str, &[&str])] = &[
     ("iot_overlord", &["list"]),
     ("voice_matrix", &["presets", "voices"]),
     ("screen_processor", &["capture", "ocr", "describe", "active", "read"]),
-    ("desktop_control", &["windows", "cursor"]),
+    ("desktop_control", &["windows", "cursor", "ui_snapshot"]),
     ("clipboard_control", &["read", "history"]),
     ("file_controller", &["list", "search", "trash_list"]),
     ("file_processor", &["hash", "info", "preview", "duplicates"]),
@@ -101,7 +101,7 @@ pub fn lane(name: &str, arguments: &Value) -> Lane {
             }
         }
         "desktop_action" | "memory_save" | "memory_forget" | "app_action" | "skill" | "ui_act" => Lane::Effect,
-        "memory_recall" | "app_list_actions" | "ui_snapshot" => Lane::Read,
+        "memory_recall" | "app_list_actions" | "ui_snapshot" | "read_more" | "kratos_help" => Lane::Read,
         other => capability_lane(other, arguments),
     }
 }

@@ -284,13 +284,22 @@ impl Brain for Slow {
 
 #[test]
 fn a_correction_ends_the_running_turn_and_keeps_what_was_done() {
+    a_second_line_ends_the_running_turn("no, use one labelled other instead");
+}
+
+#[test]
+fn a_request_that_starts_with_stop_is_answered_and_ends_the_running_turn() {
+    a_second_line_ends_the_running_turn("stop the dev server on port 3000");
+}
+
+fn a_second_line_ends_the_running_turn(line: &str) {
     let (out, waiting) = std::sync::mpsc::channel();
     let brain = Arc::new(Slow { round: Mutex::new(0), out, seen: Mutex::new(Vec::new()) });
     let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
     std::thread::scope(|s| {
         let first = s.spawn(|| agent.handle("please set up the timers I talked about", Source::Hud));
         waiting.recv_timeout(std::time::Duration::from_secs(30)).expect("the second model call");
-        let second = agent.handle("no, use one labelled other instead", Source::Hud);
+        let second = agent.handle(line, Source::Hud);
         assert_eq!(second.text, "Done the other way.");
         assert!(first.join().unwrap().text.starts_with("Changing course."));
     });
@@ -408,6 +417,21 @@ fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
     let recap = asked.iter().flatten().find(|m| m.content.contains("do not repeat what is already done")).expect("the task is sent");
     assert!(recap.content.contains("start as many timers") && recap.content.contains("quick_timer: Timer for t1"), "{}", recap.content);
     assert!(kratos_actions::taskstore::load(&second.engine).is_none(), "finished: cleared");
+}
+
+#[test]
+fn a_web_search_is_answered_not_read_out() {
+    let hits = json!({ "results": [{ "title": "Live scores", "url": "https://example.com", "content": "India won by 6 wickets" }] });
+    let search = MockServer::start(vec![Reply::ok(hits)]);
+    let brain = Arc::new(Chatty(Mutex::new(Vec::new())));
+    let url = search.url();
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |cfg| cfg.browser.searx_url = Some(url));
+    let reply = agent.handle("google who won the match last night", Source::Hud);
+    assert_eq!(reply.text, "Understood.", "the model has the last word");
+    let asked = brain.0.lock().unwrap();
+    let last = asked.iter().flatten().find(|m| m.role == Role::Tool).expect("with the results in front of it");
+    assert!(last.content.contains("6 wickets"), "{}", last.content);
+    assert_eq!(search.requests().len(), 1, "searched once");
 }
 
 /// Starts a new timer for two rounds, then its quota is used up.

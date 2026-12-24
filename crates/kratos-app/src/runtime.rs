@@ -708,8 +708,13 @@ impl KratosRuntime {
 
     /// Dismiss the pending confirmation (`None` = whatever is pending).
     pub fn cancel(&self, id: Option<&str>) -> bool {
+        let card = self.gate.pending_view().map(|v| v.id);
         let cancelled = self.gate.cancel_local(id);
         self.bus.confirm(self.gate.pending_view());
+        if let Some(card) = card.filter(|_| cancelled) {
+            self.agent.withdrawn(&card, "declined by the owner");
+            self.tell_live("(KRATOS system note: the owner declined that card on this PC; it did not run. Do not ask for it again.)");
+        }
         if cancelled {
             self.bus.feed(FeedKind::Safety, "Cancelled", "The pending action was dismissed; nothing ran.", Some(true), None);
             self.announce(&format!("Cancelled{}.", self.comma_address()), false);
@@ -743,9 +748,28 @@ impl KratosRuntime {
         self.bus.feed(kind, action.summary(), truncate(&outcome.summary, 220), Some(outcome.ok), Some(ms));
         let line = if outcome.ok { outcome.summary.clone() } else { format!("Failed. {}", outcome.summary) };
         self.announce(&truncate(&line, 400), self.speak_replies());
+        // the rest of the request, or word to the live voice model
+        match self.agent.approved(id, &outcome) {
+            Some(reply) if self.speak_replies() && !reply.text.trim().is_empty() => self.speak(&reply.text),
+            Some(_) => {}
+            None => {
+                let how = if outcome.ok { "ran" } else { "failed" };
+                self.tell_live(&format!(
+                    "(KRATOS system note: the owner approved the card on this PC and the step {how}; the result was shown and spoken. \
+Do what is left of the request. If nothing is left, stay silent.)"
+                ));
+            }
+        }
         self.settle_mode();
         self.publish_stats(false);
         Some(outcome)
+    }
+
+    /// A note for the open live voice session, if there is one.
+    fn tell_live(&self, note: &str) {
+        if let Some(voice) = self.voice().filter(|v| v.status().live.load(Ordering::SeqCst)) {
+            voice.send(VoiceCommand::Note(note.to_string()));
+        }
     }
 
     /// Cut off speech (a Stop from somewhere other than the HUD).
@@ -1207,6 +1231,9 @@ impl KratosRuntime {
             Chore::Reap => {
                 if self.gate.reap_expired() {
                     self.bus.confirm(None);
+                    if let Some(card) = self.agent.held_card() {
+                        self.agent.withdrawn(&card, "left without an answer until it expired");
+                    }
                     self.bus.feed(
                         FeedKind::Safety,
                         "Confirmation expired",
@@ -1766,6 +1793,10 @@ impl VoiceHost for AppVoiceHost {
 
     fn fast_path_claim(&self, text: &str) -> Option<FastClaim> {
         crate::speculate::commit_final(&self.agent, text);
+        // "Chrome" after "Which browser?" belongs to the model that asked
+        if self.agent.answers_question() {
+            return None;
+        }
         let ctx = IntentContext {
             assistant: self.agent.engine.config().general.assistant_name.to_uppercase(),
             address: self.agent.engine.address(),
@@ -2697,6 +2728,7 @@ mod tests {
                 "kratos_help",
                 "ask_user",
                 "self_learn",
+                "read_more",
                 "kratos_settings",
                 "draw",
                 "memory_recall",
