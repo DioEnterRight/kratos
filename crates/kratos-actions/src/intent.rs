@@ -2002,6 +2002,7 @@ mod tests {
 
     #[test]
     fn ordinary_sentences_never_run_a_local_command() {
+        let mut ran = Vec::new();
         for said in [
             // questions
             "Is the Bluetooth on?",
@@ -2117,8 +2118,11 @@ mod tests {
         ] {
             let intent = p(said);
             // a trigger word may still name a capability for the model
-            assert!(!is_reflex(&intent), "{said}: {intent:?}");
+            if is_reflex(&intent) {
+                ran.push(format!("{said}: {intent:?}"));
+            }
         }
+        assert!(ran.is_empty(), "{}", ran.join("\n"));
         // the one local answer to this is to call a shutdown off, never to start one
         assert_eq!(p("don't restart the computer"), Intent::Capability { id: "power_controls", args: json!({ "op": "cancel_shutdown" }) });
     }

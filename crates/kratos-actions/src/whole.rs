@@ -329,7 +329,12 @@ pub fn is_whole(t: &str, raw: &str, id: &str, args: &Value) -> bool {
             "desktop_control" | "open_app" | "browser_control" | "youtube_video" => !asks(t) && !forbids(t) && !tail_in(args),
             "web_search" => !tail_in(args),
             "macro_protocol" if matches!(op, "routine_add" | "skill_run") => {
-                !asks(t) && !forbids(t) && !tokens(t).iter().any(|w| matches!(w.as_str(), "why" | "explain"))
+                let words = tokens(t);
+                let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+                // "when the meeting starts tomorrow" happens once: no routine
+                let once = any(&["tomorrow", "tonight", "today", "aaj", "kal"])
+                    && !any(&["every", "everyday", "daily", "each", "whenever", "har", "roz", "rozana", "routine"]);
+                !asks(t) && !forbids(t) && !any(&["why", "explain"]) && !(op == "routine_add" && once)
             }
             _ => true,
         };
