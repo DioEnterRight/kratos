@@ -44,7 +44,8 @@ $desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) 'KRATOS.lnk'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $arpKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7B0E5C52-3A1F-4C8B-9D6E-2F4A8C91D5E3}_is1'
 
-# One run shows every failed check; the script fails at its end when there was one.
+# One run shows every failed check; the script fails at its end when there was one. It stops early
+# only where nothing that follows could mean anything (a setup or program that hangs).
 $failed = [System.Collections.Generic.List[string]]::new()
 function Assert([bool]$condition, [string]$message) {
     if ($condition) { Write-Host "  ok: $message"; return }
@@ -69,6 +70,8 @@ function Run([string]$file, [string]$arguments, [int]$seconds = 60) {
     if (-not $process.WaitForExit($seconds * 1000)) { $process.Kill(); throw "$file $arguments did not finish within $seconds s" }
     return [pscustomobject]@{ Code = $process.ExitCode; Out = $stdout.Result.Trim(); Err = $stderr.Result.Trim() }
 }
+# '' for a file that is missing, so that the check fails and the script goes on.
+function Hash([string]$file) { if (Test-Path $file) { (Get-FileHash $file).Hash } else { '' } }
 function Full-Access([string]$action) { Run $exe "full-access $action" }
 function Full-Access-Task { Get-ScheduledTask -TaskPath '\KRATOS\' -TaskName 'FullAccess' -ErrorAction SilentlyContinue }
 function Uninstall([string]$log, [string[]]$extra = @()) {
@@ -104,7 +107,7 @@ Set-Content -Path $sentinel -Value 'owner data'
 # What `file_controller trash` leaves behind: the user's own file and the list of original places.
 $trash = Join-Path $data 'trash'
 New-Item -ItemType Directory -Force -Path $trash | Out-Null
-Set-Content -Path (Join-Path $trash '20261223-letter.txt') -Value 'dear reader'
+Set-Content -Path (Join-Path $trash '1766480000000-letter.txt') -Value 'dear reader'
 Set-Content -Path (Join-Path $trash 'manifest.jsonl') -Value '{}'
 
 Write-Host '== programs started with normal rights'
@@ -129,9 +132,11 @@ Assert ((Full-Access 'status').Out -match '^full access: off') 'off after a fres
 $on = Full-Access 'on'
 Assert ($on.Code -eq 0) "switched on: $($on.Out) $($on.Err)"
 Assert ($on.Out -match 'could still steer KRATOS') 'what remains possible is said'
-Assert ((Get-FileHash $copy).Hash -eq (Get-FileHash $exe).Hash) 'the protected copy is the installed build'
-Assert ((Get-Content (Join-Path $vault 'origin.txt') -Encoding utf8)[0] -eq $exe) 'the origin is recorded'
-Assert (@(Get-ChildItem $vault).Count -eq 2) "nothing else in the folder: $((Get-ChildItem $vault).Name -join ', ')"
+Assert ((Hash $copy) -eq (Hash $exe)) 'the protected copy is the installed build'
+Assert (@(Get-Content (Join-Path $vault 'origin.txt') -Encoding utf8 -ErrorAction SilentlyContinue)[0] -eq $exe) 'the origin is recorded'
+$inVault = @(Get-ChildItem $vault -ErrorAction SilentlyContinue)
+Assert ($inVault.Count -eq 2) "nothing else in the folder: $($inVault.Name -join ', ')"
+if (-not (Test-Path $copy) -or -not (Full-Access-Task)) { throw "full access was not set up, so nothing after this can be tested; failed so far: $($failed -join '; ')" }
 foreach ($path in $vault, $copy) {
     $acl = Get-Acl $path
     Write-Host "  $path $($acl.Sddl)"
@@ -160,14 +165,15 @@ Assert ($rights.DiscretionaryAcl -and $others.Count -eq 0) "nobody else controls
 Assert ((Full-Access 'status').Out -match '^full access: on') 'on'
 
 Write-Host '== what a program with normal rights can do with it'
-$before = (Get-FileHash $copy).Hash
+$before = Hash $copy
 $system = Join-Path $env:SystemRoot 'System32'
 Assert ((Run $exe "--normal-rights cmd.exe /D /C copy /Y `"$system\cmd.exe`" `"$copy`"").Code -ne 0) 'it cannot overwrite the copy'
 Assert ((Run $exe "--normal-rights cmd.exe /D /C ren `"$vault`" moved").Code -ne 0) 'it cannot move the folder away'
 Assert ((Run $exe "--normal-rights cmd.exe /D /C echo x> `"$vault\dwmapi.dll`"").Code -ne 0) 'it cannot add a DLL'
 Assert ((Run $exe '--normal-rights schtasks.exe /Create /F /TN KRATOS\FullAccess /TR cmd.exe /SC ONCE /ST 00:00').Code -ne 0) 'it cannot replace the task'
 Assert ((Run $exe '--normal-rights schtasks.exe /Delete /F /TN KRATOS\FullAccess').Code -ne 0) 'it cannot delete the task'
-Assert ((Get-FileHash $copy).Hash -eq $before -and (Full-Access-Task).Actions[0].Execute -eq $copy) 'copy and task are unchanged'
+$task = Full-Access-Task
+Assert ((Hash $copy) -eq $before -and $task -and $task.Actions[0].Execute -eq $copy) 'copy and task are unchanged'
 Assert ((Run $exe "--normal-rights `"$exe`" full-access status").Out -match '^full access: on \(this process not elevated\)') 'a normal KRATOS trusts what it finds'
 
 Write-Host '== a normal launch hands over to the protected copy'
@@ -220,9 +226,9 @@ if ($hudRan) {
 Write-Host '== full access after an update'
 $status = (Full-Access 'status').Out
 Assert ($status -match 'full access: paused' -and $status -match 'was updated') "paused until the new version is approved: $status"
-Assert ((Get-FileHash $copy).Hash -eq $before) 'the update did not touch the approved copy'
+Assert ((Hash $copy) -eq $before) 'the update did not touch the approved copy'
 Assert ((Full-Access 'on').Code -eq 0) 'approved again'
-Assert ((Get-FileHash $copy).Hash -eq (Get-FileHash $exe).Hash) 'the copy is the new version now'
+Assert ((Hash $copy) -eq (Hash $exe)) 'the copy is the new version now'
 Assert ((Full-Access 'status').Out -match '^full access: on') 'on again'
 Assert ((Full-Access 'off').Code -eq 0) 'switched off'
 Assert (-not (Full-Access-Task) -and -not (Test-Path $vault)) 'task and folder are gone'
@@ -249,17 +255,20 @@ Assert ($null -eq (Get-ItemProperty $runKey -ErrorAction SilentlyContinue).Krato
 Assert ($null -eq (Full-Access-Task)) 'full access task removed'
 Assert (-not (Test-Path $vault)) 'protected copy removed'
 Assert (@(Installed-Processes).Count -eq 0) 'no process left'
-Assert ((Test-Path $sentinel) -and (Test-Path (Join-Path $trash '20261223-letter.txt'))) "user data kept: $data"
+Assert ((Test-Path $sentinel) -and (Test-Path (Join-Path $trash '1766480000000-letter.txt'))) "user data kept: $data"
 
 Write-Host '== uninstall together with the data'
-Assert ((Invoke-Setup $Upgrade 'reinstall.log') -eq 0) 'installed again'
+Assert ((Invoke-Setup $Upgrade 'reinstall.log' @('/TASKS="startup"')) -eq 0) 'installed again'
+Assert ((Get-ItemProperty $runKey).Kratos -eq "`"$exe`" --startup") 'Run entry written again'
+Assert ((Invoke-Setup $Upgrade 'untick.log' @('/TASKS="desktopicon"')) -eq 0) 'installed over it without "Start KRATOS when I sign in"'
+Assert ($null -eq (Get-ItemProperty $runKey).Kratos) 'taking the tick away removes the Run entry'
 Uninstall 'uninstall-data.log' @('/DELETEDATA')
 $deadline = (Get-Date).AddSeconds(30)
 while ((Test-Path $data) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
 $left = if (Test-Path $data) { (Get-ChildItem -Recurse -Force $data | ForEach-Object FullName) -join ', ' } else { '' }
 Assert (-not (Test-Path $data)) "KRATOS data removed $left"
 $rescued = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Files deleted with KRATOS'
-Assert ((Get-Content (Join-Path $rescued '20261223-letter.txt')) -eq 'dear reader') 'files deleted with KRATOS were moved to the desktop, not destroyed'
+Assert ((Get-Content (Join-Path $rescued '1766480000000-letter.txt') -ErrorAction SilentlyContinue) -eq 'dear reader') 'files deleted with KRATOS were moved to the desktop, not destroyed'
 if ($failed.Count) { throw "installer test: $($failed.Count) failed: $($failed -join '; ')" }
 Write-Host 'installer: install, upgrade and uninstall passed'
 exit 0

@@ -48,7 +48,7 @@ PrivilegesRequired=lowest
 DefaultDirName={autopf}\{#AppName}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.17763
+MinVersion=10.0.22000
 
 DisableWelcomePage=yes
 DisableDirPage=yes
@@ -342,17 +342,43 @@ begin
     end;
 end;
 
-{ Files KRATOS removed for the user wait in its trash, with the promise that they can be restored. }
-function TrashedItems(const Data: String): Integer;
+{ Upgrade with the sign-in task unticked: [Run] only ever switches it on. The entry stays when the
+  task was not chosen before, because then the user switched it on inside KRATOS. }
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and HadStartupTask and not WizardIsTaskSelected('startup') then
+    RemoveStartupEntry(ExpandConstant('{app}'));
+end;
+
+{ KRATOS stores a trashed file as <time>-<name>. }
+function OriginalName(const Trashed: String): String;
+var
+  I: Integer;
+begin
+  Result := Trashed;
+  I := Pos('-', Trashed);
+  if I > 1 then
+    if StrToInt64Def(Copy(Trashed, 1, I - 1), -1) >= 0 then
+      Result := Copy(Trashed, I + 1, Length(Trashed));
+end;
+
+{ Files KRATOS removed for the user wait in its trash, with the promise that they can be restored.
+  Returns how many there are; Names gets the first few, one per line. }
+function TrashedItems(const Data: String; var Names: String): Integer;
 var
   Item: TFindRec;
 begin
   Result := 0;
+  Names := '';
   if FindFirst(Data + '\trash\*', Item) then
   try
     repeat
       if (Item.Name <> '.') and (Item.Name <> '..') and (CompareText(Item.Name, 'manifest.jsonl') <> 0) then
+      begin
         Result := Result + 1;
+        if Result <= 8 then
+          Names := Names + '    ' + OriginalName(Item.Name) + #13#10;
+      end;
     until not FindNext(Item);
   finally
     FindClose(Item);
@@ -384,8 +410,9 @@ end;
 procedure DeleteData(const Data: String);
 var
   Item: TFindRec;
+  Names: String;
 begin
-  if (TrashedItems(Data) = 0) or RescueTrash(Data) then
+  if (TrashedItems(Data, Names) = 0) or RescueTrash(Data) then
   begin
     DelTree(Data, True, True, True);
     Exit;
@@ -407,15 +434,20 @@ end;
 function DeleteDataQuestion(const Data: String): String;
 var
   Count: Integer;
+  Names: String;
 begin
   Result := 'Also delete your KRATOS data?' + #13#10#13#10 +
-    'Settings, memory, saved keys, voice profile, screenshots, the KRATOS browser profile (with its sign-ins) and logs in' + #13#10 +
+    'Settings, memory, saved keys, voice profile, skills you taught, plugins, screenshots, the KRATOS browser profile (with its sign-ins) and logs in' + #13#10 +
     Data + #13#10#13#10;
-  Count := TrashedItems(Data);
+  Count := TrashedItems(Data, Names);
   if Count = 1 then
-    Result := Result + '1 file you deleted with KRATOS is still in its trash. It is not deleted: it moves to a folder on your desktop.' + #13#10#13#10
+    Result := Result + '1 file you deleted with KRATOS is still in its trash. It is not deleted: it moves to a folder on your desktop.' + #13#10 + Names + #13#10
   else if Count > 1 then
-    Result := Result + IntToStr(Count) + ' files you deleted with KRATOS are still in its trash. They are not deleted: they move to a folder on your desktop.' + #13#10#13#10;
+    Result := Result + IntToStr(Count) + ' files you deleted with KRATOS are still in its trash. They are not deleted: they move to a folder on your desktop.' + #13#10 + Names;
+  if Count > 8 then
+    Result := Result + '    and ' + IntToStr(Count - 8) + ' more' + #13#10;
+  if Count > 1 then
+    Result := Result + #13#10;
   Result := Result + 'This cannot be undone. Choose No to keep everything for a later reinstall.';
 end;
 
