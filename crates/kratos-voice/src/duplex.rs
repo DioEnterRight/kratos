@@ -12,6 +12,7 @@
 //! interaction ([`connect_event`]), the one that creates it over the socket
 //! ([`create_event`]), and how an interruption is reported ([`interrupted`]).
 
+use crate::link::{frame_line, step};
 use crate::models::limit_used_up;
 use crate::realtime::{redact_key, LiveConfig, LiveEvent, TranscriptSource};
 use base64::Engine as _;
@@ -467,6 +468,7 @@ impl DuplexStream {
                 break reason.map_or(Ok(vec![LiveEvent::Closed]), Err);
             }
             let Some(value) = json_of(&message) else { continue };
+            step(|| format!("server: {}", frame_line(&value)));
             match self.reader.read(&value) {
                 Ok(events) if events.is_empty() => {}
                 Ok(events) => return Ok(events),
@@ -499,6 +501,7 @@ async fn create(cfg: &LiveConfig, url: &str) -> Result<String, String> {
     let answer = client.post(url).header(KEY_HEADER, cfg.api_key.trim()).json(&create_body(cfg)).send().await.map_err(fail)?;
     let status = answer.status().as_u16();
     let body: Value = answer.json().await.unwrap_or(Value::Null);
+    step(|| format!("POST {PATH}: HTTP {status} {}", frame_line(&body)));
     if status >= 400 {
         return Err(format!("{} (HTTP {status})", error_line(&body)));
     }
@@ -512,6 +515,7 @@ async fn join(cfg: &LiveConfig, url: &str, hello: Value, id: Option<String>) -> 
     request.headers_mut().insert(KEY_HEADER, key);
     let joined = async {
         let (mut socket, _) = connect_async(request).await.map_err(|e| format!("duplex: connect failed: {e}"))?;
+        step(|| format!("socket open; client: {}", frame_line(&hello)));
         socket.send(Message::Text(hello.to_string().into())).await.map_err(|e| format!("duplex: connect failed: {e}"))?;
         loop {
             let message = match socket.next().await {
@@ -523,6 +527,7 @@ async fn join(cfg: &LiveConfig, url: &str, hello: Value, id: Option<String>) -> 
                 return Err(reason.unwrap_or_else(|| "duplex: closed before the session was ready".into()));
             }
             let Some(value) = json_of(&message) else { continue };
+            step(|| format!("server: {}", frame_line(&value)));
             match text_of(&value, "event_type") {
                 "interaction.connected" | "interaction.created" => return Ok((socket, id_of(&value))),
                 "error" => return Err(error_line(&value)),

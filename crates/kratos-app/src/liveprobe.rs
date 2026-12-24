@@ -126,3 +126,20 @@ pub fn run(cfg: &KratosConfig, secrets: &Secrets, args: ProbeArgs) -> Result<Exi
     }
     Ok(ExitCode::SUCCESS)
 }
+
+/// `kratos live-check`: does a live session open, with the real tool list, and
+/// what does the service answer?
+pub fn check(cfg: &KratosConfig, secrets: &Secrets, model: Option<&str>) -> Result<ExitCode> {
+    let settings = VoiceSettings::from_config(cfg, secrets);
+    let keys: Vec<String> = settings.gemini_key.iter().filter(|k| !k.trim().is_empty()).cloned().collect();
+    let shown = move |line: &str| {
+        let safe = keys.iter().fold(line.to_string(), |text, key| kratos_voice::realtime::redact_key(&text, key));
+        crate::commands::emit(&format!("{safe}\n"));
+    };
+    let steps = shown.clone();
+    kratos_voice::link::observe(Box::new(move |line| steps(&format!("  {line}"))));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let tools = crate::runtime::tool_declarations();
+    let answered = rt.block_on(kratos_voice::check::run(&settings, model, tools, |line| shown(&line)));
+    Ok(if answered { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
