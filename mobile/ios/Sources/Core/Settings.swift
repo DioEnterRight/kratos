@@ -36,7 +36,8 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
     var localeID: String {
         switch self {
-        case .system: return Locale.current.identifier
+        // Locale.current is the language of the app, which has no Hindi of its own: this is what the user reads.
+        case .system: return Locale.preferredLanguages.first ?? Locale.current.identifier
         case .english: return "en-US"
         case .hindi: return "hi-IN"
         }
@@ -52,7 +53,14 @@ final class Settings {
     var accent: Accent { didSet { d.set(accent.rawValue, forKey: "accent") } }
     var spoken: Bool { didSet { d.set(spoken, forKey: "spoken") } }
     var language: AppLanguage { didSet { d.set(language.rawValue, forKey: "language") } }
-    var allowedOps: Set<String> { didSet { d.set(Array(allowedOps).sorted(), forKey: "ops") } }
+    var allowedOps: Set<String> {
+        didSet {
+            d.set(Array(allowedOps).sorted(), forKey: "ops")
+            onAllowedOps?()
+        }
+    }
+    /// The PC works from the list it was given, so it has to hear about a change.
+    @ObservationIgnored var onAllowedOps: (() -> Void)?
     private(set) var hasGeminiKey: Bool
 
     init(defaults: UserDefaults = .standard, store: SecretStore) {
@@ -69,18 +77,24 @@ final class Settings {
         store.get(Self.keyAccount).flatMap { String(data: $0, encoding: .utf8) }
     }
 
-    func setGeminiKey(_ k: String) {
+    /// False when it could not be saved. A key that was there before is then still in use.
+    @discardableResult func setGeminiKey(_ k: String) -> Bool {
         let t = k.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty {
             store.delete(Self.keyAccount)
             hasGeminiKey = false
-        } else {
-            hasGeminiKey = store.set(Data(t.utf8), for: Self.keyAccount)
+            return true
         }
+        let saved = store.set(Data(t.utf8), for: Self.keyAccount)
+        hasGeminiKey = store.get(Self.keyAccount) != nil
+        return saved
     }
 
     func isAllowed(_ op: String) -> Bool { allowedOps.contains(op) }
     func setAllowed(_ op: String, _ on: Bool) {
         if on { allowedOps.insert(op) } else { allowedOps.remove(op) }
     }
+
+    /// Links and the clipboard were allowed for one PC, and pairing says that they start switched off.
+    func forgetOptIns() { allowedOps.formIntersection(DeviceActions.defaultOps) }
 }

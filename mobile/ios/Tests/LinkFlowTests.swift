@@ -138,6 +138,64 @@ final class LinkFlowTests: XCTestCase {
         XCTAssertNil(mgr.state)
     }
 
+    func testAPictureAskedForBeforeLeavingDoesNotComeBack() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        try await mgr.pair(PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a"], name: "Fake"))
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        pc.holdsScreen = true
+        let asked = Task { try await mgr.refreshPicture() }
+        try await waitFor(5, "the request") { pc.screensAsked == 1 }
+        mgr.forgetPicture()
+        pc.holdsScreen = false
+        try await asked.value
+        XCTAssertNil(mgr.picture)
+        mgr.stop()
+    }
+
+    func testThePCHearsWhenAnAbilityIsSwitchedOn() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", factory: { _ in
+            let (a, b) = MemoryTransport.pair()
+            pc.accept(b)
+            return a
+        })
+        var ops = ["battery", "clip_get"]
+        mgr.capabilities = { ops }
+        // The first session of a new pairing already goes by what pairing resets.
+        mgr.onPaired = { ops = ["battery"] }
+        try await mgr.pair(PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a"], name: "Fake"))
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        XCTAssertEqual(pc.hiCaps, ["battery"])
+        ops = ["battery", "open_url"]
+        mgr.abilitiesChanged()
+        try await waitFor(10, "the new list") { pc.hiCaps == ["battery", "open_url"] && mgr.status == .connected }
+        XCTAssertEqual(pc.hellos, 2)
+        mgr.stop()
+    }
+
+    func testARemovedPhoneIsToldSoEvenWhenAnotherAddressIsDead() async throws {
+        let pc = FakePC()
+        let mgr = LinkManager(store: MemoryStore(), deviceName: "x", factory: { url in
+            let (a, b) = MemoryTransport.pair()
+            if url.host == "b" { a.close() } else { pc.accept(b) }
+            return a
+        })
+        try await mgr.pair(PairingLink(id: pc.pairingId, key: pc.pairingKey, port: 1, hosts: ["a", "b"], name: "Fake"))
+        try await waitFor(5, "connected") { mgr.status == .connected }
+        mgr.stop()
+        XCTAssertEqual(mgr.word, "Offline", "the last state of the PC is no news without a link")
+        XCTAssertFalse(mgr.hardStop(), "a hard stop that was not sent must not look sent")
+        pc.devices = [:]
+        mgr.nudge()
+        try await waitFor(5, "the reason") { mgr.status == .offline("The PC does not know this phone. Pair again.") }
+        mgr.stop()
+    }
+
     func testScreenOffSaysWhatToAllow() {
         XCTAssertEqual(LinkError.server("screen_off").errorDescription, "Allow screen viewing on the PC, under Phone in its settings.")
     }

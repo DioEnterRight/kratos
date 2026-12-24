@@ -147,9 +147,9 @@ final class Assistant {
         if let key = settings.geminiKey {
             do {
                 return Answer(text: try await chat(key: key, text: text, history: history))
-            } catch is URLError {
+            } catch let e as URLError {
                 if linked { return await askPC(text) }
-                return Answer(text: "No internet connection. Offline I can still do timers, the torch, battery, time, calls and apps.", isError: true)
+                return Answer(text: Self.unreachable(e, "Offline I can still do timers, the torch, battery, time, calls and apps."), isError: true)
             } catch {
                 return Answer(text: Self.plain(error), isError: true)
             }
@@ -168,19 +168,24 @@ final class Assistant {
                 let reply = try await generate(key, [GeminiClient.quoteTurn(text, quote: quote.text)], true)
                 guard !reply.text.isEmpty else { throw GeminiError.empty }
                 return Answer(text: reply.text)
-            } catch is URLError {
-                return Answer(text: "No internet connection. I need it to read shared text.", isError: true)
+            } catch let e as URLError {
+                return Answer(text: Self.unreachable(e, "I need it to read shared text."), isError: true)
             } catch {
                 return Answer(text: Self.plain(error), isError: true)
             }
         }
         if linked {
-            return Answer(text: "Your PC cannot read shared text yet. Update KRATOS on the PC, or add a Gemini key in Settings.", isError: true)
+            return Answer(text: "Your PC cannot read shared text yet. Add a Gemini key in Settings to ask about it here.", isError: true)
         }
         if link.pc != nil {
             return Answer(text: "The PC is not connected right now. To ask about shared text without it, add a Gemini key in Settings.", isError: true)
         }
         return Answer(text: "To ask about shared text, add a Gemini key in Settings or pair a PC.", isError: true)
+    }
+
+    /// A slow answer is not a missing connection.
+    private static func unreachable(_ e: URLError, _ offline: String) -> String {
+        e.code == .timedOut ? "Gemini took too long to answer. Try again." : "No internet connection. " + offline
     }
 
     private static func plain(_ error: Error) -> String {

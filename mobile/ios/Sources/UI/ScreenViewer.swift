@@ -38,7 +38,7 @@ struct ScreenViewer: View {
                         .frame(maxWidth: .infinity)
                 }
             }
-            .navigationTitle(link.state?.word ?? "PC screen")
+            .navigationTitle(link.word)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -52,6 +52,7 @@ struct ScreenViewer: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
             }
         }
+        .stopRingingButton()
         .tint(model.settings.accent.color)
         .hardStopAlert($confirmHard) { link.hardStop() }
         .preferredColorScheme(.dark)
@@ -117,11 +118,24 @@ final class ZoomView: UIScrollView, UIScrollViewDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         if bounds.size != laidOut, bounds.width > 0, let size = picture.image?.size, size.width > 0, size.height > 0 {
+            // The Stop button comes and goes below the picture: what is being read stays where it is.
+            let zoom = laidOut == .zero ? 1 : zoomScale
+            let seen = CGPoint(x: (contentOffset.x + laidOut.width / 2) / max(contentSize.width, 1),
+                               y: (contentOffset.y + laidOut.height / 2) / max(contentSize.height, 1))
             laidOut = bounds.size
             zoomScale = 1
             let fit = min(bounds.width / size.width, bounds.height / size.height)
             picture.frame = CGRect(x: 0, y: 0, width: size.width * fit, height: size.height * fit)
             contentSize = picture.frame.size
+            if zoom > 1 {
+                zoomScale = zoom
+                centre()
+                func offset(_ part: CGFloat, _ whole: CGFloat, _ room: CGFloat, _ inset: CGFloat) -> CGFloat {
+                    min(max(part * whole - room / 2, -inset), max(whole - room, -inset))
+                }
+                contentOffset = CGPoint(x: offset(seen.x, contentSize.width, bounds.width, contentInset.left),
+                                        y: offset(seen.y, contentSize.height, bounds.height, contentInset.top))
+            }
         }
         centre()
     }

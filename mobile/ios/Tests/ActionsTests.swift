@@ -14,6 +14,9 @@ final class ActionsTests: XCTestCase {
         XCTAssertNil(DeviceActions.validated("kratos://pair?x=1"))
         XCTAssertNil(DeviceActions.validated("https://"))
         XCTAssertEqual(DeviceActions.validated("geo:12.5,77.1")?.absoluteString, "https://maps.apple.com/?ll=12.5,77.1")
+        XCTAssertEqual(DeviceActions.validated("geo:0,0?q=Connaught%20Place")?.absoluteString, "https://maps.apple.com/?q=Connaught%20Place")
+        XCTAssertEqual(DeviceActions.validated("geo:12.5,77.1?z=12&q=Cafe")?.absoluteString, "https://maps.apple.com/?ll=12.5,77.1&q=Cafe")
+        XCTAssertEqual(DeviceActions.validated("geo:12.5,77.1?z=12")?.absoluteString, "https://maps.apple.com/?ll=12.5,77.1")
         XCTAssertNil(DeviceActions.validated("geo:somewhere"))
         XCTAssertNil(DeviceActions.validated("geo:1,2abc"))
         XCTAssertEqual(DeviceActions.validated("geo:-1,2;u=35")?.absoluteString, "https://maps.apple.com/?ll=-1,2")
@@ -47,11 +50,40 @@ final class ActionsTests: XCTestCase {
     func testWhatThePCSaysIsCleanedAndBounded() async {
         let a = DeviceActions()
         var said: [String] = []
-        a.speak = { said.append($0) }
-        _ = await a.runDo(op: "say", args: ["text": "Open\u{202E} it" + String(repeating: "a", count: 5000)], allowed: ["say"])
+        a.speak = {
+            said.append($0)
+            return true
+        }
+        let spoken = await a.runDo(op: "say", args: ["text": "Open\u{202E} it" + String(repeating: "a", count: 5000)], allowed: ["say"])
+        XCTAssertTrue(spoken.ok)
         XCTAssertEqual(said.count, 1)
         XCTAssertTrue(said[0].hasPrefix("Open it"))
         XCTAssertLessThanOrEqual(said[0].count, 2000)
+    }
+
+    /// The PC repeats this answer to the user, so words nobody heard must not count as spoken.
+    func testWhatWasNotSpokenIsNotReportedAsSpoken() async {
+        let a = DeviceActions()
+        a.speak = { _ in false }
+        let busy = await a.runDo(op: "say", args: ["text": "Dinner is ready"], allowed: ["say"])
+        XCTAssertFalse(busy.ok)
+        a.speak = { _ in true }
+        let empty = await a.runDo(op: "say", args: ["text": " \u{202E} "], allowed: ["say"])
+        XCTAssertFalse(empty.ok)
+
+        let voice = VoiceService()
+        voice.seedDemo(listening: true)
+        XCTAssertFalse(voice.speak("Dinner is ready", language: .english))
+    }
+
+    func testAReplacedKeyThatCannotBeSavedKeepsTheOldOne() {
+        let store = StuckStore()
+        let s = Settings(defaults: UserDefaults(suiteName: "kratos.test.\(UUID().uuidString)")!, store: store)
+        XCTAssertTrue(s.setGeminiKey("old"))
+        store.stuck = true
+        XCTAssertFalse(s.setGeminiKey("new"))
+        XCTAssertTrue(s.hasGeminiKey, "questions still go out with the old key")
+        XCTAssertEqual(s.geminiKey, "old")
     }
 
     func testPretty() {

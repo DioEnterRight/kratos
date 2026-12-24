@@ -265,12 +265,36 @@ struct StopButton: View {
 
 extension View {
     /// The question before a hard stop, the same wherever Stop is held.
-    func hardStopAlert(_ shown: Binding<Bool>, perform: @escaping () -> Void) -> some View {
-        alert("Hard stop the PC?", isPresented: shown) {
-            Button("Hard stop", role: .destructive, action: perform)
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Everything KRATOS is doing on the PC stops and stays stopped. Only someone at the PC can start it again.")
-        }
+    /// `perform` returns false when the PC was not told.
+    func hardStopAlert(_ shown: Binding<Bool>, perform: @escaping () -> Bool) -> some View {
+        modifier(HardStopAlert(shown: shown, perform: perform))
+    }
+}
+
+private struct HardStopAlert: ViewModifier {
+    @Binding var shown: Bool
+    let perform: () -> Bool
+    @State private var missed = false
+
+    func body(content: Content) -> some View {
+        content
+            .alert("Hard stop the PC?", isPresented: $shown) {
+                Button("Hard stop", role: .destructive) {
+                    if perform() { return }
+                    Task { @MainActor in
+                        // The question has to be gone before the next alert can appear.
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        missed = true
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Everything KRATOS is doing on the PC stops and stays stopped. Only someone at the PC can start it again.")
+            }
+            .alert("The PC was not reached", isPresented: $missed) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("It has not been stopped. Stop it at the PC, or try again once it is linked.")
+            }
     }
 }

@@ -19,7 +19,22 @@ struct RootView: View {
         }
         .tint(model.settings.accent.color)
         .preferredColorScheme(.dark)
-        .overlay(alignment: .top) {
+        .stopRingingButton()
+        .sheet(isPresented: $m.showPair, onDismiss: { model.pairingClosed() }) {
+            PairSheet().tint(model.settings.accent.color)
+        }
+        .onOpenURL { model.handle(url: $0) }
+        .onChange(of: scenePhase) { _, p in model.sceneChanged(p) }
+        .task { model.start() }
+    }
+}
+
+/// The way to end a ring from the PC. Whatever covers the tabs needs its own.
+private struct StopRingingButton: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .top) {
             if model.actions.ringing {
                 Button {
                     model.actions.stopRinging()
@@ -30,11 +45,9 @@ struct RootView: View {
                 .padding(.top, 8)
             }
         }
-        .sheet(isPresented: $m.showPair, onDismiss: { model.pairingClosed() }) {
-            PairSheet().tint(model.settings.accent.color)
-        }
-        .onOpenURL { model.handle(url: $0) }
-        .onChange(of: scenePhase) { _, p in model.sceneChanged(p) }
-        .task { model.start() }
     }
+}
+
+extension View {
+    func stopRingingButton() -> some View { modifier(StopRingingButton()) }
 }

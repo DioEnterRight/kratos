@@ -66,6 +66,7 @@ struct HomeView: View {
                     .padding(collapsed ? -8 : -size * 0.04)
                     .contentShape(Circle())
                     .accessibilityAddTraits(.isButton)
+                    .accessibilityValue(stateWord(phase))
                     .accessibilityHint(phase.running ? "Stops" : "Starts or stops listening")
                     // The orb is the biggest button: it stops what runs, or listens like the microphone.
                     .onTapGesture { if phase.running { stop() } else { toggleListening() } }
@@ -93,8 +94,16 @@ struct HomeView: View {
         .frame(maxWidth: .infinity)
     }
 
+    /// The PC is on its way: neither offline nor there yet.
+    private var connecting: Bool { toPC && model.link.status == .connecting }
+
+    private func stateWord(_ phase: OrbPhase) -> String {
+        if toPC, linked, !model.voice.listening, model.link.state?.pending != nil { return "Needs your OK" }
+        return connecting && phase == .offline ? "Connecting" : phase.label
+    }
+
     @ViewBuilder private func words(_ phase: OrbPhase) -> some View {
-        let word = toPC && linked && !model.voice.listening && model.link.state?.pending != nil ? "Needs your OK" : phase.label
+        let word = stateWord(phase)
         if collapsed {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -143,7 +152,7 @@ struct HomeView: View {
         guard let pc = model.link.pc else { return "This iPhone only" }
         switch model.link.status {
         case .connected: return model.link.state?.halted == true ? "Hard stop is on. Release it on the PC." : "Linked to \(pc.name)"
-        case .connecting: return "Connecting to \(pc.name)"
+        case .connecting: return connecting && model.phase == .offline ? pc.name : "Connecting to \(pc.name)"
         default: return "\(pc.name) is not reachable"
         }
     }
@@ -153,7 +162,7 @@ struct HomeView: View {
         guard !model.voice.listening, let pc = model.link.pc else { return statusLine }
         switch model.link.status {
         case .connected: return model.link.state?.halted == true ? "Hard stop is on" : pc.name
-        case .connecting: return "Connecting"
+        case .connecting: return connecting && model.phase == .offline ? pc.name : "Connecting"
         default: return "PC not reachable"
         }
     }
@@ -163,7 +172,8 @@ struct HomeView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                if messages.isEmpty {
+                // The first words about shared text show here too: the header has no room for them.
+                if messages.isEmpty, !(collapsed && model.voice.listening && !model.voice.partial.isEmpty) {
                     // Not while listening or asking about shared text: then there is something to say already.
                     if !model.voice.listening, quote == nil { ideas }
                 } else {
@@ -219,7 +229,10 @@ struct HomeView: View {
     private var ideas: some View {
         ChipFlow {
             ForEach(toPC ? Self.pcIdeas : Self.phoneIdeas, id: \.self) { idea in
-                Button(idea) { Task { await model.assistant.submit(idea) } }
+                Button(idea) {
+                    model.voice.failure = nil
+                    Task { await model.assistant.submit(idea) }
+                }
                     .buttonStyle(QuietButtonStyle())
             }
         }
@@ -298,6 +311,7 @@ struct HomeView: View {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let about = quote
+        model.voice.failure = nil
         input = ""
         quote = nil
         Task { await model.assistant.submit(text, quote: about) }

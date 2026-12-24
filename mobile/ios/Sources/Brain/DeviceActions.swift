@@ -23,7 +23,8 @@ final class DeviceActions {
 
     /// True while a PC-requested ring is sounding; the UI offers a stop button.
     private(set) var ringing = false
-    @ObservationIgnored var speak: (String) -> Void = { _ in }
+    /// False when nothing is spoken, because the microphone is listening.
+    @ObservationIgnored var speak: (String) -> Bool = { _ in false }
     @ObservationIgnored private var ringTimer: Timer?
     @ObservationIgnored private var ringsLeft = 0
 
@@ -67,7 +68,8 @@ final class DeviceActions {
             let ok = await schedule(title: title, body: text, after: 1, category: Notifier.fromPC)
             return ActionResult(ok: ok, text: ok ? "Notified." : "Notifications are off for KRATOS.")
         case .say(let t):
-            speak(t)
+            if t.isEmpty { return ActionResult(ok: false, text: "There was nothing to say.") }
+            guard speak(t) else { return ActionResult(ok: false, text: "The phone is listening right now, so nothing was spoken.") }
             return ActionResult(ok: true, text: "Spoken.")
         case .ring(let on): return ring(on)
         case .clipSet(let t):
@@ -126,7 +128,16 @@ final class DeviceActions {
             guard let r = body.range(of: "^-?\\d+(\\.\\d+)?,-?\\d+(\\.\\d+)?", options: .regularExpression) else { return nil }
             // Only an altitude or parameters may follow the two coordinates.
             guard r.upperBound == body.endIndex || ",;?".contains(body[r.upperBound]) else { return nil }
-            return URL(string: "https://maps.apple.com/?ll=\(body[r])")
+            let at = String(body[r])
+            // "geo:0,0?q=Connaught%20Place" names a place instead of a point.
+            let place = body[r.upperBound...].firstIndex(of: "?").flatMap { mark in
+                URLComponents(string: "https://maps.apple.com/\(body[mark...])")?.queryItems?.first { $0.name == "q" }?.value
+            }
+            guard let place, !place.isEmpty else { return URL(string: "https://maps.apple.com/?ll=\(at)") }
+            let nowhere = at.split(separator: ",").allSatisfy { Double($0) == 0 }
+            var maps = URLComponents(string: "https://maps.apple.com/")
+            maps?.queryItems = (nowhere ? [] : [URLQueryItem(name: "ll", value: at)]) + [URLQueryItem(name: "q", value: place)]
+            return maps?.url
         }
         if (scheme == "http" || scheme == "https") && (u.host ?? "").isEmpty { return nil }
         return u
@@ -206,8 +217,8 @@ final class DeviceActions {
         guard let d = AVCaptureDevice.default(for: .video), d.hasTorch else { return ActionResult(ok: false, text: "No torch on this device.") }
         do {
             try d.lockForConfiguration()
+            defer { d.unlockForConfiguration() }
             if on { try d.setTorchModeOn(level: 1.0) } else { d.torchMode = .off }
-            d.unlockForConfiguration()
             return ActionResult(ok: true, text: on ? "Torch on." : "Torch off.")
         } catch { return ActionResult(ok: false, text: "Torch failed.") }
     }
@@ -226,8 +237,9 @@ final class DeviceActions {
         guard let s = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen else {
             return ActionResult(ok: false, text: "No screen.")
         }
-        s.brightness = CGFloat(min(100, max(0, pct))) / 100
-        return ActionResult(ok: true, text: "Brightness \(pct)%.")
+        let level = min(100, max(0, pct))
+        s.brightness = CGFloat(level) / 100
+        return ActionResult(ok: true, text: "Brightness \(level)%.")
     }
 
     private func ring(_ on: Bool) -> ActionResult {

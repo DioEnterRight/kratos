@@ -21,6 +21,8 @@ final class AppModel {
     var showPair = false
     private(set) var pairBusy = false
     private(set) var pairError: String?
+    /// Why a link from another app started no pairing. Shown where the code is scanned.
+    private(set) var linkProblem: String?
 
     @ObservationIgnored private var pairTask: Task<Void, Never>?
     @ObservationIgnored private let monitor = NWPathMonitor()
@@ -49,6 +51,8 @@ final class AppModel {
             guard let s else { return [] }
             return DeviceActions.supportedOps.filter { s.isAllowed($0) }
         }
+        s.onAllowedOps = { [weak l] in l?.abilitiesChanged() }
+        l.onPaired = { [weak s] in s?.forgetOptIns() }
         l.onDo = { [weak self] op, args in
             guard let self else { return ActionResult(ok: false, text: "unavailable") }
             return await self.actions.runDo(op: op, args: args, allowed: self.settings.allowedOps)
@@ -58,10 +62,10 @@ final class AppModel {
             Notifier.show(title: e.title, body: e.text)
         }
         actions.speak = { [weak self] t in
-            guard let self else { return }
-            self.voice.speak(t, language: self.settings.language)
+            guard let self else { return false }
+            return self.voice.speak(t, language: self.settings.language)
         }
-        assistant.speak = actions.speak
+        assistant.speak = { [weak self] t in _ = self?.actions.speak(t) }
         assistant.hush = { [weak self] in self?.voice.stopSpeaking() }
         #if DEBUG
         if demo { seed(arguments) }
@@ -131,7 +135,12 @@ final class AppModel {
     // MARK: pairing
 
     func handle(url: URL) {
-        if handle(pasted: url.absoluteString) { showPair = true }
+        if !handle(pasted: url.absoluteString) {
+            // A broken link must not disturb a pairing the user is looking at.
+            guard link.pendingPairing == nil else { return }
+            linkProblem = "That is not a KRATOS pairing code."
+        }
+        showPair = true
     }
 
     /// Only offers the pairing. Nothing happens until the user confirms it.
@@ -184,6 +193,7 @@ final class AppModel {
         pairTask = nil
         pairBusy = false
         pairError = nil
+        linkProblem = nil
     }
 
     // MARK: state

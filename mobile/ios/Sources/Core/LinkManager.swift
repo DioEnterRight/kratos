@@ -35,6 +35,8 @@ final class LinkManager {
     @ObservationIgnored var onDo: ((_ op: String, _ args: [String: Any]) async -> ActionResult)?
     @ObservationIgnored var onEvent: ((PCEvent) -> Void)?
     @ObservationIgnored var capabilities: () -> [String] = { [] }
+    /// A pairing was saved and its first session has not started yet.
+    @ObservationIgnored var onPaired: (() -> Void)?
 
     @ObservationIgnored private let store: SecretStore
     @ObservationIgnored private let factory: (URL) -> LinkTransport
@@ -46,6 +48,11 @@ final class LinkManager {
     @ObservationIgnored private var nextID = 1
     @ObservationIgnored private var lastRx = Date()
     @ObservationIgnored private var demo = false
+    /// The abilities the PC was told in this session's `hi`. It takes only one.
+    @ObservationIgnored private var announced: [String] = []
+    @ObservationIgnored private var renewal: Task<Void, Never>?
+    /// Counts what was dropped, so a picture asked for earlier does not come back.
+    @ObservationIgnored private var pictureEpoch = 0
     @ObservationIgnored private let firstRetry: Double
     /// Seconds until the next attempt. Only a session that really started brings it back down.
     @ObservationIgnored private(set) var retryDelay: Double
@@ -103,6 +110,28 @@ final class LinkManager {
         start()
     }
 
+    /// The user switched an ability on or off: link again with the new list, once the switches rest and no answer is due.
+    func abilitiesChanged() {
+        renewal?.cancel()
+        renewal = Task { [weak self] in
+            repeat {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                if Task.isCancelled { return }
+            } while self?.pending.isEmpty == false
+            guard let self, conn != nil, announced != capabilities() else { return }
+            nudge(force: true)
+        }
+    }
+
+    /// One word for the PC. What it did last is no news once the link is gone.
+    var word: String {
+        switch status {
+        case .connected: return state?.word ?? "Ready"
+        case .connecting: return "Connecting"
+        default: return "Offline"
+        }
+    }
+
     private func teardown() {
         conn?.close()
         conn = nil
@@ -133,13 +162,24 @@ final class LinkManager {
         events = []
     }
 
-    func forgetPicture() { picture = nil }
+    func forgetPicture() {
+        picture = nil
+        pictureEpoch += 1
+    }
+
+    /// An answer from a KRATOS PC ("unknown", bad key) says more than a later unreachable host.
+    private static func refusal(_ error: Error) -> LinkError? {
+        switch error as? LinkError {
+        case .server(let code): return .server(code)
+        case .badMac: return .badMac
+        default: return nil
+        }
+    }
 
     // MARK: pairing
 
     func pair(_ l: PairingLink) async throws {
         var last: Error = LinkError.timeout
-        /// An answer from a KRATOS PC ("expired", bad key) says more than a later unreachable host.
         var refusal: LinkError?
         for host in l.hosts {
             try Task.checkCancellation()
@@ -170,6 +210,7 @@ final class LinkManager {
                 pc = p
                 forgetSession()
                 lastError = nil
+                onPaired?()
                 start()
                 return
             } catch LinkError.storage {
@@ -180,12 +221,7 @@ final class LinkManager {
                 // A cancel closes the socket, so it arrives here as some other error.
                 if Task.isCancelled { throw CancellationError() }
                 last = error
-                if let e = error as? LinkError {
-                    switch e {
-                    case .server, .badMac: refusal = refusal ?? e
-                    default: break
-                    }
-                }
+                refusal = refusal ?? Self.refusal(error)
             }
         }
         if let refusal { throw refusal }
@@ -199,6 +235,7 @@ final class LinkManager {
         while !Task.isCancelled, let p = pc {
             status = .connecting
             var why = "Can't reach the PC. Check it is on and on the same Wi-Fi."
+            var refusal: LinkError?
             var connectedOnce = false
             for host in p.hosts {
                 if Task.isCancelled { return }
@@ -214,11 +251,13 @@ final class LinkManager {
                     lastError = LinkError.unpaired.errorDescription
                     return
                 } catch {
+                    refusal = refusal ?? Self.refusal(error)
                     why = (error as? LinkError)?.errorDescription ?? "Can't reach the PC. Check it is on and on the same Wi-Fi."
                 }
                 if connectedOnce { break }
             }
             if Task.isCancelled { return }
+            if !connectedOnce, let refusal { why = refusal.errorDescription ?? why }
             lastError = why
             status = .offline(why)
             if connectedOnce { retryDelay = firstRetry }
@@ -254,7 +293,8 @@ final class LinkManager {
                 failPending(LinkError.closed)
             }
         }
-        try c.send(["t": "hi", "name": deviceName, "platform": "ios", "app": appVersion, "can": capabilities()])
+        announced = capabilities()
+        try c.send(["t": "hi", "name": deviceName, "platform": "ios", "app": appVersion, "can": announced])
         let pinger = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 20_000_000_000)
@@ -385,10 +425,10 @@ final class LinkManager {
     }
 
     func refreshPicture() async throws {
-        let from = pc?.deviceId
+        let from = pc?.deviceId, epoch = pictureEpoch
         let m = try await request("screen")
         guard let s = m["jpeg"] as? String, let d = B64.std(s), let img = UIImage(data: d) else { throw LinkError.proto("screen") }
-        guard pc?.deviceId == from else { return }
+        guard pc?.deviceId == from, pictureEpoch == epoch else { return }
         picture = img
     }
 

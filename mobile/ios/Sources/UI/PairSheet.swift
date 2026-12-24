@@ -20,6 +20,7 @@ struct PairSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.cancelPairing() } } }
         }
+        .stopRingingButton()
         .preferredColorScheme(.dark)
         // While pairing runs, Cancel is the way out: it takes effect at once, a swipe only after its animation.
         .interactiveDismissDisabled(model.pairBusy)
@@ -52,7 +53,7 @@ private struct ScanView: View {
                 Button("Use link", action: usePasted)
                     .buttonStyle(QuietButtonStyle(fill: true))
                     .disabled(pasted.isEmpty)
-                if let error { Text(error).font(.footnote).foregroundStyle(Theme.attention).multilineTextAlignment(.center) }
+                if let error = error ?? model.linkProblem { Text(error).font(.footnote).foregroundStyle(Theme.attention).multilineTextAlignment(.center) }
             }
             .padding(Theme.margin)
         }

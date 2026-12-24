@@ -31,13 +31,16 @@ struct SettingsView: View {
                 } header: { header("Appearance") }
                 .listRowBackground(Theme.surface)
 
-                Section {
-                    NavigationLink(value: Page.permissions) {
-                        LabeledContent("Allowed", value: "\(s.allowedOps.count) of \(DeviceActions.supportedOps.count)")
-                    }
-                    .accessibilityIdentifier("permissions")
-                } header: { header("What KRATOS may use") }
-                .listRowBackground(Theme.surface)
+                // These switches bind the PC, not what is asked on this iPhone.
+                if model.link.pc != nil {
+                    Section {
+                        NavigationLink(value: Page.permissions) {
+                            LabeledContent("Allowed", value: "\(s.allowedOps.count) of \(DeviceActions.supportedOps.count)")
+                        }
+                        .accessibilityIdentifier("permissions")
+                    } header: { header("What your PC may do here") }
+                    .listRowBackground(Theme.surface)
+                }
 
                 keySection
 
@@ -114,8 +117,7 @@ struct SettingsView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                 Button("Save key") {
-                    s.setGeminiKey(key)
-                    keyFailed = !s.hasGeminiKey
+                    keyFailed = !s.setGeminiKey(key)
                     key = ""
                     editingKey = false
                 }
@@ -124,11 +126,18 @@ struct SettingsView: View {
                 if let url = URL(string: "https://aistudio.google.com/apikey") {
                     Link("Get a key from Google", destination: url).foregroundStyle(accent)
                 }
-                if keyFailed { Text("The key could not be saved.").foregroundStyle(Theme.attention) }
             } else {
                 Label { Text("Key saved") } icon: { Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.success) }
                 Button("Replace key") { editingKey = true }.foregroundStyle(accent)
-                Button("Remove key", role: .destructive) { s.setGeminiKey("") }.foregroundStyle(Theme.danger)
+                Button("Remove key", role: .destructive) {
+                    s.setGeminiKey("")
+                    keyFailed = false
+                }
+                .foregroundStyle(Theme.danger)
+            }
+            if keyFailed {
+                Text(s.hasGeminiKey ? "The new key could not be saved. The old one is still in use." : "The key could not be saved.")
+                    .foregroundStyle(Theme.attention)
             }
         } header: { header("Gemini key (optional)") } footer: {
             Text("For open questions and shared text. The key stays in this iPhone's Keychain and is sent only to Google.")
@@ -171,7 +180,7 @@ struct PermissionsView: View {
         .background(Theme.background.ignoresSafeArea())
         .contentMargins(.bottom, 28, for: .scrollContent)
         .fadedEdges()
-        .navigationTitle("What KRATOS may use")
+        .navigationTitle("What your PC may do here")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

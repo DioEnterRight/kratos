@@ -140,7 +140,7 @@ struct PCView: View {
     private var statusCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 6) {
-                Text(word).font(.title2.weight(.semibold)).contentTransition(.opacity)
+                Text(link.word).font(.title2.weight(.semibold)).contentTransition(.opacity)
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Circle().fill(statusColor).frame(width: 8, height: 8).alignmentGuide(.firstTextBaseline) { $0[.bottom] + 1 }
                     Text(link.pc?.name ?? "PC").font(.subheadline).foregroundStyle(.secondary)
@@ -160,14 +160,6 @@ struct PCView: View {
                 Text("iPhone pauses the link while KRATOS is in the background. It reconnects when you come back.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-        }
-    }
-
-    private var word: String {
-        switch link.status {
-        case .connected: return link.state?.word ?? "Ready"
-        case .connecting: return "Connecting"
-        default: return "Offline"
         }
     }
 

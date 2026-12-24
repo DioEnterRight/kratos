@@ -41,7 +41,7 @@ enum LinkError: Error, Equatable, LocalizedError {
         case .tooLarge: return "That is too large to send."
         case .refused(let why): return why
         case .unpaired: return "The PC removed this phone."
-        case .noQuote: return "Your PC cannot read shared text yet. Update KRATOS on the PC."
+        case .noQuote: return "Your PC cannot read shared text yet."
         case .storage: return "This iPhone could not save the pairing. Unlock it, show a new code and try again."
         }
     }

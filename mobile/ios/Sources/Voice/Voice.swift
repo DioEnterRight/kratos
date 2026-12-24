@@ -32,7 +32,7 @@ final class SpeechCore: @unchecked Sendable {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
 
-    func start(locale: Locale, onText: @escaping @Sendable (String, Bool) -> Void, onFail: @escaping @Sendable () -> Void) throws {
+    func start(locale: Locale, onText: @escaping @Sendable (String, Bool) -> Void, onFail: @escaping @Sendable (_ silent: Bool) -> Void) throws {
         guard let rec = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(), rec.isAvailable else { throw LinkError.closed }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .defaultToSpeaker, .allowBluetooth])
@@ -47,7 +47,8 @@ final class SpeechCore: @unchecked Sendable {
         recognizer = rec
         task = rec.recognitionTask(with: req) { result, error in
             if let r = result { onText(r.bestTranscription.formattedString, r.isFinal) }
-            if error != nil { onFail() }
+            // "No speech detected" is an answer. Any other error means that nothing listened.
+            if let e = error as NSError? { onFail(e.domain == "kAFAssistantErrorDomain" && e.code == 1110) }
         }
         node.removeTap(onBus: 0)
         node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak req, meter = self.meter] buffer, _ in
@@ -85,6 +86,7 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
     private(set) var speaking = false
     private(set) var partial = ""
     var failure: String?
+    private static let unavailable = "Speech is not available right now. Type instead."
 
     @ObservationIgnored private let core = SpeechCore()
     /// The microphone while listening, otherwise the beat of the spoken words.
@@ -135,17 +137,18 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
                     guard let self, self.generation == mine else { return }
                     self.heard(text, isFinal: isFinal)
                 }
-            }, onFail: { [weak self] in
+            }, onFail: { [weak self] silent in
                 Task { @MainActor in
                     guard let self, self.generation == mine else { return }
-                    self.finish()
+                    // After our own stop an error only means that there were no words.
+                    self.finish(broken: self.listening && !silent)
                 }
             })
             listening = true
             // Nothing said at all: give up after a while.
             armSilence(seconds: 6)
         } catch {
-            failure = "Speech is not available right now. Type instead."
+            failure = Self.unavailable
             delivered = true
             core.cancel()
             release()
@@ -172,6 +175,7 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
         silence?.cancel()
         listening = false
         partial = ""
+        failure = nil
         delivered = true
         core.cancel()
         synth.stopSpeaking(at: .immediate)
@@ -196,7 +200,7 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func finish() {
+    private func finish(broken: Bool = false) {
         silence?.cancel()
         listening = false
         core.cancel()
@@ -205,7 +209,7 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
         delivered = true
         let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
         partial = ""
-        if text.isEmpty { failure = "I didn't catch that." } else { onFinalText?(text) }
+        if text.isEmpty { failure = broken ? Self.unavailable : "I didn't catch that." } else { onFinalText?(text) }
     }
 
     /// Hands audio back to other apps once neither listening nor speaking.
@@ -216,9 +220,10 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
 
     // MARK: speaking
 
-    func speak(_ text: String, language: AppLanguage) {
+    /// False when nothing is spoken.
+    @discardableResult func speak(_ text: String, language: AppLanguage) -> Bool {
         // Changing the audio category under a live microphone would break the recognition.
-        guard !listening, !text.isEmpty else { return }
+        guard !listening, !text.isEmpty else { return false }
         synth.stopSpeaking(at: .immediate)
         let devanagari = text.unicodeScalars.contains { (0x0900...0x097F).contains($0.value) }
         let id: String
@@ -237,6 +242,7 @@ final class VoiceService: NSObject, AVSpeechSynthesizerDelegate {
         try? AVAudioSession.sharedInstance().setActive(true)
         speaking = true
         synth.speak(utterance)
+        return true
     }
 
     func stopSpeaking() { synth.stopSpeaking(at: .immediate) }

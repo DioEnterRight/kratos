@@ -43,6 +43,18 @@ final class ReadOnlyStore: SecretStore {
     func delete(_ account: String) {}
 }
 
+/// A Keychain that stops taking changes and keeps what it has.
+final class StuckStore: SecretStore {
+    var stuck = false
+    private var items: [String: Data] = [:]
+    func get(_ account: String) -> Data? { items[account] }
+    @discardableResult func set(_ data: Data, for account: String) -> Bool {
+        if !stuck { items[account] = data }
+        return !stuck
+    }
+    func delete(_ account: String) { items[account] = nil }
+}
+
 /// The PC role of KRATOS Link v1, just enough for tests.
 final class FakePC: @unchecked Sendable {
     let pairingId = "p-test"
@@ -58,6 +70,9 @@ final class FakePC: @unchecked Sendable {
     /// Answers every `hi` with an error instead of a state.
     var turnsAway = false
     var hellos = 0
+    /// Keeps the picture back while true.
+    var holdsScreen = false
+    var screensAsked = 0
 
     func accept(_ t: LinkTransport) { Task { try? await self.serve(t) } }
 
@@ -120,6 +135,8 @@ final class FakePC: @unchecked Sendable {
                 if text != "slow" { try c.send(["t": "reply", "id": m["id"] ?? 0, "text": "echo: \(text)", "ok": text != "fail"]) }
             case "cancel": cancels += 1
             case "screen":
+                screensAsked += 1
+                while holdsScreen { try await Task.sleep(nanoseconds: 10_000_000) }
                 let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 2)).image { $0.fill(CGRect(x: 0, y: 0, width: 4, height: 2)) }
                 try c.send(["t": "screen", "id": m["id"] ?? 0, "w": 4, "h": 2, "jpeg": image.jpegData(compressionQuality: 0.5)!.base64EncodedString()])
             case "did": didReceived.append(m)

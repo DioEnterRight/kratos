@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import Kratos
 
@@ -27,6 +28,49 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(m.pairBusy, "nothing pairs until the new link is confirmed")
         XCTAssertEqual(m.link.pendingPairing?.id, "other")
         m.cancelPairing()
+    }
+
+    func testALinkThatCannotBeUsedSaysSo() {
+        let m = model("unpaired")
+        m.handle(url: URL(string: "kratos://pair?v=9")!)
+        XCTAssertTrue(m.showPair)
+        XCTAssertNotNil(m.linkProblem)
+        XCTAssertNil(m.link.pendingPairing)
+        let key = B64.url(Data(repeating: 7, count: 32))
+        m.handle(url: URL(string: "kratos://pair?v=1&i=other&k=\(key)&p=1&h=10.0.0.2&n=Other")!)
+        XCTAssertNil(m.linkProblem)
+        // A broken link leaves the pairing on the screen alone.
+        m.handle(url: URL(string: "kratos://pair?v=9")!)
+        XCTAssertEqual(m.link.pendingPairing?.id, "other")
+        XCTAssertNil(m.linkProblem)
+    }
+
+    /// The pairing screen promises that links and the clipboard start switched off.
+    func testPairingSwitchesLinksAndTheClipboardOff() {
+        let m = model("idle")
+        m.settings.setAllowed("clip_get", true)
+        m.settings.setAllowed("open_url", true)
+        m.settings.setAllowed("torch", false)
+        m.link.onPaired?()
+        XCTAssertFalse(m.settings.isAllowed("clip_get"))
+        XCTAssertFalse(m.settings.isAllowed("open_url"))
+        XCTAssertFalse(m.settings.isAllowed("torch"), "what the user switched off stays off")
+        XCTAssertTrue(m.settings.isAllowed("battery"))
+    }
+
+    /// The Stop button under the PC screen comes and goes while something is being read.
+    func testThePictureKeepsItsZoomWhenItsRoomChanges() {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 400, height: 200)).image { $0.fill(CGRect(x: 0, y: 0, width: 400, height: 200)) }
+        let view = ZoomView(image: image)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
+        view.layoutIfNeeded()
+        view.zoomScale = 4
+        view.contentOffset = CGPoint(x: 600, y: 100)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 500)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.zoomScale, 4, accuracy: 0.01)
+        XCTAssertEqual(view.contentOffset.x, 600, accuracy: 2)
+        XCTAssertEqual(view.contentOffset.y, 150, accuracy: 2)
     }
 
     func testTheCoreShowsWhatHappens() {

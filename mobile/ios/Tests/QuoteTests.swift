@@ -75,6 +75,18 @@ final class QuoteTests: XCTestCase {
         mgr.stop()
     }
 
+    func testASlowAnswerIsNotCalledAMissingConnection() async {
+        let assistant = Assistant(settings: settings(key: true), link: LinkManager(store: MemoryStore()), actions: DeviceActions())
+        assistant.generate = { _, _, _ in throw URLError(.timedOut) }
+        await assistant.submit("Tell me a joke")
+        XCTAssertEqual(assistant.messages.last?.text, "Gemini took too long to answer. Try again.")
+        await assistant.submit("Summarise it", quote: Quote(trap))
+        XCTAssertEqual(assistant.messages.last?.text, "Gemini took too long to answer. Try again.")
+        assistant.generate = { _, _, _ in throw URLError(.notConnectedToInternet) }
+        await assistant.submit("Tell me another joke")
+        XCTAssertTrue(assistant.messages.last?.text.hasPrefix("No internet connection.") == true)
+    }
+
     func testGeminiReadsItWithoutToolsAndActsOnNothing() async throws {
         let assistant = Assistant(settings: settings(key: true), link: LinkManager(store: MemoryStore()), actions: DeviceActions())
         var seen: [(turns: [[String: Any]], quoting: Bool)] = []
