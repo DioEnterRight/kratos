@@ -126,7 +126,8 @@ impl DeviceBook {
 /// direction characters, at most 40 characters.
 pub fn clean_name(raw: &str) -> String {
     let shown = |c: &char| {
-        !c.is_control() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        !c.is_control()
+            && !matches!(*c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
     };
     let name: String = raw.trim().chars().filter(shown).take(40).collect();
     if name.trim().is_empty() {
@@ -182,6 +183,8 @@ mod tests {
     fn phone_names_are_safe_to_show() {
         assert_eq!(clean_name("  Pixel\n9\u{202e} "), "Pixel9");
         assert_eq!(clean_name("\u{200b}"), "Phone");
+        assert_eq!(clean_name("\u{061c}"), "Phone");
+        assert_eq!(clean_name("\u{061c}(1) Pixel"), "(1) Pixel");
         assert_eq!(clean_name(&"x".repeat(90)).len(), 40);
     }
 }

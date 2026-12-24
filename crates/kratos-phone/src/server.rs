@@ -97,8 +97,8 @@ pub struct Shot {
 /// the network thread. There is deliberately no way to confirm an action,
 /// release a hard stop or change a setting.
 pub trait LinkHost: Send + Sync + 'static {
-    /// `connected` turns false once the phone has left or was removed: work
-    /// that has not started yet must then not start.
+    /// `connected` turns false once the phone has left, was removed or sent a
+    /// stop after this: work that has not started yet must then not start.
     fn ask(&self, phone: &Device, text: &str, connected: &dyn Fn() -> bool) -> AskReply;
     fn cancel(&self, phone: &Device);
     fn hard_stop(&self, phone: &Device);
@@ -213,6 +213,8 @@ struct Shared {
     gate: Mutex<Gate>,
     /// Request slots by device id: reconnecting does not buy more.
     slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Stops each phone has asked for, by device id.
+    stops: Mutex<HashMap<String, Arc<AtomicU64>>>,
     /// Stop, hard stop and hello run here, on their own thread.
     control: std_mpsc::SyncSender<Job>,
     pending: Mutex<HashSet<(String, Control)>>,
@@ -233,6 +235,10 @@ impl Shared {
 
     fn slots(&self, id: &str) -> Arc<Semaphore> {
         lock(&self.slots).entry(id.to_string()).or_insert_with(|| Arc::new(Semaphore::new(MAX_REQUESTS))).clone()
+    }
+
+    fn stops(&self, id: &str) -> Arc<AtomicU64> {
+        lock(&self.stops).entry(id.to_string()).or_default().clone()
     }
 
     /// Queue work that may not be dropped (stopping what a lost phone ran):
@@ -313,6 +319,7 @@ impl LinkServer {
             live: Mutex::default(),
             gate: Mutex::default(),
             slots: Mutex::default(),
+            stops: Mutex::default(),
             control,
             pending: Mutex::default(),
             serial: AtomicU64::new(1),
@@ -382,6 +389,7 @@ impl LinkServer {
         let removed = self.shared.book.remove(id)?;
         if let Some(device) = device.filter(|_| removed) {
             lock(&self.shared.slots).remove(id);
+            lock(&self.shared.stops).remove(id);
             let host = self.shared.host.clone();
             self.shared.must_run(move || host.gone(&device));
         }
@@ -696,6 +704,7 @@ async fn serve(mut session: Session, id: &str, shared: &Arc<Shared>) {
         serial,
         tx,
         requests: shared.slots(id),
+        stops: shared.stops(id),
         calls: BTreeMap::new(),
         next_call: 1,
         sent: None,
@@ -761,6 +770,9 @@ struct Phone {
     serial: u64,
     tx: mpsc::Sender<Out>,
     requests: Arc<Semaphore>,
+    /// Counted here, on the network thread, in the order the frames came: the
+    /// stop itself runs elsewhere and may overtake the `ask` before it.
+    stops: Arc<AtomicU64>,
     /// `do` calls waiting for their `did`.
     calls: BTreeMap<u64, std_mpsc::Sender<Did>>,
     next_call: u64,
@@ -842,12 +854,14 @@ impl Phone {
     async fn take(&mut self, message: PhoneMessage, session: &mut Session) -> Result<(), Gone> {
         match message {
             PhoneMessage::Ping => session.send(&PcMessage::Pong).await,
-            // once per connection: it writes to the vault
-            PhoneMessage::Hi { .. } if self.greeted => Ok(()),
             PhoneMessage::Hi { name, platform, can, .. } => {
-                self.greeted = true;
+                // sent again whenever the owner changes what the PC may do there
                 if let Some(live) = lock(&self.shared.live).get_mut(&self.id).filter(|l| l.serial == self.serial) {
                     live.can = Some(can.into_iter().filter(|op| crate::PHONE_OPS.contains(&op.as_str())).collect());
+                }
+                // the rest once per connection: it writes to the vault
+                if std::mem::replace(&mut self.greeted, true) {
+                    return Ok(());
                 }
                 let book = self.shared.book.clone();
                 self.then_state(Control::Hi, move |host, device| {
@@ -859,10 +873,12 @@ impl Phone {
                 Ok(())
             }
             PhoneMessage::Cancel => {
+                self.stops.fetch_add(1, Ordering::SeqCst);
                 self.then_state(Control::Cancel, |host, device| host.cancel(device));
                 Ok(())
             }
             PhoneMessage::HardStop => {
+                self.stops.fetch_add(1, Ordering::SeqCst);
                 self.then_state(Control::HardStop, |host, device| host.hard_stop(device));
                 Ok(())
             }
@@ -871,9 +887,13 @@ impl Phone {
             }
             PhoneMessage::Ask { id, text } => {
                 let urgent = self.shared.host.urgent(&text);
-                let (shared, phone) = (self.shared.clone(), self.id.clone());
+                if urgent {
+                    self.stops.fetch_add(1, Ordering::SeqCst);
+                }
+                let (shared, phone, stops) = (self.shared.clone(), self.id.clone(), self.stops.clone());
+                let asked_at = stops.load(Ordering::SeqCst);
                 let answer = move |host: &dyn LinkHost, device: &Device| {
-                    let connected = || lock(&shared.live).contains_key(&phone);
+                    let connected = || stops.load(Ordering::SeqCst) == asked_at && lock(&shared.live).contains_key(&phone);
                     let AskReply { text, ok } = host.ask(device, &text, &connected);
                     PcMessage::Reply { id, text, ok }
                 };
@@ -973,6 +993,82 @@ impl Phone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A PC whose asks begin only after a stop has been carried out.
+    #[derive(Default)]
+    struct Pc {
+        stopped: Mutex<bool>,
+        wake: std::sync::Condvar,
+        still_wanted: Mutex<Vec<bool>>,
+    }
+
+    impl LinkHost for Pc {
+        fn ask(&self, _: &Device, text: &str, connected: &dyn Fn() -> bool) -> AskReply {
+            let stopped = lock(&self.stopped);
+            drop(self.wake.wait_timeout_while(stopped, Duration::from_secs(5), |s| !*s).unwrap());
+            lock(&self.still_wanted).push(connected());
+            AskReply { text: text.into(), ok: true }
+        }
+        fn cancel(&self, _: &Device) {
+            *lock(&self.stopped) = true;
+            self.wake.notify_all();
+        }
+        fn hard_stop(&self, _: &Device) {}
+        fn state(&self) -> State {
+            State::default()
+        }
+        fn screen(&self, _: &Device) -> Option<Result<Shot, String>> {
+            None
+        }
+        fn clip_get(&self, _: &Device) -> Option<Result<String, String>> {
+            None
+        }
+        fn clip_set(&self, _: &Device, _: &str) -> Option<Result<(), String>> {
+            None
+        }
+    }
+
+    fn connected_phone(can: &[&str]) -> (Arc<Pc>, LinkServer, crate::client::Client) {
+        let pc = Arc::new(Pc::default());
+        let book = Arc::new(DeviceBook::new(Arc::new(crate::store::MemoryStore::default())));
+        let limits = Limits { loopback_hosts: true, ..Limits::default() };
+        let server = LinkServer::start(([127, 0, 0, 1], 0).into(), "My PC", pc.clone(), book, limits).unwrap();
+        let link = server.begin_pairing(&["127.0.0.1".into()], PAIRING_TTL).unwrap().link;
+        let (id, key) = crate::client::Client::pair(server.addr(), &link, "Pixel 9").unwrap();
+        let mut phone = crate::client::Client::hello(server.addr(), &id, &key, can).unwrap();
+        phone.recv_until(|m| matches!(m, PcMessage::State(_))).unwrap();
+        (pc, server, phone)
+    }
+
+    #[test]
+    fn a_stop_that_overtakes_an_ask_still_stops_it() {
+        let (pc, _server, mut phone) = connected_phone(&[]);
+        let reply = |m: &PcMessage| matches!(m, PcMessage::Reply { .. });
+        phone.send(&PhoneMessage::Ask { id: 1, text: "delete the report".into() }).unwrap();
+        phone.send(&PhoneMessage::Cancel).unwrap();
+        phone.recv_until(reply).unwrap();
+        assert_eq!(*lock(&pc.still_wanted), [false], "stopped before it began");
+        phone.send(&PhoneMessage::Ask { id: 2, text: "open chrome".into() }).unwrap();
+        phone.recv_until(reply).unwrap();
+        assert_eq!(*lock(&pc.still_wanted), [false, true], "what comes after a stop runs");
+    }
+
+    #[test]
+    fn abilities_changed_over_an_open_link_count_at_once() {
+        let op = crate::PHONE_OPS[0];
+        let (_pc, server, mut phone) = connected_phone(&[]);
+        let call = || server.call(None, op, Value::Null, Duration::ZERO, &|| false);
+        assert_eq!(call(), Err(CallError::Unsupported));
+        let mut hi = |can: Vec<String>| {
+            phone.send(&PhoneMessage::Hi { name: "Pixel 9".into(), platform: "android".into(), app: "test".into(), can }).unwrap();
+            phone.send(&PhoneMessage::Ping).unwrap();
+            phone.recv_until(|m| matches!(m, PcMessage::Pong)).unwrap();
+        };
+        hi(vec![op.into(), "no_such_op".into()]);
+        assert_eq!(call(), Err(CallError::Timeout), "it is asked now");
+        hi(Vec::new());
+        assert_eq!(call(), Err(CallError::Unsupported), "and switched off again");
+    }
 
     #[test]
     fn only_this_network_may_connect() {
