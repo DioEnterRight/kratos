@@ -16,22 +16,42 @@ pub struct SseParser {
     buf: Vec<u8>,
     event: String,
     data: Vec<String>,
+    /// Bytes of `buf` that hold no line end.
+    scanned: usize,
+    /// Bytes in `data`.
+    held: usize,
+    overflowed: bool,
     id: Option<String>,
 }
 
-/// Longest line accepted (a runaway stream cannot grow memory without bound).
-const MAX_LINE: usize = 8 * 1024 * 1024;
+/// Largest event accepted, finished or not (a runaway stream cannot grow
+/// memory without bound).
+const MAX_EVENT: usize = 8 * 1024 * 1024;
 
 impl SseParser {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// True once an event was larger than this parser accepts. The stream
+    /// is of no use from there on: nothing more comes out of it.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    fn overflow(&mut self) {
+        *self = Self { overflowed: true, ..Self::default() };
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+        if self.overflowed {
+            return out;
+        }
+        self.buf.extend_from_slice(bytes);
+        while let Some(pos) = self.buf[self.scanned..].iter().position(|b| *b == b'\n').map(|p| p + self.scanned) {
             let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+            self.scanned = 0;
             line.pop();
             if line.last() == Some(&b'\r') {
                 line.pop();
@@ -40,9 +60,14 @@ impl SseParser {
             if let Some(ev) = self.line(&line) {
                 out.push(ev);
             }
+            if self.held > MAX_EVENT {
+                self.overflow();
+                return out;
+            }
         }
-        if self.buf.len() > MAX_LINE {
-            self.buf.clear();
+        self.scanned = self.buf.len();
+        if self.buf.len() + self.held > MAX_EVENT {
+            self.overflow();
         }
         out
     }
@@ -50,6 +75,7 @@ impl SseParser {
     /// Flush at end of stream (a final event without a blank line).
     pub fn finish(&mut self) -> Option<SseEvent> {
         if !self.buf.is_empty() {
+            self.scanned = 0;
             let line = String::from_utf8_lossy(&std::mem::take(&mut self.buf)).trim_end_matches('\r').to_string();
             if let Some(ev) = self.line(&line) {
                 return Some(ev);
@@ -59,6 +85,7 @@ impl SseParser {
     }
 
     fn dispatch(&mut self) -> Option<SseEvent> {
+        self.held = 0;
         if self.data.is_empty() {
             self.event.clear();
             return None;
@@ -81,7 +108,10 @@ impl SseParser {
         };
         match field {
             "event" => self.event = value.to_string(),
-            "data" => self.data.push(value.to_string()),
+            "data" => {
+                self.held += value.len() + 1;
+                self.data.push(value.to_string());
+            }
             "id" => self.id = Some(value.to_string()),
             _ => {}
         }
@@ -107,5 +137,34 @@ mod tests {
         assert!(p.feed(b"data: tail").is_empty());
         assert_eq!(p.finish().unwrap().data, "tail");
         assert!(p.finish().is_none());
+    }
+
+    #[test]
+    fn an_oversized_event_is_reported_not_cut() {
+        let chunk = vec![b'x'; 1024 * 1024];
+        // One endless line.
+        let mut p = SseParser::new();
+        assert_eq!(p.feed(b"data: first\n\ndata: ").len(), 1);
+        for _ in 0..8 {
+            assert!(p.feed(&chunk).is_empty());
+        }
+        assert!(p.overflowed());
+        assert!(p.feed(b"\n\ndata: rest\n\n").is_empty() && p.finish().is_none(), "the rest is not taken for a new event");
+        // Endless `data:` lines without a blank line.
+        let mut p = SseParser::new();
+        for _ in 0..9 {
+            p.feed(b"data: ");
+            p.feed(&chunk);
+            p.feed(b"\n");
+        }
+        assert!(p.overflowed());
+        // Many events that are fine one by one.
+        let mut p = SseParser::new();
+        for _ in 0..9 {
+            p.feed(b"data: ");
+            p.feed(&chunk);
+            assert_eq!(p.feed(b"\n\n").len(), 1);
+        }
+        assert!(!p.overflowed());
     }
 }

@@ -1,8 +1,9 @@
 //! Windows Job Objects.
 //!
-//! * A process-wide kill-on-close job: every stdio MCP server joins it, so
-//!   when KRATOS exits (or crashes) Windows ends the servers too ([`adopt`]).
-//! * [`RunJob`]: one job per supervised command run. A timeout or a cancel
+//! * A process-wide kill-on-close job ([`adopt`]): when KRATOS exits (or
+//!   crashes) Windows ends its members too. For stdio MCP servers that could
+//!   not get a job of their own.
+//! * [`RunJob`]: one job per supervised command run or MCP server. A timeout or a cancel
 //!   ends the whole tree at once (grandchildren included, even ones whose
 //!   parent already exited); a normal exit lets detached programs live on.
 //! * [`cancel_pipe_io`]: cancels a reader thread's pending pipe read (a
@@ -123,6 +124,28 @@ impl RunJob {
         }
     }
 
+    /// How many processes are in the job right now.
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> u32 {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        // SAFETY: an all-zero JOBOBJECT_BASIC_ACCOUNTING_INFORMATION is a valid value.
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `handle` is our live job handle; the pointer and size describe `info`; the returned length is not wanted.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(ok != 0, "{}", std::io::Error::last_os_error());
+        info.ActiveProcesses
+    }
+
     /// Normal exit: let programs the command started on purpose (`start
     /// notepad`) outlive the run, then close the job.
     pub fn release(self) {
@@ -171,7 +194,11 @@ mod tests {
             .spawn()
             .unwrap();
         assert!(job.adopt(&child));
-        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        while job.active() < 2 && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(job.active() >= 2, "the grandchild is in the job too");
         let pid = child.id();
         job.terminate();
         let start = Instant::now();
@@ -180,6 +207,10 @@ mod tests {
         }
         assert!(child.try_wait().unwrap().is_some(), "the child ended");
         assert!(!alive(pid));
+        while job.active() > 0 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(job.active(), 0, "the grandchild ended with it");
     }
 
     #[test]

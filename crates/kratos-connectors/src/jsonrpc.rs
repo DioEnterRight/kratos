@@ -79,7 +79,8 @@ fn decode_one(v: Value) -> CResult<Incoming> {
                 .as_u64()
                 .or_else(|| id.as_str().and_then(|s| s.parse().ok()))
                 .ok_or_else(|| ConnError::Protocol(format!("unexpected response id {id}")))?;
-            let result = match (map.remove("result"), map.remove("error")) {
+            // Some servers always send both fields: `"error": null` is no error.
+            let result = match (map.remove("result"), map.remove("error").filter(|e| !e.is_null())) {
                 (_, Some(err)) => Err(RpcError {
                     code: err.get("code").and_then(Value::as_i64).unwrap_or(-32603),
                     message: err.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string(),
@@ -93,7 +94,8 @@ fn decode_one(v: Value) -> CResult<Incoming> {
     }
 }
 
-/// Decode one frame (an object or a batch array).
+/// Decode one frame (an object or a batch array). A bad item of a batch is
+/// left out; the frame fails only when nothing in it could be read.
 pub fn decode(text: &str) -> CResult<Vec<Incoming>> {
     let text = text.trim();
     if text.is_empty() {
@@ -101,7 +103,23 @@ pub fn decode(text: &str) -> CResult<Vec<Incoming>> {
     }
     let v: Value = serde_json::from_str(text).map_err(|e| ConnError::Protocol(format!("invalid JSON from server: {e}")))?;
     match v {
-        Value::Array(items) => items.into_iter().map(decode_one).collect(),
+        Value::Array(items) => {
+            let mut good = Vec::with_capacity(items.len());
+            let mut bad = None;
+            for item in items {
+                match decode_one(item) {
+                    Ok(msg) => good.push(msg),
+                    Err(e) => {
+                        tracing::debug!("mcp: left out one item of a batch ({e})");
+                        bad = Some(e);
+                    }
+                }
+            }
+            match bad {
+                Some(e) if good.is_empty() => Err(e),
+                _ => Ok(good),
+            }
+        }
         other => Ok(vec![decode_one(other)?]),
     }
 }
@@ -136,6 +154,11 @@ mod tests {
         assert!(decode("{not json").is_err());
         assert!(decode(r#"{"id":1,"result":{}}"#).is_err(), "jsonrpc 2.0 tag is required");
         assert!(decode(r#"{"jsonrpc":"2.0"}"#).is_err());
+        let both = decode(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true},"error":null}"#).unwrap();
+        assert_eq!(both, vec![Incoming::Response { id: 1, result: Ok(json!({"ok": true})) }]);
+        let mixed = decode(r#"[{"jsonrpc":"2.0","id":null,"error":{"code":1}},{"jsonrpc":"2.0","id":5,"result":7}]"#).unwrap();
+        assert_eq!(mixed, vec![Incoming::Response { id: 5, result: Ok(json!(7)) }], "one bad item does not cost the others");
+        assert!(decode(r#"[{"jsonrpc":"2.0","id":null}]"#).is_err() && decode("[]").unwrap().is_empty());
         let resp = response(&json!("srv-1"), json!({}));
         assert_eq!(resp["id"], "srv-1");
         assert_eq!(error_response(&json!(9), -32601, "x")["error"]["code"], -32601);

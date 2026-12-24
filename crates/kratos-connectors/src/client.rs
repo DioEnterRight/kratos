@@ -199,19 +199,23 @@ impl McpClient {
         self.transport()?.send(&jsonrpc::notification(method, params))
     }
 
-    /// Send a request and wait for its response.
+    /// Send a request and wait for its response. `timeout` counts from here,
+    /// sending included.
     pub fn request(&self, method: &str, params: Value, timeout: Duration, cancel: Option<&AtomicBool>) -> CResult<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
+        self.inner.pending.lock().map_err(|_| ConnError::Transport("client lock poisoned".into()))?.insert(id, tx);
+        // Looked at after the insert: a connection that ends from here on
+        // wakes this call, one that ended before is seen now.
         if let Some(reason) = self.inner.closed.lock().ok().and_then(|c| c.clone()) {
+            self.forget(id);
             return Err(ConnError::Transport(format!("server connection closed: {reason}")));
         }
-        self.inner.pending.lock().map_err(|_| ConnError::Transport("client lock poisoned".into()))?.insert(id, tx);
         if let Err(e) = self.transport()?.send(&jsonrpc::request(id, method, params)) {
             self.forget(id);
             return Err(e);
         }
-        let deadline = Instant::now() + timeout;
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(v)) => return Ok(v),
