@@ -171,7 +171,23 @@ const PROCESS_IMAGES: &[(&str, &str)] = &[
     ("com.epicgames.launcher:", "EpicGamesLauncher.exe"),
     ("wt", "WindowsTerminal.exe"),
     ("ms-screenclip:", "SnippingTool.exe"),
+    ("github", "GitHubDesktop.exe"),
+    ("unity hub", "Unity Hub.exe"),
 ];
+
+/// Windows programs that show the windows of other apps: `(host, the apps it
+/// shows)`, both as lower-case image stems.
+const WINDOW_HOSTS: &[(&str, &[&str])] = &[
+    ("applicationframehost", &["calculatorapp", "systemsettings", "photos", "time", "winstore.app", "windowscamera"]),
+    ("windowsterminal", &["cmd", "powershell", "pwsh"]),
+    ("explorer", &["control"]),
+];
+
+/// Whether windows of the app `image` can belong to the process `host`
+/// (lower-case image stems).
+pub fn hosted_by(image: &str, host: &str) -> bool {
+    WINDOW_HOSTS.iter().any(|(h, apps)| *h == host && apps.contains(&image))
+}
 
 /// The process image a spoken app name runs as ("vs code" → `code.exe`).
 pub fn process_image(name: &str) -> String {
@@ -357,6 +373,8 @@ mod tests {
         assert_eq!(process_image("calculator"), "CalculatorApp.exe");
         assert_eq!(process_image("spotify"), "Spotify.exe");
         assert_eq!(process_image("chrome.exe"), "chrome.exe");
+        assert_eq!(process_image("github desktop"), "GitHubDesktop.exe");
+        assert_eq!(process_image("unity hub"), "Unity Hub.exe");
         assert!(knows_process_image("Google Chrome") && knows_process_image("chrome.exe"));
         assert!(knows_process_image("calc"), "the image table counts");
         assert!(!knows_process_image("some unknown tool"), "a guessed image is not proof");

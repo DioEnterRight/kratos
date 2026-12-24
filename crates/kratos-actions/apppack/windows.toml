@@ -16,7 +16,7 @@ actions = [
   { id = "snap_left", label = "Snap window left", keys = "win+left", say = ["snap left", "snap the window left", "window left"] },
   { id = "snap_right", label = "Snap window right", keys = "win+right", say = ["snap right", "snap the window right", "window right"] },
   { id = "maximize_window", label = "Maximize the window", keys = "win+up", say = ["maximize this window", "maximize window"] },
-  { id = "minimize_window", label = "Minimize or restore down the window", keys = "win+down", say = ["minimize this window", "minimize window"] },
+  { id = "minimize_window", label = "Minimize or restore down the window", keys = "win+down" },
   { id = "stretch_vertical", label = "Stretch window to the top and bottom", keys = "win+shift+up" },
   { id = "move_monitor_left", label = "Move window to the left monitor", keys = "win+shift+left", say = ["move window to the left screen"] },
   { id = "move_monitor_right", label = "Move window to the right monitor", keys = "win+shift+right", say = ["move window to the right screen", "move to other monitor"] },
@@ -45,7 +45,7 @@ actions = [
   { id = "start_menu", label = "Open the Start menu", keys = "win", say = ["start menu", "open start"] },
   { id = "project", label = "Choose a presentation display mode", keys = "win+p", say = ["project screen", "second screen mode", "duplicate display"] },
   { id = "cast", label = "Cast to a wireless display", keys = "win+k", say = ["cast my screen", "cast screen"] },
-  { id = "accessibility", label = "Open accessibility quick settings", keys = "win+u" },
+  { id = "accessibility", label = "Open Accessibility settings", keys = "win+u" },
   { id = "narrator", label = "Turn Narrator on or off", keys = "win+ctrl+enter" },
   { id = "magnifier_on", label = "Turn on Magnifier and zoom in", keys = "win+plus", say = ["magnifier", "zoom the screen"] },
   { id = "magnifier_out", label = "Zoom out with Magnifier", keys = "win+minus" },
@@ -201,7 +201,8 @@ kind = "desktop"
 launch = ["calc"]
 aumid = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
 exe = ["CalculatorApp.exe", "ApplicationFrameHost.exe"]
-title = ["Calculator"]
+# the window sits in a shared host process, so its name in the display language has to match
+title = ["Calculator", "Rechner", "Calculadora", "Calculatrice", "Calcolatrice", "Rekenmachine", "Kalkulator", "Kalkylatorn", "Lommeregner", "Laskin", "Hesap Makinesi", "Калькулятор", "कैलकुलेटर", "ক্যালকুলেটর", "電卓", "计算器", "小算盤", "계산기"]
 actions = [
   { id = "calculate", label = "Calculate an expression", text = "{expr}=", say = ["calculate"] },
   { id = "standard", label = "Standard mode", keys = "alt+1" },
@@ -265,7 +266,6 @@ kind = "desktop"
 launch = ["shell:AppsFolder\\Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"]
 aumid = "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"
 exe = ["Microsoft.Media.Player.exe"]
-title = ["Media Player"]
 actions = [
   { id = "play_pause", label = "Play or pause", keys = "ctrl+p" },
   { id = "next_track", label = "Next track", keys = "ctrl+f" },
@@ -285,7 +285,6 @@ kind = "store"
 launch = ["ms-photos:"]
 aumid = "Microsoft.Windows.Photos_8wekyb3d8bbwe!App"
 exe = ["Photos.exe"]
-title = ["Photos"]
 actions = [
   { id = "next", label = "Next photo", keys = "right", say = ["next photo"] },
   { id = "previous", label = "Previous photo", keys = "left", say = ["previous photo"] },

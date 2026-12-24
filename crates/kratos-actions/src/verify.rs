@@ -38,6 +38,10 @@ fn stem(image: &str) -> String {
 impl WindowExpect {
     /// Expectation for a spoken app name or path.
     pub fn for_app(name: &str) -> Self {
+        // a management console file is shown by mmc.exe
+        if name.trim().to_ascii_lowercase().ends_with(".msc") {
+            return Self { images: vec!["mmc".into()], words: Vec::new(), strict: true };
+        }
         let mut images = vec![stem(&apps::process_image(name))];
         if let Some(target) = apps::alias_for(name) {
             if target.to_ascii_lowercase().ends_with(".exe") {
@@ -46,6 +50,10 @@ impl WindowExpect {
         }
         images.retain(|s| !s.is_empty());
         images.dedup();
+        // control.exe started by its path hands an applet to one of these and ends
+        if images[..] == ["control"] && name.contains(['\\', '/']) {
+            images.extend(["explorer".into(), "rundll32".into()]);
+        }
         let pretty = apps::display_name(name).to_lowercase();
         let mut words: Vec<String> =
             pretty.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3 && !NOISE.contains(w)).map(str::to_string).collect();
@@ -55,17 +63,23 @@ impl WindowExpect {
 
     /// Whether a window of process `image` titled `title` is the app. When
     /// the executable is known for sure only that process counts: an Edge
-    /// window on a "Download Chrome" page is not Chrome. Title words are the
-    /// fallback for apps whose executable is only guessed (Store apps).
+    /// window on a "Download Chrome" page is not Chrome. A window shown by a
+    /// shared host counts when its title names the app. Title words alone are
+    /// the fallback for apps whose executable is only guessed (Store apps).
     pub fn matches(&self, image: &str, title: &str) -> bool {
         let image = stem(image);
         if !image.is_empty() && self.images.contains(&image) {
             return true;
         }
-        if self.strict {
-            return false;
-        }
         let title = title.to_lowercase();
+        if self.strict {
+            // Calculator's window belongs to a shared host, a console's to the terminal: there the title decides.
+            return self.images.iter().any(|app| {
+                apps::hosted_by(app, &image)
+                    && (title.contains(&format!("{app}.exe"))
+                        || (!self.words.is_empty() && self.words.iter().all(|w| title.contains(w.as_str()))))
+            });
+        }
         !title.is_empty() && self.words.iter().any(|w| title.contains(w.as_str()))
     }
 }
@@ -184,6 +198,33 @@ mod tests {
         assert_eq!(opening_line("chrome"), format!("Opening {}…", apps::display_name("chrome")));
         assert!(!e.matches("notepad.exe", "Untitled - Notepad"));
         assert!(!WindowExpect::for_app("notepad").matches("explorer.exe", ""));
+    }
+
+    #[test]
+    fn apps_shown_by_a_host_process_are_recognised_by_their_title() {
+        for (app, host, title) in [
+            ("calculator", "ApplicationFrameHost.exe", "Calculator"),
+            ("settings", "ApplicationFrameHost.exe", "Settings"),
+            ("command prompt", "WindowsTerminal.exe", "Command Prompt"),
+            ("cmd", "WindowsTerminal.exe", "C:\\WINDOWS\\system32\\cmd.exe"),
+            ("powershell", "WindowsTerminal.exe", "Windows PowerShell"),
+            ("control panel", "explorer.exe", "All Control Panel Items"),
+            ("github desktop", "GitHubDesktop.exe", "GitHub Desktop"),
+            ("unity hub", "Unity Hub.exe", "Unity Hub 3.8"),
+            ("C:\\Windows\\System32\\devmgmt.msc", "mmc.exe", "Device Manager"),
+            ("C:\\Windows\\System32\\control.exe", "rundll32.exe", "Mouse Properties"),
+        ] {
+            assert!(WindowExpect::for_app(app).matches(host, title), "{app} in {host}");
+        }
+        for (app, host, title) in [
+            ("calculator", "ApplicationFrameHost.exe", "Settings"),
+            ("command prompt", "WindowsTerminal.exe", "Windows PowerShell"),
+            ("command prompt", "chrome.exe", "How to use the command prompt"),
+            ("control panel", "explorer.exe", "Downloads"),
+            ("chrome", "ApplicationFrameHost.exe", "Chrome"),
+        ] {
+            assert!(!WindowExpect::for_app(app).matches(host, title), "{app} is not {title} in {host}");
+        }
     }
 
     #[test]

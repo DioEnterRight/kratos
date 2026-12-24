@@ -11,7 +11,7 @@
 //!   `{name?}` optional ones and `{name=default}` ones with a default;
 //! - `uri` — a URI / shell target (`ms-settings:bluetooth`, `shell:Downloads`,
 //!   `spotify:search:{q}`) handed to `ShellExecute`;
-//! - `run` + `args` — a program with arguments (`control.exe /name …`);
+//! - `run` + `args` — a program with arguments (`%SystemRoot%\System32\control.exe /name …`);
 //! - `keys` — one key chord (`"ctrl+shift+n"`) or a sequence of chords
 //!   (`["ctrl+k", "ctrl+s"]`), sent only to the app's own window;
 //! - `text` — text typed into the app's window (`"{expr}="` for Calculator).
@@ -270,8 +270,10 @@ impl Pack {
     /// An app by id, alias or display name (case and filler words ignored).
     pub fn app(&self, name: &str) -> Option<&AppProfile> {
         let n = norm_phrase(name);
-        let n = n.trim_start_matches("the ").trim_end_matches(" app").trim_end_matches(" website").trim_end_matches(" site").trim();
-        self.by_name.get(n).or_else(|| self.by_name.get(&norm_id(n))).map(|&i| &self.apps[i])
+        let full = n.trim_start_matches("the ").trim();
+        // "phone app" is a name of its own; "spotify app" is Spotify
+        let short = full.trim_end_matches(" app").trim_end_matches(" website").trim_end_matches(" site").trim();
+        [full, short].iter().find_map(|n| self.by_name.get(*n).or_else(|| self.by_name.get(&norm_id(n)))).map(|&i| &self.apps[i])
     }
 
     /// Apps that define an action with this id.
@@ -295,7 +297,7 @@ impl Pack {
 }
 
 /// The embedded pack, parsed once. Invalid pack data is a build defect
-/// caught by the unit tests; at runtime a broken entry is skipped (and
+/// caught by the unit tests; at runtime a broken action is skipped (and
 /// logged) rather than taking the assistant down.
 pub fn pack() -> &'static Pack {
     static PACK: OnceLock<Pack> = OnceLock::new();
@@ -537,8 +539,11 @@ fn sample_params(template: &str) -> BTreeMap<String, String> {
     placeholders(template).unwrap_or_default().into_iter().map(|p| (p.name, "kratos test".to_string())).collect()
 }
 
+/// `None` when anything about the action is wrong: half an action (a key
+/// sequence without its unknown chord) must never run.
 fn convert_action(app: &RawApp, a: &RawAction, errors: &mut Vec<String>) -> Option<AppAction> {
     let at = format!("{}.{}", app.id, a.id);
+    let known = errors.len();
     if !valid_id(&a.id) {
         errors.push(format!("{at}: action id must be lower_snake_case"));
     }
@@ -586,7 +591,8 @@ fn convert_action(app: &RawApp, a: &RawAction, errors: &mut Vec<String>) -> Opti
         if run.trim().is_empty() {
             errors.push(format!("{at}: empty program"));
         }
-        Step::Run { program: run.clone(), args: a.args.clone() }
+        // the full path of a Windows program: a bare `control.exe` counts as an unknown one
+        Step::Run { program: crate::host::expand_env(run), args: a.args.clone() }
     } else if let Some(keys) = &a.keys {
         let seq: Vec<String> = match keys {
             RawKeys::One(k) => vec![k.clone()],
@@ -619,6 +625,9 @@ fn convert_action(app: &RawApp, a: &RawAction, errors: &mut Vec<String>) -> Opti
         }
         Step::Text(text)
     };
+    if errors.len() > known {
+        return None;
+    }
     Some(AppAction {
         id: a.id.clone(),
         label: a.label.trim().to_string(),
@@ -637,8 +646,9 @@ impl RawApp {
     }
 }
 
-/// Parse and validate pack files. Returns the pack (valid entries only) and
-/// every problem found; the tests require the embedded pack to have none.
+/// Parse and validate pack files. Returns the pack (without actions that have
+/// a problem) and every problem found; the tests require the embedded pack to
+/// have none.
 pub fn build(files: &[(&str, &str)]) -> (Pack, Vec<String>) {
     let mut errors = Vec::new();
     let mut raws: Vec<RawApp> = Vec::new();
@@ -849,7 +859,7 @@ name = "Demo"
 aliases = ["demo"]
 kind = "desktop"
 actions = [
-  { id = "a", label = "A", keys = "ctrl+banana" },
+  { id = "a", label = "A", keys = ["ctrl+k", "ctrl+banana"] },
   { id = "a", label = "dup", keys = "ctrl+a" },
   { id = "b", label = "B", url = "ftp://nope/{q}" },
   { id = "c", label = "C", uri = "ms-settings:Bad Page" },
@@ -862,7 +872,8 @@ name = "Demo 2"
 aliases = ["demo"]
 kind = "site"
 "#;
-        let (_, errors) = build(&[("bad.toml", bad)]);
+        let (pack, errors) = build(&[("bad.toml", bad)]);
+        assert!(pack.apps[0].actions.is_empty(), "a broken action never runs, not even half of it");
         let all = errors.join("\n");
         for needle in [
             "unknown key `banana`",
@@ -875,6 +886,42 @@ kind = "site"
             "window matcher",
         ] {
             assert!(all.contains(needle), "missing `{needle}` in:\n{all}");
+        }
+    }
+
+    #[test]
+    fn every_alias_finds_its_own_app() {
+        let p = pack();
+        for app in &p.apps {
+            for alias in &app.aliases {
+                assert_eq!(p.app(alias).map(|a| a.id.as_str()), Some(app.id.as_str()), "alias `{alias}`");
+            }
+        }
+        assert_eq!(p.app("spotify app").unwrap().id, "spotify");
+    }
+
+    #[test]
+    fn a_word_that_asks_for_one_state_is_never_a_toggle() {
+        for app in ["zoom", "discord", "teams"] {
+            let mute = pack().app(app).unwrap().action("toggle_mute").unwrap();
+            assert!(mute.say.iter().all(|s| s.starts_with("toggle ")), "{app}: {:?}", mute.say);
+        }
+    }
+
+    #[test]
+    fn windows_tools_are_named_by_their_full_path() {
+        for app in &pack().apps {
+            for act in &app.actions {
+                let targets = match &act.step {
+                    Step::Launch { targets, .. } => targets.clone(),
+                    Step::Run { program, .. } => vec![program.clone()],
+                    _ => continue,
+                };
+                for t in targets {
+                    let bare = [".msc", ".exe", ".cpl"].iter().any(|e| t.ends_with(e)) && !t.contains('\\');
+                    assert!(!bare, "{}.{}: `{t}` would ask as an unknown program", app.id, act.id);
+                }
+            }
         }
     }
 

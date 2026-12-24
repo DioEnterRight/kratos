@@ -62,8 +62,8 @@ launch = ["discord:"]
 exe = ["Discord.exe"]
 actions = [
   { id = "quick_switcher", label = "Quick switcher", keys = "ctrl+k" },
-  { id = "toggle_mute", label = "Toggle mute", keys = "ctrl+shift+m", say = ["mute discord", "unmute discord"] },
-  { id = "toggle_deafen", label = "Toggle deafen", keys = "ctrl+shift+d", say = ["deafen discord"] },
+  { id = "toggle_mute", label = "Toggle mute", keys = "ctrl+shift+m", say = ["toggle discord mute"] },
+  { id = "toggle_deafen", label = "Toggle deafen", keys = "ctrl+shift+d", say = ["toggle discord deafen"] },
   { id = "shortcuts", label = "Show keyboard shortcuts", keys = "ctrl+slash" },
   { id = "prev_channel", label = "Previous channel", keys = "alt+up" },
   { id = "next_channel", label = "Next channel", keys = "alt+down" },
@@ -98,7 +98,7 @@ kind = "desktop"
 launch = ["zoom"]
 exe = ["Zoom.exe"]
 actions = [
-  { id = "toggle_mute", label = "Mute or unmute my audio", keys = "alt+a", say = ["mute me in zoom", "unmute me in zoom"] },
+  { id = "toggle_mute", label = "Mute or unmute my audio", keys = "alt+a", say = ["toggle zoom mute"] },
   { id = "toggle_video", label = "Start or stop my video", keys = "alt+v" },
   { id = "share_screen", label = "Start or stop screen sharing", keys = "alt+s" },
   { id = "record", label = "Start or stop local recording", keys = "alt+r" },
@@ -106,7 +106,7 @@ actions = [
   { id = "participants", label = "Show or hide participants", keys = "alt+u" },
   { id = "raise_hand", label = "Raise or lower my hand", keys = "alt+y" },
   { id = "fullscreen", label = "Toggle full screen", keys = "alt+f" },
-  { id = "leave_call", label = "End or leave the meeting", keys = "alt+q", confirm = "Ends or leaves the Zoom meeting." },
+  { id = "leave_call", label = "End or leave the meeting", keys = "alt+q", say = ["leave the meeting"], confirm = "Ends or leaves the Zoom meeting." },
 ]
 
 [[app]]
@@ -184,6 +184,7 @@ name = "GIMP"
 aliases = ["gimp"]
 kind = "desktop"
 launch = ["gimp"]
+exe = ["gimp-3.exe", "gimp-3.0.exe", "gimp-3.2.exe", "gimp-2.10.exe"]
 actions = []
 
 [[app]]

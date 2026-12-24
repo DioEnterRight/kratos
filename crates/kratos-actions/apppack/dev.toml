@@ -11,11 +11,11 @@ exe = ["Code.exe"]
 actions = [
   { id = "command_palette", label = "Open the command palette", keys = "ctrl+shift+p", say = ["command palette"] },
   { id = "quick_open", label = "Quick open a file", keys = "ctrl+p", say = ["go to file", "file search", "open file by name"] },
-  { id = "terminal", label = "Toggle the terminal", keys = "ctrl+backtick", say = ["open terminal", "toggle terminal", "terminal kholo"] },
+  { id = "terminal", label = "Toggle the terminal", keys = "ctrl+backtick", say = ["toggle terminal", "open the vs code terminal"] },
   { id = "new_terminal", label = "New terminal", keys = "ctrl+shift+backtick" },
   { id = "split_terminal", label = "Split the terminal", keys = "ctrl+shift+5" },
   { id = "go_to_line", label = "Go to line", keys = "ctrl+g" },
-  { id = "split_editor", label = "Split the editor", keys = "ctrl+backslash", say = ["split editor", "split screen"] },
+  { id = "split_editor", label = "Split the editor", keys = "ctrl+backslash", say = ["split editor"] },
   { id = "sidebar", label = "Toggle the sidebar", keys = "ctrl+b" },
   { id = "explorer", label = "Show the explorer", keys = "ctrl+shift+e" },
   { id = "search", label = "Search in files", keys = "ctrl+shift+f", say = ["search in files", "find in files"] },
@@ -139,7 +139,7 @@ id = "roblox_studio"
 name = "Roblox Studio"
 aliases = ["roblox studio", "studio", "rstudio roblox"]
 kind = "desktop"
-launch = ["RobloxStudioBeta"]
+launch = ["RobloxStudioBeta", "roblox studio"]
 exe = ["RobloxStudioBeta.exe"]
 actions = [
   { id = "play", label = "Playtest (Play)", keys = "f5", say = ["playtest", "play test", "test the game"] },
@@ -182,7 +182,7 @@ id = "android_studio"
 name = "Android Studio"
 aliases = ["android studio"]
 kind = "desktop"
-launch = ["studio64"]
+launch = ["studio64", "android studio"]
 exe = ["studio64.exe"]
 actions = []
 

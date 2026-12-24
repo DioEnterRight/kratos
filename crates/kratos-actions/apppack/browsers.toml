@@ -1,5 +1,5 @@
 # Web browsers. Shortcuts are the browsers' documented Windows defaults.
-# Brave and Opera GX share Chromium's table through `inherit`.
+# Edge and Brave share Chrome's table through `inherit`; Opera GX has its own short list.
 
 [[app]]
 id = "chrome"

@@ -17,10 +17,13 @@
 //! 7. opening a pack app the classic launcher does not know ("open device manager");
 //! 8. Control Panel items ("open credential manager");
 //! 9. a known action phrase alone ("new incognito window", "next tab",
-//!    "snap left"): unique → that app; shared by several apps under the
-//!    same action id → resolved at run time from the foreground window.
+//!    "snap left"). Keys go to the app in front that knows the action: the
+//!    phrase names no app, so no app in the background is brought up for it.
+//!
+//! An action that needs a parameter the sentence does not give is never
+//! routed; the model can ask or work it out.
 
-use super::{norm_phrase, pack, skills, AppProfile, Kind};
+use super::{norm_phrase, pack, skills, AppAction, AppProfile, Kind};
 use crate::intent::Intent;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -90,7 +93,7 @@ fn strip_hinglish(t: &str) -> (&str, bool) {
 }
 
 fn strip_verb(t: &str) -> (&str, Option<&'static str>) {
-    for v in ["open up ", "open ", "launch ", "start ", "fire up ", "go to ", "show me ", "show ", "take me to "] {
+    for v in ["open up ", "open ", "launch ", "start ", "fire up ", "go to ", "navigate to ", "show me ", "show ", "take me to "] {
         if let Some(rest) = t.strip_prefix(v) {
             return (rest.trim(), Some(v.trim()));
         }
@@ -110,6 +113,16 @@ fn strip_articles(t: &str) -> &str {
 
 fn action(app: Option<&str>, action: &str, params: BTreeMap<String, String>, confidence: f32) -> Routed {
     Routed::Action(Route { app: app.map(str::to_string), action: action.to_string(), params, confidence })
+}
+
+/// Can run as it is: every parameter it has is optional.
+fn ready(a: &AppAction) -> bool {
+    a.id != "open" && !a.step.params().iter().any(|p| p.required)
+}
+
+/// An action of `app` by id, label or phrase that needs nothing more said.
+fn ready_action<'a>(app: &'a AppProfile, phrase: &str) -> Option<&'a AppAction> {
+    app.find_action(phrase).filter(|a| ready(a))
 }
 
 fn one(k: &str, v: &str) -> BTreeMap<String, String> {
@@ -351,6 +364,7 @@ const BARE_FOLDERS: &[&str] = &[
     "startup folder",
     "temp folder",
     "fonts folder",
+    "recent files",
 ];
 
 /// Control Panel item names → action id.
@@ -395,6 +409,29 @@ fn phrase_index() -> &'static HashMap<String, Vec<(usize, String)>> {
     })
 }
 
+/// Action ids whose keys do something else, or act on something else, in
+/// another app: "close the workbook" must not close the browser in front.
+const APP_SPECIFIC: &[&str] = &[
+    "calculate",
+    "calendar",
+    "chat",
+    "clear_data",
+    "close_window",
+    "comment",
+    "copy",
+    "delete",
+    "go_to",
+    "group",
+    "new_file",
+    "open_file",
+    "record",
+    "save",
+    "save_all",
+    "search",
+    "stop",
+    "ungroup",
+];
+
 /// Resolve a phrase to an action: one app, or several sharing one action id.
 fn phrase_route(phrase: &str) -> Option<Routed> {
     let hits = phrase_index().get(phrase)?;
@@ -403,10 +440,22 @@ fn phrase_route(phrase: &str) -> Option<Routed> {
         return None;
     }
     let apps = &pack().apps;
-    if hits.len() == 1 {
-        return Some(action(Some(&apps[hits[0].0].id), first, BTreeMap::new(), 0.9));
+    if hits.iter().any(|(i, id)| !apps[*i].action(id).is_some_and(ready)) {
+        return None;
     }
-    Some(action(None, first, BTreeMap::new(), 0.85))
+    if hits.len() > 1 {
+        return Some(action(None, first, BTreeMap::new(), 0.85));
+    }
+    let app = &apps[hits[0].0];
+    if app.global || !app.action(first).is_some_and(|a| a.step.is_input()) {
+        return Some(action(Some(&app.id), first, BTreeMap::new(), 0.9));
+    }
+    // The user did not name the app, so its keys only go to the window in front.
+    let takers = pack().apps_with(first);
+    let shared = takers.len() > 1;
+    let same_everywhere =
+        !APP_SPECIFIC.contains(&first.as_str()) && takers.iter().all(|a| a.action(first).is_some_and(|x| x.step.is_input()));
+    (!shared || same_everywhere).then(|| action(None, first, BTreeMap::new(), 0.85))
 }
 
 // ---------------------------------------------------------------------------
@@ -425,8 +474,14 @@ fn settings_shape(t: &str) -> Option<Routed> {
         return None;
     }
     let (body, _) = strip_hinglish(t);
-    let (body, _) = strip_verb(body);
-    let body = strip_articles(body);
+    // "start menu settings": the page itself may begin with a verb
+    let id = settings_page(body).or_else(|| settings_page(strip_verb(body).0))?;
+    Some(action(Some("settings"), id, BTreeMap::new(), 0.95))
+}
+
+/// The Settings action a phrase such as "bluetooth settings" names.
+fn settings_page(phrase: &str) -> Option<&'static String> {
+    let body = strip_articles(phrase);
     let page = body
         .strip_suffix(" settings page")
         .or_else(|| body.strip_suffix(" settings"))
@@ -435,8 +490,7 @@ fn settings_shape(t: &str) -> Option<Routed> {
         .or_else(|| body.strip_prefix("settings of "))?
         .trim();
     let page = strip_articles(page).trim_start_matches("windows ").trim();
-    let id = settings_index().get(page).or_else(|| settings_index().get(&format!("windows {page}")))?;
-    Some(action(Some("settings"), id, BTreeMap::new(), 0.95))
+    settings_index().get(page).or_else(|| settings_index().get(&format!("windows {page}")))
 }
 
 fn folder_shape(t: &str, bare: bool) -> Option<Routed> {
@@ -448,7 +502,8 @@ fn folder_shape(t: &str, bare: bool) -> Option<Routed> {
         let id = folder_index().get(name).or_else(|| folder_index().get(&format!("{name} folder")))?;
         return Some(action(Some("folders"), id, BTreeMap::new(), 0.95));
     }
-    if bare && (verb == Some("open") || hinglish) && BARE_FOLDERS.contains(&body) {
+    let asked = verb == Some("open") || hinglish || body == "recent files";
+    if bare && asked && BARE_FOLDERS.contains(&body) {
         let id = folder_index().get(body)?;
         return Some(action(Some("folders"), id, BTreeMap::new(), 0.9));
     }
@@ -463,7 +518,9 @@ fn searchable(name: &str) -> Option<&'static AppProfile> {
 fn search_shape(t: &str) -> Option<Routed> {
     let q = |app: &AppProfile, query: &str| -> Option<Routed> {
         let query = query.trim().trim_start_matches("for ").trim();
-        (!query.is_empty()).then(|| action(Some(&app.id), "search", one("q", query), 0.95))
+        // Instagram's search is a hashtag page, and a hashtag has no spaces
+        let query = if app.id == "instagram" { query.replace([' ', '#'], "") } else { query.to_string() };
+        (!query.is_empty()).then(|| action(Some(&app.id), "search", one("q", &query), 0.95))
     };
     // search amazon for earbuds / search on amazon for earbuds
     for pre in ["search on ", "search in ", "search "] {
@@ -481,6 +538,13 @@ fn search_shape(t: &str) -> Option<Routed> {
             for sep in [" on ", " in "] {
                 if let Some((query, app)) = rest.rsplit_once(sep) {
                     if let Some(app) = searchable(strip_articles(app)) {
+                        // "show me trending on youtube" is a page, not a search
+                        let page = (pre == "show me ")
+                            .then(|| ready_action(app, query).or_else(|| ready_action(app, &format!("open {query}"))))
+                            .flatten();
+                        if let Some(a) = page {
+                            return Some(action(Some(&app.id), &a.id, BTreeMap::new(), 0.95));
+                        }
                         return q(app, query);
                     }
                 }
@@ -570,6 +634,68 @@ pub fn mathify(expr: &str) -> Option<String> {
     ok.then_some(e)
 }
 
+/// One operator between two plain numbers. Calculator's standard mode works
+/// strictly left to right and has no brackets, so anything longer typed into
+/// it shows a wrong result; that is left to the model.
+fn single_step(expr: &str) -> bool {
+    let number = |n: &str| n.chars().any(|c| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || c == '.');
+    expr.split_once(['+', '-', '*', '/']).is_some_and(|(a, b)| number(a) && number(b))
+}
+
+/// "navigate to settings" opens something here; "navigate to pune" is a trip.
+fn opens_here(place: &str) -> bool {
+    let place = strip_articles(place);
+    if place == "home" {
+        return false;
+    }
+    let page = [" folder", " settings", " page", " tab", " website", " site", " app"].iter().any(|s| place.ends_with(s));
+    let address = place.contains("://") || (place.contains('.') && !place.contains(' '));
+    page || address
+        || pack().app(place).is_some()
+        || crate::apps::alias_for(place).is_some()
+        || settings_index().contains_key(place)
+        || folder_index().contains_key(place)
+}
+
+/// "this", "that page", "my clipboard": what to translate is on the screen,
+/// not in the sentence.
+fn points_at_something(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let pointing = ["this", "that", "it", "these", "those", "isko", "ise", "ye", "yeh", "usko", "use", "wo", "woh", "the", "my"];
+    let thing = |w: &str| {
+        matches!(
+            w.trim_end_matches('s'),
+            "page"
+                | "text"
+                | "sentence"
+                | "paragraph"
+                | "message"
+                | "email"
+                | "mail"
+                | "article"
+                | "selection"
+                | "word"
+                | "line"
+                | "website"
+                | "document"
+                | "file"
+                | "screen"
+                | "image"
+                | "picture"
+                | "clipboard"
+                | "chat"
+                | "comment"
+                | "post"
+                | "one"
+        )
+    };
+    match words.as_slice() {
+        [one] => pointing.contains(one) || *one == "clipboard",
+        [first, rest @ ..] => pointing.contains(first) && rest.len() <= 2 && rest.last().is_some_and(|&w| thing(w)),
+        [] => true,
+    }
+}
+
 fn param_shapes(t: &str) -> Option<Routed> {
     if let Some(r) = search_shape(t) {
         return Some(r);
@@ -578,6 +704,10 @@ fn param_shapes(t: &str) -> Option<Routed> {
     let (body, _) = strip_hinglish(t);
     for pre in ["directions to ", "get directions to ", "navigate to ", "how do i get to ", "route to ", "directions from "] {
         if let Some(rest) = body.strip_prefix(pre) {
+            let rest = rest.trim_end_matches(" on google maps").trim_end_matches(" in google maps");
+            if pre == "navigate to " && opens_here(rest) {
+                return None;
+            }
             let (rest, mode) = match rest.rsplit_once(" by ") {
                 Some((r, m)) if matches!(m, "car" | "walking" | "foot" | "bike" | "transit" | "train" | "bus") => (
                     r,
@@ -595,10 +725,10 @@ fn param_shapes(t: &str) -> Option<Routed> {
             if pre == "directions from " {
                 let (from, to) = rest.split_once(" to ")?;
                 params.insert("from".into(), from.trim().to_string());
-                params.insert("to".into(), to.trim().trim_end_matches(" on google maps").to_string());
+                params.insert("to".into(), to.trim().to_string());
                 return Some(action(Some("google_maps"), "directions", params, 0.9));
             }
-            params.insert("to".into(), rest.trim().trim_end_matches(" on google maps").to_string());
+            params.insert("to".into(), rest.trim().to_string());
             return Some(action(Some("google_maps"), "directions_here", params, 0.9));
         }
     }
@@ -606,6 +736,9 @@ fn param_shapes(t: &str) -> Option<Routed> {
     if let Some(rest) = t.strip_prefix("translate ") {
         for sep in [" into ", " to ", " in "] {
             if let Some((text, lang)) = rest.rsplit_once(sep) {
+                if points_at_something(text) {
+                    return None;
+                }
                 if let Some((_, code)) = LANGUAGES.iter().find(|(n, _)| *n == lang.trim()) {
                     let mut params = one("text", text);
                     params.insert("to".into(), (*code).to_string());
@@ -617,7 +750,7 @@ fn param_shapes(t: &str) -> Option<Routed> {
     // calculate 12 times 5
     for pre in ["calculate ", "calculator ", "compute "] {
         if let Some(rest) = t.strip_prefix(pre) {
-            return mathify(rest).map(|e| action(Some("calculator"), "calculate", one("expr", &e), 0.9));
+            return mathify(rest).filter(|e| single_step(e)).map(|e| action(Some("calculator"), "calculate", one("expr", &e), 0.9));
         }
     }
     // reddit: open r/rust
@@ -651,6 +784,34 @@ fn param_shapes(t: &str) -> Option<Routed> {
     None
 }
 
+/// Parts of a site that are never somebody's handle.
+const PAGE_WORDS: &[&str] = &[
+    "account",
+    "bookmarks",
+    "chat",
+    "comments",
+    "dms",
+    "explore",
+    "feed",
+    "followers",
+    "following",
+    "history",
+    "home",
+    "inbox",
+    "library",
+    "likes",
+    "messages",
+    "notifications",
+    "playlists",
+    "profile",
+    "search",
+    "settings",
+    "stories",
+    "subscriptions",
+    "trending",
+    "videos",
+];
+
 /// "new tab in edge", "pause the video on youtube", "open reels on instagram",
 /// "open someone on instagram" (a profile), "edge new tab".
 fn explicit_app_shape(t: &str) -> Option<Routed> {
@@ -661,13 +822,20 @@ fn explicit_app_shape(t: &str) -> Option<Routed> {
             if app.kind == Kind::Settings || app.kind == Kind::Folder {
                 continue;
             }
-            if let Some(a) = app.find_action(phrase).filter(|a| a.id != "open") {
+            if let Some(a) = ready_action(app, phrase) {
                 return Some(action(Some(&app.id), &a.id, BTreeMap::new(), 0.95));
             }
             // "open mkbhd on youtube" / "open zuck on instagram": a profile / channel
-            if let (rest, Some("open" | "go to" | "show")) = strip_verb(phrase) {
+            if let (rest, Some("open" | "go to" | "navigate to" | "show")) = strip_verb(phrase) {
+                // "open history on youtube" is a page of the site, not a channel called history
+                let page = strip_articles(rest);
+                let known =
+                    ready_action(app, page).or_else(|| app.aliases.iter().find_map(|alias| ready_action(app, &format!("{alias} {page}"))));
+                if let Some(a) = known {
+                    return Some(action(Some(&app.id), &a.id, BTreeMap::new(), 0.95));
+                }
                 let handle = rest.trim().trim_start_matches('@');
-                if !handle.is_empty() && !handle.contains(' ') {
+                if !handle.is_empty() && !handle.contains(' ') && !PAGE_WORDS.contains(&handle) {
                     for (id, param) in [("profile", "user"), ("channel", "handle"), ("user", "user")] {
                         if app.action(id).is_some_and(|a| a.step.params().iter().any(|p| p.name == param)) {
                             return Some(action(Some(&app.id), id, one(param, handle), 0.9));
@@ -686,7 +854,7 @@ fn explicit_app_shape(t: &str) -> Option<Routed> {
             continue;
         }
         let phrase = words[n..].join(" ");
-        if let Some(a) = app.find_action(&phrase).filter(|a| a.id != "open") {
+        if let Some(a) = ready_action(app, &phrase) {
             return Some(action(Some(&app.id), &a.id, BTreeMap::new(), 0.9));
         }
     }
@@ -872,10 +1040,10 @@ mod tests {
         is("close tab", None, "close_tab");
         is("reopen closed tab", None, "reopen_tab");
         is("switch to tab 3", None, "tab_3");
-        is("pause the video", Some("youtube"), "play_pause");
-        is("video pause karo", Some("youtube"), "play_pause");
-        is("next video", Some("youtube"), "next_video");
-        is("turn on subtitles", Some("youtube"), "captions");
+        is("pause the video", None, "play_pause");
+        is("video pause karo", None, "play_pause");
+        is("next video", None, "next_video");
+        is("turn on subtitles", None, "captions");
         is("snap left", Some("windows"), "snap_left");
         is("snap the window right", Some("windows"), "snap_right");
         is("new desktop", Some("windows"), "new_desktop");
@@ -902,9 +1070,73 @@ mod tests {
         is("open mkbhd on youtube", Some("youtube"), "channel");
         is("open natgeo on instagram", Some("instagram"), "profile");
         is("email someone@example.com", Some("gmail"), "compose");
-        is("start the slideshow", Some("powerpoint"), "slideshow");
-        is("playtest", Some("roblox_studio"), "play");
+        is("start the slideshow", None, "slideshow");
+        is("playtest", None, "play");
         is("format document", None, "format_document");
+    }
+
+    #[test]
+    fn keys_go_to_a_background_app_only_when_it_was_named() {
+        for t in ["find next", "clear", "rotate", "split pane", "mute the video", "next slide", "agli slide", "leave the meeting"] {
+            let got = r(t).unwrap_or_else(|| panic!("`{t}` did not route"));
+            assert_eq!(got.app, None, "`{t}` names no app: {got:?}");
+        }
+        is("find next in notepad", Some("notepad"), "find_next");
+        is("next slide in powerpoint", Some("powerpoint"), "next_slide");
+        for t in ["close the workbook", "save the snip", "delete the photo"] {
+            assert!(r(t).is_none(), "`{t}` means something else in the app in front: {:?}", r(t));
+        }
+    }
+
+    #[test]
+    fn everyday_words_are_not_taken_by_one_app() {
+        for t in ["open terminal", "terminal kholo", "split screen", "minimize this window", "minimize window"] {
+            assert!(r(t).is_none(), "`{t}`: {:?}", r(t));
+        }
+        for t in ["mute me in zoom", "unmute me in teams", "mute discord", "unmute discord"] {
+            assert!(r(t).is_none(), "`{t}` asks for one state, the keys only toggle: {:?}", r(t));
+        }
+        is("open terminal in vs code", Some("vscode"), "terminal");
+        is("toggle mute in zoom", Some("zoom"), "toggle_mute");
+        is("recent files", Some("folders"), "recent");
+        is("open recent files", Some("folders"), "recent");
+    }
+
+    #[test]
+    fn an_action_that_still_needs_something_is_not_routed() {
+        for t in
+            ["google news", "google images", "search youtube", "search amazon", "search on amazon", "directions", "new issue on github"]
+        {
+            assert!(r(t).is_none(), "`{t}`: {:?}", r(t));
+        }
+        is("google news kholo", Some("google_news"), "open");
+    }
+
+    #[test]
+    fn pages_of_a_site_win_over_searches_and_handles() {
+        is("show me trending on youtube", Some("youtube"), "trending");
+        is("show me lofi beats on youtube", Some("youtube"), "search");
+        is("open history on youtube", Some("youtube"), "history");
+        is("open library on youtube", Some("youtube"), "library");
+        is("open studio on youtube", Some("youtube"), "studio");
+        is("open settings on instagram", Some("instagram"), "settings");
+        is("open messages on instagram", Some("instagram"), "direct");
+        assert!(r("open comments on instagram").is_none(), "not a person called comments");
+        assert_eq!(param("search instagram for virat kohli", "q"), "viratkohli");
+        is("start menu settings", Some("settings"), "personalization_start");
+        is("open start menu settings", Some("settings"), "personalization_start");
+    }
+
+    #[test]
+    fn navigate_to_opens_what_is_here_and_maps_the_rest() {
+        is("navigate to pune", Some("google_maps"), "directions_here");
+        is("navigate to the downloads folder", Some("folders"), "downloads");
+        for t in ["navigate to github.com", "navigate to settings"] {
+            assert!(r(t).is_none_or(|x| x.app.as_deref() != Some("google_maps")), "`{t}`: {:?}", r(t));
+        }
+        for t in ["directions to pune by train on google maps", "directions from mumbai to pune by train on google maps"] {
+            assert_eq!((param(t, "to").as_str(), param(t, "mode").as_str()), ("pune", "transit"), "{t}");
+        }
     }
 
     #[test]
@@ -917,6 +1149,8 @@ mod tests {
         assert_eq!(param("translate good morning to hindi", "to"), "hi");
         assert_eq!(param("translate good morning to hindi", "text"), "good morning");
         assert_eq!(param("calculate 12 times 5", "expr"), "12*5");
+        assert_eq!(param("calculate 7.5 minus 2", "expr"), "7.5-2");
+        assert_eq!(param("translate this is my house to hindi", "text"), "this is my house");
         assert_eq!(param("open rust-lang/rust on github", "owner"), "rust-lang");
         assert_eq!(param("open mkbhd on youtube", "handle"), "mkbhd");
     }
@@ -930,7 +1164,15 @@ mod tests {
             "remind me in ten minutes to stretch",
             "search the meaning of life",
             "translate this to klingon",
+            "translate this to hindi",
+            "translate it into french",
+            "translate this page to english",
+            "translate the selected text to hindi",
+            "translate my clipboard to english",
             "calculate my taxes",
+            "calculate 2 plus 3 times 4",
+            "calculate (2 + 3) x 4",
+            "calculate -5+3",
             "open bluetooth settings",
             "open spotify",
             "how are you",

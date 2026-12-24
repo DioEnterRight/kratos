@@ -129,11 +129,8 @@ actions = [
   { id = "slideshow", label = "Start the slide show from the beginning", keys = "f5", say = ["start the slideshow", "start presentation", "present"] },
   { id = "slideshow_current", label = "Start the slide show from the current slide", keys = "shift+f5" },
   { id = "end_show", label = "End the slide show", keys = "esc" },
-  { id = "next_slide", label = "Next slide", keys = "n", say = ["next slide", "agli slide"] },
-  { id = "prev_slide", label = "Previous slide", keys = "p", say = ["previous slide", "pichli slide"] },
-  { id = "black_screen", label = "Black screen during the show", keys = "b" },
-  { id = "white_screen", label = "White screen during the show", keys = "w" },
-  { id = "pen", label = "Pen during the show", keys = "ctrl+p" },
+  { id = "next_slide", label = "Next slide", keys = "pagedown", say = ["next slide", "agli slide"] },
+  { id = "prev_slide", label = "Previous slide", keys = "pageup", say = ["previous slide", "pichli slide"] },
   { id = "save", label = "Save", keys = "ctrl+s" },
   { id = "undo", label = "Undo", keys = "ctrl+z" },
   { id = "redo", label = "Redo", keys = "ctrl+y" },
@@ -154,6 +151,20 @@ actions = [
   { id = "replace", label = "Replace", keys = "ctrl+h" },
   { id = "select_all", label = "Select all", keys = "ctrl+a" },
   { id = "ribbon", label = "Show or hide the ribbon", keys = "ctrl+f1" },
+]
+
+# These keys type letters in the editor, so they only go to a running show.
+[[app]]
+id = "powerpoint_show"
+name = "PowerPoint Slide Show"
+aliases = ["powerpoint slide show", "powerpoint show"]
+kind = "desktop"
+exe = ["POWERPNT.EXE"]
+title = ["PowerPoint Slide Show"]
+actions = [
+  { id = "black_screen", label = "Black screen during the show", keys = "b", say = ["black out the slides"] },
+  { id = "white_screen", label = "White screen during the show", keys = "w" },
+  { id = "show_pen", label = "Pen during the show", keys = "ctrl+p" },
 ]
 
 [[app]]
@@ -241,14 +252,14 @@ actions = [
   { id = "teams_view", label = "Open Teams", keys = "ctrl+3" },
   { id = "calendar", label = "Open Calendar", keys = "ctrl+4" },
   { id = "settings", label = "Open settings", keys = "ctrl+comma" },
-  { id = "toggle_mute", label = "Mute or unmute in a call", keys = "ctrl+shift+m", say = ["mute me in teams", "unmute me in teams"] },
+  { id = "toggle_mute", label = "Mute or unmute in a call", keys = "ctrl+shift+m", say = ["toggle teams mute"] },
   { id = "toggle_video", label = "Turn the camera on or off", keys = "ctrl+shift+o" },
   { id = "raise_hand", label = "Raise or lower your hand", keys = "ctrl+shift+k" },
   { id = "share_screen", label = "Share your screen", keys = "ctrl+shift+e" },
-  { id = "accept_audio", label = "Accept an audio call", keys = "ctrl+shift+a" },
-  { id = "accept_video", label = "Accept a video call", keys = "ctrl+shift+s" },
+  { id = "accept_audio", label = "Accept an audio call", keys = "ctrl+shift+s" },
+  { id = "accept_video", label = "Accept a video call", keys = "ctrl+shift+a" },
   { id = "decline_call", label = "Decline a call", keys = "ctrl+shift+d" },
-  { id = "leave_call", label = "Leave the call", keys = "ctrl+shift+h", say = ["hang up teams", "leave the meeting"] },
+  { id = "leave_call", label = "Leave the call", keys = "ctrl+shift+h", say = ["hang up teams", "leave the meeting"], confirm = "Leaves the Teams call." },
   { id = "expand_compose", label = "Expand the compose box", keys = "ctrl+shift+x" },
 ]
 

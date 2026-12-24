@@ -6,7 +6,7 @@ id = "services"
 name = "Services"
 aliases = ["services", "windows services"]
 kind = "system"
-launch = ["services.msc"]
+launch = ["%SystemRoot%\\System32\\services.msc"]
 actions = []
 
 [[app]]
@@ -14,7 +14,7 @@ id = "device_manager"
 name = "Device Manager"
 aliases = ["device manager", "devices manager"]
 kind = "system"
-launch = ["devmgmt.msc"]
+launch = ["%SystemRoot%\\System32\\devmgmt.msc"]
 actions = []
 
 [[app]]
@@ -22,7 +22,7 @@ id = "disk_management"
 name = "Disk Management"
 aliases = ["disk management", "partition manager"]
 kind = "system"
-launch = ["diskmgmt.msc"]
+launch = ["%SystemRoot%\\System32\\diskmgmt.msc"]
 actions = []
 
 [[app]]
@@ -30,7 +30,7 @@ id = "computer_management"
 name = "Computer Management"
 aliases = ["computer management"]
 kind = "system"
-launch = ["compmgmt.msc"]
+launch = ["%SystemRoot%\\System32\\compmgmt.msc"]
 actions = []
 
 [[app]]
@@ -38,7 +38,7 @@ id = "event_viewer"
 name = "Event Viewer"
 aliases = ["event viewer", "event logs"]
 kind = "system"
-launch = ["eventvwr.msc"]
+launch = ["%SystemRoot%\\System32\\eventvwr.msc"]
 actions = []
 
 [[app]]
@@ -46,7 +46,7 @@ id = "task_scheduler"
 name = "Task Scheduler"
 aliases = ["task scheduler"]
 kind = "system"
-launch = ["taskschd.msc"]
+launch = ["%SystemRoot%\\System32\\taskschd.msc"]
 actions = []
 
 [[app]]
@@ -54,7 +54,7 @@ id = "group_policy"
 name = "Local Group Policy Editor"
 aliases = ["group policy", "group policy editor", "gpedit"]
 kind = "system"
-launch = ["gpedit.msc"]
+launch = ["%SystemRoot%\\System32\\gpedit.msc"]
 actions = []
 
 [[app]]
@@ -62,7 +62,7 @@ id = "performance_monitor"
 name = "Performance Monitor"
 aliases = ["performance monitor", "perfmon"]
 kind = "system"
-launch = ["perfmon.msc"]
+launch = ["%SystemRoot%\\System32\\perfmon.msc"]
 actions = []
 
 [[app]]
@@ -182,7 +182,7 @@ id = "certificate_manager"
 name = "Certificate Manager"
 aliases = ["certificate manager", "certificates"]
 kind = "system"
-launch = ["certmgr.msc"]
+launch = ["%SystemRoot%\\System32\\certmgr.msc"]
 actions = []
 
 [[app]]
@@ -190,7 +190,7 @@ id = "local_users"
 name = "Local Users and Groups"
 aliases = ["local users and groups", "lusrmgr"]
 kind = "system"
-launch = ["lusrmgr.msc"]
+launch = ["%SystemRoot%\\System32\\lusrmgr.msc"]
 actions = []
 
 [[app]]
@@ -198,7 +198,7 @@ id = "firewall_advanced"
 name = "Windows Defender Firewall with Advanced Security"
 aliases = ["advanced firewall", "firewall advanced security"]
 kind = "system"
-launch = ["wf.msc"]
+launch = ["%SystemRoot%\\System32\\wf.msc"]
 actions = []
 
 [[app]]
@@ -222,7 +222,7 @@ id = "print_management"
 name = "Print Management"
 aliases = ["print management"]
 kind = "system"
-launch = ["printmanagement.msc"]
+launch = ["%SystemRoot%\\System32\\printmanagement.msc"]
 actions = []
 
 [[app]]
@@ -230,7 +230,7 @@ id = "shared_folders"
 name = "Shared Folders"
 aliases = ["shared folders"]
 kind = "system"
-launch = ["fsmgmt.msc"]
+launch = ["%SystemRoot%\\System32\\fsmgmt.msc"]
 actions = []
 
 [[app]]
@@ -246,7 +246,7 @@ id = "system_properties"
 name = "System Properties"
 aliases = ["system properties", "advanced system settings", "sysdm"]
 kind = "system"
-launch = ["control.exe"]
+launch = ["%SystemRoot%\\System32\\control.exe"]
 launch_args = ["sysdm.cpl"]
 actions = []
 
@@ -255,7 +255,7 @@ id = "network_connections"
 name = "Network Connections"
 aliases = ["network connections", "network adapters", "ncpa"]
 kind = "system"
-launch = ["control.exe"]
+launch = ["%SystemRoot%\\System32\\control.exe"]
 launch_args = ["ncpa.cpl"]
 actions = []
 
@@ -264,7 +264,7 @@ id = "sound_control_panel"
 name = "Sound control panel"
 aliases = ["sound control panel", "playback devices", "recording devices", "mmsys"]
 kind = "system"
-launch = ["control.exe"]
+launch = ["%SystemRoot%\\System32\\control.exe"]
 launch_args = ["mmsys.cpl"]
 actions = []
 
@@ -273,6 +273,6 @@ id = "environment_variables"
 name = "Environment Variables"
 aliases = ["environment variables", "env vars", "path variable"]
 kind = "system"
-launch = ["rundll32.exe"]
+launch = ["%SystemRoot%\\System32\\rundll32.exe"]
 launch_args = ["sysdm.cpl,EditEnvironmentVariables"]
 actions = []

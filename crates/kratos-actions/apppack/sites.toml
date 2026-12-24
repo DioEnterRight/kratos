@@ -142,7 +142,7 @@ kind = "site"
 home = "https://drive.google.com"
 actions = [
   { id = "search", label = "Search Drive", url = "https://drive.google.com/drive/search?q={q}" },
-  { id = "recent", label = "Recent files", url = "https://drive.google.com/drive/recent" },
+  { id = "recent", label = "Recent Drive files", url = "https://drive.google.com/drive/recent" },
   { id = "shared", label = "Shared with me", url = "https://drive.google.com/drive/shared-with-me" },
 ]
 

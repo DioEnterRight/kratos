@@ -1,6 +1,6 @@
 name = "study mode"
 aliases = ["study setup", "padhai mode"]
-description = "Clock (focus sessions), Google Classroom and YouTube Music, with notifications muted to Focus"
+description = "Opens the Focus settings page, Clock (focus sessions), Google Classroom and YouTube Music"
 
 [[step]]
 app = "settings"
