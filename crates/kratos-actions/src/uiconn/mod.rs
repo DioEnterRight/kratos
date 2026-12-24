@@ -16,10 +16,20 @@ pub(crate) mod testkit;
 
 pub use model::*;
 
+/// An app KRATOS knows by name, so a bare "learn <name>" means the app and not the subject.
+fn is_known_app(name: &str) -> bool {
+    let as_app = format!("{name} app");
+    let pack = crate::apppack::pack();
+    pack.app(name).is_some()
+        || pack.apps.iter().any(|a| a.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(&as_app)))
+        || crate::apps::alias_for(name).is_some()
+}
+
 /// Parse "learn <app>" / "make (a) UI connector for <app>" style requests (already cleaned and lower-case).
 pub fn learn_request(text: &str) -> Option<String> {
     let t = text.trim();
-    let rest = [
+    let strip = |prefixes: &[&str]| prefixes.iter().find_map(|p| t.strip_prefix(p));
+    let explicit = strip(&[
         "make a ui connector for ",
         "make ui connector for ",
         "make an ui connector for ",
@@ -30,26 +40,19 @@ pub fn learn_request(text: &str) -> Option<String> {
         "make a connector for ",
         "learn how to use ",
         "learn to use ",
-        "learn the ",
-        "learn ",
-    ]
-    .iter()
-    .find_map(|p| t.strip_prefix(p))?;
-    let app = rest
-        .trim()
-        .trim_start_matches("the ")
-        .trim_end_matches(" app")
-        .trim_end_matches(" application")
-        .trim_end_matches(" so you can use it")
-        .trim();
+    ]);
+    let rest = explicit.or_else(|| strip(&["learn "]))?.trim().trim_start_matches("the ");
+    let app = rest.trim_end_matches(" so you can use it").trim_end_matches(" application").trim_end_matches(" app").trim();
     if app.is_empty() || app.split(' ').count() > 4 {
         return None;
     }
-    // "learn about …", "learn rust", "learn to code" are study requests, not app requests
+    // "learn about …", "learn to code" are study requests, not app requests
     if matches!(app.split(' ').next(), Some("about" | "to" | "how" | "from" | "that" | "my" | "what" | "why")) {
         return None;
     }
-    Some(app.to_string())
+    // so is "learn rust": only "… app" or a name KRATOS knows makes a bare "learn" about an app
+    let named = explicit.is_some() || app.len() < rest.len();
+    (named || is_known_app(app)).then(|| app.to_string())
 }
 
 /// Arguments of the `desktop_control` call a sentence asks for: learning an app (which only files
@@ -190,6 +193,85 @@ mod tests {
     }
 
     #[test]
+    fn a_view_it_cannot_return_to_is_not_called_complete() {
+        let app = GraphApp::notes();
+        app.st.lock().unwrap().one_way = true;
+        let r = run(&app, Options::new(None, None));
+        assert_eq!(r.stats.stopped, "incomplete: could not return to home");
+        assert!(!app.pressed().iter().any(|p| p == "Help"), "never reached again: {:?}", app.pressed());
+    }
+
+    #[test]
+    fn commands_and_switches_are_never_pressed_in_any_covered_language() {
+        let item = |role: &str, name: &str| crate::uia::SnapItem {
+            id: 1,
+            raw: 1,
+            role: role.into(),
+            name: name.into(),
+            value: None,
+            state: Vec::new(),
+            rect: [0, 0, 80, 24],
+            enabled: true,
+            focused: false,
+            patterns: crate::uia::pat::INVOKE,
+            locator: Default::default(),
+        };
+        for acts in [
+            "Undo",
+            "Paste\tCtrl+V",
+            "Time/Date",
+            "Save all",
+            "Close window",
+            "Replace...",
+            "Reply",
+            "Call",
+            "Speichern",
+            "Einfügen",
+            "Rückgängig",
+            "Pegar",
+            "Coller",
+            "Incolla",
+            "कॉपी करें",
+        ] {
+            assert!(explore::skip_reason(&item("menuitem", acts)).is_some(), "{acts}");
+        }
+        for goes in ["Settings", "Help", "View", "Open website", "Keyboard shortcuts", "Playlists", "Einstellungen"] {
+            assert_eq!(explore::skip_reason(&item("menuitem", goes)), None, "{goes}");
+        }
+        let mut wrap = item("menuitem", "Status bar");
+        wrap.state = vec!["checked".into()];
+        assert_eq!(explore::skip_reason(&wrap).as_deref(), Some("changes a setting"));
+        let mut outline = item("button", "Outline");
+        outline.patterns |= crate::uia::pat::TOGGLE;
+        assert!(explore::skip_reason(&outline).is_some());
+    }
+
+    #[test]
+    fn a_missing_control_is_not_swapped_for_a_similar_one_when_it_must_be_exact() {
+        let app = GraphApp::notes();
+        app.goto_view(5);
+        let mut d = GraphDriver::new(&app);
+        let obs = explore::Driver::observe(&mut d).expect("view");
+        let gone = crate::uia::Locator::default();
+        assert!(explore::find_item(&obs, "Cameras", "checkbox", &gone).is_some());
+        assert!(explore::find_exact(&obs, "Cameras", "checkbox", &gone).is_none());
+        assert!(explore::find_exact(&obs, "camera", "checkbox", &gone).is_some());
+    }
+
+    #[test]
+    fn packaged_apps_share_a_process_and_are_told_apart_by_title() {
+        let app = GraphApp::notes();
+        let window = |title: &str| {
+            let title = title.to_string();
+            crate::uia::UiWindow { process: "ApplicationFrameHost.exe".into(), title, ..app.window() }
+        };
+        let c = actions::assemble("Calculator", &window("Calculator"), run(&app, Options::new(Some(1), None)), 0);
+        assert!(c.matches_window(&window("Calculator")) && !c.matches_window(&window("Settings")));
+        let notes = actions::assemble("Notes", &app.window(), run(&app, Options::new(Some(1), None)), 0);
+        assert!(notes.matches_window(&app.window()) && !notes.matches_window(&window("Notes")));
+    }
+
+    #[test]
     fn generated_actions_cover_views_search_and_new_but_never_a_destructive_control() {
         let app = GraphApp::notes();
         let r = run(&app, Options::new(None, None));
@@ -220,6 +302,12 @@ mod tests {
         assert_eq!(learn_request("make a ui connector for sticky notes").as_deref(), Some("sticky notes"));
         assert_eq!(learn_request("make ui connector for paint").as_deref(), Some("paint"));
         assert_eq!(learn_request("learn how to use obsidian").as_deref(), Some("obsidian"));
+        assert_eq!(learn_request("learn the sticky notes app so you can use it").as_deref(), Some("sticky notes"));
+        assert_eq!(learn_request("learn spotify").as_deref(), Some("spotify"));
+        assert_eq!(learn_request("learn the frobnicator app").as_deref(), Some("frobnicator"));
+        for subject in ["learn rust", "learn spanish", "learn python", "learn the guitar"] {
+            assert!(learn_request(subject).is_none(), "{subject}");
+        }
         assert!(learn_request("learn about rust").is_none());
         assert!(learn_request("learn to code in rust please now").is_none());
         assert!(learn_request("learn ").is_none());

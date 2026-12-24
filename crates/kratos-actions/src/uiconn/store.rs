@@ -2,7 +2,7 @@
 //!
 //! Like the UIA maps they are operational data, not memories: they stay on disk
 //! in every memory mode. A connector written by a newer schema is left alone
-//! (not loaded, not overwritten blindly).
+//! (not loaded, not overwritten).
 
 use super::model::*;
 use kratos_core::{KratosError, Result};
@@ -20,6 +20,11 @@ fn mem_err(e: impl std::fmt::Display) -> KratosError {
 pub fn save(mem: &Cerebro, c: &UiConnector) -> Result<()> {
     if c.id.is_empty() {
         return Err(KratosError::Denied("a UI connector needs a name".into()));
+    }
+    let there = mem.kv_get(&key(&c.id)).map_err(mem_err)?;
+    let version = there.as_ref().and_then(|v| v.get("version")).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    if version > u64::from(SCHEMA_VERSION) {
+        return Err(KratosError::Denied(format!("a newer KRATOS learned {}; update KRATOS to learn it again", c.app)));
     }
     let value = serde_json::to_value(c).map_err(mem_err)?;
     mem.kv_set(&key(&c.id), &value).map_err(mem_err)
@@ -129,6 +134,8 @@ mod tests {
         c.version = SCHEMA_VERSION + 1;
         save(&mem, &c).unwrap();
         assert!(load(&mem, "future").is_none());
+        assert!(save(&mem, &sample("Future")).is_err(), "an older KRATOS does not replace it");
+        assert_eq!(mem.kv_get("uiconn.future").unwrap().unwrap()["version"], SCHEMA_VERSION + 1);
         mem.kv_set("uiconn.broken", &serde_json::json!({"nope": 1})).unwrap();
         assert!(load(&mem, "broken").is_none());
         assert!(list(&mem).is_empty());

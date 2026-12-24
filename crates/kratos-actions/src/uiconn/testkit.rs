@@ -55,6 +55,8 @@ pub struct St {
     pub structure: u64,
     /// Names whose control vanishes (the UI changed since the connector was learned).
     pub hidden: Vec<String>,
+    /// Neither Esc nor Alt+Left leads back.
+    pub one_way: bool,
 }
 
 pub struct GraphApp {
@@ -257,7 +259,7 @@ impl GraphApp {
         st.keys.push(format!("{kind:?}"));
         st.structure += 1;
         let dialog = self.defs[st.cur].dialog;
-        if (kind == Back::Escape && dialog) || (kind == Back::AltLeft && !dialog) {
+        if !st.one_way && ((kind == Back::Escape && dialog) || (kind == Back::AltLeft && !dialog)) {
             if let Some(prev) = st.stack.pop() {
                 st.cur = prev;
             }

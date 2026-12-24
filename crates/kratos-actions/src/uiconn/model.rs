@@ -10,7 +10,7 @@
 //! table (`uiconn.<id>`), and holds no secrets: control names only, OCR hints
 //! redacted.
 
-use crate::uia::{normalize, Locator, UiWindow};
+use crate::uia::{normalize, Locator, MapKey, UiWindow};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -258,8 +258,10 @@ impl Sig {
         let diff = self.keys.union(&other.keys).count() - self.keys.intersection(&other.keys).count();
         let titles = self.title == other.title;
         if diff == 0 {
-            // identical controls: headline texts decide (a nav pane that stays while the page changes)
-            return jaccard(&self.texts, &other.texts) >= 0.7;
+            // identical controls: headline texts decide (a nav pane that stays while the page
+            // changes), and without any the title does (two dialogs with just OK and Cancel)
+            let told_apart = !self.texts.is_empty() || !other.texts.is_empty();
+            return (titles || told_apart) && jaccard(&self.texts, &other.texts) >= 0.7;
         }
         titles && (diff <= 2 || jaccard(&self.keys, &other.keys) >= 0.9) && jaccard(&self.texts, &other.texts) >= 0.5
     }
@@ -277,9 +279,14 @@ impl UiConnector {
         !n.is_empty() && (self.aliases.iter().any(|a| a == n) || slug(n) == self.id)
     }
 
-    /// Whether a window belongs to the app (same process image).
+    /// Whether a window belongs to the app: the same process image and, for a
+    /// packaged app, the same title, because Windows shows all of those from
+    /// one host process.
     pub fn matches_window(&self, w: &UiWindow) -> bool {
-        !self.process.is_empty() && stem(&w.process) == stem(&self.process)
+        let process = stem(&self.process);
+        !process.is_empty()
+            && stem(&w.process) == process
+            && (process != "applicationframehost" || MapKey::for_window(w).title_pattern == self.title_pattern)
     }
 
     /// An action by id, label or spoken phrase.
@@ -365,6 +372,10 @@ mod tests {
         let nav_a = sig("app", &["tab:one", "tab:two"], &["welcome"]);
         let nav_b = sig("app", &["tab:one", "tab:two"], &["privacy options"]);
         assert!(!nav_a.same(&nav_b));
+        // two dialogs with nothing but the usual buttons differ by their title
+        let page_setup = sig("page setup", &["button:cancel", "button:ok"], &[]);
+        let go_to_line = sig("go to line", &["button:cancel", "button:ok"], &[]);
+        assert!(!page_setup.same(&go_to_line) && page_setup.same(&page_setup));
         assert_eq!(base.hash(), base.hash());
         assert_ne!(base.hash(), page.hash());
     }

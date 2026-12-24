@@ -10,7 +10,7 @@
 //! [`Driver`], so the graph logic is pure and tested against a mock app.
 
 use super::model::*;
-use crate::uia::{destructive_label, normalize, similarity, MapKey, SnapItem, UiWindow, MATCH_THRESHOLD};
+use crate::uia::{destructive_label, normalize, pat, similarity, MapKey, SnapItem, UiWindow, MATCH_THRESHOLD};
 use std::collections::{BTreeSet, VecDeque};
 
 /// How to step back one level.
@@ -132,9 +132,145 @@ const EXACT_SKIP: &[&str] = &[
     "lock",
     "enable",
     "disable",
-    "turn on",
-    "turn off",
+    "time date",
+    "date time",
+    "word wrap",
+    // "yes" and "go on" in the display languages the label gate covers
+    "ja",
+    "weiter",
+    "si",
+    "continuar",
+    "aceptar",
+    "oui",
+    "continuer",
+    "accepter",
+    "avanti",
 ];
+
+/// Words that change the document, the window or a call, alone or as the first
+/// word of a label ("Paste", "Save all", "Close window"), in English and in
+/// the display languages the label gate covers.
+const ACT_WORDS: &[&str] = &[
+    "save",
+    "close",
+    "exit",
+    "quit",
+    "undo",
+    "redo",
+    "cut",
+    "copy",
+    "paste",
+    "replace",
+    "select",
+    "duplicate",
+    "rename",
+    "move",
+    "rotate",
+    "flip",
+    "crop",
+    "bold",
+    "italic",
+    "underline",
+    "strikethrough",
+    "reply",
+    "forward",
+    "call",
+    "join",
+    "hang",
+    "answer",
+    "mute",
+    "unmute",
+    "play",
+    "pause",
+    "archive",
+    "mark",
+    "pin",
+    "unpin",
+    "print",
+    "apply",
+    "restore",
+    "install",
+    "download",
+    "upload",
+    "enable",
+    "disable",
+    "turn",
+    "connect",
+    "disconnect",
+    "import",
+    "export", // German
+    "speichern",
+    "schließen",
+    "beenden",
+    "rückgängig",
+    "wiederholen",
+    "ausschneiden",
+    "kopieren",
+    "einfügen",
+    "ersetzen",
+    "drucken",
+    "antworten",
+    "anrufen",
+    "abbrechen",
+    "übernehmen", // Spanish
+    "guardar",
+    "cerrar",
+    "salir",
+    "deshacer",
+    "rehacer",
+    "cortar",
+    "copiar",
+    "pegar",
+    "reemplazar",
+    "imprimir",
+    "responder",
+    "llamar",
+    "cancelar",
+    "aplicar", // French
+    "enregistrer",
+    "fermer",
+    "quitter",
+    "annuler",
+    "rétablir",
+    "couper",
+    "copier",
+    "coller",
+    "remplacer",
+    "imprimer",
+    "répondre",
+    "appeler",
+    "appliquer", // Italian
+    "salva",
+    "chiudi",
+    "esci",
+    "annulla",
+    "ripeti",
+    "taglia",
+    "copia",
+    "incolla",
+    "sostituisci",
+    "stampa",
+    "rispondi",
+    "chiama",
+    "applica",
+    // Hindi
+    "सहेजें",
+    "बंद",
+    "पूर्ववत",
+    "दोहराएँ",
+    "काटें",
+    "कॉपी",
+    "चिपकाएँ",
+    "बदलें",
+    "प्रिंट",
+    "उत्तर",
+    "जवाब",
+];
+
+/// The label starts with a word that acts.
+fn acts(norm: &str) -> bool {
+    ACT_WORDS.iter().any(|word| norm.strip_prefix(normalize(word).as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
+}
 
 /// First words that create something.
 const CREATE_WORDS: &[&str] = &["new", "create", "add", "compose", "write", "start", "record", "insert", "attach"];
@@ -166,10 +302,14 @@ pub fn skip_reason(item: &SnapItem) -> Option<String> {
         ControlKind::Item if item.role != "treeitem" => return Some("data row".into()),
         _ => {}
     }
+    // a button or menu item that is really a switch ("Bold", "Word wrap")
+    if item.patterns & pat::TOGGLE != 0 || item.state.iter().any(|s| matches!(s.as_str(), "checked" | "unchecked" | "mixed")) {
+        return Some("changes a setting".into());
+    }
     if norm.is_empty() {
         return Some("no name".into());
     }
-    if EXACT_SKIP.contains(&norm.as_str()) {
+    if EXACT_SKIP.contains(&norm.as_str()) || acts(&norm) {
         return Some(format!("\"{label}\" acts instead of navigating"));
     }
     if norm.split(' ').next().is_some_and(|w| CREATE_WORDS.contains(&w)) {
@@ -221,20 +361,24 @@ pub fn signature(obs: &Observation, ocr: Option<&str>) -> Sig {
     Sig { title: format!("{}#{}", k.title_pattern, obs.window.class), keys, texts }
 }
 
-/// The item of `obs` that a recorded control refers to: same locator, else same name and role,
-/// else the closest name of the same role.
+/// The recorded control itself: the same locator, else the same name and role.
+pub fn find_exact<'a>(obs: &'a Observation, label: &str, role: &str, locator: &crate::uia::Locator) -> Option<&'a SnapItem> {
+    let want = normalize(label);
+    let mut same_role = obs.items.iter().filter(|i| i.role == role);
+    same_role.clone().find(|i| i.locator == *locator).or_else(|| same_role.find(|i| normalize(&i.name) == want))
+}
+
+/// The item of `obs` that a recorded control refers to: the control itself, else the closest
+/// name of the same role. Only for navigation, where the view that follows is checked.
 pub fn find_item<'a>(obs: &'a Observation, label: &str, role: &str, locator: &crate::uia::Locator) -> Option<&'a SnapItem> {
-    if let Some(i) = obs.items.iter().find(|i| i.locator == *locator && i.role == role) {
+    if let Some(i) = find_exact(obs, label, role, locator) {
         return Some(i);
     }
     let want = normalize(label);
-    if let Some(i) = obs.items.iter().find(|i| i.role == role && normalize(&i.name) == want) {
-        return Some(i);
-    }
     obs.items
         .iter()
         .filter(|i| i.role == role)
-        .map(|i| (similarity(&want, &i.name), i))
+        .map(|i| (similarity(&want, &normalize(&i.name)), i))
         .filter(|(s, _)| *s >= MATCH_THRESHOLD)
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, i)| i)
@@ -248,6 +392,8 @@ struct Run<'a> {
     edges: Vec<Edge>,
     stats: BuildStats,
     stop: Option<String>,
+    /// The first view it could not get back to with controls still untried.
+    cut_off: Option<String>,
     /// Returning to the start view after the budget ran out: only Stop still counts.
     cleanup: bool,
 }
@@ -474,12 +620,23 @@ impl Run<'_> {
         }
     }
 
+    /// Press every candidate of view `v` once, and note when some were never reached.
     fn expand(&mut self, v: usize, queue: &mut VecDeque<usize>) {
+        let todo: Vec<usize> = (0..self.views[v].controls.len()).filter(|&c| self.views[v].controls[c].skipped.is_none()).collect();
+        let mut untried = todo.len();
+        self.branch(v, &todo, &mut untried, queue);
+        if untried > 0 && self.stop.is_none() {
+            let name = self.views[v].name.clone();
+            self.cut_off.get_or_insert(name);
+        }
+    }
+
+    /// `untried` counts down as each control gets its turn; an early return leaves the rest in it.
+    fn branch(&mut self, v: usize, todo: &[usize], untried: &mut usize, queue: &mut VecDeque<usize>) {
         if !self.goto(v) {
             return;
         }
-        let todo: Vec<usize> = (0..self.views[v].controls.len()).filter(|&c| self.views[v].controls[c].skipped.is_none()).collect();
-        for c in todo {
+        for &c in todo {
             if !self.alive() {
                 return;
             }
@@ -492,6 +649,7 @@ impl Run<'_> {
                 let Some((o, _)) = self.at() else { return };
                 obs = o;
             }
+            *untried -= 1;
             let (label, role, loc) = {
                 let ctl = &self.views[v].controls[c];
                 (ctl.label.clone(), ctl.role.clone(), ctl.locator.clone())
@@ -557,6 +715,7 @@ pub fn explore(driver: &mut dyn Driver, opts: Options) -> Explored {
         edges: Vec::new(),
         stats: BuildStats::default(),
         stop: None,
+        cut_off: None,
         cleanup: false,
     };
     let mut queue = VecDeque::new();
@@ -596,7 +755,8 @@ pub fn explore(driver: &mut dyn Driver, opts: Options) -> Explored {
     stats.controls = run.views.iter().map(|v| v.controls.len()).sum();
     stats.skipped = run.views.iter().flat_map(|v| &v.controls).filter(|c| c.skipped.is_some()).count();
     stats.ms = run.d.elapsed_ms();
-    stats.stopped = run.stop.unwrap_or_else(|| "complete".into());
+    let incomplete = run.cut_off.map(|view| format!("incomplete: could not return to {view}"));
+    stats.stopped = run.stop.or(incomplete).unwrap_or_else(|| "complete".into());
     stats.returned_to_start = returned;
     Explored { start: "v1".into(), views: run.views, edges: run.edges, stats }
 }

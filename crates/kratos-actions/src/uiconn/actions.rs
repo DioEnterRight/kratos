@@ -5,7 +5,7 @@ use super::explore::Explored;
 use super::model::*;
 use crate::apppack::norm_phrase;
 use crate::uia::{destructive_label, normalize, UiWindow};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const MAX_TOGGLES: usize = 40;
 
@@ -145,7 +145,6 @@ pub fn generate(views: &[View], edges: &[Edge], start: &str) -> Vec<LearnedActio
 
 /// "Settings › Privacy" style paths to every view.
 pub fn flows(views: &[View], edges: &[Edge], start: &str) -> Vec<Flow> {
-    let by_id: BTreeMap<&str, &View> = views.iter().map(|v| (v.id.as_str(), v)).collect();
     depths(views, edges, start)
         .into_iter()
         .filter(|(d, _)| *d > 0)
@@ -153,7 +152,6 @@ pub fn flows(views: &[View], edges: &[Edge], start: &str) -> Vec<Flow> {
             let v = &views[i];
             let path = shortest_path(edges, start, &v.id)?;
             let labels: Vec<String> = path.iter().map(|e| e.label.clone()).collect();
-            by_id.get(v.id.as_str())?;
             Some(Flow { name: v.name.clone(), view: v.id.clone(), labels })
         })
         .collect()
