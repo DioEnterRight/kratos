@@ -6,9 +6,11 @@ use super::wide;
 use crate::platform::logic::power::{battery_json, PowerState, SHUTDOWN_GRACE_SECS};
 use kratos_core::{KratosError, Result};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_NOT_ALL_ASSIGNED, ERROR_NO_SHUTDOWN_IN_PROGRESS, ERROR_SHUTDOWN_IN_PROGRESS, HANDLE, LUID,
+    CloseHandle, GetLastError, LocalFree, ERROR_NOT_ALL_ASSIGNED, ERROR_NO_SHUTDOWN_IN_PROGRESS, ERROR_SHUTDOWN_IN_PROGRESS,
+    ERROR_SHUTDOWN_IS_SCHEDULED, HANDLE, LUID,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
@@ -173,6 +175,9 @@ fn enable_shutdown_privilege() -> Result<()> {
     }
 }
 
+/// A sleep that was confirmed and has not begun yet; "cancel" clears it.
+static SLEEP_PENDING: AtomicBool = AtomicBool::new(false);
+
 /// Sleep, hibernate, restart, shut down (with a cancel window) or abort.
 pub fn power_state(state: &str) -> Result<Value> {
     let parsed = PowerState::parse(state)
@@ -183,12 +188,18 @@ pub fn power_state(state: &str) -> Result<Value> {
             let hibernate = parsed == PowerState::Hibernate;
             // Suspend shortly after replying so the HUD and voice can confirm;
             // SetSuspendState itself only returns after the PC wakes up.
+            SLEEP_PENDING.store(true, Ordering::SeqCst);
             std::thread::Builder::new()
                 .name("kratos-suspend".into())
                 .spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
+                    if !SLEEP_PENDING.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
                     // SAFETY: requests the suspend transition for this session.
-                    unsafe { SetSuspendState(hibernate, false, false) };
+                    if !unsafe { SetSuspendState(hibernate, false, false) } {
+                        tracing::warn!("Windows refused to {}: {}", parsed.label(), std::io::Error::last_os_error());
+                    }
                 })
                 .map_err(|e| KratosError::Backend(format!("cannot schedule the {}: {e}", parsed.label())))?;
             Ok(
@@ -215,10 +226,14 @@ pub fn power_state(state: &str) -> Result<Value> {
             if !ok {
                 // SAFETY: reads this thread's last error code.
                 let err = unsafe { GetLastError() };
-                return Err(if err == ERROR_SHUTDOWN_IN_PROGRESS {
-                    KratosError::Denied("a shutdown is already in progress".into())
-                } else {
-                    KratosError::Backend(format!("InitiateSystemShutdownExW failed: {}", std::io::Error::from_raw_os_error(err as i32)))
+                return Err(match err {
+                    ERROR_SHUTDOWN_IN_PROGRESS => KratosError::Denied("a shutdown is already in progress".into()),
+                    ERROR_SHUTDOWN_IS_SCHEDULED => {
+                        KratosError::Denied("a shutdown is already waiting; say \"cancel shutdown\" to call it off first".into())
+                    }
+                    _ => {
+                        KratosError::Backend(format!("InitiateSystemShutdownExW failed: {}", std::io::Error::from_raw_os_error(err as i32)))
+                    }
                 });
             }
             Ok(
@@ -226,6 +241,9 @@ pub fn power_state(state: &str) -> Result<Value> {
             )
         }
         PowerState::Abort => {
+            if SLEEP_PENDING.swap(false, Ordering::SeqCst) {
+                return Ok(json!({ "summary": "sleep cancelled", "aborted": true }));
+            }
             enable_shutdown_privilege()?;
             // SAFETY: cancels a pending shutdown on the local machine.
             if unsafe { AbortSystemShutdownW(std::ptr::null()) } != 0 {

@@ -45,6 +45,8 @@ pub const SHUTDOWN_GRACE_SECS: u32 = 30;
 ///
 /// * `ac_line`: 0 offline, 1 online, 255 unknown.
 /// * `flag`: bit 8 charging, 128 no system battery, 255 unknown.
+///
+/// `unknown` = there may be a battery, but Windows does not tell its level.
 /// * `percent`: 0..=100, 255 unknown.
 /// * `saver`: `SystemStatusFlag` (1 = battery saver on).
 /// * `seconds_left`: `BatteryLifeTime`, `u32::MAX` unknown.
@@ -56,8 +58,9 @@ pub fn battery_json(ac_line: u8, flag: u8, percent: u8, saver: u8, seconds_left:
     json!({
         "percent": percent_value,
         "charging": charging,
-        "ac": ac_line == 1 || !present,
+        "ac": ac_line == 1 || flag == 128,
         "present": present,
+        "unknown": flag != 128 && percent_value.is_null(),
         "saver": saver == 1,
         "seconds_left": seconds,
     })
@@ -80,6 +83,9 @@ pub fn battery_summary(v: &Value) -> String {
                 s.push_str(", battery saver on");
             }
             s
+        }
+        None if v["unknown"] == json!(true) => {
+            format!("battery level unknown{}", if v["ac"] == json!(true) { ", plugged in" } else { "" })
         }
         None => "no battery (AC power)".to_string(),
     }
@@ -130,7 +136,17 @@ mod tests {
         assert_eq!(v["ac"], true);
         assert_eq!(v["charging"], false);
         assert_eq!(battery_summary(&v), "no battery (AC power)");
-        // Unknown status is treated like no battery.
+        // Unknown status has no level either.
         assert!(battery_json(255, 255, 255, 0, u32::MAX)["percent"].is_null());
+    }
+
+    #[test]
+    fn a_battery_windows_cannot_read_is_not_mains_power() {
+        let v = battery_json(0, 255, 255, 0, u32::MAX);
+        assert_eq!((&v["ac"], &v["unknown"]), (&json!(false), &json!(true)));
+        assert_eq!(battery_summary(&v), "battery level unknown");
+        assert_eq!(battery_summary(&battery_json(1, 1, 255, 0, u32::MAX)), "battery level unknown, plugged in");
+        assert_eq!(battery_json(1, 128, 255, 0, u32::MAX)["unknown"], false);
+        assert_eq!(battery_json(0, 1, 64, 0, 9_000)["unknown"], false);
     }
 }

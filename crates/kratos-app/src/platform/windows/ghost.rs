@@ -9,9 +9,10 @@
 
 use crate::platform::logic::wide;
 use crate::platform::logic::zorder::TopmostGuard;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -111,12 +112,15 @@ pub struct LayeredWindow {
 impl LayeredWindow {
     /// Creates the (hidden) window with window class `class`.
     pub fn create(class: &str) -> Option<Self> {
-        static CLASS: OnceLock<Option<Vec<u16>>> = OnceLock::new();
+        /// Registered classes by name. The names live as long as the process, like the classes.
+        static CLASSES: Mutex<BTreeMap<String, &'static [u16]>> = Mutex::new(BTreeMap::new());
         // SAFETY: a null name asks for this executable's module handle.
         let instance = unsafe { GetModuleHandleW(null_mut()) };
-        let class_name = CLASS
-            .get_or_init(|| {
-                let name = wide(class);
+        let mut classes = CLASSES.lock().unwrap_or_else(|p| p.into_inner());
+        let class_name = match classes.get(class) {
+            Some(name) => *name,
+            None => {
+                let name: &'static [u16] = Box::leak(wide(class).into_boxed_slice());
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                     style: 0,
@@ -131,10 +135,16 @@ impl LayeredWindow {
                     lpszClassName: name.as_ptr(),
                     hIconSm: null_mut(),
                 };
-                // SAFETY: `wc` is fully initialised and `name` outlives the call (and the process: it is stored).
-                (unsafe { RegisterClassExW(&wc) } != 0).then_some(name)
-            })
-            .as_ref()?;
+                // SAFETY: `wc` is fully initialised and `name` is never freed.
+                if unsafe { RegisterClassExW(&wc) } == 0 {
+                    tracing::warn!("window class {class} could not be registered: {}", std::io::Error::last_os_error());
+                    return None;
+                }
+                classes.insert(class.to_string(), name);
+                name
+            }
+        };
+        drop(classes);
         let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         // SAFETY: the class is registered; every pointer argument is valid or null.
         let hwnd = unsafe {

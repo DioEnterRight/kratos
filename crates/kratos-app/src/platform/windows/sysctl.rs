@@ -287,23 +287,33 @@ mod imp {
         }
     }
 
-    /// `{"mode": "dark" | "light" | "toggle"}`.
+    /// `{"mode": "dark" | "light" | "toggle"}`. The mode is that of the apps; the
+    /// taskbar and Start follow it unless `system` names their own. The answer has
+    /// both old values (`was`, `was_system`), so an undo can put back a mixed setup.
     pub fn theme(arg: &Value) -> Result<Value> {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE};
         let mode = arg.get("mode").and_then(Value::as_str).unwrap_or("toggle");
         let light_now = read_dword("AppsUseLightTheme").unwrap_or(1) != 0;
+        let word = |light: bool| if light { "light" } else { "dark" };
+        let system_light_now = read_dword("SystemUsesLightTheme").map_or(light_now, |v| v != 0);
         if mode == "read" {
-            return Ok(json!({ "mode": if light_now { "light" } else { "dark" } }));
+            return Ok(json!({ "mode": word(light_now), "system": word(system_light_now) }));
         }
         let light = portable::next_light(mode, light_now).ok_or_else(|| KratosError::Denied(format!("unknown theme mode `{mode}`")))?;
+        let system_light = match arg.get("system").and_then(Value::as_str) {
+            None => light,
+            Some("light") => true,
+            Some("dark") => false,
+            Some(other) => return Err(KratosError::Denied(format!("unknown theme mode `{other}`"))),
+        };
         write_dword("AppsUseLightTheme", u32::from(light))?;
-        write_dword("SystemUsesLightTheme", u32::from(light))?;
+        write_dword("SystemUsesLightTheme", u32::from(system_light))?;
         let topic = wide("ImmersiveColorSet");
         let mut result = 0usize;
         // SAFETY: broadcast with a NUL-terminated topic string that outlives the
         // call; SMTO_ABORTIFHUNG with a 1 s cap so a hung window cannot block us.
         unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, topic.as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 1000, &mut result) };
-        Ok(json!({ "mode": if light { "light" } else { "dark" }, "was": if light_now { "light" } else { "dark" } }))
+        Ok(json!({ "mode": word(light), "was": word(light_now), "was_system": word(system_light_now) }))
     }
 
     // ---------------------------------------------------------------

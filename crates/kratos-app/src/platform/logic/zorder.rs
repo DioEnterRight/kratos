@@ -49,8 +49,10 @@ pub fn raise_plan(above: &[Above], topmost: bool) -> Option<Raise> {
 pub const CHECK_SECS: f64 = 0.5;
 /// Raises within [`FIGHT_WINDOW`] that mean another app fights for the top.
 pub const FIGHT_LIMIT: usize = 6;
-/// Window over which raises are counted (seconds).
-pub const FIGHT_WINDOW: f64 = 4.0;
+/// Window over which raises are counted (seconds): longer than [`FIGHT_LIMIT`]
+/// raises take at one per [`FIGHT_SECS`], or the fight would be forgotten while
+/// it goes on.
+pub const FIGHT_WINDOW: f64 = 13.0;
 /// Check interval while fighting: yield instead of a z-order war (seconds).
 pub const FIGHT_SECS: f64 = 2.0;
 
@@ -160,6 +162,23 @@ mod tests {
         assert!(g.due(0.35, Some(2)), "our own click checks at once");
         assert!(!g.due(0.4, Some(2)));
         assert!(g.due(0.35 + CHECK_SECS, Some(2)), "periodic check");
+    }
+
+    #[test]
+    fn a_long_z_order_war_stays_slow() {
+        let mut g = TopmostGuard::new();
+        let mut raises: Vec<f64> = Vec::new();
+        for frame in 0..3_600 {
+            let now = f64::from(frame) / 120.0;
+            // covered again at once, every time
+            if g.due(now, None) {
+                g.raised(now);
+                raises.push(now);
+            }
+        }
+        let gaps: Vec<f64> = raises.windows(2).map(|w| w[1] - w[0]).skip(FIGHT_LIMIT - 1).collect();
+        assert!(gaps.len() >= 10, "{raises:?}");
+        assert!(gaps.iter().all(|g| *g >= FIGHT_SECS - 1e-6), "{gaps:?}");
     }
 
     #[test]

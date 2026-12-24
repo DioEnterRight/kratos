@@ -3,8 +3,15 @@
 /// Quote one argument so `CommandLineToArgvW` (and the MSVC runtime) parse
 /// it back unchanged: wrap in quotes when needed, double the backslashes that
 /// precede a quote and escape embedded quotes.
+///
+/// `& | < > ^ ( )` are quoted too. A program reads the same argument either way,
+/// but a bare name can turn out to be a batch file (`npm` is `npm.cmd`), and
+/// cmd.exe would run what follows an unquoted `&`. Quotes do not stop cmd.exe
+/// from reading `%NAME%` or an embedded `"`: whoever starts a batch file must
+/// refuse those.
 pub fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
+    let special = |c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"' | '&' | '|' | '<' | '>' | '^' | '(' | ')');
+    if !arg.is_empty() && !arg.chars().any(special) {
         return arg.to_string();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -160,7 +167,8 @@ pub fn shell_error_message(code: u32, target: &str) -> String {
         1155 => format!("no application is associated with {target}"),
         1156 => format!("the application for {target} did not respond (DDE failure)"),
         1223 => format!("launching {target} was cancelled (the elevation prompt was declined)"),
-        1260 => format!("{target} is blocked by a group policy or Smart App Control"),
+        1260 => format!("{target} is blocked by a group policy on this PC"),
+        4551 => format!("{target} is blocked by Smart App Control or an App Control policy"),
         other => format!("Windows could not open {target} (error {other})"),
     }
 }
@@ -185,12 +193,18 @@ mod tests {
             vec![r#"back\"slash"#.into(), r"trailing\\".into()],
             vec!["".into(), "tab\there".into(), "new\nline".into()],
             vec!["https://example.com/?q=a b&c=d".into()],
+            vec!["x&calc".into(), r"C:\dev\R&D".into(), "a|b".into(), "(x)".into(), "^<>".into()],
             vec![r#"\\server\share\"#.into(), r#""quoted""#.into()],
         ];
         for args in cases {
             let line = join_args(&args);
             assert_eq!(split_args(&line), args, "line: {line}");
         }
+    }
+
+    #[test]
+    fn a_batch_file_never_sees_a_bare_command_separator() {
+        assert_eq!(join_args(&["x&calc".into(), "y|z".into(), r"C:\dev\R&D".into()]), r#""x&calc" "y|z" "C:\dev\R&D""#);
     }
 
     #[test]
@@ -237,5 +251,7 @@ mod tests {
         assert!(shell_error_message(1223, "setup.exe").contains("cancelled"));
         assert!(shell_error_message(1155, "file.xyz").contains("associated"));
         assert!(shell_error_message(9999, "x").contains("9999"));
+        assert!(shell_error_message(4551, "x").contains("Smart App Control"));
+        assert!(!shell_error_message(1260, "x").contains("Smart App Control"));
     }
 }

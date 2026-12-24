@@ -40,9 +40,12 @@ pub fn secret_file_stem(name: &str) -> Option<String> {
 
 /// The stem versions before 0.2 used (unsafe characters replaced by `_`),
 /// so secrets stored under names like `Kratos:api-key` remain readable.
+/// Only those vault names: for any other name the old file can be the current
+/// file of another secret (`GEMINI.API.KEY` and `GEMINI_API_KEY`).
 pub fn legacy_secret_stem(name: &str) -> Option<String> {
     let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    (!clean.trim_matches('_').is_empty() && clean.len() <= 96).then_some(clean)
+    let ours = clean == name || name.starts_with("Kratos:");
+    (ours && !clean.trim_matches('_').is_empty() && clean.len() <= 96).then_some(clean)
 }
 
 /// Decode a stem produced by [`secret_file_stem`] back to the secret name.
@@ -109,6 +112,9 @@ mod tests {
     fn legacy_stems_match_the_old_mapping() {
         assert_eq!(legacy_secret_stem("Kratos:gemini-api-key").as_deref(), Some("Kratos_gemini-api-key"));
         assert_eq!(legacy_secret_stem(":::"), None);
+        for name in ["GEMINI.API.KEY", "GEMINI:API:KEY"] {
+            assert_eq!(legacy_secret_stem(name), None, "{name} must not reach the file of GEMINI_API_KEY");
+        }
         assert_eq!(legacy_secret_stem(&"a".repeat(97)), None);
         assert_eq!(decode_stem("bad%zz"), None);
         assert_eq!(decode_stem("trunc%4"), None);
