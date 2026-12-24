@@ -390,6 +390,12 @@ const QUOTA_WAIT: Duration = Duration::from_secs(300);
 /// Marker the fallback chain looks for to tell the owner about a used-up limit.
 const QUOTA_USED_UP: &str = "limit is used up";
 
+/// Whether a limit that returns in `left` is the day's quota: hours away, or
+/// back at midnight Pacific even when that is only minutes from now.
+fn is_day_quota(left: Duration, now: chrono::DateTime<chrono::Utc>) -> bool {
+    left >= Duration::from_secs(3600) || left.abs_diff(until_pacific_midnight(now)) <= Duration::from_secs(90)
+}
+
 /// Seconds until the next midnight Pacific time, when Gemini's daily quotas
 /// reset (US daylight saving: second Sunday of March to first of November).
 fn until_pacific_midnight(now: chrono::DateTime<chrono::Utc>) -> Duration {
@@ -1740,8 +1746,11 @@ impl FallbackBrain {
         };
         if !self.quota_told.swap(true, Ordering::Relaxed) || unanswered {
             let left = until - now;
-            let what =
-                if left >= Duration::from_secs(3600) { "Today's Gemini limit is used up." } else { "The Gemini limit is used up for now." };
+            let what = if is_day_quota(left, chrono::Utc::now()) {
+                "Today's Gemini limit is used up."
+            } else {
+                "The Gemini limit is used up for now."
+            };
             let notice = format!("{what} Full answers are back in about {}; basic commands still work.", coarse_wait(left));
             reply.text = format!("{notice} {}", reply.text).trim_end().to_string();
         }
@@ -2313,6 +2322,14 @@ mod tests {
         assert!(auth.to_string().contains("Incorrect API key provided"));
         let net = KratosError::Backend("ollama unreachable".into());
         assert_eq!(cooldown_for(&net, Duration::from_secs(45)), Duration::from_secs(45));
+    }
+
+    #[test]
+    fn the_last_hour_of_the_day_is_still_the_day_quota() {
+        let now = "2026-12-24T07:15:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        assert!(is_day_quota(Duration::from_secs(45 * 60), now), "45 minutes before the reset");
+        assert!(!is_day_quota(Duration::from_secs(60), now), "a busy minute is not the day's quota");
+        assert!(is_day_quota(Duration::from_secs(5 * 3600), now));
     }
 
     #[test]
