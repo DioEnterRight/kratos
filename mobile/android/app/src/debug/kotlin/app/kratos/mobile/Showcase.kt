@@ -127,6 +127,9 @@ private fun Show(state: String, accent: Int) {
         "halted-home" -> Home(pcHome.copy(orb = OrbState.Stopped, halted = true))
         "approval-home" -> Home(pcHome.copy(orb = OrbState.Working, busy = true, needsOk = "Delete 3 files from Downloads, including report-final.docx"))
         "approval-chat" -> Home(pcHome.copy(orb = OrbState.Working, busy = true, needsOk = "Delete 3 files from Downloads, including report-final.docx", messages = said(true to "Clean up my downloads")))
+        "ringing" -> Home(pcHome.copy(ringing = true))
+        "linking" -> Home(pcHome.copy(orb = OrbState.Offline, pc = PcLight.Linking))
+        "pc-elsewhere" -> Shell(TAB_HOME, {}, stop, homeStops = false) { HomeScreen(HomeUi(pc = PcLight.Linked), HomeActions(hardStop = {}), rememberTextFieldState()) }
         "offline-chat" -> Home(pcHome.copy(orb = OrbState.Offline, pc = PcLight.Away, messages = said(true to "Open the report", false to "It is open.")))
         "long-reply" -> Home(pcHome.copy(messages = said(true to "Open the report", false to "It is open.", true to "What should I know from it?", false to LONG_REPLY)))
         "hindi" -> Home(HomeUi(messages = said(true to "ठीक है, पाँच मिनट का टाइमर लगाओ", false to "Timer set: 5 min.", true to "आज मौसम कैसा रहेगा?", false to "आज दिन भर धूप रहेगी और तापमान छब्बीस डिग्री तक जाएगा। शाम को हल्की हवा चलेगी, इसलिए बाहर जाते समय एक जैकेट साथ रखें।")))
@@ -137,6 +140,8 @@ private fun Show(state: String, accent: Int) {
         "typing" -> Home(HomeUi(), "Remind me to call the workshop when I get home, and ask them whether the second bench is free on Thursday")
         "pc" -> Pc(pcPage)
         "pc-screen" -> Pc(pcPage.copy(shot = remember { desktop() }, reply = Reply("Chrome is open.")))
+        "pc-loading" -> Pc(pcPage.copy(shotLoading = true))
+        "pc-linking" -> Pc(pcPage.copy(light = PcLight.Linking, state = null))
         "pc-note" -> Pc(pcPage.copy(reply = Reply("It claims a parcel is waiting and asks for card details behind a link. I would not open it.", note = "Answered on this phone")))
         "pc-working" -> Pc(pcPage.copy(state = linked.copy(mode = "executing", cpu = 37), asking = true))
         "pc-end" -> Pc(pcPage, 4000)
