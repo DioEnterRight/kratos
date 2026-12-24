@@ -15,6 +15,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -99,6 +100,18 @@ class ScreenTextTest {
         assertNull("without a name only the place counts", screen(gone).find(pin(screen(nameless), 0)))
         assertNull(Pin.from(null))
         assertNull(Pin.from(JSONObject("""{"role":"button","text":"x"}""")))
+    }
+
+    /** Two dialogs of one app can have the same "OK" in the same place. */
+    @Test fun okIsOnlyPressedInTheDialogThatWasSeen() {
+        val rate = screen(text("Rate this app"), button("OK", 500))
+        val delete = screen(text("Delete the chat?"), button("OK", 500))
+        assertNotNull(delete.find(pin(rate, 1)))
+        assertTrue(rate.fits("org.example.chat", rate.mark))
+        assertFalse(delete.fits("org.example.chat", rate.mark))
+        assertFalse("another app", rate.fits("org.example.other", ""))
+        assertTrue("an old PC names neither", rate.fits("", ""))
+        assertEquals(rate.mark, rate.json().getString("mark"))
     }
 
     @Test fun aPointFindsTheSmallestThingThere() {

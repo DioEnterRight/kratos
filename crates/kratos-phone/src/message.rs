@@ -56,6 +56,8 @@ pub enum PhoneMessage {
         id: u64,
     },
     Ping,
+    /// The answer to the PC's own [`PcMessage::Ping`].
+    Pong,
     Did {
         id: u64,
         ok: bool,
@@ -84,6 +86,9 @@ pub struct State {
     pub pending: Option<String>,
     /// The phone may ask for the screen.
     pub screen: bool,
+    /// Optional abilities of this PC, by name.
+    #[serde(default)]
+    pub can: Vec<String>,
 }
 
 impl State {
@@ -131,6 +136,8 @@ pub enum PcMessage {
         text: String,
     },
     Pong,
+    /// Is the phone still there? Its arrival also wakes a phone that sleeps.
+    Ping,
     Event {
         kind: EventKind,
         title: String,

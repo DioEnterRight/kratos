@@ -19,7 +19,7 @@ clock
 adb logcat -c
 
 MAIN="idle listening thinking speaking working stopped offline link-lost approval long-name long-reply hindi violet permissions unpair viewer"
-MORE="idle-pc ringing linking pc-elsewhere approval-chat offline-chat pc-note pc-loading pc-linking speaking-core halted-home approval-home problem quote quote-answer quote-sheet typing pc pc-screen pc-working pc-end pc-halted unpaired settings settings-unpaired appearance settings-end pair pair-again pair-replace"
+MORE="idle-pc ringing linking pc-elsewhere approval-chat offline-chat pc-note pc-loading pc-linking speaking-core halted-home approval-home problem quote quote-answer quote-sheet typing pc pc-screen pc-working pc-end pc-halted unpaired settings control-off control-on settings-unpaired appearance settings-end pair pair-again pair-replace"
 
 shoot() { # suffix, states
   local suffix="$1"; shift

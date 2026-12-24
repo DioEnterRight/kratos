@@ -46,6 +46,9 @@ const MAX_REQUESTS: usize = 4;
 pub struct Limits {
     pub handshake: Duration,
     pub silence: Duration,
+    /// A phone that said nothing for this long is asked whether it is still
+    /// there: while it sleeps, its own timer for that stands still.
+    pub ask_after: Duration,
     /// At most one state push per phone in this time.
     pub state_every: Duration,
     pub phones: usize,
@@ -66,7 +69,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             handshake: Duration::from_secs(10),
-            silence: Duration::from_secs(60),
+            silence: Duration::from_secs(90),
+            ask_after: Duration::from_secs(25),
             state_every: Duration::from_secs(2),
             phones: 8,
             handshakes: 8,
@@ -392,6 +396,11 @@ impl LinkServer {
         Ok(removed)
     }
 
+    /// Whether phone `id` can do `op`; `None` while it is not connected.
+    pub fn can(&self, id: &str, op: &str) -> Option<bool> {
+        lock(&self.shared.live).get(id).and_then(|l| l.can.as_ref()).map(|can| can.iter().any(|c| c == op))
+    }
+
     /// Push the state to every phone (skipped where nothing changed).
     pub fn push_state(&self, state: &State) {
         self.send_all(|| Out::State { state: state.clone(), now: false });
@@ -707,6 +716,9 @@ async fn serve(mut session: Session, id: &str, shared: &Arc<Shared>) {
     let silence = shared.limits.silence;
     let quiet = sleep(silence);
     tokio::pin!(quiet);
+    let ask_after = shared.limits.ask_after;
+    let ask = sleep(ask_after);
+    tokio::pin!(ask);
     loop {
         let push_at = phone.waiting.as_ref().and(phone.sent_at).map(|at| tokio::time::Instant::from_std(at + shared.limits.state_every));
         let done = tokio::select! {
@@ -716,6 +728,7 @@ async fn serve(mut session: Session, id: &str, shared: &Arc<Shared>) {
                         // only a sealed frame proves the phone is still there
                         Ok(Some(message)) => {
                             quiet.as_mut().reset(tokio::time::Instant::now() + silence);
+                            ask.as_mut().reset(tokio::time::Instant::now() + ask_after);
                             phone.take(message, &mut session).await.is_err()
                         }
                         Ok(None) => false,
@@ -733,6 +746,10 @@ async fn serve(mut session: Session, id: &str, shared: &Arc<Shared>) {
                 }
             }
             _ = &mut quiet => true,
+            _ = &mut ask => {
+                ask.as_mut().reset(tokio::time::Instant::now() + ask_after);
+                session.send(&PcMessage::Ping).await.is_err()
+            }
             _ = stop.changed() => true,
         };
         // the notice of a removal or a replacement is still in the queue: let it out first
@@ -925,7 +942,7 @@ impl Phone {
                 Ok(())
             }
             // pairing belongs to mode `pair`; newer message types are ignored
-            PhoneMessage::Pair { .. } | PhoneMessage::Unknown => Ok(()),
+            PhoneMessage::Pong | PhoneMessage::Pair { .. } | PhoneMessage::Unknown => Ok(()),
         }
     }
 

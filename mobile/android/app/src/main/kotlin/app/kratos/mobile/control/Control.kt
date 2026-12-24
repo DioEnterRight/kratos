@@ -125,7 +125,10 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
         val leaves = op == "back" || op == "home" || op == "recents"
         before.hidden?.let { if (!leaves) return refused(it.code, it.text, before) }
         val pin = Pin.from(args.optJSONObject("item"))
-        val item = pin?.let { before.find(it) ?: return refused("stale", "That is not on the phone's screen any more. This is what it shows now.", before) }
+        val item = pin?.let { before.find(it) }
+        if (!before.fits(args.optString("app"), args.optString("mark")) || pin != null && item == null) {
+            return refused("stale", "That is not on the phone's screen any more. This is what it shows now.", before)
+        }
         val start = SystemClock.elapsedRealtime()
         val problem = when (op) {
             "tap", "long_press" -> press(s, before, item, args, op == "long_press")

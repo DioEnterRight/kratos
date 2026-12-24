@@ -25,5 +25,26 @@ pub use store::{clean_name, Device, DeviceBook, DeviceStore, MemoryStore, MAX_DE
 pub const DEFAULT_PORT: u16 = 47815;
 
 /// What a phone can be asked to do (`do` ops of the protocol).
-pub const PHONE_OPS: &[&str] =
-    &["notify", "say", "ring", "open_url", "open_app", "torch", "clip_set", "clip_get", "battery", "volume", "timer", "alarm", "dial"];
+pub const PHONE_OPS: &[&str] = &[
+    "notify",
+    "say",
+    "ring",
+    "open_url",
+    "open_app",
+    "torch",
+    "clip_set",
+    "clip_get",
+    "battery",
+    "volume",
+    "timer",
+    "alarm",
+    "dial",
+    "screen",
+    "tap",
+    "long_press",
+    "type",
+    "scroll",
+    "back",
+    "home",
+    "recents",
+];

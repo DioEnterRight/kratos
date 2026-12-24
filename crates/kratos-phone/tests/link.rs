@@ -183,6 +183,26 @@ fn a_tampered_or_silent_link_is_closed() {
 }
 
 #[test]
+fn a_phone_that_sleeps_is_asked_and_stays_linked_when_it_answers() {
+    let limits = Limits { ask_after: Duration::from_millis(150), silence: Duration::from_millis(700), ..Limits::default() };
+    let (_, _, server) = start(limits);
+    let (id, key) = paired(&server);
+    let mut phone = Client::hello(server.addr(), &id, &key, &["battery", "tap", "from_the_future"]).unwrap();
+    phone.recv_until(is_state).unwrap();
+    assert_eq!((server.can(&id, "tap"), server.can(&id, "screen"), server.can("d-none", "tap")), (Some(true), Some(false), None));
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(1500) {
+        phone.recv_until(|m| *m == PcMessage::Ping).unwrap();
+        phone.send(&PhoneMessage::Pong).unwrap();
+    }
+    assert_eq!(server.online(), [id.as_str()]);
+    // asked, but nobody answers any more
+    let end = phone.recv_until(|m| *m != PcMessage::Ping).unwrap_err();
+    assert_eq!(end, "closed");
+    wait("the silent phone is still online", || server.online().is_empty());
+}
+
+#[test]
 fn requests_answer_with_their_id_and_a_long_ask_can_be_cancelled() {
     let (pc, _, server) = start(Limits::default());
     let (id, key) = paired(&server);

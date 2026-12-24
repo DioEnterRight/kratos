@@ -151,9 +151,11 @@ private fun Show(state: String, accent: Int) {
         "link-lost" -> Pc(pcPage.copy(light = PcLight.Away, why = "The PC closed the link.", state = null))
         "unpaired" -> Pc(PcUi())
         "settings" -> Prefs(prefs)
+        "control-off" -> Prefs(prefs.copy(restricts = true), 260)
+        "control-on" -> Prefs(prefs.copy(control = true, unlimited = true, restricts = true), 260)
         "settings-unpaired" -> Prefs(prefs.copy(pcName = null))
-        "appearance" -> Prefs(prefs, 420)
-        "permissions" -> Prefs(prefs, 900)
+        "appearance" -> Prefs(prefs, 640)
+        "permissions" -> Prefs(prefs, 1120)
         "settings-end" -> Prefs(prefs.copy(hasKey = false), 6000)
         "unpair" -> Prefs(prefs, unpair = true)
         "viewer" -> { Pc(pcPage); ScreenViewer(remember { desktop() }, true, "", stop, {}, {}, {}, secure = false) }

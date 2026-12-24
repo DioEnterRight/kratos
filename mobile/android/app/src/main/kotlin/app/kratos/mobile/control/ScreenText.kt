@@ -81,7 +81,10 @@ class ScreenText(val app: String, val pkg: String, val title: String, val items:
     /** Two screens with the same print show the same. */
     val print: String by lazy { "$pkg|$title|$hidden|" + items.joinToString("\n") { it.mark } }
 
-    fun json(): JSONObject = JSONObject().put("app", app).put("package", pkg).put("items", JSONArray(items.map { it.json() })).apply {
+    /** Tells one question from the next: "OK" is only pressed in the dialog the PC saw. */
+    val mark: String get() = "$title|${items.joinToString("|") { "${it.role} ${it.text}" }}".hashCode().toUInt().toString(16)
+
+    fun json(): JSONObject = JSONObject().put("app", app).put("package", pkg).put("mark", mark).put("items", JSONArray(items.map { it.json() })).apply {
         if (title.isNotBlank() && title != app) put("title", title)
         if (more > 0) put("more", more)
         if (hidden != null) put("hidden", hidden.code)
@@ -100,6 +103,9 @@ class ScreenText(val app: String, val pkg: String, val title: String, val items:
             else -> null
         }
     }
+
+    /** The PC means this very screen: the same app, and where it named one, the same dialog. */
+    fun fits(app: String, mark: String) = (app.isEmpty() || app == pkg) && (mark.isEmpty() || mark == this.mark)
 
     /** The smallest thing at a point; something that can be pressed goes before plain text. */
     fun at(x: Int, y: Int): Item? = items.filter { it.box.holds(x, y) }.sortedBy { it.box.area }.let { all -> all.firstOrNull { it.node.acts } ?: all.firstOrNull() }
