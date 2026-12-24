@@ -164,7 +164,10 @@ impl OmniSink {
     }
 
     /// The reply is asked for when the last call of the round is answered.
-    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)]) -> Result<(), String> {
+    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)], picture: Option<&[u8]>) -> Result<(), String> {
+        if let Some(jpeg) = picture.filter(|p| !p.is_empty()) {
+            self.send_video(jpeg).await?;
+        }
         for (id, _, response) in responses {
             self.writer.json(&result_message(id, response))?;
             let mut round = lock(&self.round);

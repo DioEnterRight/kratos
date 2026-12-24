@@ -60,7 +60,7 @@ pub fn run(cfg: &KratosConfig, secrets: &Secrets, args: ProbeArgs) -> Result<Exi
     // the probe speaks BidiGenerateContent; `kratos live-check` tries the others
     let bidi = |m: &String| kratos_voice::models::protocol(m) == kratos_voice::models::Protocol::Bidi;
     let model =
-        args.model.clone().unwrap_or_else(|| Some(settings.live_model.clone()).filter(bidi).unwrap_or("models/gemini-live-1".into()));
+        args.model.clone().unwrap_or_else(|| Some(settings.live_model.clone()).filter(bidi).unwrap_or("models/gemini-4-live".into()));
     let plan = |says: Vec<String>, patch: Value| -> Result<ProbePlan> {
         let mut live = LiveConfig::new(key.clone(), model.clone(), settings.live_voice.clone());
         live.system_prompt = match args.prompt.as_deref() {
@@ -145,9 +145,15 @@ fn sentence(text: &str, cfg: &KratosConfig) -> Result<Vec<u8>> {
 
 /// `kratos live-check`: does a live session open, with the real tool list, and
 /// what does the service answer?
-pub fn check(cfg: &KratosConfig, secrets: &Secrets, model: Option<&str>, say: Option<&str>) -> Result<ExitCode> {
+pub fn check(
+    cfg: &KratosConfig,
+    secrets: &Secrets,
+    model: Option<&str>,
+    say: Option<&str>,
+    picture: Option<&std::path::Path>,
+) -> Result<ExitCode> {
     let spoken = match say {
-        Some(text) => Some(sentence(text, cfg)?),
+        Some(text) => Some(kratos_voice::check::Spoken { pcm: sentence(text, cfg)?, picture: picture.map(std::fs::read).transpose()? }),
         None => None,
     };
     let settings = VoiceSettings::from_config(cfg, secrets);
@@ -164,7 +170,8 @@ pub fn check(cfg: &KratosConfig, secrets: &Secrets, model: Option<&str>, say: Op
         }
     }));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let tools = crate::runtime::tool_declarations();
-    let answered = rt.block_on(kratos_voice::check::run(&settings, model, tools, spoken.as_deref(), |line| shown(&line)));
+    let mut tools = crate::runtime::tool_declarations();
+    tools.extend(crate::look::declarations());
+    let answered = rt.block_on(kratos_voice::check::run(&settings, model, tools, spoken.as_ref(), |line| shown(&line)));
     Ok(if answered { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }

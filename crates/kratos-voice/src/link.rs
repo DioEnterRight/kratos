@@ -89,21 +89,13 @@ impl LiveSink {
         each!(self, s => s.send_audio(pcm16le, rate).await)
     }
 
-    /// Show the model a JPEG picture of the screen.
-    pub async fn send_video(&mut self, jpeg: &[u8]) -> Result<(), String> {
-        match self {
-            Self::Bidi(s) => s.send_json(realtime_video(jpeg)).await,
-            Self::Duplex(s) => s.send_video(jpeg).await,
-            Self::Omni(s) => s.send_video(jpeg).await,
-        }
-    }
-
     pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
         each!(self, s => s.send_text(text).await)
     }
 
-    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)]) -> Result<(), String> {
-        each!(self, s => s.send_tool_responses(responses).await)
+    /// Answer tool calls. `picture` (a JPEG) shows the screen after the last one.
+    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)], picture: Option<&[u8]>) -> Result<(), String> {
+        each!(self, s => s.send_tool_responses(responses, picture).await)
     }
 
     /// The microphone closed or paused.
@@ -141,10 +133,4 @@ impl LiveStream {
     pub fn is_closed(&self) -> bool {
         each!(self, s => s.is_closed())
     }
-}
-
-fn realtime_video(jpeg: &[u8]) -> Value {
-    use base64::Engine as _;
-    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-    serde_json::json!({ "realtimeInput": { "video": { "data": data, "mimeType": "image/jpeg" } } })
 }

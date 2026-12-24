@@ -15,7 +15,7 @@ const ANSWER: Duration = Duration::from_secs(20);
 /// A model that takes no text is only listened to for this long.
 const LISTEN: Duration = Duration::from_secs(4);
 /// A whole spoken exchange.
-const CONVERSE: Duration = Duration::from_secs(24);
+const CONVERSE: Duration = Duration::from_secs(45);
 const SAY: &str = "Say the one word: ready.";
 
 fn event_line(event: &LiveEvent) -> String {
@@ -49,6 +49,14 @@ async fn open(cfg: &LiveConfig) -> Result<(LiveSink, LiveStream), String> {
     opened.map_err(|e| redact_key(&e, &cfg.api_key))
 }
 
+/// What a spoken check says and shows.
+pub struct Spoken {
+    /// The sentence, 16 kHz mono.
+    pub pcm: Vec<u8>,
+    /// A JPEG that goes out with the result of each tool call.
+    pub picture: Option<Vec<u8>>,
+}
+
 /// Peak of a chunk, to tell speech from the silence some models stream all the time.
 fn peak(pcm16le: &[u8]) -> u16 {
     pcm16le.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0)
@@ -60,11 +68,11 @@ async fn converse(
     cfg: &LiveConfig,
     sink: &mut LiveSink,
     stream: &mut LiveStream,
-    pcm: &[u8],
+    spoken: &Spoken,
     say: &mut impl FnMut(String),
 ) -> Result<(), String> {
     let started = tokio::time::Instant::now();
-    let mut chunks = pcm.chunks(3_200);
+    let mut chunks = spoken.pcm.chunks(3_200);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     let mut loud = false;
     let (mut turns, mut calls) = (0, 0);
@@ -91,8 +99,13 @@ async fn converse(
                     LiveEvent::ToolCall { id, name, args } => {
                         say(format!("{at} got: call {name} {args}"));
                         calls += 1;
-                        let result = serde_json::json!({ "ok": true, "summary": "CPU 12 percent, memory 41 percent." });
-                        sink.send_tool_responses(&[(id, name, result)]).await?;
+                        let summary = if spoken.picture.is_some() {
+                            "Done. The picture that came with this result shows the screen."
+                        } else {
+                            "CPU 12 percent, memory 41 percent."
+                        };
+                        let result = serde_json::json!({ "ok": true, "summary": summary });
+                        sink.send_tool_responses(&[(id, name, result)], spoken.picture.as_deref()).await?;
                     }
                     LiveEvent::Closed => return Err("closed by the service".into()),
                     LiveEvent::TurnComplete => {
@@ -152,12 +165,12 @@ async fn talk(cfg: &LiveConfig, sink: &mut LiveSink, stream: &mut LiveStream, sa
 
 /// Open a session with `model`, or with the first one of the usual order that
 /// answers. True when a session was ready. Every line goes to `say`, without
-/// the key. With `spoken` (16 kHz mono PCM) the model hears that sentence.
+/// the key. With `spoken` the model hears that sentence.
 pub async fn run(
     settings: &VoiceSettings,
     model: Option<&str>,
     tools: Vec<Value>,
-    spoken: Option<&[u8]>,
+    spoken: Option<&Spoken>,
     mut say: impl FnMut(String),
 ) -> bool {
     let order = match model {
@@ -189,7 +202,7 @@ pub async fn run(
         };
         say(format!("ready: {model} answered"));
         let end = match spoken {
-            Some(pcm) => converse(&cfg, &mut sink, &mut stream, pcm, &mut say).await,
+            Some(spoken) => converse(&cfg, &mut sink, &mut stream, spoken, &mut say).await,
             None => talk(&cfg, &mut sink, &mut stream, &mut say).await,
         };
         let _ = sink.finish().await;
@@ -231,7 +244,7 @@ mod tests {
         assert!(run(&settings, None, Vec::new(), None, |l| lines.push(l)).await, "{lines:#?}");
         let text = lines.join("\n");
         assert!(text.contains("--- models/gemini-live-duplex-1 (Duplex)") && text.contains("HTTP 429"), "{text}");
-        assert!(text.contains("ready: models/gemini-live-1 answered") && text.contains("Ready."), "{text}");
+        assert!(text.contains("ready: models/gemini-4-live answered") && text.contains("Ready."), "{text}");
         assert!(text.contains("closed: by us"), "{text}");
         assert!(!text.contains("test-key"), "{text}");
         lines.clear();

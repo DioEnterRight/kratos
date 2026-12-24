@@ -679,15 +679,14 @@ pub fn clean_instructions(raw: &str) -> String {
     text.trim().chars().take(MAX_INSTRUCTIONS_CHARS).collect::<String>().trim_end().to_string()
 }
 
-/// Parses `#RRGGBB` (or `RRGGBB`) into linear-ish 0..1 sRGB components.
-/// The Gemini Live model used unless the config names another: the quickest
-/// one to act. Measured with the same spoken command on 24 December 2026,
-/// `gemini-live-1` and `gemini-4-live` called the tool 0.3 s after the last
-/// word, `gemini-live-duplex-1` 19 s after it, or only said that it would.
-pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-live-1";
+/// The Gemini Live model used unless the config names another. Tried on 24
+/// December 2026 with the same spoken commands: `gemini-4-live` and
+/// `gemini-live-1` called the tool within a second of the last word; the duplex
+/// model took 4 to 19 s, and in one of four sessions it called nothing.
+pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-4-live";
 
 /// The live models Settings offers.
-pub const LIVE_MODELS: [&str; 3] = [DEFAULT_LIVE_MODEL, "models/gemini-4-live", "models/gemini-live-duplex-1"];
+pub const LIVE_MODELS: [&str; 3] = [DEFAULT_LIVE_MODEL, "models/gemini-live-1", "models/gemini-live-duplex-1"];
 
 /// Defaults of earlier releases. The service closes these sessions (`1008
 /// Requested entity was not found`) as soon as they call one of KRATOS's tools,
@@ -728,6 +727,7 @@ pub fn effective_live_model(configured: &str) -> String {
     }
 }
 
+/// Parses `#RRGGBB` (or `RRGGBB`) into linear-ish 0..1 sRGB components.
 pub fn parse_hex_color(text: &str) -> Option<[f32; 3]> {
     let hex = text.trim().trim_start_matches('#');
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1368,7 +1368,7 @@ mod tests {
         for former in ["gemini-3.8-live", "models/gemini-3.1-flash-live-preview", ""] {
             assert_eq!(effective_live_model(former), DEFAULT_LIVE_MODEL, "{former}");
         }
-        for chosen in ["models/gemini-4-live", "models/gemini-live-duplex-1", "qwen3.8-omni-flash-realtime", DEFAULT_LIVE_MODEL] {
+        for chosen in ["models/gemini-live-1", "models/gemini-live-duplex-1", "qwen3.8-omni-flash-realtime", DEFAULT_LIVE_MODEL] {
             assert_eq!(effective_live_model(chosen), chosen);
         }
     }

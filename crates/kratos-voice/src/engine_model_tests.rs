@@ -112,7 +112,7 @@ fn a_used_up_model_is_passed_over_without_a_word_until_none_is_left() {
     w.open_live();
     assert!(w.listens_only, "the duplex model is first");
     run_until(&mut w, &msgs, |w| w.ready_model.is_some());
-    assert_eq!(w.ready_model.as_ref().map(|(m, _)| m.as_str()), Some("models/gemini-live-1"));
+    assert_eq!(w.ready_model.as_ref().map(|(m, _)| m.as_str()), Some("models/gemini-4-live"));
     assert!(!w.listens_only);
     let shown: Vec<KratosEvent> = events.try_iter().collect();
     assert!(!shown.iter().any(|e| matches!(e, KratosEvent::Caption { .. } | KratosEvent::Feed { .. })), "{shown:?}");
@@ -124,7 +124,7 @@ fn a_used_up_model_is_passed_over_without_a_word_until_none_is_left() {
     let posts = frames(&seen).iter().filter(|(a, v)| *a == At::Create && v.get("model").is_some()).count();
     assert_eq!(posts, 1);
     // every model used up: one sentence, with the hour
-    for model in realtime::FALLBACK_LIVE_MODELS {
+    for model in realtime::FALLBACK_LIVE_MODELS.into_iter().chain([DUPLEX]) {
         w.s.health.used_up(model, "quota exceeded", chrono::Utc::now());
     }
     w.listen = Some(ListenState::new(false, 1_000));
@@ -196,7 +196,7 @@ fn a_task_that_needs_words_moves_to_a_model_that_reads() {
     let sent = super::tests::link_messages(&mut link);
     assert!(matches!(sent.as_slice(), [LinkIn::Finish, LinkIn::Close]), "the old session ends for good");
     run_until(&mut w, &msgs, |w| w.live.as_ref().is_some_and(|l| l.ready));
-    assert_eq!(w.ready_model.as_ref().map(|(m, _)| m.as_str()), Some("models/gemini-live-1"));
+    assert_eq!(w.ready_model.as_ref().map(|(m, _)| m.as_str()), Some("models/gemini-4-live"));
     let told = || {
         frames(&seen).iter().find_map(|(_, v)| v.pointer("/clientContent/turns/0/parts/0/text").and_then(Value::as_str).map(str::to_string))
     };
@@ -288,7 +288,7 @@ fn qwen_takes_over_when_no_gemini_model_is_left() {
     let (mut w, msgs, _link, events) = worker_with_link(Arc::new(MockHost::default()));
     w.close_live();
     w.route = VoiceRoute::GeminiLive { model: DUPLEX.into(), voice: "Charon".into() };
-    for model in realtime::FALLBACK_LIVE_MODELS {
+    for model in realtime::FALLBACK_LIVE_MODELS.into_iter().chain([DUPLEX]) {
         w.s.health.used_up(model, "quota exceeded", chrono::Utc::now());
     }
     assert!(!w.model_left());
@@ -324,7 +324,7 @@ fn the_settings_choose_qwen_only_when_it_is_complete() {
     assert_eq!(live.endpoint_base, "wss://llm-test.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime");
     secrets.insert_for_test("GEMINI_API_KEY", "g-key");
     let s = VoiceSettings::from_config(&cfg, &secrets);
-    assert_eq!(s.live_order().first().map(String::as_str), Some(DUPLEX));
+    assert_eq!(s.live_order().first().map(String::as_str), Some(kratos_core::config::DEFAULT_LIVE_MODEL));
     assert_eq!(s.live_order().last().map(String::as_str), Some(omni::MODEL), "the backup comes last");
     cfg.voice.stt_provider = "qwen_live".into();
     let s = VoiceSettings::from_config(&cfg, &secrets);

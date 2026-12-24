@@ -123,13 +123,22 @@ fn audio_event(pcm16le: &[u8]) -> Value {
     json!({ "event_type": "input.audio.append", "data": base64_of(pcm16le) })
 }
 
+/// The screen as one frame of the video that this model watches.
 fn video_event(jpeg: &[u8]) -> Value {
     json!({ "event_type": "input.video.append", "mime_type": "image/jpeg", "data": base64_of(jpeg) })
 }
 
-fn function_result_event(call_id: &str, name: &str, response: &Value) -> Value {
+/// With a picture the result is a list of content blocks.
+fn function_result_event(call_id: &str, name: &str, response: &Value, picture: Option<&[u8]>) -> Value {
     let failed = response.get("error").is_some_and(|e| !e.is_null()) || response.get("ok").and_then(Value::as_bool) == Some(false);
-    json!({ "event_type": "function_result", "call_id": call_id, "name": name, "is_error": failed, "result": response })
+    let result = match picture.filter(|p| !p.is_empty()) {
+        Some(jpeg) => json!([
+            { "type": "text", "text": response.to_string() },
+            { "type": "image", "mime_type": "image/jpeg", "data": base64_of(jpeg) }
+        ]),
+        None => response.clone(),
+    };
+    json!({ "event_type": "function_result", "call_id": call_id, "name": name, "is_error": failed, "result": result })
 }
 
 // ----- reading ---------------------------------------------------------------
@@ -229,6 +238,7 @@ impl Reader {
     fn read(&mut self, value: &Value) -> Result<Vec<LiveEvent>, String> {
         if interrupted(value) {
             self.busy = false;
+            self.spoke = false;
             return Ok(vec![LiveEvent::Interrupted]);
         }
         let mut events = Vec::new();
@@ -273,6 +283,7 @@ impl Reader {
                 // it is also idle before anybody said a word
                 "idle" | "completed" if self.busy => {
                     self.busy = false;
+                    self.spoke = false;
                     self.user = Joiner::default();
                     self.model = Joiner::default();
                     events.push(LiveEvent::TurnComplete);
@@ -324,12 +335,6 @@ impl DuplexSink {
         self.writer.audio(&audio_event(pcm16le))
     }
 
-    /// Show the model the screen. One picture a second at most: of several in
-    /// a second the newest is sent.
-    pub async fn send_video(&mut self, jpeg: &[u8]) -> Result<(), String> {
-        self.writer.picture(&video_event(jpeg))
-    }
-
     pub async fn ping(&mut self) -> Result<(), String> {
         self.writer.ping()
     }
@@ -346,9 +351,13 @@ impl DuplexSink {
         Ok(())
     }
 
-    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)]) -> Result<(), String> {
-        for (id, name, response) in responses {
-            self.writer.json(&function_result_event(id, name, response))?;
+    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)], picture: Option<&[u8]>) -> Result<(), String> {
+        if let Some(jpeg) = picture.filter(|p| !p.is_empty()) {
+            self.writer.picture(&video_event(jpeg))?;
+        }
+        for (i, (id, name, response)) in responses.iter().enumerate() {
+            let shown = picture.filter(|_| i + 1 == responses.len());
+            self.writer.json(&function_result_event(id, name, response, shown))?;
         }
         Ok(())
     }
@@ -650,7 +659,7 @@ pub(crate) mod tests {
         assert_eq!((tool["type"].as_str(), tool["name"].as_str()), (Some("function"), Some("capability")));
         assert_eq!(tool["parameters"], json!({ "type": "object", "properties": { "type": { "type": "string", "enum": ["A"] } } }));
         assert_eq!(create_event(&c)["event_type"], "interaction.create");
-        let failed = function_result_event("c1", "capability", &json!({ "ok": false, "summary": "no" }));
+        let failed = function_result_event("c1", "capability", &json!({ "ok": false, "summary": "no" }), None);
         assert_eq!((failed["is_error"].as_bool(), failed["call_id"].as_str()), (Some(true), Some("c1")));
     }
 
@@ -737,17 +746,23 @@ pub(crate) mod tests {
         assert_eq!(reader.read(&idle).unwrap(), vec![LiveEvent::TurnComplete]);
     }
 
+    #[test]
+    fn a_picture_travels_inside_the_result() {
+        let event = function_result_event("c1", "look", &json!({ "ok": true }), Some(&[0xff, 0xd8, 0xff]));
+        assert_eq!(event["result"][0], json!({ "type": "text", "text": "{\"ok\":true}" }));
+        assert_eq!(event["result"][1], json!({ "type": "image", "mime_type": "image/jpeg", "data": "/9j/" }));
+        assert_eq!(event["is_error"], false);
+        assert_eq!(function_result_event("c1", "look", &json!({ "ok": true }), None)["result"], json!({ "ok": true }));
+    }
+
     #[tokio::test]
-    async fn silence_flows_while_nothing_is_said_and_pictures_come_once_a_second() {
+    async fn silence_flows_while_nothing_is_said() {
         let (endpoint, seen) = service(|at, v| match (at, text_of(v, "event_type")) {
             (At::Create, _) => vec![json!({ "http": 200, "json": { "id": "int-1" } })],
             (_, "interaction.connect") => vec![json!({ "event_type": "interaction.connected" })],
             _ => Vec::new(),
         });
         let (mut sink, _stream) = connect_split(&cfg(&endpoint)).await.unwrap();
-        for picture in [[0xFF, 1u8], [0xFF, 2], [0xFF, 3]] {
-            sink.send_video(&picture).await.unwrap();
-        }
         tokio::time::sleep(Duration::from_millis(750)).await;
         sink.send_audio(&[1, 0, 1, 0], 16_000).await.unwrap();
         sink.finish().await.unwrap();
@@ -760,8 +775,6 @@ pub(crate) mod tests {
         let data = text_of(frames.iter().find(|v| v["event_type"] == "input.audio.append").unwrap(), "data");
         assert_eq!(base64::engine::general_purpose::STANDARD.decode(data).unwrap(), vec![0u8; 3_200]);
         assert_eq!(frames.iter().filter(|v| has_sound(v)).count(), 1);
-        let pictures: Vec<&str> = frames.iter().filter(|v| v["event_type"] == "input.video.append").map(|v| text_of(v, "data")).collect();
-        assert!((1..=2).contains(&pictures.len()), "{pictures:?}");
         assert_eq!(frames.last().map(|v| text_of(v, "event_type")), Some("interaction.complete"));
     }
 }

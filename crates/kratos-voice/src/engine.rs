@@ -168,8 +168,8 @@ pub trait VoiceHost: Send + Sync + 'static {
     fn handle_utterance(&self, text: &str) -> String;
     /// Execute a Gemini Live function call and return its JSON result.
     fn tool_call(&self, name: &str, args: &Value) -> Value;
-    /// A JPEG of the screen that belongs to the call that just ended. It leaves
-    /// right before the call's result, so the model answers with both in hand.
+    /// A JPEG of the screen that belongs to the call that just ended. It travels
+    /// inside the call's result, so the model answers with both in hand.
     fn take_picture(&self) -> Option<Vec<u8>> {
         None
     }
@@ -2068,7 +2068,7 @@ async fn live_link_main(
                         if let Ok(mut s) = shared.lock() {
                             s.answered(&call_id, &response);
                         }
-                        sink.send_tool_responses(&[(call_id, call.name.clone(), response)]).await?;
+                        sink.send_tool_responses(&[(call_id, call.name.clone(), response)], None).await?;
                         send(LiveOut::ToolFinished { name: call.name, ok: false });
                     }
                 }
@@ -2085,10 +2085,8 @@ async fn live_link_main(
                             if let Ok(mut s) = shared.lock() {
                                 s.answered(&call_id, &response);
                             }
-                            if let Some(jpeg) = host.take_picture() {
-                                sink.send_video(&jpeg).await?;
-                            }
-                            sink.send_tool_responses(&[(call_id, call.name.clone(), response)]).await?;
+                            let picture = host.take_picture();
+                            sink.send_tool_responses(&[(call_id, call.name.clone(), response)], picture.as_deref()).await?;
                             send(LiveOut::ToolFinished { name: call.name, ok });
                             if !calls.pending() {
                                 while let Some(text) = held.pop_front() {
@@ -2110,11 +2108,11 @@ async fn live_link_main(
                             let fresh = shared.lock().map(|mut s| s.admit(&call_id)).unwrap_or(true);
                             if !fresh {
                                 match shared.lock().ok().and_then(|s| s.cached(&call_id)) {
-                                    Some(Some(cached)) => sink.send_tool_responses(&[(call_id, name, cached)]).await?,
+                                    Some(Some(cached)) => sink.send_tool_responses(&[(call_id, name, cached)], None).await?,
                                     // seen by an earlier session and never answered: the model
                                     // would wait for this one forever
                                     _ if !calls.expects(&call_id) => {
-                                        sink.send_tool_responses(&[(call_id, name, interrupted_payload())]).await?;
+                                        sink.send_tool_responses(&[(call_id, name, interrupted_payload())], None).await?;
                                     }
                                     _ => {}
                                 }
@@ -2138,7 +2136,7 @@ async fn live_link_main(
                                 if let Ok(mut s) = shared.lock() {
                                     s.answered(&call_id, &response);
                                 }
-                                sink.send_tool_responses(&[(call_id, name, response)]).await?;
+                                sink.send_tool_responses(&[(call_id, name, response)], None).await?;
                                 continue;
                             }
                             send(LiveOut::ToolStarted { name: name.clone() });
@@ -5405,8 +5403,8 @@ mod tests {
         // KRATOS wrote the old default there; only another name is the owner's choice
         cfg.voice.gemini_model = "models/gemini-3.8-live".into();
         assert_eq!(VoiceSettings::from_config(&cfg, &secrets).live_model, kratos_core::config::DEFAULT_LIVE_MODEL);
-        cfg.voice.gemini_model = "models/gemini-4-live".into();
-        assert_eq!(VoiceSettings::from_config(&cfg, &secrets).live_model, "models/gemini-4-live");
+        cfg.voice.gemini_model = "models/gemini-live-1".into();
+        assert_eq!(VoiceSettings::from_config(&cfg, &secrets).live_model, "models/gemini-live-1");
         cfg.voice.gemini_model = kratos_core::config::DEFAULT_LIVE_MODEL.into();
         assert!(s.continuous);
         assert_eq!(s.language, "en-IN");
@@ -5933,7 +5931,7 @@ mod tests {
                             let _ = ws.send(send(json!({ "serverContent": { "outputTranscription": { "text": "All systems" } } }))).await;
                             let _ = ws.send(send(json!({ "serverContent": { "outputTranscription": { "text": " nominal." } } }))).await;
                             let _ = ws.send(send(json!({ "serverContent": { "turnComplete": true } }))).await;
-                        } else if v.pointer("/realtimeInput/audioStreamEnd").is_some() || v.pointer("/realtimeInput/video").is_some() {
+                        } else if v.pointer("/realtimeInput/audioStreamEnd").is_some() {
                             seen.push(v.clone());
                         } else if let Some(typed) = v.pointer("/clientContent/turns/0/parts/0/text").and_then(Value::as_str) {
                             seen.push(v.clone());
@@ -5998,7 +5996,7 @@ mod tests {
             matches!(&events[0], LiveOut::Fallback { model, error } if model == "models/bad-model" && error.contains("not found")),
             "{events:?}"
         );
-        assert!(events.iter().any(|e| matches!(e, LiveOut::Ready { model, .. } if model == "models/gemini-live-1")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, LiveOut::Ready { model, .. } if model == "models/gemini-4-live")), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, LiveOut::ToolStarted { name } if name == "capability")));
         assert!(events.iter().any(|e| matches!(e, LiveOut::ToolFinished { ok: true, .. })));
         assert!(events.iter().any(|e| matches!(e, LiveOut::Audio { samples, rate: 24_000 } if samples.len() == 4_800)));
@@ -6013,15 +6011,13 @@ mod tests {
         let seen = server.join().unwrap();
         let responses: Vec<&Value> = seen.iter().filter(|v| v.get("toolResponse").is_some()).collect();
         assert_eq!(responses.len(), 2, "the repeated id is answered again from the ledger");
-        // the picture of what the step did arrives once, before its result
-        let at = |found: &dyn Fn(&Value) -> bool| seen.iter().position(found);
-        let picture = at(&|v| v.pointer("/realtimeInput/video").is_some()).expect("a picture");
-        assert!(picture < at(&|v| v.get("toolResponse").is_some()).unwrap(), "{seen:?}");
-        assert_eq!(seen[picture]["realtimeInput"]["video"], json!({ "data": "/9j/", "mimeType": "image/jpeg" }));
-        assert_eq!(seen.iter().filter(|v| v.pointer("/realtimeInput/video").is_some()).count(), 1);
-        assert_eq!(responses[0]["toolResponse"], responses[1]["toolResponse"]);
+        // the picture of what the step did arrives once, inside its result
+        let answer = |i: usize| &responses[i]["toolResponse"]["functionResponses"][0];
+        assert_eq!(answer(0)["parts"], json!([{ "inlineData": { "mimeType": "image/jpeg", "data": "/9j/" } }]));
+        assert!(answer(1).get("parts").is_none());
+        assert_eq!(answer(0)["response"], answer(1)["response"]);
         assert_eq!(seen[0]["setup"]["model"], "models/bad-model");
-        assert_eq!(seen[1]["setup"]["model"], "models/gemini-live-1", "this server does not know the duplex protocol");
+        assert_eq!(seen[1]["setup"]["model"], "models/gemini-4-live", "this server does not know the duplex protocol");
         assert_eq!(seen[1]["setup"]["tools"][0]["functionDeclarations"][0]["name"], "capability");
         assert!(seen[1]["setup"]["systemInstruction"]["parts"][0]["text"]
             .as_str()

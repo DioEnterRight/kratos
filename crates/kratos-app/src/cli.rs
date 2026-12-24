@@ -121,6 +121,9 @@ pub enum Command {
         /// Say this sentence in the PC's own voice and write down the answer
         #[arg(long)]
         say: Option<String>,
+        /// A JPEG to show with the result of each tool call
+        #[arg(long, requires = "say", value_name = "FILE")]
+        picture: Option<PathBuf>,
     },
     /// Release a hard stop latched by double-Esc or STOP in any KRATOS process of this session
     Resume,

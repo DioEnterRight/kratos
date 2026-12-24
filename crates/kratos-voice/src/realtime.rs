@@ -22,7 +22,7 @@ const LIVE_ENDPOINT: &str =
 /// project: the quickest to act first, the legacy preview last. The duplex
 /// model is used only when it was chosen: it answers fast but acts late.
 pub const FALLBACK_LIVE_MODELS: [&str; 4] =
-    ["models/gemini-live-1", "models/gemini-4-live", "models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"];
+    ["models/gemini-4-live", "models/gemini-live-1", "models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"];
 
 /// Models that keep talking while a tool call runs unless told to wait. The
 /// engine answers calls in order, so these are told to block. The extended
@@ -185,12 +185,18 @@ pub fn setup_message(cfg: &LiveConfig) -> Value {
 }
 
 /// Reply to one or more `toolCall` function calls.
-pub fn tool_response_message(responses: &[(String, String, Value)]) -> Value {
-    json!({
-        "toolResponse": {
-            "functionResponses": responses.iter().map(|(id, name, response)| json!({ "id": id, "name": name, "response": response })).collect::<Vec<_>>()
-        }
-    })
+///
+/// `picture` (a JPEG) goes inside the last result. A frame sent as
+/// `realtimeInput.video` right before the result never reaches the answer: the
+/// service counts no picture for that turn and the model makes one up.
+pub fn tool_response_message(responses: &[(String, String, Value)], picture: Option<&[u8]>) -> Value {
+    let mut all: Vec<Value> =
+        responses.iter().map(|(id, name, response)| json!({ "id": id, "name": name, "response": response })).collect();
+    if let (Some(last), Some(jpeg)) = (all.last_mut(), picture.filter(|p| !p.is_empty())) {
+        let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        last["parts"] = json!([{ "inlineData": { "mimeType": "image/jpeg", "data": data } }]);
+    }
+    json!({ "toolResponse": { "functionResponses": all } })
 }
 
 /// One 16-bit little-endian PCM chunk for the live session.
@@ -270,6 +276,9 @@ fn mime_rate(mime: &str) -> Option<u32> {
 
 /// Decode one server frame into zero or more events.
 pub fn parse_server_message(value: &Value) -> Vec<LiveEvent> {
+    if let Some(usage) = value.get("usageMetadata") {
+        crate::link::step(|| format!("usage: {}", usage.get("promptTokensDetails").unwrap_or(usage)));
+    }
     let mut events = Vec::new();
     if value.get("setupComplete").is_some() {
         events.push(LiveEvent::SetupComplete);
@@ -417,8 +426,8 @@ impl LiveSession {
         self.send_json(text_turn_message(text)).await
     }
 
-    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)]) -> Result<(), String> {
-        self.send_json(tool_response_message(responses)).await
+    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)], picture: Option<&[u8]>) -> Result<(), String> {
+        self.send_json(tool_response_message(responses, picture)).await
     }
 
     pub fn is_closed(&self) -> bool {
@@ -461,12 +470,6 @@ impl LiveSession {
     }
 }
 
-/// One picture of the screen as realtime video input (at most one a second).
-pub fn video_frame_message(jpeg: &[u8]) -> Value {
-    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
-    json!({ "realtimeInput": { "video": { "data": data, "mimeType": "image/jpeg" } } })
-}
-
 /// Write half of a split [`LiveSession`].
 pub struct LiveSink {
     sink: SplitSink<Socket, Message>,
@@ -507,16 +510,12 @@ impl LiveSink {
         self.send_json(audio_stream_end_message()).await
     }
 
-    pub async fn send_video(&mut self, jpeg: &[u8]) -> Result<(), String> {
-        self.send_json(video_frame_message(jpeg)).await
-    }
-
     pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send_json(text_turn_message(text)).await
     }
 
-    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)]) -> Result<(), String> {
-        self.send_json(tool_response_message(responses)).await
+    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)], picture: Option<&[u8]>) -> Result<(), String> {
+        self.send_json(tool_response_message(responses, picture)).await
     }
 
     /// Cut the model off mid-answer (see [`interrupt_message`]).
@@ -839,7 +838,12 @@ mod tests {
         );
         let cancel = parse_server_message(&json!({ "toolCallCancellation": { "ids": ["fc1"] } }));
         assert_eq!(cancel, vec![LiveEvent::ToolCancel { ids: vec!["fc1".into()] }]);
-        let msg = tool_response_message(&[("fc1".into(), "capability".into(), json!({ "ok": true }))]);
+        let result = [("fc1".to_string(), "capability".to_string(), json!({ "ok": true }))];
+        let msg = tool_response_message(&result, Some(&[0xff, 0xd8, 0xff]));
+        let picture = json!([{ "inlineData": { "mimeType": "image/jpeg", "data": "/9j/" } }]);
+        assert_eq!(msg["toolResponse"]["functionResponses"][0]["parts"], picture, "the model sees what the step did");
+        let msg = tool_response_message(&result, Some(&[]));
+        assert!(msg["toolResponse"]["functionResponses"][0].get("parts").is_none(), "an empty picture ends the session");
         assert_eq!(msg["toolResponse"]["functionResponses"][0]["id"], "fc1");
         assert_eq!(msg["toolResponse"]["functionResponses"][0]["response"]["ok"], true);
     }

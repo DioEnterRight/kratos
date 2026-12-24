@@ -223,7 +223,7 @@ pub async fn run(plan: ProbePlan, mut log: impl FnMut(String)) -> Result<(Option
                     if !calls.is_empty() {
                         pending = Some((calls, Instant::now(), done));
                     }
-                    let msg = tool_response_message(&[(id, name, tool_response_payload(json!({ "ok": true, "summary": "Done. The value is 42." })))]);
+                    let msg = tool_response_message(&[(id, name, tool_response_payload(json!({ "ok": true, "summary": "Done. The value is 42." })))], None);
                     log(format!("{} tool answer sent ({:?})", at(), plan.answer));
                     send!(msg);
                     if plan.answer == AnswerId::Twice {
