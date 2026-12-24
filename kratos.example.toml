@@ -318,6 +318,19 @@ max_memory_mb = 64
 # ---------------------------------------------------------------------------
 # Camera features. The camera is opened only for a scan and released after it.
 # ---------------------------------------------------------------------------
+[eyes]
+# After each step on the desktop the live voice model gets a picture of the
+# screen, so it acts on what is really there. Pictures stay in memory and go
+# only to the voice model; on a free API tier Google may use them to improve
+# its products. Say "don't look" to pause and "you can look" to resume.
+enabled = true
+# Program names or window title fragments that are never shown. Password
+# managers, Windows sign-in prompts, private windows and bank pages already
+# stay hidden.
+excluded = []
+hide_private = true
+hide_banking = true
+
 [gesture]
 # Allow camera gesture scans (`gesture_control scan`).
 enabled = false

@@ -908,6 +908,7 @@ pub const SETTINGS: &[Setting] = &[
     live("phone.port", SettingKind::Int { min: 1, max: 65535 }),
     // Privacy and safety
     live("safety.confirm_destructive", ON),
+    live("eyes.enabled", ON),
     live("sense.clipboard_guard", ON),
     live("general.activity_log", ON),
     restart("chronos.enabled", ON),

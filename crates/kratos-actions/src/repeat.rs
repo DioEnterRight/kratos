@@ -27,8 +27,8 @@ fn target(call: &ToolCall) -> (String, Value) {
             (id, call.arguments.get("args").cloned().unwrap_or_else(|| call.arguments.clone()))
         }
         "desktop_action" => {
-            let action = call.arguments.get("action").cloned().unwrap_or_else(|| call.arguments.clone());
-            ("desktop_control".into(), json!({ "op": "act", "action": action }))
+            let args = crate::action_args::repair(&call.arguments).unwrap_or_else(|_| json!({ "op": "act", "action": call.arguments }));
+            ("desktop_control".into(), args)
         }
         other => (other.to_string(), call.arguments.clone()),
     }

@@ -25,6 +25,7 @@ mod clipboard;
 pub mod console;
 pub mod crashdump;
 mod deskwin;
+pub mod eyes;
 pub mod hotkeys;
 mod input;
 mod media;

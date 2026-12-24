@@ -58,17 +58,13 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
     match op.as_str() {
         "throw" | "throw_window" | "next_screen" | "move_to_screen" | "move_to_monitor" => e.throw_window(a),
         "act" => {
-            let raw = match a.0.get("action") {
-                Some(Value::String(s)) => {
-                    serde_json::from_str::<Value>(s).map_err(|err| KratosError::Denied(format!("`action` is not valid JSON: {err}")))?
-                }
-                Some(v @ Value::Object(_)) => v.clone(),
-                _ => a.0.clone(),
-            };
-            let action: Action = serde_json::from_value(raw).map_err(|err| {
-                KratosError::Denied(format!(
-                    "invalid action ({err}); expected an object with a `type` such as click, type, hotkey or focus_window"
-                ))
+            let args = crate::action_args::repair(a.0).map_err(KratosError::Denied)?;
+            if args["op"] != "act" {
+                // "click" without a place: where the pointer is
+                return desktop_control(e, &Args(&args), confirmed);
+            }
+            let action: Action = serde_json::from_value(args["action"].clone()).map_err(|err| {
+                KratosError::Denied(format!("invalid action ({err}); send an object with a `type` such as click or type"))
             })?;
             if let Action::CloseWindow { title } = &action {
                 return super::input_gate::close_window(e, a.0, title, confirmed);

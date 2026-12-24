@@ -8,6 +8,7 @@ members = [
     "crates/kratos-mcp",
     "crates/kratos-connectors",
     "crates/kratos-phone",
+    "crates/kratos-eyes",
     "crates/kratos-app",
     "crates/kratos-console",
 ]
@@ -65,8 +66,15 @@ strip = "symbols"
 incremental = false
 
 # File and line in crash reports without huge debug files; links several times faster.
+# the picture work runs after every desktop step: keep it fast
+[profile.release.package.kratos-eyes]
+opt-level = 3
+
 [profile.dev]
 debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 1
+
+[profile.dev.package.kratos-eyes]
+opt-level = 3

@@ -460,6 +460,12 @@ impl CapabilityEngine {
         }
     }
 
+    /// The model just saw the screen: an input that seemed to do nothing may be
+    /// tried again on purpose.
+    pub fn saw_screen(&self) {
+        self.effects.observed();
+    }
+
     /// Install the voice engine's speaker (DSP-treated speech).
     pub fn set_speaker(&self, speaker: Option<Speaker>) {
         if let Ok(mut s) = self.speaker.write() {

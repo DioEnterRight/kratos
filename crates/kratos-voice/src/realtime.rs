@@ -460,6 +460,12 @@ impl LiveSession {
     }
 }
 
+/// One picture of the screen as realtime video input (at most one a second).
+pub fn video_frame_message(jpeg: &[u8]) -> Value {
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    json!({ "realtimeInput": { "video": { "data": data, "mimeType": "image/jpeg" } } })
+}
+
 /// Write half of a split [`LiveSession`].
 pub struct LiveSink {
     sink: SplitSink<Socket, Message>,
@@ -498,6 +504,10 @@ impl LiveSink {
     /// answers right away.
     pub async fn end_audio_stream(&mut self) -> Result<(), String> {
         self.send_json(audio_stream_end_message()).await
+    }
+
+    pub async fn send_video(&mut self, jpeg: &[u8]) -> Result<(), String> {
+        self.send_json(video_frame_message(jpeg)).await
     }
 
     pub async fn send_text(&mut self, text: &str) -> Result<(), String> {

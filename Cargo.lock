@@ -1430,6 +1430,7 @@ dependencies = [
  "kratos-actions",
  "kratos-connectors",
  "kratos-core",
+ "kratos-eyes",
  "kratos-mcp",
  "kratos-memory",
  "kratos-phone",
@@ -1495,6 +1496,13 @@ dependencies = [
  "toml_edit 0.22.27",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "kratos-eyes"
+version = "0.2.5"
+dependencies = [
+ "image",
 ]
 
 [[package]]

@@ -29,6 +29,7 @@
 //! idle KRATOS wakes about once per second and shutdown is immediate.
 
 use crate::link::{HudCommand, HudInfo};
+use crate::look::{self, Look};
 use crate::platform::{self, HotkeyEvent};
 use anyhow::Context;
 use kratos_actions::agent::tools;
@@ -1813,7 +1814,13 @@ pub fn tool_declarations() -> Vec<Value> {
 fn launch_caption(name: &str, args: &Value) -> Option<String> {
     let (id, inner) = match name {
         "capability" => (args.get("id").and_then(Value::as_str)?, args.get("args").cloned().unwrap_or(Value::Null)),
-        "desktop_action" => ("open_app", args.get("action").cloned().unwrap_or(Value::Null)),
+        "desktop_action" => {
+            let action = kratos_actions::action_args::repair(args).ok()?.get("action")?.clone();
+            if action.get("type").and_then(Value::as_str) != Some("open_app") {
+                return None;
+            }
+            ("open_app", action)
+        }
         _ => return None,
     };
     let op = inner.get("op").and_then(Value::as_str).unwrap_or("open");
@@ -1861,11 +1868,34 @@ pub struct AppVoiceHost {
     /// Voice settings saved from the SETTINGS panel after boot (OneCore voice,
     /// rate, pitch); `None` = the boot configuration.
     config: Option<Arc<KratosConfig>>,
+    /// What the live model sees after each desktop step.
+    look: Look,
 }
 
 impl AppVoiceHost {
     pub fn new(agent: Arc<Agent>, lock: Arc<PresentationLock>) -> Self {
-        Self { agent, lock, config: None }
+        Self { agent, lock, config: None, look: Look::new(platform::screen()) }
+    }
+
+    /// Take pictures from `screen` instead of the desktop.
+    #[cfg(test)]
+    fn with_screen(mut self, screen: Box<dyn look::Screen>) -> Self {
+        self.look = Look::new(screen);
+        self
+    }
+
+    /// Say on the PC that a picture of the screen goes to the voice model.
+    fn announce(&self, notice: look::Notice) {
+        let bus = &self.agent.engine.ctx.bus;
+        if notice.first {
+            bus.toast(
+                kratos_core::ToastLevel::Info,
+                "I look at the screen while I work. Say \"don't look\" to stop, or switch it off in Settings.",
+            );
+        }
+        if let Some(front) = notice.feed {
+            bus.feed(FeedKind::Info, "LOOKED AT THE SCREEN", front, Some(true), None);
+        }
     }
 
     /// Use `config`'s voice settings instead of the boot configuration's.
@@ -1894,27 +1924,43 @@ impl AppVoiceHost {
     }
 }
 
-impl VoiceHost for AppVoiceHost {
-    fn tool_turn(&self, asked: &str) {
-        self.agent.engine.ctx.bus.task_begin(asked);
+impl AppVoiceHost {
+    /// One step that touches the screen, between two looks.
+    fn hands_on(&self, name: &str, args: &Value, eyes: &kratos_core::config::EyesConfig, notice: &mut look::Notice) -> Value {
+        // a place in the picture becomes a pixel, with its label for the safety question
+        let placed = if name == look::SCREEN_CLICK {
+            match self.look.locate(args, eyes, notice) {
+                Err(answer) => return answer,
+                Ok((x, y, label)) => {
+                    let double = args.get("double").and_then(Value::as_bool) == Some(true);
+                    let op = match (args.get("button").and_then(Value::as_str), double) {
+                        (Some("right"), _) => "right_click",
+                        (_, true) => "double_click",
+                        _ => "click",
+                    };
+                    Some(json!({ "id": "desktop_control", "args": { "op": op, "x": x, "y": y, "target": label } }))
+                }
+            }
+        } else {
+            None
+        };
+        let before = match self.look.before(name, args, eyes, notice) {
+            Err(answer) => return answer,
+            Ok(before) => before,
+        };
+        let mut result = match &placed {
+            Some(call) => self.run("capability", call),
+            None => self.run(name, args),
+        };
+        self.look.after(before, &mut result, eyes, notice);
+        if result.pointer("/screen/picture").and_then(Value::as_str) == Some("sent with this result") {
+            // the model has seen the screen: a deliberate second try is not blind
+            self.agent.engine.saw_screen();
+        }
+        result
     }
 
-    fn handle_utterance(&self, text: &str) -> String {
-        if let Some(line) = self.lock_reflex(text) {
-            return line;
-        }
-        self.lock.set(false);
-        if let Some(line) = crate::sense::claim(&self.agent.engine, text, kratos_core::autopilot::Origin::Voice) {
-            return line;
-        }
-        let turn = kratos_actions::sense::Turn::begin();
-        crate::speculate::commit_final(&self.agent, text);
-        let line = self.agent.handle(text, Source::Voice).text;
-        crate::sense::done(&self.agent.engine, text, turn.end());
-        line
-    }
-
-    fn tool_call(&self, name: &str, args: &Value) -> Value {
+    fn run(&self, name: &str, args: &Value) -> Value {
         let engine = &self.agent.engine;
         let gate = &engine.ctx.gate;
         let mode = gate.mode();
@@ -1953,10 +1999,73 @@ impl VoiceHost for AppVoiceHost {
         }
         serde_json::from_str(&result).unwrap_or_else(|_| json!({ "ok": false, "summary": result }))
     }
+}
+
+impl VoiceHost for AppVoiceHost {
+    fn tool_turn(&self, asked: &str) {
+        self.agent.engine.ctx.bus.task_begin(asked);
+    }
+
+    fn handle_utterance(&self, text: &str) -> String {
+        if let Some(line) = self.lock_reflex(text) {
+            return line;
+        }
+        self.lock.set(false);
+        if let Some(line) = crate::sense::claim(&self.agent.engine, text, kratos_core::autopilot::Origin::Voice) {
+            return line;
+        }
+        let turn = kratos_actions::sense::Turn::begin();
+        crate::speculate::commit_final(&self.agent, text);
+        let line = self.agent.handle(text, Source::Voice).text;
+        crate::sense::done(&self.agent.engine, text, turn.end());
+        line
+    }
+
+    /// Look, act, look again (see [`crate::look`]).
+    fn tool_call(&self, name: &str, args: &Value) -> Value {
+        let eyes = self.agent.live_config().eyes.clone();
+        let gate = &self.agent.engine.ctx.gate;
+        let stopped = || matches!(gate.mode(), SafetyMode::Stopped);
+        if stopped() {
+            return json!({ "ok": false, "summary": STOPPED, "needs_confirmation": false });
+        }
+        let mut notice = look::Notice::default();
+        let bus = &self.agent.engine.ctx.bus;
+        let result = match name {
+            look::LOOK => {
+                bus.task_step("Looking at the screen");
+                self.look.look(&eyes, &mut notice)
+            }
+            look::WATCH => {
+                bus.task_step("Watching the screen");
+                self.look.watch(args, &eyes, &mut notice, &stopped)
+            }
+            _ => match look::step(name, args) {
+                look::Step::Other => self.run(name, args),
+                look::Step::Reads => {
+                    let mut result = self.run(name, args);
+                    self.look.along(&mut result, &eyes, &mut notice);
+                    result
+                }
+                look::Step::Hands => {
+                    let result = self.hands_on(name, args, &eyes, &mut notice);
+                    self.look.finished();
+                    result
+                }
+            },
+        };
+        self.announce(notice);
+        result
+    }
+
+    fn take_picture(&self) -> Option<Vec<u8>> {
+        self.look.take_picture()
+    }
 
     fn tool_declarations(&self) -> Vec<Value> {
-        // The agent's tools, every connected connector tool (`<server>__<tool>`) and the memory tools.
+        // The agent's tools, the eyes, every connected connector tool (`<server>__<tool>`) and the memory tools.
         let mut decls = tool_declarations();
+        decls.extend(look::declarations());
         let connectors = kratos_actions::agent::connector_tools(self.agent.engine.connectors());
         decls.extend(connectors.iter().map(kratos_actions::brain::gemini_declaration));
         decls.extend(crate::memory::live_tool_declarations().into_iter().map(|mut d| {
@@ -1970,13 +2079,17 @@ impl VoiceHost for AppVoiceHost {
         // The Live rules go in with the other rules; the owner instructions and the
         // memory block (built fresh for every session, reconnects included) follow them.
         let rules = format!(
-            "You are speaking live over a real-time audio link: call tools instead of describing what you would do. {LIVE_TOOL_RULES} {}",
+            "You are speaking live over a real-time audio link: call tools instead of describing what you would do. {LIVE_TOOL_RULES} {} {}",
+            look::RULES,
             crate::memory::LIVE_MEMORY_RULES
         );
-        format!("{}\n{}", self.agent.system_prompt_with("", &rules), kratos_core::persona::instruction(&self.agent.style()))
+        // this link sees every step, so it takes them one by one
+        let prompt = self.agent.system_prompt_with("", &rules).replace(kratos_actions::agent::BATCH_RULE, look::STEP_RULE);
+        format!("{prompt}\n{}", kratos_core::persona::instruction(&self.agent.style()))
     }
 
     fn stop_now(&self, heard: &str, hard: bool) {
+        self.look.wake();
         if hard {
             // "halt" and friends latch the hard stop exactly like typed input.
             self.agent.handle(heard, Source::Voice);
@@ -1985,8 +2098,10 @@ impl VoiceHost for AppVoiceHost {
         }
     }
 
-    fn tool_policy(&self, user_turn: &str, _name: &str, _args: &Value) -> Option<Value> {
+    fn tool_policy(&self, user_turn: &str, name: &str, args: &Value) -> Option<Value> {
         let engine = &self.agent.engine;
+        self.look.wake();
+        self.look.heard(user_turn);
         engine.guard.set_utterance(user_turn);
         engine.guard.owner_said(user_turn);
         engine.signature.continue_task(user_turn);
@@ -1998,10 +2113,12 @@ impl VoiceHost for AppVoiceHost {
                 "summary": "The user gave feedback about speed; it is not a request. Nothing was run. Say: Noted."
             }));
         }
-        None
+        self.look.admit(name, args)
     }
 
     fn speculate(&self, partial: &str) {
+        // the owner speaks: a running watch gives way
+        self.look.wake();
         crate::speculate::observe_partial(&self.agent, partial);
     }
 
@@ -2068,6 +2185,7 @@ impl VoiceHost for AppVoiceHost {
     }
 
     fn on_live_turn(&self, user: &str, reply: &str) {
+        self.look.heard(user);
         // logged by memory mode, then the memory pipeline learns from it
         crate::memory::on_live_turn(&self.agent, user, reply);
         match crate::sense::claim(&self.agent.engine, user, kratos_core::autopilot::Origin::Voice) {
@@ -2964,6 +3082,9 @@ mod tests {
                 "read_more",
                 "kratos_settings",
                 "draw",
+                "look",
+                "watch_screen",
+                "screen_click",
                 "memory_recall",
                 "memory_save",
                 "memory_forget"

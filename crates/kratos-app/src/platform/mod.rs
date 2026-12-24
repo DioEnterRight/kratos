@@ -754,6 +754,18 @@ pub fn exclude_window_from_capture(hwnd: isize) -> bool {
     }
 }
 
+/// Where [`crate::look`] gets its pictures.
+pub fn screen() -> Box<dyn crate::look::Screen> {
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(windows::eyes::Desktop::default())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Box::new(crate::look::NoScreen)
+    }
+}
+
 /// Be the helper an elevated KRATOS opens things with. `None` = a normal start.
 pub fn open_if_asked() -> Option<i32> {
     #[cfg(target_os = "windows")]

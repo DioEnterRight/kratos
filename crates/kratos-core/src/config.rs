@@ -27,6 +27,8 @@ pub struct KratosConfig {
     /// Switches for rewind, receipts and the pointer trail: `[history]`.
     pub history: crate::history::HistoryConfig,
     /// Proactive alerts, quiet hours and the heartbeat.
+    /// Pictures of the screen while the voice link works on the desktop: `[eyes]`.
+    pub eyes: EyesConfig,
     pub proactive: crate::proactive::ProactiveConfig,
     /// Scheduled and event-triggered routines.
     pub routines: crate::proactive::RoutinesConfig,
@@ -776,6 +778,27 @@ pub fn default_workspaces() -> BTreeMap<String, WorkspacePreset> {
     map
 }
 
+/// `[eyes]`: after each step on the desktop the live voice model gets a picture
+/// of the screen, so it acts on what is there. Pictures stay in memory and go
+/// only to the voice model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EyesConfig {
+    pub enabled: bool,
+    /// Program names or window title fragments that are never shown.
+    pub excluded: Vec<String>,
+    /// Hide private and incognito browser windows.
+    pub hide_private: bool,
+    /// Hide windows whose title names a bank or a payment service.
+    pub hide_banking: bool,
+}
+
+impl Default for EyesConfig {
+    fn default() -> Self {
+        Self { enabled: true, excluded: Vec::new(), hide_private: true, hide_banking: true }
+    }
+}
+
 impl Default for KratosConfig {
     fn default() -> Self {
         Self {
@@ -796,6 +819,7 @@ impl Default for KratosConfig {
             orb: OrbConfig::default(),
             persona: PersonaConfig::default(),
             history: crate::history::HistoryConfig::default(),
+            eyes: EyesConfig::default(),
             proactive: crate::proactive::ProactiveConfig::default(),
             routines: crate::proactive::RoutinesConfig::default(),
             sense: crate::sense::SenseConfig::default(),

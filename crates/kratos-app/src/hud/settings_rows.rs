@@ -1540,6 +1540,7 @@ impl Build<'_> {
             );
             self.number("safety.confirm_ttl_secs", "Approval expires after", "", 10.0, " s");
             self.toggle("safety.excluded_from_capture", "Hide from screen recording", "KRATOS does not appear in captures.");
+            self.toggle("eyes.enabled", "Look at the screen", "While I work, the voice model gets a picture after each step.");
             self.toggle("gesture.enabled", "Camera gestures", "The camera opens only when you ask.");
             self.toggle("sentry.enabled", "Camera sentry", "Watches for movement when you arm it.");
             self.toggle("prometheus.enabled", "Custom tools", "Lets KRATOS run tools it writes, in a sandbox.");

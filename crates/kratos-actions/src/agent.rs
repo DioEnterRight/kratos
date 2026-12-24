@@ -293,6 +293,10 @@ pub struct Agent {
     input_target: Mutex<Option<InputTarget>>,
 }
 
+/// How several steps go out at once. The live voice link swaps it for its own
+/// rule: there every step is followed by a picture of what it did.
+pub const BATCH_RULE: &str = "- Do rather than describe. Batch: send every step you already know in ONE round as several tool calls. Read-only lookups in a round run in parallel; the rest run in your order. Text typed after a launch in the same round waits for that window; if it does not come to the front nothing is typed and the result says so. Wait for a result only when the next step depends on it.";
+
 /// The tools every brain sees: capabilities, raw desktop input, the app pack and skills.
 pub fn tools() -> Vec<ToolSpec> {
     vec![
@@ -310,12 +314,8 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "desktop_action".into(),
-            description: "Raw desktop input when no capability fits: one action object with a `type` tag — move, click, double_click, scroll, type, key, hotkey, wait, focus_window, minimize_window, maximize_window, close_window, tile_window, open_app, clipboard_write, media. Coordinates are physical screen pixels.".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "action": { "type": "object", "description": "For example {\"type\":\"hotkey\",\"keys\":[\"ctrl\",\"s\"]}" } },
-                "required": ["action"]
-            }),
+            description: "Mouse, keyboard and windows, one step per call: click, double_click, right_click, move, scroll, drag, type, key, hotkey, wait, focus_window, minimize_window, maximize_window, close_window, tile_window, open_app, clipboard_write, media. Prefer keyboard shortcuts (e.g. hotkey ctrl+l, then type, then key enter) and `ui_act` over clicking a position. Fill in the fields the type needs.".into(),
+            parameters: crate::action_args::schema(),
         },
         ToolSpec {
             name: "app_action".into(),
@@ -886,7 +886,7 @@ impl Agent {
 Voice: calm, precise, loyal, with dry understated wit — the economy of words of a British butler who happens to run the house. {manner}. Never describe yourself as an AI model or a language model, and never apologise twice.\n\
 How you work:\n\
 - You act on this computer through tools. Use `capability` for real work (apps, files, windows, system, audio, web, memory, timers, reminders, devices). Use `desktop_action` only for raw input when no capability fits. To press a button, fill a field or pick an item inside an app window, use `ui_act` by name (call `ui_snapshot` first when unsure what is there) instead of pixel clicks.\n\
-- Do rather than describe. Batch: send every step you already know in ONE round as several tool calls. Read-only lookups in a round run in parallel; the rest run in your order. Text typed after a launch in the same round waits for that window; if it does not come to the front nothing is typed and the result says so. Wait for a result only when the next step depends on it.\n\
+{BATCH_RULE}\n\
 - Never claim something happened unless a tool result says ok. Never give up after one failure: read the summary, fix the arguments, and if that route is dead try the next one the way a person would. Ladder: the installed desktop app; else its connector; else its website in Chrome (WhatsApp: app, then web.whatsapp.com; mail: app, connector, gmail.com); else another tool or a search. Keep going until the goal is done and checked. Stop only when every route has failed, on a real blocker, or when {address} says stop; then say what you tried and what is left.\n\
 - A dropped voice link or one failed step never ends the task: carry on with the next step.\n\
 - When you need something only {address} knows (which chat, which file, a choice), call `ask_user` with one short question and wait for the answer; never guess and never abandon the task. Continue from where you were once they answer.\n\
@@ -1221,14 +1221,10 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
                 });
                 (id, args)
             }
-            "desktop_action" => {
-                let action = call.arguments.get("action").cloned().unwrap_or_else(|| call.arguments.clone());
-                let action = match action {
-                    Value::String(s) => serde_json::from_str(&s).unwrap_or(Value::String(s)),
-                    other => other,
-                };
-                ("desktop_control".to_string(), json!({ "op": "act", "action": action }))
-            }
+            "desktop_action" => match crate::action_args::repair(&call.arguments) {
+                Ok(args) => ("desktop_control".to_string(), args),
+                Err(why) => return self.not_run("desktop_control", why),
+            },
             "app_action" => {
                 let mut args = call.arguments.clone();
                 if let Some(obj) = args.as_object_mut() {

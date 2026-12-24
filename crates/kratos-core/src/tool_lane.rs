@@ -96,12 +96,14 @@ pub fn lane(name: &str, arguments: &Value) -> Lane {
         "capability" => {
             let id = arguments.get("id").and_then(Value::as_str).unwrap_or("");
             match arguments.get("args") {
+                // Gemini sends the free-form arguments as JSON text
+                Some(Value::String(text)) => capability_lane(id, &serde_json::from_str(text).unwrap_or_default()),
                 Some(inner) => capability_lane(id, inner),
                 None => capability_lane(id, arguments),
             }
         }
-        "desktop_action" | "memory_save" | "memory_forget" | "app_action" | "skill" | "ui_act" => Lane::Effect,
-        "memory_recall" | "app_list_actions" | "ui_snapshot" | "read_more" | "kratos_help" => Lane::Read,
+        "desktop_action" | "memory_save" | "memory_forget" | "app_action" | "skill" | "ui_act" | "screen_click" => Lane::Effect,
+        "memory_recall" | "app_list_actions" | "ui_snapshot" | "read_more" | "kratos_help" | "look" | "watch_screen" => Lane::Read,
         other => capability_lane(other, arguments),
     }
 }
@@ -136,6 +138,10 @@ mod tests {
             assert_eq!(cap(id, op), Lane::Effect, "{op}");
         }
         assert_eq!(lane("ui_snapshot", &json!({})), Lane::Read);
+        assert_eq!(lane("watch_screen", &json!({ "for": "a reply" })), Lane::Read);
+        assert_eq!(lane("screen_click", &json!({ "x": 1, "y": 1 })), Lane::Effect);
+        assert_eq!(lane("capability", &json!({ "id": "audio_matrix", "args": "{\"op\":\"get\"}" })), Lane::Read);
+        assert_eq!(lane("capability", &json!({ "id": "audio_matrix", "args": "{\"op\":\"up\"}" })), Lane::Effect);
         assert_eq!(lane("kratos_settings", &json!({ "op": "get" })), Lane::Read);
         assert_eq!(lane("kratos_settings", &json!({ "op": "set", "key": "orb_color", "value": "blue" })), Lane::Effect);
         assert_eq!(lane("ui_act", &json!({ "name": "Save" })), Lane::Effect);

@@ -20,6 +20,7 @@ image.workspace = true
 kratos-actions = { path = "../kratos-actions" }
 kratos-connectors = { path = "../kratos-connectors" }
 kratos-core = { path = "../kratos-core" }
+kratos-eyes = { path = "../kratos-eyes" }
 kratos-phone = { path = "../kratos-phone" }
 kratos-mcp = { path = "../kratos-mcp" }
 kratos-memory = { path = "../kratos-memory" }
@@ -75,6 +76,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Registry",
   "Win32_System_RemoteDesktop",
   "Win32_System_Shutdown",
+  "Win32_System_StationsAndDesktops",
   "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",

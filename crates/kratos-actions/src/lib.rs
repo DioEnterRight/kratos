@@ -4,6 +4,7 @@
 //! the offline intent engine, the Prometheus WebAssembly sandbox and the
 //! conversational agent loop that ties them together.
 
+pub mod action_args;
 pub mod agent;
 pub mod apppack;
 pub mod apps;

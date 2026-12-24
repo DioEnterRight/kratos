@@ -169,6 +169,11 @@ pub trait VoiceHost: Send + Sync + 'static {
     fn handle_utterance(&self, text: &str) -> String;
     /// Execute a Gemini Live function call and return its JSON result.
     fn tool_call(&self, name: &str, args: &Value) -> Value;
+    /// A JPEG of the screen that belongs to the call that just ended. It leaves
+    /// right before the call's result, so the model answers with both in hand.
+    fn take_picture(&self) -> Option<Vec<u8>> {
+        None
+    }
     /// Gemini `functionDeclarations` offered to the Live model.
     fn tool_declarations(&self) -> Vec<Value>;
     fn system_prompt(&self) -> String;
@@ -261,7 +266,8 @@ fn call_capability(name: &str, args: &Value) -> (String, String) {
             (id, target.to_lowercase())
         }
         "desktop_action" => {
-            let action = args.get("action").cloned().unwrap_or(Value::Null);
+            // flat fields, or one object in `action`
+            let action = args.get("action").filter(|a| a.is_object()).unwrap_or(args);
             let id = if action.get("type").and_then(Value::as_str) == Some("open_app") { "open_app" } else { "desktop_control" };
             (id.to_string(), action.get("app").and_then(Value::as_str).unwrap_or("").to_lowercase())
         }
@@ -1952,6 +1958,9 @@ async fn live_link_main(
                         Some(call_id) => {
                             if let Ok(mut s) = shared.lock() {
                                 s.answered(&call_id, &response);
+                            }
+                            if let Some(jpeg) = host.take_picture() {
+                                sink.send_video(&jpeg).await?;
                             }
                             sink.send_tool_responses(&[(call_id, call.name.clone(), response)]).await?;
                             send(LiveOut::ToolFinished { name: call.name, ok });
@@ -5016,9 +5025,14 @@ mod tests {
         pub(super) system_script: Option<Vec<SystemSttEvent>>,
         pub(super) system_starts: AtomicUsize,
         pub(super) stops: Mutex<Vec<(String, bool)>>,
+        /// The picture of the next tool call.
+        pub(super) picture: Mutex<Option<Vec<u8>>>,
     }
 
     impl VoiceHost for MockHost {
+        fn take_picture(&self) -> Option<Vec<u8>> {
+            self.picture.lock().unwrap().take()
+        }
         fn handle_utterance(&self, text: &str) -> String {
             self.utterances.lock().unwrap().push(text.to_string());
             format!("You said {text}.")
@@ -5641,7 +5655,7 @@ mod tests {
                             let _ = ws.send(send(json!({ "serverContent": { "outputTranscription": { "text": "All systems" } } }))).await;
                             let _ = ws.send(send(json!({ "serverContent": { "outputTranscription": { "text": " nominal." } } }))).await;
                             let _ = ws.send(send(json!({ "serverContent": { "turnComplete": true } }))).await;
-                        } else if v.pointer("/realtimeInput/audioStreamEnd").is_some() {
+                        } else if v.pointer("/realtimeInput/audioStreamEnd").is_some() || v.pointer("/realtimeInput/video").is_some() {
                             seen.push(v.clone());
                         } else if let Some(typed) = v.pointer("/clientContent/turns/0/parts/0/text").and_then(Value::as_str) {
                             seen.push(v.clone());
@@ -5664,6 +5678,7 @@ mod tests {
     fn live_link_falls_back_runs_tools_and_streams_the_answer() {
         let (endpoint, server) = mock_live_server();
         let host = Arc::new(MockHost::default());
+        *host.picture.lock().unwrap() = Some(vec![0xff, 0xd8, 0xff]);
         let (tx, rx) = mpsc::channel::<Msg>();
         let plan = LinkPlan {
             key: "test-key".into(),
@@ -5720,6 +5735,12 @@ mod tests {
         let seen = server.join().unwrap();
         let responses: Vec<&Value> = seen.iter().filter(|v| v.get("toolResponse").is_some()).collect();
         assert_eq!(responses.len(), 2, "the repeated id is answered again from the ledger");
+        // the picture of what the step did arrives once, before its result
+        let at = |found: &dyn Fn(&Value) -> bool| seen.iter().position(found);
+        let picture = at(&|v| v.pointer("/realtimeInput/video").is_some()).expect("a picture");
+        assert!(picture < at(&|v| v.get("toolResponse").is_some()).unwrap(), "{seen:?}");
+        assert_eq!(seen[picture]["realtimeInput"]["video"], json!({ "data": "/9j/", "mimeType": "image/jpeg" }));
+        assert_eq!(seen.iter().filter(|v| v.pointer("/realtimeInput/video").is_some()).count(), 1);
         assert_eq!(responses[0]["toolResponse"], responses[1]["toolResponse"]);
         assert_eq!(seen[0]["setup"]["model"], "models/bad-model");
         assert_eq!(seen[1]["setup"]["model"], realtime::FALLBACK_LIVE_MODELS[0]);
