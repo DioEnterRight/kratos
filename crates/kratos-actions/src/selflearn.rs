@@ -179,15 +179,36 @@ impl NavTrail {
     }
 }
 
+/// How a reply says that it did not work, in the languages KRATOS answers in.
+const FAILURES: &[&str] = &[
+    "could not",
+    "couldn't",
+    "cannot",
+    "can't",
+    "unable to",
+    "not able to",
+    "did not take",
+    "didn't take",
+    "did not work",
+    "didn't work",
+    "nahi ho pa",
+    "nahi ho sak",
+    "nahi hua",
+    "nahi kar pa",
+    "nahi kar sak",
+    "nahi mil",
+    "नहीं हो पा",
+    "नहीं हो सक",
+    "नहीं हुआ",
+    "नहीं कर पा",
+    "नहीं कर सक",
+    "नहीं मिल",
+];
+
 /// Does the reply say the task went wrong? (Then its UI path is not worth keeping.)
 pub fn reply_failed(reply: &str) -> bool {
-    let r = reply.trim().to_lowercase();
-    r.is_empty()
-        || r.starts_with("failed")
-        || r.contains("could not")
-        || r.contains("couldn't")
-        || r.contains("unable to")
-        || r.contains("did not take")
+    let r = reply.trim().to_lowercase().replace('\u{2019}', "'").replace("nahin ", "nahi ");
+    r.is_empty() || r.starts_with("failed") || FAILURES.iter().any(|f| r.contains(f))
 }
 
 #[cfg(test)]
@@ -284,9 +305,20 @@ mod tests {
         assert!(lesson.starts_with("For 'write an email to Rahul': click 'Compose' (button)"), "{lesson}");
         assert!(lesson.contains("fill 'To' (edit)") && lesson.contains(" > "));
         assert!(t.take_lesson("again").is_none(), "taking clears the trail");
-        assert!(t.take_lesson(" ").is_none());
+        t.record("Notes", "click", "button", "Save");
+        assert!(t.take_lesson(" ").is_none(), "steps without a goal are no lesson");
         assert_eq!(app_of_title("Notes"), "Notes");
         assert!(reply_failed("Failed. nope") && reply_failed("I could not find it") && !reply_failed("Done, sent."));
+        for said in [
+            "Maaf kijiye, ye nahi ho paya.",
+            "Yeh nahin ho saka",
+            "I couldn\u{2019}t open it",
+            "I can't do that",
+            "माफ़ कीजिए, बटन नहीं मिला",
+        ] {
+            assert!(reply_failed(said), "{said}");
+        }
+        assert!(!reply_failed("Ho gaya, bhej diya.") && !reply_failed("भेज दिया।"));
     }
 
     #[test]
