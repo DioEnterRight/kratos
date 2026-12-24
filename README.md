@@ -1,6 +1,38 @@
 # KRATOS
 
-KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written entirely in Rust and shipped as a single `kratos.exe`. One process holds:
+KRATOS is an assistant for Windows 11. Ask it out loud or type, and it works your PC for you: it opens apps, clicks and types in them, finds files, sets reminders and checks the system. It is one native program written in Rust.
+
+**[Download](https://github.com/DioEnterRight/kratos/releases)** · Windows 11 x64 · free, no KRATOS account · [what changed](CHANGELOG.md)
+
+**What it can do now**
+
+- **Without a key:** open, close and arrange apps, find files, change volume and brightness, set timers and reminders, run routines ("every morning at 9 open GitHub") and check the system.
+- **With a free Gemini key, or a model on your own PC:** open questions and longer tasks done step by step. The Gemini key also adds natural two-way voice.
+- **With your own accounts:** Gmail, Google Calendar, Drive, GitHub, Spotify, Home Assistant, Telegram and any MCP server.
+- **You stay in charge:** press `Esc` twice to stop everything, or move the mouse to take over. Risky steps such as deleting, sending or running a command wait until you hold to approve. Autopilot, if you switch it on, skips some of those holds, but never for payments or permanent deletion.
+
+**Install.** Run `kratos-setup.exe` from the [Releases page](https://github.com/DioEnterRight/kratos/releases). It needs no administrator rights. Windows may warn you, because the file is not code-signed: [check it first](#verify-your-download). If no release is listed yet, [build it from source](#13-build-from-source).
+
+**First steps**
+
+1. Open KRATOS from the Start menu and press `Alt+Space` to wake it. It then listens for one request; you can also type.
+2. Type `volume 30` or `set a timer for 10 minutes`. Both work without a key.
+3. Hold `Ctrl+Space` and talk; let go to send.
+4. For conversation, [add a free Gemini key](#add-your-gemini-key).
+
+**Privacy in plain words**
+
+- Memory, reminders, settings and logs are kept on your PC. Keys are encrypted by Windows. The KRATOS project runs no server and collects nothing.
+- **Weather:** the greeting at start finds your rough location from your internet address (ipwho.is, or ip-api.com if that fails) and asks Open-Meteo for the forecast. Set `[weather] place` to skip the location lookup.
+- **Speech without a key** uses Windows' online speech recognition, so Microsoft processes it.
+- **With a cloud model**, that provider (Google, with a Gemini key) receives what you say and type, the title of the window in front, matching memories, and whatever it needs for the task, such as text read from a window or a picture of the screen. The [Gemini terms](https://ai.google.dev/gemini-api/terms) say what Google may do with it; free and paid use differ.
+- **Remember my activity** is on by default. It notes the app and window title in front once a minute, for 7 days, on this PC. You can switch it off in Settings.
+- **The morning briefing** at sign-in is off until you turn on *Start with Windows*. If a model is set up, it receives a summary of yesterday: app names and window titles from that log, recent file names, and what you asked and saved.
+- Searches, websites and connected accounts are contacted when you or a routine use them.
+
+## Under the hood
+
+One process holds:
 
 - a native `wgpu` HUD (Stark-holographic reactor, Liquid Glass panels, command bar, live action feed, hold-to-confirm cards),
 - a tool-calling **brain** that chains local and cloud models and always ends with an offline intent engine,
@@ -11,9 +43,7 @@ KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written e
 - an **MCP server** so other AI clients can use the same capabilities,
 - hardware-gated **safety brakes**: `Esc Esc` hard stop, physical-takeover pause, local press-and-hold confirmations.
 
-No Electron, no WebView, no Python or Node in the product.
-
-What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+No Electron, no WebView, no Python or Node in the product. Developers: start with [docs/HANDOVER.md](docs/HANDOVER.md).
 
 > `preview/` is a browser design showcase only. It never touches your desktop, microphone, network or files. The product is the `kratos` binary built from `crates/`.
 
@@ -67,7 +97,7 @@ To build it yourself instead, see [Build from source](#13-build-from-source).
 
 1. Install with `kratos-setup.exe` (or keep `kratos.exe` and `kratos.com` together in one folder).
 2. **Open KRATOS** from the Start menu (or double-click `kratos.exe`). The HUD opens with no console window on every Windows version; there is no subcommand to remember. In a terminal, type `kratos <command>` (resolved to `kratos.com`) for the CLI.
-3. KRATOS greets you with a boot briefing (time, weather, open reminders, system vitals) in the HUD and speaks it aloud (`[general].greet_on_start`, `speak_on_start`).
+3. The HUD starts locked: press `Alt+Space`, click the core or send a request to wake it. KRATOS greets you with a boot briefing (time, weather, open reminders, system vitals) in the HUD and speaks it aloud (`[general].greet_on_start`, `speak_on_start`).
 
 From PowerShell the same exe is a CLI. Subcommands attach to your terminal and print normally:
 
@@ -289,7 +319,7 @@ A `--startup` launch starts quietly: the HUD stays minimized, the orb is shown, 
 
 **Wake sequence.** On a wake word, at startup, and when KRATOS is summoned while hidden, energy sweeps in from every screen edge. A scan ring and a chromatic shock ring follow, the energy collapses into one orb, and the orb flies to its corner, where the orb overlay flashes. It covers every monitor with click-through, topmost windows. They never take focus and are hidden from screen capture. *Wake animation* (`[hud] wake_animation`) turns it off. *Reduce motion* (`reduce_motion`), or Windows' *Animation effects* being off, plays a short glow instead.
 
-**Privacy: Remember my activity** (`[general] activity_log`, on by default). Once a minute KRATOS notes the foreground app's name and window title in Cerebro, on this PC only. It keeps 7 days and deletes older days automatically. Nothing is uploaded. The only reader is the morning briefing, which puts a short summary (top apps, a few window titles) into its prompt when it runs. Switching it off stops recording and deletes the log.
+**Privacy: Remember my activity** (`[general] activity_log`, on by default). Once a minute KRATOS notes the foreground app's name and window title in Cerebro, on this PC only. It keeps 7 days and deletes older days automatically. The log itself is not uploaded. The only reader is the morning briefing, which puts a short summary (top apps, a few window titles) into its prompt when it runs. Switching it off stops recording and deletes the log.
 
 ```toml
 [general]
@@ -727,9 +757,14 @@ crates/
   kratos-voice/    dsp (JarvisFx, VAD, resampler), audio (cpal capture, streaming player),
                    realtime (Gemini Live), speech (Whisper, OpenAI TTS, Gemini TTS), engine (VoiceEngine)
   kratos-mcp/      MCP stdio server and tool schemas
+  kratos-connectors/ MCP client, OAuth, built-in Google, GitHub and Spotify, custom API connectors
+  kratos-phone/    PC side of the phone link: pairing, encryption, WebSocket server
+  kratos-console/  the `kratos.com` console launcher
   kratos-app/      the `kratos` binary: CLI (main), runtime (wiring and worker threads), link (HUD <-> runtime),
                    bridge (MCP), doctor, bench, logging, crash, hud/ (wgpu renderer, text system, WGSL shaders),
                    platform/ (Windows backend), build.rs (icon, version, manifest), assets/ (icon, fonts)
+docs/              handover, design documents and roadmap
+mobile/protocol/   the contract between this PC and the phone apps
 preview/           browser design showcase (not the product)
 scripts/           build-windows.ps1 one-click build; release, installer-test and source-zip scripts
 packaging/windows/ kratos.iss (per-user installer)
