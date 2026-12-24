@@ -590,6 +590,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     ) {
         return Intent::Resume;
     }
+    // ---- rewind, desks, cloak, receipts, "this" and "there" (local) ----------
+    if let Some(intent) = crate::signature::nl::intent_for(&t) {
+        return intent;
+    }
     // ---- sounds, throwing a window, "what did I miss" ----
     if let Some(intent) = crate::sense::phrase(&t) {
         return intent;

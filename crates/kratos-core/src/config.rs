@@ -24,6 +24,8 @@ pub struct KratosConfig {
     pub hud: HudConfig,
     pub orb: OrbConfig,
     pub persona: PersonaConfig,
+    /// Switches for rewind, receipts and the pointer trail: `[history]`.
+    pub history: crate::history::HistoryConfig,
     /// Proactive alerts, quiet hours and the heartbeat.
     pub proactive: crate::proactive::ProactiveConfig,
     /// Scheduled and event-triggered routines.
@@ -777,6 +779,7 @@ impl Default for KratosConfig {
             hud: HudConfig::default(),
             orb: OrbConfig::default(),
             persona: PersonaConfig::default(),
+            history: crate::history::HistoryConfig::default(),
             proactive: crate::proactive::ProactiveConfig::default(),
             routines: crate::proactive::RoutinesConfig::default(),
             sense: crate::sense::SenseConfig::default(),
