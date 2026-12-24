@@ -170,6 +170,16 @@ fn a_removed_phones_waiting_request_does_nothing() {
     assert_eq!(reply.text, "Done.");
 }
 
+#[test]
+fn a_phone_removed_while_its_turn_sets_up_never_reaches_the_model() {
+    let (_d, brain, agent) = setup(|_| {});
+    // paired when the turn gets its place, gone a moment later
+    let paired = std::sync::atomic::AtomicBool::new(true);
+    let reply = agent.handle_phone("do the thing we discussed earlier", "d-1", &|| paired.swap(false, Ordering::SeqCst));
+    assert_eq!(reply.text, "Stopped.");
+    assert_eq!(brain.asked.load(Ordering::SeqCst), 0);
+}
+
 /// Says it was asked, then waits to be let go.
 struct Held(Mutex<std::sync::mpsc::Sender<()>>, Mutex<std::sync::mpsc::Receiver<()>>);
 
@@ -203,6 +213,31 @@ fn removing_a_phone_stops_only_its_own_running_turn() {
         go.send(()).unwrap();
         assert_eq!(turn.join().unwrap().text, expected, "{removed}");
     }
+}
+
+#[test]
+fn removing_a_phone_spares_the_owners_request_waiting_behind_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel();
+    let brain = Arc::new(Held(Mutex::new(asked), Mutex::new(wait)));
+    let engine = common::engine(dir.path(), Arc::new(SafetyGate::default()), |_| {});
+    let agent = Arc::new(Agent::new(engine, Arc::new(FallbackBrain::new(vec![brain]))));
+    let phone = {
+        let agent = agent.clone();
+        std::thread::spawn(move || agent.handle_phone("do the thing we discussed earlier", "d-1", &|| true).text)
+    };
+    was_asked.recv().unwrap();
+    let owner = {
+        let agent = agent.clone();
+        std::thread::spawn(move || agent.handle("and now the other thing we discussed", Source::Hud).text)
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    agent.stop_phone("d-1");
+    go.send(()).unwrap();
+    assert_eq!(phone.join().unwrap(), "Stopped.");
+    go.send(()).unwrap();
+    assert_eq!(owner.join().unwrap(), "Finished.");
 }
 
 #[test]

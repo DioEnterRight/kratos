@@ -248,10 +248,64 @@ fn an_unreachable_model_falls_back_to_the_offline_engine_mid_conversation() {
     assert!(!reply.text.contains("**"));
 }
 
+/// First turn: one timer, then a model call that is still out when the
+/// correction arrives, then a second timer that must never start.
+struct Slow {
+    round: Mutex<u32>,
+    out: std::sync::mpsc::Sender<()>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Brain for Slow {
+    fn label(&self) -> String {
+        "slow".into()
+    }
+    fn chat(&self, messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        let timer = |label: &str| calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600, "label": label}))]);
+        let round = {
+            let mut r = self.round.lock().unwrap();
+            *r += 1;
+            *r
+        };
+        match round {
+            1 => timer("first"),
+            2 => {
+                self.out.send(()).ok();
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                timer("never")
+            }
+            _ => {
+                *self.seen.lock().unwrap() = messages.iter().map(|m| m.content.clone()).collect();
+                text("Done the other way.")
+            }
+        }
+    }
+}
+
+#[test]
+fn a_correction_ends_the_running_turn_and_keeps_what_was_done() {
+    let (out, waiting) = std::sync::mpsc::channel();
+    let brain = Arc::new(Slow { round: Mutex::new(0), out, seen: Mutex::new(Vec::new()) });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
+    std::thread::scope(|s| {
+        let first = s.spawn(|| agent.handle("please set up the timers I talked about", Source::Hud));
+        waiting.recv_timeout(std::time::Duration::from_secs(30)).expect("the second model call");
+        let second = agent.handle("no, use one labelled other instead", Source::Hud);
+        assert_eq!(second.text, "Done the other way.");
+        assert!(first.join().unwrap().text.starts_with("Changing course."));
+    });
+    assert_eq!(agent.engine.timers().len(), 1, "the done step stays, the cancelled one never runs");
+    assert!(kratos_actions::taskstore::load(&agent.engine).is_none(), "a corrected task is not left behind as unfinished");
+    let seen = brain.seen.lock().unwrap();
+    assert!(seen.iter().any(|m| m.starts_with("Changing course.")), "the next turn knows what happened: {seen:?}");
+}
+
 /// Starts a new timer each round until `stop_after`, then says it is done.
 struct Worker {
     rounds: Mutex<u32>,
     stop_after: u32,
+    /// The operations it goes round in.
+    ops: &'static [&'static str],
 }
 
 impl Brain for Worker {
@@ -267,13 +321,16 @@ impl Brain for Worker {
             return text("All timers are set, sir.");
         }
         *n += 1;
-        calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600 + *n, "label": format!("t{n}")}))])
+        calls(vec![cap(
+            "quick_timer",
+            json!({"op": self.ops[*n as usize % self.ops.len()], "seconds": 600 + *n, "label": format!("t{n}")}),
+        )])
     }
 }
 
 #[test]
 fn a_task_that_keeps_moving_runs_past_the_default_budget() {
-    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: 45 });
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: 45, ops: &["start"] });
     let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |_| {});
     let reply = agent.handle("start as many timers as you like", Source::Hud);
     assert!(BrainConfig::default().max_tool_rounds < 45);
@@ -283,11 +340,31 @@ fn a_task_that_keeps_moving_runs_past_the_default_budget() {
 
 #[test]
 fn even_a_moving_task_stops_at_the_hard_ceiling_with_a_sentence() {
-    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX });
-    let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |_| {});
+    let ops = &["start", "set", "add", "", "list"];
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
     let reply = agent.handle("start as many timers as you like", Source::Hud);
-    assert_eq!(agent.engine.timers().len(), 96);
+    assert_eq!(*brain.rounds.lock().unwrap(), 96);
     assert_eq!(reply.text, "That is as far as I go in one request, sir.");
+}
+
+#[test]
+fn the_same_step_with_new_details_does_not_stretch_the_budget_to_the_ceiling() {
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops: &["start"] });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("start as many timers as you like", Source::Hud);
+    let rounds = *brain.rounds.lock().unwrap();
+    assert!((45..60).contains(&rounds), "{rounds} rounds");
+    assert_eq!(reply.text, "That is as far as I go in one request, sir.");
+}
+
+#[test]
+fn a_limit_the_owner_raised_is_still_the_limit() {
+    let ops = &["start", "set", "add", "", "list"];
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = 50);
+    agent.handle("start as many timers as you like", Source::Hud);
+    assert_eq!(*brain.rounds.lock().unwrap(), 50);
 }
 
 /// Makes the same call over and over and never says anything useful.
@@ -318,7 +395,7 @@ fn a_stuck_run_is_told_to_reroute_and_then_ends_with_an_honest_sentence() {
 
 #[test]
 fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
-    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX });
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops: &["start"] });
     let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = 2);
     agent.handle("start as many timers as you like", Source::Hud);
     let stored = kratos_actions::taskstore::load(&agent.engine).expect("an unfinished task is kept");
@@ -331,6 +408,44 @@ fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
     let recap = asked.iter().flatten().find(|m| m.content.contains("do not repeat what is already done")).expect("the task is sent");
     assert!(recap.content.contains("start as many timers") && recap.content.contains("quick_timer: Timer for t1"), "{}", recap.content);
     assert!(kratos_actions::taskstore::load(&second.engine).is_none(), "finished: cleared");
+}
+
+/// Starts a new timer for two rounds, then its quota is used up.
+struct RunsDry(Mutex<u32>);
+
+impl Brain for RunsDry {
+    fn label(&self) -> String {
+        "gemini · m".into()
+    }
+    fn chat(&self, _: &[ChatMessage], _: &[ToolSpec]) -> Result<BrainReply> {
+        let mut n = self.0.lock().unwrap();
+        *n += 1;
+        if *n > 2 {
+            return Err(kratos_core::KratosError::Backend("the Gemini limit is used up, back in about 5 h (retry after 18000s)".into()));
+        }
+        calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600 + *n, "label": format!("t{n}")}))])
+    }
+}
+
+#[test]
+fn a_quota_that_ends_mid_task_is_named_and_the_task_is_kept() {
+    use kratos_actions::brain::OfflineBrain;
+    use kratos_actions::intent::IntentContext;
+    // the limit is hit by the closing question (budget of two), or in the middle
+    for budget in [2, BrainConfig::default().max_tool_rounds] {
+        let (_d, agent) = agent_over(Arc::new(RunsDry(Mutex::new(0))), Arc::new(SafetyGate::default()), |cfg| {
+            cfg.brain.max_tool_rounds = budget;
+        });
+        let chain: Vec<Arc<dyn Brain>> = vec![Arc::new(RunsDry(Mutex::new(0))), Arc::new(OfflineBrain::new(IntentContext::default()))];
+        let agent = Agent::new(agent.engine.clone(), Arc::new(FallbackBrain::new(chain)));
+        let reply = agent.handle("start as many timers as you like", Source::Hud);
+        assert_eq!(agent.engine.timers().len(), 2, "the closing note is not run as a command");
+        assert!(reply.text.contains("limit is used up") && reply.text.contains("5 h"), "{}", reply.text);
+        assert!(!reply.text.contains("No brain"), "{}", reply.text);
+        assert_eq!(reply.text.starts_with("I could not finish that"), budget == 2, "{}", reply.text);
+        let kept = kratos_actions::taskstore::load(&agent.engine).expect("the rest is kept for later");
+        assert_eq!((kept.status, kept.steps.len()), (TaskStatus::Stuck, 2));
+    }
 }
 
 /// Answers with a thought summary and nothing else.
@@ -353,4 +468,35 @@ fn a_typed_reply_that_is_only_reasoning_is_not_shown_logged_or_called_done() {
     assert!(reply.text.starts_with("I could not get that done"), "{}", reply.text);
     let turns = agent.engine.ctx.memory.recent_turns(4).unwrap();
     assert!(turns.iter().all(|t| !t.content.contains("Verifying") && !t.content.contains("null trace")), "{turns:?}");
+}
+
+/// Holds the alerts, reads the timers, then says it is done.
+struct Preparing(Mutex<u32>);
+
+impl Brain for Preparing {
+    fn label(&self) -> String {
+        "preparing".into()
+    }
+    fn chat(&self, _messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        let mut n = self.0.lock().unwrap();
+        *n += 1;
+        match *n {
+            1 => calls(vec![cap("computer_settings", json!({"op": "dnd", "on": true}))]),
+            2 => calls(vec![cap("quick_timer", json!({"op": "list"}))]),
+            _ => text("Everything is ready, sir."),
+        }
+    }
+}
+
+#[test]
+fn a_finished_task_becomes_a_playbook_and_one_cut_short_by_the_budget_does_not() {
+    for (rounds, saved) in [(8, 1), (2, 0)] {
+        let brain = Arc::new(Preparing(Mutex::new(0)));
+        let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = rounds);
+        let reply = agent.handle("prepare everything for the recording session", Source::Hud);
+        assert_eq!(reply.actions.len(), 2, "{:?}", reply.actions);
+        kratos_actions::selflearn::playbooks::flush(&agent.engine);
+        let known = agent.engine.invoke("macro_protocol", &json!({"op": "playbooks"}));
+        assert_eq!(known.data["playbooks"].as_array().map(Vec::len), Some(saved), "{rounds} rounds: {}", known.summary);
+    }
 }

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cleartext ws:// is allowed only because every frame is sealed with AES-256-GCM at the app layer (KRATOS Link v1). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

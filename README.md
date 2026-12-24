@@ -171,17 +171,19 @@ The agent runs up to `[brain].max_tool_rounds` (6) tool rounds per directive, ke
 
 | `provider` | Endpoint | Key (secret name) | Model when `model` stays `"llama3.2"` |
 |---|---|---|---|
-| `auto` (default) | local `base_url` → Gemini → OpenAI | Gemini key / `OPENAI_API_KEY` when present | `llama3.2` → `gemini-flash-latest` → `gpt-4o-mini` |
+| `auto` (default) | local `base_url` (only with `local_model = true`) → Gemini → OpenAI | Gemini key / `OPENAI_API_KEY` when present | `local_model_name` → `gemini-4-hydrogen` → `gpt-4o-mini` |
 | `ollama` | `base_url` (`http://127.0.0.1:11434/v1`) | optional `api_key_env` | `llama3.2` |
 | `lmstudio` | set `base_url = "http://127.0.0.1:1234/v1"` | optional `api_key_env` | set `model` to the loaded model |
 | `openai` | `https://api.openai.com/v1` | `api_key_env` or `OPENAI_API_KEY` | `gpt-4o-mini` |
 | `deepseek` | `https://api.deepseek.com/v1` | `api_key_env` | `deepseek-chat` |
 | `openrouter` | `https://openrouter.ai/api/v1` | `api_key_env` | `openai/gpt-4o-mini` |
 | `groq` | `https://api.groq.com/openai/v1` | `api_key_env` | `llama-3.3-70b-versatile` |
-| `gemini` / `gemini_live` | Gemini REST `generateContent` | `[voice].gemini_key_env` (`GEMINI_API_KEY`) | `gemini-flash-latest` |
+| `gemini` / `gemini_live` | Gemini REST `generateContent` | `[voice].gemini_key_env` (`GEMINI_API_KEY`) | `gemini-4-hydrogen` |
 | `offline` | none | none | intent engine only |
 
 For the cloud providers, a `base_url` other than the Ollama default replaces the official endpoint (useful for proxies and OpenAI-compatible gateways). `[brain].api_key_env` defaults to `KRATOS_API_KEY`.
+
+When a Gemini model is rate limited, overloaded or not served, the next free one answers (each has its own quota); once all are used up KRATOS says so and when full answers are back. `[brain].expert_model` (empty by default, for example `"gemini:gemini-4-carbon"`, a paid model) names a stronger model for hard turns; it takes at most three calls of a turn and runs only for requests made at this PC, never for routines, phones, relayed messages or MCP clients.
 
 **Vision.** `screen_processor describe` and `biometric_sentinel describe` send an image to the first vision-capable link (Gemini or OpenAI). Without one, screen reading uses local Windows OCR.
 
@@ -238,9 +240,9 @@ consolidate_daily = true  # daily episode + dedupe + decay (long-term only)
 
 **Routes.**
 
-- **Gemini Live** — selected when a Gemini key is available. Microphone audio streams at 16 kHz to `[voice].gemini_model` (default `models/gemini-2.5-flash-native-audio-preview-12-2025`; if the session refuses it, KRATOS falls back through the other native-audio Live models) and the model answers in native audio with the `gemini_voice` (default **Charon**; others include Puck, Kore, Fenrir, Orus, Aoede). The live model calls the same `capability` / `desktop_action` tools as the text brain, while audio keeps streaming. Transcripts of both sides appear as captions. With `barge_in = true` you can talk over KRATOS to interrupt it.
+- **Gemini Live** — selected when a Gemini key is available. Microphone audio streams at 16 kHz to `[voice].gemini_model` (default `models/gemini-2.5-flash-native-audio-preview-12-2025`; if the session refuses it, KRATOS falls back through the other native-audio Live models) and the model answers in native audio with the `gemini_voice` (default **Charon**; others include Puck, Kore, Fenrir, Orus, Aoede). The live model calls the same `capability` / `desktop_action` tools as the text brain, while audio keeps streaming. Transcripts of both sides appear as captions. With `barge_in = true` you can talk over KRATOS to interrupt it: it measures how much of its own voice reaches the microphone, so a normal voice is enough with a headset or a quiet speaker, while a loud laptop speaker still needs a louder one (there is no echo cancellation).
 - **Windows speech** (`windows_speech`) — used when there is no Gemini key and no reachable Whisper server (or with `stt_provider = "windows_speech"`): the built-in Windows recognizer (`Windows.Media.SpeechRecognition`, continuous dictation) transcribes with live partial captions, the agent answers and the local voice speaks. Needs a speech language and *Settings › Privacy & security › Speech › Online speech recognition*; the HUD and `kratos doctor` say exactly what to turn on when it is missing.
-- **Local Whisper** — used without a Gemini key when `[voice].whisper_url` answers (a 300 ms TCP probe at start-up and after every settings save). Voice activity detection cuts your utterance, it is posted to any Whisper-compatible `/v1/audio/transcriptions` endpoint (for example a local whisper.cpp server; bearer token from `whisper_api_key_env`), the transcript goes to the agent and the reply is spoken.
+- **Local Whisper** — used without a Gemini key when `[voice].whisper_url` answers (a 300 ms TCP probe at start-up and after every settings save), or always with `stt_provider = "whisper"`: that choice keeps speech on this PC, so while the server is down KRATOS says it is waiting for it and never switches to a cloud service. Voice activity detection cuts your utterance, it is posted to any Whisper-compatible `/v1/audio/transcriptions` endpoint (for example a local whisper.cpp server; bearer token from `whisper_api_key_env`), the transcript goes to the agent and the reply is spoken.
 - **Unavailable** — voice disabled or neither of the above; typed directives still work.
 
 **Speech synthesis** (spoken replies, briefings, `voice_matrix speak`), sentence by sentence and interruptible: OpenAI-compatible TTS when `tts_provider = "openai_tts"` (`tts_url`, `tts_model` `gpt-4o-mini-tts`, `tts_voice` `onyx`, key from `tts_api_key_env`), Gemini TTS when a Gemini key exists, and the Windows OneCore voices locally (the best installed voice is picked automatically — natural/neural voices first, then English male voices such as Guy, Ryan or Prabhat; `onecore_voice` picks one by name, `tts_rate` 1.05 and `tts_pitch` 0.9 give the deeper J.A.R.V.I.S. register; *Settings › Voice › TEST VOICE* plays a sample). Windows SAPI (`sapi_voice`) stays as the last fallback. Spoken replies are capped at two short sentences; the HUD shows the full text.
@@ -274,8 +276,8 @@ voice_lock_ptt = false
 *Settings › WAKE · STARTUP* (button next to SAVE) sets up a wake word. It is free, works offline and runs on your PC in pure Rust. No model is downloaded.
 
 - **Enroll.** Type the phrase (default `KRATOS`; any 1–3 words work), press **ENROLL** and say it four times. Each take is checked (too quiet, too short, too long, clipping). Only feature templates are kept, in `%APPDATA%\Kratos\wakeword.bin`, encrypted with DPAPI for your Windows user. The recordings are wiped after training. **DELETE** removes the templates and goes back to push-to-talk.
-- **How it listens.** With *Wake word* on (`voice_mode = "wake_word"`), the microphone feeds only the on-device spotter while KRATOS is idle. An energy gate wakes it on speech; MFCC frames are matched against your takes with subsequence DTW. A word that shares only half of the phrase is rejected, because both halves have to match. **Nothing is sent to Gemini, Whisper or the Windows recognizer, and no session is opened, until the phrase is heard.** It uses well under 1 % of one core.
-- **One breath.** "KRATOS, open YouTube" works without a pause: the audio after the phrase is kept and becomes the command. The turn ends when you stop talking, and the spotter re-arms after the reply. On the Windows speech route, say the command after the phrase (the built-in recognizer cannot receive the audio already heard).
+- **How it listens.** With *Wake word* on (`voice_mode = "wake_word"`), the microphone feeds only the on-device spotter between turns (with `barge_in = true` also while KRATOS works and speaks, so "KRATOS, stop" is heard). An energy gate wakes it on speech; MFCC frames are matched against your takes with subsequence DTW. A word that shares only half of the phrase is rejected, because both halves have to match. **Nothing is sent to Gemini, Whisper or the Windows recognizer, and no session is opened, until the phrase is heard.** It uses well under 1 % of one core.
+- **One breath.** "KRATOS, open YouTube" works without a pause: the audio after the phrase is kept and becomes the command. The turn ends when you stop talking, and the spotter re-arms after it. On the Windows speech route, wait for "Go ahead." and then say the command (the built-in recognizer cannot receive the audio already heard).
 - **Sensitivity.** `strict` / `normal` / `relaxed` (`wake_sensitivity`). It is calibrated from your own takes (leave-one-out) against reversed and shuffled versions of them. With the voice lock on, a wake also needs your voice.
 - **Honest limits.** This is template matching. It is tuned to your voice and your microphone, so re-enroll after changing either. Similar-sounding words can wake it now and then. Push-to-talk (`Ctrl+Space`), `Alt+Space` and the mic button still work in wake word mode.
 
@@ -350,7 +352,7 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 |---|---|---|---|---|
 | `desktop_control` | Desktop control | Local | Bézier pointer motor, paced typing, shortcuts and window management. | `act {action} \| move {x, y, motion?: human\|instant} \| click {x, y, button?} \| type {text} \| hotkey {keys:[..]} \| windows \| focus\|minimize\|maximize\|restore\|close {title} \| tile {title, zone} \| cursor \| ui_snapshot {max?} \| ui_act {id\|name, action?: click\|invoke\|type\|set_value\|toggle\|select\|expand\|collapse\|scroll\|focus, text?}` |
 | `clipboard_control` | Smart clipboard | Local | Clipboard read/write with persistent history and text transforms. | `read \| write {text} \| history {limit?} \| transform {kind: uppercase\|lowercase\|title_case\|trim\|pretty_json\|base64\|unbase64\|url_encode\|url_decode\|slug\|sort_lines\|dedupe\|count}` |
-| `open_app` | App launcher | Local | Launch applications, Start Menu shortcuts and documents by spoken name. | `open {app, args?} \| list {query?} \| close {app}` |
+| `open_app` | App launcher | Local | Launch applications, Start Menu shortcuts and documents by spoken name. | `open {app, args?} \| list {query?} \| close {app} (asks it; never loses work) \| force_close {app}` |
 | `process_manager` | Process manager | Local | Inspect resource-heavy processes and end tasks behind a local confirmation. | `list {limit?, sort?: cpu\|memory} \| find {name} \| kill {pid\|name}` |
 | `system_monitor` | System monitor | Local | CPU, memory, network throughput, uptime and storage telemetry. | `snapshot \| disks` |
 | `system_command` | System command | Local | Run shell commands only after local hardware-gated confirmation. | `run {command, cwd?}` |
@@ -648,7 +650,7 @@ Sections: `[general]`, `[brain]`, `[voice]`, `[safety]`, `[memory]`, `[iot]`, `[
 | `BRAVE_SEARCH_API_KEY` | `[browser].search_api_key_env` | Brave web search (optional; SearXNG or keyless DuckDuckGo otherwise) |
 | your choice | `[alerts].telegram_bot_token_env`, `telegram_chat_id_env`, `whatsapp_api_key_env` | Telegram messages and relay, WhatsApp bridge — empty by default, so off |
 
-Everything is optional for a first run: without keys KRATOS uses a local Ollama if one is running and otherwise the offline intent engine, and voice falls back as described in [Voice](#6-voice).
+Everything is optional for a first run: without keys KRATOS uses the offline intent engine, or a local Ollama once you switch it on in Settings (`[brain].local_model`), and voice falls back as described in [Voice](#6-voice).
 
 **Telegram relay.** Set the bot token and chat id names in `[alerts]`, list your Telegram user id or `@username` in `allowed_telegram_users`, and set `relay_enabled = true` (or `omni_telepathy enable`). Messages from anyone else are ignored. Remote directives run like voice directives: they cannot confirm destructive actions or release a hard stop.
 

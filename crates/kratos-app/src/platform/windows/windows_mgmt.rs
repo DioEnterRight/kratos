@@ -37,7 +37,7 @@ struct Entry {
     info: WindowInfo,
 }
 
-fn rect_of(hwnd: HWND) -> Area {
+pub(super) fn rect_of(hwnd: HWND) -> Area {
     let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: writes into a local RECT for a window handle from EnumWindows.
     unsafe { GetWindowRect(hwnd, &mut r) };
@@ -208,6 +208,11 @@ pub(super) fn is_shell_window(hwnd: HWND) -> bool {
     class == HUD_WINDOW_CLASS || SHELL_CLASSES.contains(&class.as_str())
 }
 
+/// Application windows with their handles, front to back.
+pub(super) fn app_windows() -> Vec<(HWND, WindowInfo)> {
+    entries().into_iter().map(|e| (e.hwnd, e.info)).collect()
+}
+
 /// All application windows, front to back, with the focused one flagged.
 pub fn list_windows() -> Vec<WindowInfo> {
     entries().into_iter().map(|e| e.info).collect()
@@ -238,9 +243,19 @@ fn find(title: &str) -> Option<Entry> {
     })
 }
 
+/// Ask every application window of `image` (`winword.exe`) to close, each by
+/// its own handle. Returns how many accepted the request.
+pub fn close_app(image: &str) -> usize {
+    let stem = |name: &str| name.trim().to_lowercase().trim_end_matches(".exe").to_string();
+    let wanted = stem(image);
+    let asked = entries().into_iter().filter(|e| stem(&e.info.app) == wanted);
+    // SAFETY: posting WM_CLOSE asks the app to close; it may prompt to save.
+    asked.filter(|e| unsafe { PostMessageW(e.hwnd, WM_CLOSE, 0, 0) } != 0).count()
+}
+
 /// Bring a window to the foreground past the foreground lock by briefly
 /// attaching to the current foreground thread's input queue.
-fn force_foreground(hwnd: HWND) -> bool {
+pub(super) fn force_foreground(hwnd: HWND) -> bool {
     // SAFETY: standard activation sequence on a valid top-level window; the
     // input attachment is always undone.
     unsafe {

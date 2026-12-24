@@ -4,6 +4,16 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+### Fixed
+- "Stop the music" and "cancel my timer" work when spoken: a stop word silences KRATOS at once, and only a moment without an object stops the work. "Oh no, wait, stop" counts as stop; "freeze the top row" no longer latches the hard stop.
+- Hold-to-talk on the Windows speech route answers the sentence when you let go of the keys.
+- A spoken command never runs twice when the voice model was faster than the local fast path.
+- `stt_provider = "whisper"` never sends speech to a cloud service; KRATOS waits for the server and says so.
+- Hands-free listening survives a sleeping laptop, a Bluetooth drop or a network blip, follows the Windows default device, and stays on when a setting is saved.
+- Talking over KRATOS needs less volume when little of its voice reaches the microphone, keeps the first syllable, cuts local announcements and always ends as a turn. In wake word mode "KRATOS, stop" is heard while it works and speaks.
+- A slow network no longer silences spoken replies for minutes, and a late sentence is never spoken.
+- Hands-free shows THINKING after you speak and says when no answer came.
+
 ## 0.2.5 — 2026-12-21
 
 ### Added

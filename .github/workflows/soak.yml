@@ -1,0 +1,73 @@
+name: Soak
+
+# Runs the real HUD for about 20 minutes without API keys and fails when it leaks handles, GDI or
+# USER objects, threads or memory (scripts/soak.ps1). The samples are uploaded as CSV.
+# The weekly run and the manual button work once this file is on the default branch; on the release
+# branch it runs when the soak itself changes.
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Length of the session
+        type: number
+        default: 20
+  push:
+    branches: [feat/release]
+    paths:
+      - "scripts/soak.ps1"
+      - ".github/workflows/soak.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soak-${{ github.ref }}
+  cancel-in-progress: true
+
+# The same values as build-windows.yml: they are part of the cache key.
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  soak:
+    name: HUD soak
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The judge finds leaks and ignores noise
+        run: ./scripts/soak.ps1 -SelfTest
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-build
+          save-if: false
+      - name: Build the release binaries
+        run: |
+          cargo build --release -p kratos-app -p kratos-console --locked
+          if ($LASTEXITCODE -ne 0) { throw "release build failed (exit $LASTEXITCODE)" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\kratos.exe dist\kratos.exe
+          Copy-Item target\release\kratos-console.exe dist\kratos.com
+      - name: Soak
+        env:
+          MINUTES: ${{ inputs.minutes || 20 }}
+        run: ./scripts/soak.ps1 -Exe dist/kratos.exe -Com dist/kratos.com -Minutes $env:MINUTES -Out soak
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: soak
+          path: soak/
+          if-no-files-found: warn

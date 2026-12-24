@@ -400,36 +400,129 @@ const STOP_OBJECTS: &[&str] = &[
     "updates",
 ];
 
-/// Classify a safety word: the whole utterance, or its first word, is one of
-/// the stop words (English and Hindi/Hinglish), case-insensitive and
-/// whole-word. Used on typed input, on final transcripts and on streaming
-/// partial transcripts, always before any model sees the text.
+/// Words after a stop word that leave it a stop word ("stop it, please").
+const BARE_TAIL: &[&str] = &[
+    "it",
+    "now",
+    "please",
+    "stop",
+    "halt",
+    "cancel",
+    "enough",
+    "talking",
+    "speaking",
+    "right",
+    "away",
+    "immediately",
+    "kratos",
+    "jarvis",
+    "sir",
+    "ruko",
+    "ruk",
+    "bas",
+    "karo",
+    "yaar",
+    "everything",
+];
+
+/// Small words people put in front of a stop word ("oh no, wait, just stop").
+const STOP_LEAD: &[&str] = &[
+    "wait", "just", "oh", "uh", "um", "ah", "now", "actually", "hold", "on", "and", "so", "no", "ok", "okay", "hey", "please", "kratos",
+    "jarvis", "arre", "arey",
+];
+
+/// Longer lead-ins; only a bare stop word counts after one ("can you stop").
+const STOP_ASKS: &[&str] = &[
+    "can you ",
+    "could you ",
+    "will you ",
+    "would you ",
+    "i said ",
+    "you can ",
+    "you should ",
+    "you need to ",
+    "i want you to ",
+    "i need you to ",
+];
+
+/// Fixed phrases that latch the hard stop.
+const HARD_PHRASES: &[&str] =
+    &["halt", "abort", "freeze", "kill switch", "emergency stop", "stop everything", "stand down", "cancel everything", "abort mission"];
+
+/// Classify a safety word (English and Hindi/Hinglish), case-insensitive and
+/// whole-word: the utterance starts with one, or a few small words lead up to
+/// it ("oh no, wait, stop!"). Used on typed input and on final transcripts,
+/// always before any model sees the text. Words that are still arriving go
+/// through [`stop_partial`].
 pub fn stop_command(text: &str) -> Option<StopWord> {
     let words = stop_words_of(text);
+    if let Some(word) = classify_stop(&words) {
+        return Some(word);
+    }
+    let lead = words.iter().take_while(|w| STOP_LEAD.contains(&w.as_str())).count();
+    let mut rest = words[lead..].to_vec();
+    let joined = rest.join(" ");
+    let ask = STOP_ASKS.iter().find(|a| joined.starts_with(**a));
+    if let Some(ask) = ask {
+        rest.drain(..ask.split_whitespace().count());
+    }
+    // "just enough", "ok bass boost": not a stop
+    let excluded = rest.first().is_none_or(|w| matches!(w.as_str(), "enough" | "bass"));
+    if excluded || rest.len() > 6 || (lead == 0 && ask.is_none()) {
+        return None;
+    }
+    if ask.is_some() && !rest[1..].iter().all(|w| BARE_TAIL.contains(&w.as_str())) {
+        return None;
+    }
+    classify_stop(&rest)
+}
+
+/// [`stop_command`] for a transcript that is still arriving. `true` = the
+/// words are settled, act now; `false` = the next words may turn them into an
+/// ordinary command ("stop" … "the music"), so wait a moment first.
+pub fn stop_partial(text: &str) -> Option<(StopWord, bool)> {
+    let word = stop_command(text)?;
+    if text.trim_end().ends_with(['.', '!', '?']) {
+        return Some((word, true));
+    }
+    let words = stop_words_of(text);
+    let joined = words.join(" ");
+    if HARD_PHRASES.contains(&joined.as_str()) && words.len() > 1 {
+        return Some((word, true));
+    }
+    let open = words.iter().position(|w| matches!(w.as_str(), "stop" | "stopp" | "cancel" | "freeze" | "abort"));
+    let settled = open.is_none_or(|at| {
+        let tail = &words[at + 1..];
+        !tail.is_empty() && tail.iter().all(|w| BARE_TAIL.contains(&w.as_str()))
+    });
+    Some((word, settled))
+}
+
+fn classify_stop(words: &[String]) -> Option<StopWord> {
     let first = words.first()?.as_str();
     let joined = words.join(" ");
-    const HARD_PHRASES: &[&str] = &[
-        "halt",
-        "abort",
-        "freeze",
-        "kill switch",
-        "emergency stop",
-        "stop everything",
-        "stand down",
-        "cancel everything",
-        "abort mission",
-    ];
-    if HARD_PHRASES.contains(&joined.as_str()) || matches!(first, "halt" | "abort" | "freeze") {
+    if HARD_PHRASES.contains(&joined.as_str()) {
         return Some(StopWord::Hard);
+    }
+    // "stop the music", "cancel my timer": a capability, not a safety word.
+    let object = words
+        .iter()
+        .skip(1)
+        .find(|w| !matches!(w.as_str(), "the" | "my" | "this" | "that" | "a" | "all"))
+        .is_some_and(|w| STOP_OBJECTS.contains(&w.as_str()));
+    // The latch needs the word alone: "freeze the top row" is an ordinary request.
+    if matches!(first, "halt" | "abort" | "freeze") {
+        if words[1..].iter().all(|w| w == "all" || BARE_TAIL.contains(&w.as_str())) {
+            return Some(StopWord::Hard);
+        }
+        return (first != "freeze" && !object).then_some(StopWord::Soft);
     }
     let soft_first = matches!(first, "stop" | "cancel" | "enough" | "ruko" | "ruk" | "rukho" | "rukiye" | "bas" | "bass" | "stopp");
     if !soft_first {
         return matches!(joined.as_str(), "that's enough" | "that is enough" | "shut up" | "be quiet" | "quiet" | "band karo" | "bas karo")
             .then_some(StopWord::Soft);
     }
-    // "stop the music", "cancel my timer": a capability, not a safety word.
-    let object = words.iter().skip(1).find(|w| !matches!(w.as_str(), "the" | "my" | "this" | "that" | "a" | "all"));
-    if matches!(first, "stop" | "cancel") && object.is_some_and(|w| STOP_OBJECTS.contains(&w.as_str())) {
+    if matches!(first, "stop" | "cancel") && object {
         return None;
     }
     // "bass boost", "cancel culture"-style false friends are not commands KRATOS takes.
@@ -875,6 +968,45 @@ mod tests {
             "",
         ] {
             assert_eq!(stop_command(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn a_stop_word_may_follow_small_words_but_a_command_stays_a_command() {
+        for soft in
+            ["wait, stop", "just stop", "Oh no, wait, stop!", "can you stop", "I said stop it", "okay, ruko", "actually cancel that"]
+        {
+            assert_eq!(stop_command(soft), Some(StopWord::Soft), "{soft}");
+        }
+        for hard in ["freeze", "wait, freeze", "abort now", "halt it please", "freeze everything"] {
+            assert_eq!(stop_command(hard), Some(StopWord::Hard), "{hard}");
+        }
+        for not in [
+            "freeze the top row in Excel",
+            "abort the download",
+            "just stop the music",
+            "can you stop the timer",
+            "can you stop by the bakery in my route",
+            "where is the bus stop",
+            "don't stop",
+            "just enough",
+            "wait",
+        ] {
+            assert_eq!(stop_command(not), None, "{not}");
+        }
+        assert_eq!(stop_command("abort opening chrome"), Some(StopWord::Soft), "stops the work, does not latch");
+    }
+
+    #[test]
+    fn a_streamed_stop_word_waits_only_while_an_object_may_follow() {
+        for open in ["Stop", "stop the", "Cancel", "cancel my", "freeze", "wait stop"] {
+            assert!(matches!(stop_partial(open), Some((_, false))), "{open}");
+        }
+        for settled in ["Stop!", "stop it", "stop stop", "Ruko", "bas", "halt", "stop everything", "that's enough", "Stop now"] {
+            assert!(matches!(stop_partial(settled), Some((_, true))), "{settled}");
+        }
+        for command in ["Stop the music", "cancel my timer", "freeze the top row"] {
+            assert_eq!(stop_partial(command), None, "{command}");
         }
     }
 

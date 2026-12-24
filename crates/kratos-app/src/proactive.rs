@@ -129,6 +129,8 @@ fn heartbeat(rt: &KratosRuntime) {
     let digest = rt.engine.proactive.digest(&rt.engine);
     let messages = sentinel::heartbeat_messages(&digest, &rubric(), &rt.engine.address());
     match rt.brain.chat(&messages, &[]) {
+        // the offline engine only says that no model answered: not an alert
+        Ok(reply) if reply.provider.starts_with("offline") => {}
         Ok(reply) => {
             if let Some(line) = sentinel::heartbeat_verdict(&reply.text) {
                 let key = format!("heartbeat:{}", kratos_actions::truncate(&line, 60));

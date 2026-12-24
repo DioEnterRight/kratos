@@ -50,6 +50,7 @@ impl CommandLine {
         self.cursor += clean.len();
         self.hist_pos = None;
         self.last_edit = now;
+        kratos_actions::signature::pointing::command_typed(&self.text);
     }
 
     fn prev_boundary(&self, from: usize) -> usize {
@@ -180,6 +181,7 @@ impl CommandLine {
                 self.history.remove(0);
             }
         }
+        kratos_actions::signature::pointing::command_sent(&directive);
         self.clear();
         Some(directive)
     }

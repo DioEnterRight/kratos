@@ -468,8 +468,11 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     y = label(c, ink, col.x, y, "OLLAMA URL", a);
     let r = Rect::new(col.x, y, col.w, 26.0 * k);
     field(c, p, ink, out, r, Field::Ollama, &panel.field_text(Field::Ollama), None, a);
-    y = r.bottom() + 4.0 * k;
-    y = hint(ink, col.x, y, col.w, "Local brain · ollama.com", c.faint, a) + 12.0 * k;
+    let t = toggle(c, p, out, col.x, r.bottom() + 6.0 * k, panel.local_model, SettingsHit::LocalModel, a);
+    let lst = ink.st(FontFace::Body, 11.5, rgba(c.text, a));
+    let fitted = ink.fit("Use a local model (ollama.com)", &lst, (col.right() - t.right() - 10.0 * k).max(0.0));
+    ink.put(&fitted, t.right() + 10.0 * k, t.cy() - ink.lh(&lst) * 0.5, &lst);
+    y = t.bottom() + 12.0 * k;
     y = label(c, ink, col.x, y, "VOICE ROUTE", a);
     let rst = ink.st(FontFace::Mono, 10.5, rgba(c.text, a));
     let route = if panel.snapshot.voice_route.is_empty() { "—".to_string() } else { panel.snapshot.voice_route.clone() };
