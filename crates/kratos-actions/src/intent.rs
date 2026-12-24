@@ -2042,7 +2042,7 @@ mod tests {
             "wifi band mat karo",
             "volume mat badhao",
             "don't open chrome",
-            "don't restart the computer",
+            "don't restart the server tonight",
             "chrome mat kholo",
             "never mute my microphone",
             "please don't lock my screen",
