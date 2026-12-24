@@ -1,4 +1,5 @@
-use crate::host::{truncate, PlatformHooks};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use kratos_core::{KratosError, Result, SafetyMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -357,17 +358,27 @@ pub struct SearchReport {
     pub visited: usize,
     /// It stopped early or left folders out: "not found" is not proven.
     pub partial: bool,
+    /// Folders it did not enter (build output, caches, hidden ones): the first few names.
+    pub left_out: Vec<String>,
 }
+
+/// Names kept in [`SearchReport::left_out`].
+const LEFT_OUT_SHOWN: usize = 5;
 
 const SEARCH_DEPTH: usize = 7;
 const SEARCH_ENTRIES: usize = 60_000;
 
 /// Files and folders below `root` whose name contains `query`.
 pub fn find_files(root: &Path, query: &str, limit: usize) -> Result<SearchReport> {
-    search_tree(root, query, limit, SEARCH_ENTRIES)
+    search_tree(root, query, limit, SEARCH_ENTRIES, &stopped_here)
 }
 
-fn search_tree(root: &Path, query: &str, limit: usize, max_entries: usize) -> Result<SearchReport> {
+/// The owner stopped work that only reads.
+fn stopped_reading() -> KratosError {
+    KratosError::Denied("stopped by you; nothing was changed".into())
+}
+
+fn search_tree(root: &Path, query: &str, limit: usize, max_entries: usize, stop: StopCheck) -> Result<SearchReport> {
     if !root.is_dir() {
         return Err(KratosError::Denied(format!("search root does not exist: {}", root.display())));
     }
@@ -379,7 +390,14 @@ fn search_tree(root: &Path, query: &str, limit: usize, max_entries: usize) -> Re
             out.partial = true;
             continue;
         };
-        for entry in read.flatten() {
+        for entry in read {
+            if stop() {
+                return Err(stopped_reading());
+            }
+            let Ok(entry) = entry else {
+                out.partial = true;
+                continue;
+            };
             if out.visited >= max_entries || out.hits.len() >= limit {
                 out.partial = true;
                 return Ok(out);
@@ -390,12 +408,18 @@ fn search_tree(root: &Path, query: &str, limit: usize, max_entries: usize) -> Re
             if (!is_dir && needle.is_empty()) || (!needle.is_empty() && name.to_lowercase().contains(&needle)) {
                 out.hits.push(entry.path().to_string_lossy().to_string());
             }
-            if is_dir && !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
-                if depth < SEARCH_DEPTH {
-                    queue.push_back((entry.path(), depth + 1));
-                } else {
-                    out.partial = true;
+            if !is_dir {
+                continue;
+            }
+            if SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') {
+                out.partial = true;
+                if out.left_out.len() < LEFT_OUT_SHOWN && !out.left_out.contains(&name) {
+                    out.left_out.push(name);
                 }
+            } else if depth < SEARCH_DEPTH {
+                queue.push_back((entry.path(), depth + 1));
+            } else {
+                out.partial = true;
             }
         }
     }
@@ -759,10 +783,25 @@ pub fn move_path(from: &Path, to: &Path) -> Result<()> {
     move_path_with(from, to, &stopped_here)
 }
 
+/// The new path when `asked` is `from` itself, spelled with other capitals.
+/// `to` is where `asked` really is: Windows finds the old spelling there.
+fn case_change(from: &Path, asked: &Path, to: &Path) -> Option<PathBuf> {
+    if from != to {
+        return None;
+    }
+    let (old, new) = (from.file_name()?.to_str()?, asked.file_name()?.to_str()?);
+    (old != new && old.to_lowercase() == new.to_lowercase()).then(|| from.with_file_name(new))
+}
+
 /// Rename, or copy-verify-delete when source and destination are on different
 /// volumes. Never overwrites `to`; when it fails, the source is where it was.
 pub fn move_path_with(from: &Path, to: &Path, stop: StopCheck) -> Result<()> {
+    let asked = to;
     let (from, to) = (real_entry(from)?, real_path(to)?);
+    if let Some(renamed) = case_change(&from, asked, &to) {
+        return native::rename(&from, &renamed)
+            .map_err(|e| KratosError::Backend(format!("cannot rename {}: {e}; nothing was changed", from.display())));
+    }
     refuse_existing(&to)?;
     if is_inside(&to, &from) {
         return Err(KratosError::Denied("cannot move a folder into itself".into()));
@@ -978,6 +1017,40 @@ pub fn undo_organize(journal: &Path) -> Result<serde_json::Value> {
 // The Kratos trash
 // ---------------------------------------------------------------------------
 
+/// Windows allows this many UTF-16 units in one name.
+const MAX_NAME: usize = 255;
+
+/// `<stamp>-<name>`, shortened in front of the extension when it would be
+/// too long for a file name. The manifest keeps the full name.
+fn trash_name(stamp: u128, name: &str) -> String {
+    let units = |s: &str| s.encode_utf16().count();
+    let prefix = format!("{stamp}-");
+    let room = MAX_NAME - units(&prefix);
+    if units(name) <= room {
+        return prefix + name;
+    }
+    let ext = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).filter(|e| units(e) <= 32).unwrap_or_default();
+    let mut left = room - units(&ext);
+    let head: String = name
+        .chars()
+        .take_while(|c| {
+            let fits = c.len_utf16() <= left;
+            left = left.saturating_sub(c.len_utf16());
+            fits
+        })
+        .collect();
+    format!("{prefix}{}{ext}", head.trim_end())
+}
+
+/// One at a time, across threads and KRATOS processes: whoever holds this may
+/// change the trash and its manifest. Released when dropped.
+fn trash_turn(trash_root: &Path) -> Result<File> {
+    fs::create_dir_all(trash_root)?;
+    let turn = fs::OpenOptions::new().create(true).truncate(false).write(true).open(trash_root.join(".lock"))?;
+    turn.lock()?;
+    Ok(turn)
+}
+
 /// Recoverable delete: moves a file or empty directory into Kratos's own trash
 /// folder and appends a manifest line. Permanent deletion is never done here.
 pub fn move_to_trash(path: &Path, trash_root: &Path) -> Result<String> {
@@ -986,10 +1059,10 @@ pub fn move_to_trash(path: &Path, trash_root: &Path) -> Result<String> {
     if meta.is_dir() && fs::read_dir(path).map_or(true, |mut d| d.next().is_some()) {
         return Err(KratosError::Denied("refusing to trash a non-empty directory; list its contents explicitly".into()));
     }
-    fs::create_dir_all(trash_root)?;
+    let _turn = trash_turn(trash_root)?;
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "item".into());
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let dest = trash_root.join(format!("{stamp}-{name}"));
+    let dest = trash_root.join(trash_name(stamp, &name));
     // First the manifest line, then the move: an item without a line could not be restored.
     let mut f = fs::OpenOptions::new().create(true).append(true).open(trash_root.join("manifest.jsonl"))?;
     writeln!(f, "{}", serde_json::json!({"from": path.to_string_lossy(), "to": dest.to_string_lossy(), "at": now_secs()}))?;
@@ -1056,29 +1129,38 @@ pub fn trash_size(trash_root: &Path) -> (usize, u64) {
 /// Delete what is in the Kratos trash for good. Only entries of the manifest
 /// inside `trash_root` are touched. Returns how many went and how many stayed.
 pub fn empty_trash(trash_root: &Path) -> Result<(usize, usize)> {
-    let (mut gone, mut kept) = (0usize, Vec::new());
+    let (mut gone, mut kept) = (0usize, 0usize);
     for entry in trash_entries(trash_root)? {
         let path = PathBuf::from(entry["to"].as_str().unwrap_or(""));
         if path.parent() == Some(trash_root) && remove_tree(&path).is_ok() {
             gone += 1;
         } else {
-            kept.push(entry.to_string());
+            kept += 1;
         }
     }
-    kept.reverse();
-    let mut text = kept.join("\n");
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    fs::write(trash_root.join("manifest.jsonl"), text)?;
-    Ok((gone, kept.len()))
+    // Read again under the lock: something may have been trashed meanwhile, and its line must stay.
+    let _turn = trash_turn(trash_root)?;
+    let mut lines: Vec<String> = trash_entries(trash_root)?.iter().map(|entry| format!("{entry}\n")).collect();
+    lines.reverse();
+    let fresh = trash_root.join("manifest.jsonl.new");
+    fs::write(&fresh, lines.concat())?;
+    fs::rename(&fresh, trash_root.join("manifest.jsonl"))?;
+    Ok((gone, kept))
 }
 
+/// The SHA-256 of a file; a Stop ends it.
 pub fn sha256_file(path: &Path) -> Result<String> {
+    hash_file(path, &stopped_here)
+}
+
+fn hash_file(path: &Path, stop: StopCheck) -> Result<String> {
     let mut f = File::open(path).map_err(|e| KratosError::Denied(format!("cannot read {}: {e}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if stop() {
+            return Err(stopped_reading());
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -1086,6 +1168,43 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Bytes 0x80 to 0x9F in Windows-1252; `\0` where the code page has nothing.
+const WINDOWS_1252: [char; 32] = [
+    '€', '\0', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\0', 'Ž', '\0', '\0', '‘', '’', '“', '”', '•', '–', '—', '˜', '™',
+    'š', '›', 'œ', '\0', 'ž', 'Ÿ',
+];
+
+/// File content as text: UTF-8, UTF-16 with a byte order mark (PowerShell,
+/// `.reg` files) or the old Windows code page. `None` for binary data. `cut`:
+/// the file goes on, so a character may be incomplete at the end.
+fn decode_text(buf: &[u8], cut: bool) -> Option<String> {
+    let little = buf.starts_with(&[0xFF, 0xFE]);
+    if little || buf.starts_with(&[0xFE, 0xFF]) {
+        let pair = |p: &[u8]| if little { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) };
+        let mut units: Vec<u16> = buf[2..].chunks_exact(2).map(pair).collect();
+        if cut && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+            units.pop();
+        }
+        return Some(String::from_utf16_lossy(&units));
+    }
+    if buf[..buf.len().min(4096)].contains(&0) {
+        return None;
+    }
+    match std::str::from_utf8(buf) {
+        Ok(text) => return Some(text.trim_start_matches('\u{FEFF}').to_string()),
+        Err(e) if cut && e.error_len().is_none() => return Some(String::from_utf8_lossy(&buf[..e.valid_up_to()]).into_owned()),
+        Err(_) => {}
+    }
+    buf.iter()
+        .map(|&b| match b {
+            b'\t' | b'\n' | b'\r' | 0x0C | 0x1B => Some(char::from(b)),
+            0..=0x1F | 0x7F => None,
+            0x80..=0x9F => Some(WINDOWS_1252[usize::from(b - 0x80)]).filter(|c| *c != '\0'),
+            _ => Some(char::from(b)),
+        })
+        .collect()
 }
 
 pub fn text_preview(path: &Path, max_bytes: usize) -> Result<serde_json::Value> {
@@ -1096,22 +1215,45 @@ pub fn text_preview(path: &Path, max_bytes: usize) -> Result<serde_json::Value> 
     let f = File::open(path)?;
     let mut buf = Vec::new();
     f.take(max_bytes as u64).read_to_end(&mut buf)?;
-    let sample = &buf[..buf.len().min(4096)];
-    // A cut in the middle of a multi-byte character is still text.
-    let utf8 = match std::str::from_utf8(&buf) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none(),
-    };
-    let texty = !sample.contains(&0) && utf8;
+    let cut = meta.len() > buf.len() as u64;
+    // the mark tells whoever reads it that this is not the end of the file
+    let text = decode_text(&buf, cut).map(|t| if cut { t + "… [truncated]" } else { t });
     Ok(serde_json::json!({
         "path": path.to_string_lossy(),
         "size_bytes": meta.len(),
-        "text": texty.then(|| truncate(&String::from_utf8_lossy(&buf), max_bytes)),
-        "binary": !texty,
+        "binary": text.is_none(),
+        "truncated": cut,
+        "text": text,
     }))
 }
 
+/// OneDrive and other cloud folders show files whose content is not on this
+/// PC: reading one downloads it.
+#[cfg(windows)]
+fn online_only(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    meta.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+}
+
+#[cfg(not(windows))]
+fn online_only(_: &fs::Metadata) -> bool {
+    false
+}
+
+/// Groups a duplicate scan returns; the rest is only counted.
+const DUPLICATE_GROUPS: usize = 200;
+
+/// Files with the same content below `root`. `group_count` and
+/// `wasted_bytes` cover everything found, `groups` the biggest ones.
+/// Files that are only online are left out and counted.
 pub fn find_duplicates(root: &Path, min_bytes: u64, max_files: usize) -> Result<serde_json::Value> {
+    duplicates(root, min_bytes, max_files, DUPLICATE_GROUPS, &stopped_here)
+}
+
+fn duplicates(root: &Path, min_bytes: u64, max_files: usize, max_groups: usize, stop: StopCheck) -> Result<serde_json::Value> {
     if !root.is_dir() {
         return Err(KratosError::Denied(format!("duplicate scan root does not exist: {}", root.display())));
     }
@@ -1119,9 +1261,16 @@ pub fn find_duplicates(root: &Path, min_bytes: u64, max_files: usize) -> Result<
     let mut stack = vec![root.to_path_buf()];
     let mut seen = 0usize;
     let mut truncated = false;
+    let (mut unreadable, mut online) = (0usize, 0usize);
     'walk: while let Some(dir) = stack.pop() {
-        let Ok(read) = fs::read_dir(&dir) else { continue };
+        let Ok(read) = fs::read_dir(&dir) else {
+            unreadable += 1;
+            continue;
+        };
         for entry in read.flatten() {
+            if stop() {
+                return Err(stopped_reading());
+            }
             seen += 1;
             if seen > max_files {
                 truncated = true;
@@ -1136,7 +1285,12 @@ pub fn find_duplicates(root: &Path, min_bytes: u64, max_files: usize) -> Result<
                 }
             } else if ft.is_file() {
                 if let Ok(meta) = entry.metadata() {
-                    if meta.len() >= min_bytes.max(1) {
+                    if meta.len() < min_bytes.max(1) {
+                        continue;
+                    }
+                    if online_only(&meta) {
+                        online += 1;
+                    } else {
                         by_size.entry(meta.len()).or_default().push(path);
                     }
                 }
@@ -1144,10 +1298,14 @@ pub fn find_duplicates(root: &Path, min_bytes: u64, max_files: usize) -> Result<
         }
     }
     let mut groups = Vec::new();
+    let mut wasted_bytes = 0u64;
     for (size, files) in by_size.into_iter().filter(|(_, v)| v.len() > 1) {
         // Cheap prefilter (first and last 64 KB) before hashing whole files.
         let mut by_quick: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for path in files {
+            if stop() {
+                return Err(stopped_reading());
+            }
             if let Ok(q) = quick_hash(&path, size) {
                 by_quick.entry(q).or_default().push(path);
             }
@@ -1155,19 +1313,31 @@ pub fn find_duplicates(root: &Path, min_bytes: u64, max_files: usize) -> Result<
         for candidates in by_quick.into_values().filter(|v| v.len() > 1) {
             let mut by_hash: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for path in candidates {
-                if let Ok(h) = sha256_file(&path) {
-                    by_hash.entry(h).or_default().push(path.to_string_lossy().to_string());
+                match hash_file(&path, stop) {
+                    Ok(h) => by_hash.entry(h).or_default().push(path.to_string_lossy().to_string()),
+                    Err(e) if stop() => return Err(e),
+                    Err(_) => {}
                 }
             }
             for (hash, paths) in by_hash.into_iter().filter(|(_, v)| v.len() > 1) {
                 let wasted = size * (paths.len() as u64 - 1);
+                wasted_bytes += wasted;
                 groups.push(serde_json::json!({"size_bytes": size, "wasted_bytes": wasted, "sha256": hash, "paths": paths}));
             }
         }
     }
     groups.sort_by(|a, b| b["wasted_bytes"].as_u64().cmp(&a["wasted_bytes"].as_u64()));
-    groups.truncate(200);
-    Ok(serde_json::json!({"groups": groups, "group_count": groups.len(), "files_scanned": seen.min(max_files), "truncated": truncated}))
+    let group_count = groups.len();
+    groups.truncate(max_groups);
+    Ok(serde_json::json!({
+        "group_count": group_count,
+        "wasted_bytes": wasted_bytes,
+        "files_scanned": seen.min(max_files),
+        "truncated": truncated || group_count > groups.len(),
+        "unreadable_folders": unreadable,
+        "online_only_skipped": online,
+        "groups": groups,
+    }))
 }
 
 fn quick_hash(path: &Path, size: u64) -> Result<String> {
@@ -1185,12 +1355,29 @@ fn quick_hash(path: &Path, size: u64) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+/// Decoded pictures may take this much memory.
+const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// A picture the way viewers show it: turned as its EXIF data says.
+fn upright_image(path: &Path) -> Result<DynamicImage> {
+    let unsupported = |e: image::ImageError| KratosError::Denied(format!("unsupported image: {e}"));
+    let reader = ImageReader::open(path).map_err(|e| KratosError::Denied(format!("cannot read {}: {e}", path.display())))?;
+    let mut decoder = reader.into_decoder().map_err(unsupported)?;
+    if decoder.total_bytes() > MAX_IMAGE_BYTES {
+        return Err(KratosError::Denied("the image is too large to open".into()));
+    }
+    let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(unsupported)?;
+    img.apply_orientation(turn);
+    Ok(img)
+}
+
 pub fn image_info(path: &Path) -> Result<serde_json::Value> {
     let meta = fs::symlink_metadata(path).map_err(|e| KratosError::Denied(format!("cannot inspect {}: {e}", path.display())))?;
     if meta.len() > 64 * 1024 * 1024 {
         return Err(KratosError::Denied("image exceeds 64 MB safety limit".into()));
     }
-    let img = image::open(path).map_err(|e| KratosError::Denied(format!("unsupported image: {e}")))?;
+    let img = upright_image(path)?;
     Ok(serde_json::json!({
         "path": path.to_string_lossy(),
         "width": img.width(),
@@ -1201,29 +1388,40 @@ pub fn image_info(path: &Path) -> Result<serde_json::Value> {
     }))
 }
 
+/// Write a copy of a picture whose longer edge is at most `max_edge`. A
+/// smaller picture keeps its size.
 pub fn resize_image(path: &Path, out: &Path, max_edge: u32) -> Result<serde_json::Value> {
     if !(16..=8192).contains(&max_edge) {
         return Err(KratosError::Denied("max_edge must be 16..=8192".into()));
     }
-    let img = image::open(path).map_err(|e| KratosError::Denied(format!("unsupported image: {e}")))?;
-    let resized = img.thumbnail(max_edge, max_edge);
+    // asked before anything is written: an unknown format would leave an empty file behind
+    let format = match ImageFormat::from_path(out) {
+        Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg)) => format,
+        _ => return Err(KratosError::Denied("I can save pictures as .png or .jpg only".into())),
+    };
+    let img = upright_image(path)?;
+    let smaller = img.width().max(img.height()) > max_edge;
+    let resized = if smaller { img.thumbnail(max_edge, max_edge) } else { img };
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent)?;
     }
-    resized.save(out).map_err(|e| KratosError::Other(format!("could not save resized image: {e}")))?;
-    Ok(serde_json::json!({"output": out.to_string_lossy(), "width": resized.width(), "height": resized.height()}))
+    let existed = out.exists();
+    resized.save_with_format(out, format).map_err(|e| {
+        if !existed {
+            let _ = fs::remove_file(out);
+        }
+        KratosError::Other(format!("could not save resized image: {e}"))
+    })?;
+    Ok(serde_json::json!({
+        "output": out.to_string_lossy(),
+        "width": resized.width(),
+        "height": resized.height(),
+        "resized": smaller,
+    }))
 }
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-pub fn desktop_path(hooks: &dyn PlatformHooks) -> PathBuf {
-    hooks
-        .system_control("desktop_dir", &serde_json::Value::Null)
-        .ok()
-        .and_then(|v| v.as_str().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -1279,6 +1477,88 @@ mod tests {
         let out = find_duplicates(dir.path(), 4, 1000).unwrap();
         assert_eq!(out["group_count"], 1);
         assert_eq!(out["groups"][0]["paths"].as_array().unwrap().len(), 2);
+        assert_eq!((&out["wasted_bytes"], &out["online_only_skipped"]), (&serde_json::json!(10), &serde_json::json!(0)));
+    }
+
+    #[test]
+    fn duplicate_totals_cover_the_groups_that_are_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, text) in ["first text", "second text!", "third text!!!"].iter().enumerate() {
+            fs::write(dir.path().join(format!("{i}a")), text).unwrap();
+            fs::write(dir.path().join(format!("{i}b")), text).unwrap();
+        }
+        let out = duplicates(dir.path(), 4, 1000, 2, GO).unwrap();
+        assert_eq!(out["groups"].as_array().unwrap().len(), 2);
+        assert_eq!((out["group_count"].as_u64(), out["wasted_bytes"].as_u64()), (Some(3), Some(10 + 12 + 13)));
+        assert_eq!(out["truncated"], true);
+    }
+
+    #[test]
+    fn a_stop_ends_hashing_and_searching() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b"] {
+            fs::write(dir.path().join(name), "the same words").unwrap();
+        }
+        let stop: StopCheck = &|| true;
+        for err in [
+            hash_file(&dir.path().join("a"), stop).unwrap_err(),
+            duplicates(dir.path(), 1, 10, 10, stop).unwrap_err(),
+            search_tree(dir.path(), "a", 10, 10, stop).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("stopped by you"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_preview_reads_every_text_encoding_and_says_when_it_was_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("x.txt");
+        let read = |bytes: &[u8], max: usize| {
+            fs::write(&file, bytes).unwrap();
+            text_preview(&file, max).unwrap()
+        };
+        let utf16 = |le: bool| -> Vec<u8> {
+            let units = "\u{FEFF}Grüße, Pepper".encode_utf16();
+            units.flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect()
+        };
+        assert_eq!(read(&utf16(true), 1000)["text"], "Grüße, Pepper");
+        assert_eq!(read(&utf16(false), 1000)["text"], "Grüße, Pepper");
+        assert_eq!(read(b"Gr\xFC\xDFe \x80 5", 1000)["text"], "Grüße € 5", "the old Windows code page");
+        assert_eq!(read(b"caf\xE9", 1000)["text"], "café");
+        let whole = read("plain".as_bytes(), 1000);
+        assert_eq!((&whole["text"], &whole["truncated"]), (&serde_json::json!("plain"), &serde_json::json!(false)));
+        let cut = read("aü".repeat(10).as_bytes(), 8);
+        assert_eq!(cut["text"], "aüaüa… [truncated]", "never half a character");
+        assert_eq!(cut["truncated"], true);
+        for binary in [&b"\x89PNG\r\n\x1a\n\0\0"[..], &b"\x01\xFF\x02"[..]] {
+            let v = read(binary, 1000);
+            assert!(v["binary"] == true && v["text"].is_null(), "{v}");
+        }
+    }
+
+    /// A JPEG that says "turn me 90 degrees" in its EXIF data.
+    fn sideways_jpeg(path: &Path, width: u32, height: u32) {
+        let mut jpeg = Vec::new();
+        DynamicImage::new_rgb8(width, height).write_to(&mut io::Cursor::new(&mut jpeg), ImageFormat::Jpeg).unwrap();
+        let mut exif = vec![0xFF, 0xE1, 0, 34];
+        exif.extend(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+        jpeg.splice(2..2, exif);
+        fs::write(path, jpeg).unwrap();
+    }
+
+    #[test]
+    fn a_resized_picture_stands_upright_is_never_enlarged_and_leaves_no_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("photo.jpg");
+        sideways_jpeg(&photo, 80, 40);
+        let info = image_info(&photo).unwrap();
+        assert_eq!((info["width"].as_u64(), info["height"].as_u64()), (Some(40), Some(80)));
+        let small = resize_image(&photo, &dir.path().join("small.png"), 20).unwrap();
+        assert_eq!((small["width"].as_u64(), small["height"].as_u64()), (Some(10), Some(20)));
+        let same = resize_image(&photo, &dir.path().join("same.jpg"), 1280).unwrap();
+        assert_eq!((same["width"].as_u64(), same["resized"].as_bool()), (Some(40), Some(false)));
+        let webp = dir.path().join("small.webp");
+        assert!(resize_image(&photo, &webp, 20).is_err() && !webp.exists());
     }
 
     #[test]
@@ -1291,6 +1571,8 @@ mod tests {
         let hits = find_files(dir.path(), "engine", 20).unwrap();
         assert_eq!(hits.hits.len(), 1);
         assert!(hits.hits[0].contains("src"));
+        assert!(hits.partial, "a folder it did not enter may hold the file");
+        assert_eq!(hits.left_out, ["node_modules"]);
     }
 
     const GO: StopCheck = &|| false;
@@ -1572,7 +1854,7 @@ mod tests {
         let found = find_files(dir.path(), "tax", 10).unwrap();
         assert_eq!(found.hits.len(), 1);
         assert!(!found.partial);
-        let cut = search_tree(dir.path(), "nothing like it", 10, 5).unwrap();
+        let cut = search_tree(dir.path(), "nothing like it", 10, 5, GO).unwrap();
         assert!(cut.partial && cut.hits.is_empty() && cut.visited == 5);
     }
 
@@ -1594,6 +1876,53 @@ mod tests {
         assert!(trash_list(&trash, 10).is_empty());
         assert!(restore_from_trash("passport.pdf", &trash).is_err());
         assert!(file.exists());
+    }
+
+    #[test]
+    fn a_long_name_still_fits_into_the_trash() {
+        assert_eq!(trash_name(1_700_000_000_000, "a.txt"), "1700000000000-a.txt");
+        for name in [format!("{}.html", "x".repeat(250)), "य".repeat(254), format!("{}.txt", "😀".repeat(125))] {
+            let kept = trash_name(1_700_000_000_000, &name);
+            let units = kept.encode_utf16().count();
+            assert!((250..=MAX_NAME).contains(&units), "{units}");
+            assert_eq!(Path::new(&kept).extension(), Path::new(&name).extension());
+        }
+    }
+
+    #[test]
+    fn what_is_trashed_while_the_trash_is_emptied_keeps_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = real_path(dir.path()).unwrap();
+        let trash = base.join("trash");
+        let busy = std::thread::spawn({
+            let (base, trash) = (base.clone(), trash.clone());
+            move || {
+                for i in 0..40 {
+                    let file = base.join(format!("{i}.txt"));
+                    fs::write(&file, "x").unwrap();
+                    move_to_trash(&file, &trash).unwrap();
+                }
+            }
+        });
+        let mut gone = 0;
+        while !busy.is_finished() {
+            gone += empty_trash(&trash).unwrap().0;
+        }
+        busy.join().unwrap();
+        assert_eq!(gone + trash_size(&trash).0, 40, "every item is either gone or listed");
+        let loose = fs::read_dir(&trash).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".txt")).count();
+        assert_eq!(loose, trash_size(&trash).0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_can_change_only_its_capitals() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("readme.md"), "x").unwrap();
+        move_path(&dir.path().join("readme.md"), &dir.path().join("README.md")).unwrap();
+        let names: Vec<String> = fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names, ["README.md"]);
+        assert!(move_path(&dir.path().join("README.md"), &dir.path().join("README.md")).is_err(), "onto itself is no rename");
     }
 
     #[test]
