@@ -77,6 +77,9 @@ pub struct AgentReply {
 const RECENT_ACTIONS: usize = 8;
 /// Rounds a long task may reach beyond the default budget while it keeps moving.
 const HARD_TOOL_ROUNDS: u32 = 96;
+/// Past the budget the same operation of one capability counts as progress this
+/// often: new arguments alone ("another timer") do not keep a task alive.
+const SAME_OP_PROGRESS: u32 = 12;
 /// Rounds in a row that change nothing before the model is told to try another
 /// way, and as many again before the run ends.
 const STALL_ROUNDS: u32 = 2;
@@ -1141,7 +1144,12 @@ How you work:\n\
         let bus = &self.engine.ctx.bus;
         let mut text = speakable(&kratos_core::reasoning::clean(&text));
         if text.is_empty() {
-            text = format!("Done, {}.", self.engine.address());
+            let address = self.engine.address();
+            text = if actions.is_empty() && pending.is_none() {
+                format!("I could not get that done, {address}: nothing ran.")
+            } else {
+                format!("Done, {address}.")
+            };
         }
         bus.caption(Speaker::Kratos, text.clone(), false);
         if !halted {
@@ -1443,10 +1451,11 @@ How you work:\n\
         let mut stalls = 0u32;
         // announce-only replies ("on it", "I'll open YouTube") get pushed to act, twice at most
         let mut nudges = 0u32;
-        // A limit the owner tightened is a limit. The default budget stretches, up
+        // A limit the owner set is a limit. Only the default budget stretches, up
         // to a hard ceiling, while the task really moves: a new result each round.
         let default_rounds = kratos_core::config::BrainConfig::default().max_tool_rounds;
-        let ceiling = if rounds >= default_rounds { HARD_TOOL_ROUNDS.max(rounds) } else { rounds };
+        let ceiling = if rounds == default_rounds { HARD_TOOL_ROUNDS.max(rounds) } else { rounds };
+        let mut past_budget: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
         let mut seen_results = std::collections::HashSet::new();
         let mut progressing = true;
         let mut rerouted = false;
@@ -1556,7 +1565,13 @@ How you work:\n\
             progressing = false;
             for message in &messages[mark..] {
                 if message.role == Role::Tool && is_success(&message.content) && seen_results.insert(message.content.clone()) {
-                    progressing = true;
+                    let call = reply.tool_calls.iter().find(|c| message.tool_call_id.as_deref() == Some(c.id.as_str()));
+                    let fresh = round < rounds || {
+                        let times = past_budget.entry(call.map(operation_of).unwrap_or_default()).or_insert(0);
+                        *times += 1;
+                        *times <= SAME_OP_PROGRESS
+                    };
+                    progressing |= fresh;
                 }
             }
             if progressing {
@@ -1696,6 +1711,13 @@ How you work:\n\
             ),
         }
     }
+}
+
+/// What a call does, without its details: the tool or capability and its `op`.
+fn operation_of(call: &ToolCall) -> String {
+    let id = call.arguments.get("id").and_then(Value::as_str).unwrap_or("");
+    let inner = call.arguments.get("args").unwrap_or(&call.arguments);
+    format!("{} {id} {}", call.name, inner.get("op").and_then(Value::as_str).unwrap_or(""))
 }
 
 #[cfg(test)]

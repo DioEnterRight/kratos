@@ -32,7 +32,7 @@ pub use config::{KratosConfig, Secrets};
 pub use events::{
     ActiveContext, EventBus, FeedEntry, FeedKind, KratosEvent, LiveLevels, LiveStats, Speaker, ToastLevel, WakeSource, SPECTRUM_BINS,
 };
-pub use safety::{stop_command, ConfirmTicket, PendingConfirmation, SafetyGate, SafetyMode, StopWord};
+pub use safety::{stop_command, stop_partial, ConfirmTicket, PendingConfirmation, SafetyGate, SafetyMode, StopWord};
 pub use settings::{SecretValue, SettingsSnapshot, SettingsUpdate};
 pub use types::*;
 

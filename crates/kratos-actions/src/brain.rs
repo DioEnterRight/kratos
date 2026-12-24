@@ -1401,6 +1401,7 @@ impl Brain for GeminiRest {
             let raw = (!content.is_null()).then(|| {
                 let mut c = content.clone();
                 c["role"] = json!("model");
+                drop_thought_text(&mut c);
                 c
             });
             return Ok(BrainReply {
@@ -1412,6 +1413,14 @@ impl Brain for GeminiRest {
             });
         }
         Err(KratosError::Backend("Gemini kept failing after retries".into()))
+    }
+}
+
+/// The echoed turn keeps every signed part exactly as it came; an unsigned
+/// thought summary is only the model talking to itself and is not sent back.
+fn drop_thought_text(content: &mut Value) {
+    if let Some(parts) = content.get_mut("parts").and_then(Value::as_array_mut) {
+        parts.retain(|p| p.get("thought").and_then(Value::as_bool) != Some(true) || p.get("thoughtSignature").is_some());
     }
 }
 
@@ -2645,5 +2654,18 @@ mod tests {
         offline.brain.provider = "offline".into();
         offline.brain.fallback_provider = String::new();
         assert_eq!(build_brain(&offline, &Secrets::default()).labels().len(), 1);
+    }
+
+    #[test]
+    fn unsigned_thought_summaries_are_not_echoed_back() {
+        let mut turn = json!({"role": "model", "parts": [
+            {"text": "**Planning** I must click", "thought": true},
+            {"text": "signed", "thought": true, "thoughtSignature": "s1"},
+            {"functionCall": {"name": "capability", "args": {}}, "thoughtSignature": "s2"}
+        ]});
+        drop_thought_text(&mut turn);
+        let parts = turn["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts.iter().all(|p| p.get("thoughtSignature").is_some()));
     }
 }

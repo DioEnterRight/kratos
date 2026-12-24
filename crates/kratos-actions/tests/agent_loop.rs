@@ -304,6 +304,8 @@ fn a_correction_ends_the_running_turn_and_keeps_what_was_done() {
 struct Worker {
     rounds: Mutex<u32>,
     stop_after: u32,
+    /// The operations it goes round in.
+    ops: &'static [&'static str],
 }
 
 impl Brain for Worker {
@@ -319,13 +321,16 @@ impl Brain for Worker {
             return text("All timers are set, sir.");
         }
         *n += 1;
-        calls(vec![cap("quick_timer", json!({"op": "start", "seconds": 600 + *n, "label": format!("t{n}")}))])
+        calls(vec![cap(
+            "quick_timer",
+            json!({"op": self.ops[*n as usize % self.ops.len()], "seconds": 600 + *n, "label": format!("t{n}")}),
+        )])
     }
 }
 
 #[test]
 fn a_task_that_keeps_moving_runs_past_the_default_budget() {
-    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: 45 });
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: 45, ops: &["start"] });
     let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |_| {});
     let reply = agent.handle("start as many timers as you like", Source::Hud);
     assert!(BrainConfig::default().max_tool_rounds < 45);
@@ -335,11 +340,31 @@ fn a_task_that_keeps_moving_runs_past_the_default_budget() {
 
 #[test]
 fn even_a_moving_task_stops_at_the_hard_ceiling_with_a_sentence() {
-    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX });
-    let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |_| {});
+    let ops = &["start", "set", "add", "", "list"];
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
     let reply = agent.handle("start as many timers as you like", Source::Hud);
-    assert_eq!(agent.engine.timers().len(), 96);
+    assert_eq!(*brain.rounds.lock().unwrap(), 96);
     assert_eq!(reply.text, "That is as far as I go in one request, sir.");
+}
+
+#[test]
+fn the_same_step_with_new_details_does_not_stretch_the_budget_to_the_ceiling() {
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops: &["start"] });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("start as many timers as you like", Source::Hud);
+    let rounds = *brain.rounds.lock().unwrap();
+    assert!((45..60).contains(&rounds), "{rounds} rounds");
+    assert_eq!(reply.text, "That is as far as I go in one request, sir.");
+}
+
+#[test]
+fn a_limit_the_owner_raised_is_still_the_limit() {
+    let ops = &["start", "set", "add", "", "list"];
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops });
+    let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = 50);
+    agent.handle("start as many timers as you like", Source::Hud);
+    assert_eq!(*brain.rounds.lock().unwrap(), 50);
 }
 
 /// Makes the same call over and over and never says anything useful.
