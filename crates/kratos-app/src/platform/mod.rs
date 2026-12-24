@@ -938,6 +938,34 @@ pub fn emergency_stop() {
     windows::hotkeys::emergency_stop();
 }
 
+/// The accessible side of one KRATOS window (UI Automation on Windows).
+#[cfg(target_os = "windows")]
+pub use windows::access::Surface as AccessSurface;
+
+#[cfg(not(target_os = "windows"))]
+pub struct AccessSurface;
+
+#[cfg(not(target_os = "windows"))]
+impl AccessSurface {
+    pub fn attach(_hwnd: isize, _tree: crate::hud::access::Tree) -> Option<Self> {
+        None
+    }
+
+    pub fn wanted(&self) -> bool {
+        false
+    }
+
+    pub fn update(&self, _tree: crate::hud::access::Tree) {}
+
+    pub fn tree(&self) -> Arc<crate::hud::access::Tree> {
+        unreachable!("no surface is ever attached here")
+    }
+
+    pub fn take_requests(&self) -> Vec<crate::hud::access::Request> {
+        Vec::new()
+    }
+}
+
 /// Report crashes outside Rust too (Windows' last-chance exception handler).
 pub fn install_fault_handler() {
     #[cfg(target_os = "windows")]

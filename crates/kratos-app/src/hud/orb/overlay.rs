@@ -688,6 +688,16 @@ impl OrbOverlay {
         self.window.id()
     }
 
+    /// The native window (`None` where there is none).
+    pub fn handle(&self) -> Option<isize> {
+        native_handle(&self.window)
+    }
+
+    /// Size of the collapsed orb window, physical px.
+    pub fn side(&self) -> u32 {
+        self.side
+    }
+
     /// After a monitor came or went: never stay on a screen that is gone. The owner's own
     /// place is kept in the store, so the orb returns there with the monitor.
     pub fn keep_on_a_monitor(&mut self, event_loop: &ActiveEventLoop) {

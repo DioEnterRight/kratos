@@ -110,3 +110,5 @@ windows = { version = "0.61", features = [
   "Win32_System_Variant",
   "Win32_UI_Accessibility",
 ] }
+# `windows::core::implement` (the UI Automation provider) names this crate in its output.
+windows-core = "0.61"

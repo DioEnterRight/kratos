@@ -16,6 +16,7 @@
 //! The HUD never calls the brain directly: it renders [`KratosEvent`]s from the
 //! runtime and sends [`HudCommand`]s back.
 
+pub(crate) mod access;
 mod connectors;
 mod core;
 pub mod cursor;
@@ -69,6 +70,8 @@ const BACKGROUND_TICK: Duration = Duration::from_millis(250);
 const RESIZE_BORDER: f64 = 6.0;
 /// How often the battery state is read.
 const BATTERY_POLL: Duration = Duration::from_secs(30);
+/// How often the elements a screen reader reads are brought up to date.
+const ACCESS_TICK: Duration = Duration::from_millis(150);
 /// Two clicks on empty space within this window toggle maximize.
 const DOUBLE_CLICK: Duration = Duration::from_millis(380);
 
@@ -276,6 +279,10 @@ struct App {
     orb: Option<OrbOverlay>,
     /// Rebuilds the renderers after a lost GPU device.
     recovery: gpu::Recovery,
+    /// What screen readers find in the HUD window and in the orb.
+    hud_access: Option<crate::platform::AccessSurface>,
+    orb_access: Option<crate::platform::AccessSurface>,
+    last_access: Option<Instant>,
     /// Frames the HUD surface refused in a row.
     surface_faults: gpu::SurfaceFaults,
     /// Windows' own "Animation effects" switch, read again when a setting changes.
@@ -348,6 +355,9 @@ impl App {
             gfx: None,
             recovery: gpu::Recovery::default(),
             surface_faults: gpu::SurfaceFaults::default(),
+            hud_access: None,
+            orb_access: None,
+            last_access: None,
             windows_animations,
             orb: None,
             ghost: None,
@@ -435,6 +445,7 @@ impl App {
         }
         let open = self.gfx.take().map(|gfx| (gfx.window.clone(), gfx.transparent));
         // everything on the lost device is gone before a new surface is made
+        self.orb_access = None;
         self.orb = None;
         self.wakefx = None;
         let rebuilt = match self.recovery.window(open) {
@@ -484,6 +495,9 @@ impl App {
             exclude_from_capture(&window);
         }
         window.set_ime_allowed(true);
+        // before the window shows: a screen reader asks the moment it appears
+        self.hud_access =
+            window_handle(&window).and_then(|h| crate::platform::AccessSurface::attach(h, access::hud_tree(&self.state, &[])));
         let size = window.inner_size();
         self.layout = Layout::compute(size.width.max(1) as f32, size.height.max(1) as f32, window.scale_factor() as f32);
         window.set_visible(true);
@@ -508,6 +522,7 @@ impl App {
                     if self.state.theme.is_orb() {
                         self.state.theme = Theme::from_orb(self.orb_color);
                     }
+                    self.orb_access = orb.handle().and_then(|h| crate::platform::AccessSurface::attach(h, self.orb_tree(orb.side())));
                     self.orb = Some(orb);
                 }
                 Err(err) => tracing::warn!("the orb overlay could not start: {err:#}"),
@@ -1024,10 +1039,21 @@ impl App {
         }
         let dt = self.last_orb_frame.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0).min(0.25);
         let input = ui::orb_input(&self.state, &self.look(dt));
+        let info = self.orb_info();
+        let (Some(orb), Some(gfx)) = (self.orb.as_mut(), self.gfx.as_ref()) else { return };
+        orb.set_panel_info(info);
+        if let Err(err) = orb.frame(&gfx.device, &gfx.queue, &input) {
+            tracing::warn!("orb frame failed: {err:#}");
+        }
+        self.last_orb_frame = Some(Instant::now());
+    }
+
+    /// What the orb says: state, last words, the approval waiting for the owner.
+    fn orb_info(&self) -> orb::OrbPanelInfo {
         let caption = self.state.captions.kratos.text.trim();
         let status = ui::status_line(&self.state);
         let user = self.state.captions.user.text.trim();
-        let info = orb::OrbPanelInfo {
+        orb::OrbPanelInfo {
             caption: (!caption.is_empty()).then(|| caption.to_string()),
             status: (!status.trim().is_empty()).then_some(status),
             user: (!user.is_empty()).then(|| user.to_string()),
@@ -1036,13 +1062,43 @@ impl App {
                 summary: c.view.summary.clone(),
                 armed: c.armed(self.state.now),
             }),
-        };
-        let (Some(orb), Some(gfx)) = (self.orb.as_mut(), self.gfx.as_ref()) else { return };
-        orb.set_panel_info(info);
-        if let Err(err) = orb.frame(&gfx.device, &gfx.queue, &input) {
-            tracing::warn!("orb frame failed: {err:#}");
         }
-        self.last_orb_frame = Some(Instant::now());
+    }
+
+    fn orb_tree(&self, side: u32) -> access::Tree {
+        access::orb_tree(&self.orb_info(), &self.state.prefs.hotkey, side as f32, self.state.speak_replies)
+    }
+
+    /// Serves assistive programs: does what they asked for and, while one listens, keeps
+    /// the elements up to date. Costs two empty queues when nobody does.
+    fn sync_access(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        if let Some((tree, asked)) = self.hud_access.as_ref().map(|s| (s.tree(), s.take_requests())).filter(|(_, r)| !r.is_empty()) {
+            for request in asked {
+                access::perform(&mut self.state, &tree, request);
+            }
+            self.apply_effects(event_loop);
+            self.request_redraw();
+        }
+        if let Some((tree, asked)) = self.orb_access.as_ref().map(|s| (s.tree(), s.take_requests())).filter(|(_, r)| !r.is_empty()) {
+            for request in asked {
+                let access::Request::Press(id) = request else { continue };
+                match tree.get(id).and_then(|n| n.act.clone()) {
+                    Some(access::Act::OpenHud) => self.handle_orb_action(OrbAction::OpenHud, event_loop),
+                    Some(access::Act::Refuse(id)) => self.handle_orb_action(OrbAction::DenyConfirm(id), event_loop),
+                    _ => {}
+                }
+            }
+        }
+        if self.last_access.is_some_and(|t| now.duration_since(t) < ACCESS_TICK) {
+            return;
+        }
+        self.last_access = Some(now);
+        if let Some(surface) = self.hud_access.as_ref().filter(|s| s.wanted()) {
+            surface.update(access::hud_tree(&self.state, &self.out.regions));
+        }
+        if let (Some(surface), Some(orb)) = (self.orb_access.as_ref().filter(|s| s.wanted()), self.orb.as_ref()) {
+            surface.update(self.orb_tree(orb.side()));
+        }
     }
 
     /// Start a pending wake sequence and draw its frames. Returns when the next frame is due.
@@ -1400,6 +1456,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.apply_effects(event_loop);
         self.poll_battery();
         self.sync_orb_visibility();
+        self.sync_access(event_loop, Instant::now());
         if self.cursors_dirty {
             self.refresh_cursors(event_loop);
         }
@@ -1707,6 +1764,23 @@ pub fn compose_over_wallpaper(pixels: &mut [u8], width: u32, height: u32) {
             }
             pixels[i + 3] = 255;
         }
+    }
+}
+
+/// The native handle of a window (`None` off Windows).
+fn window_handle(window: &Window) -> Option<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = window;
+        None
     }
 }
 

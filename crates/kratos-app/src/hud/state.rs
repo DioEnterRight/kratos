@@ -485,6 +485,7 @@ impl Telemetry {
         }
     }
 
+    #[cfg(test)]
     fn settled(&self) -> bool {
         self.cpu.settled() && self.mem.settled() && self.disk.settled() && self.net.settled() && self.cores.iter().all(Spring::settled)
     }

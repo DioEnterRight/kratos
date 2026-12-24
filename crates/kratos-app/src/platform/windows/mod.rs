@@ -16,6 +16,7 @@
 //!
 //! [`system_control`] is the JSON dispatcher behind `NativeHooks`.
 
+pub mod access;
 mod appsfolder;
 mod audio;
 mod camera;
