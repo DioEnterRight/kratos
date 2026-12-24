@@ -58,7 +58,11 @@ struct Shared {
 
 impl Shared {
     fn new() -> Option<Self> {
-        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})S:(ML;;NW;;;ME)", user_sid()?));
+        Self::from_sddl(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})S:(ML;;NW;;;ME)", user_sid()?))
+    }
+
+    fn from_sddl(sddl: &str) -> Option<Self> {
+        let sddl = wide(sddl);
         let mut descriptor = std::ptr::null_mut();
         // SAFETY: a NUL-terminated string and an out-parameter; freed in `drop`.
         let ok = unsafe {
@@ -340,18 +344,23 @@ pub fn global_stop_active() -> bool {
 mod tests {
     use super::*;
     use windows_sys::Win32::Security::{
-        CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, LUA_TOKEN, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+        CreateRestrictedToken, CreateWellKnownSid, ImpersonateLoggedOnUser, RevertToSelf, WinBuiltinAdministratorsSid, LUA_TOKEN,
+        SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
     };
 
     /// Whether a KRATOS without administrator rights gets hold of the mutex `name`.
     fn opens_without_admin_rights(name: &[u16]) -> bool {
         let (mut own, mut normal): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
         let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_IMPERSONATE;
+        let mut sid = [0u64; 16];
+        let mut len = std::mem::size_of_val(&sid) as u32;
         // SAFETY: handles of this test only, closed below; the impersonation ends before anything
         // that could panic.
         unsafe {
             assert_ne!(OpenProcessToken(GetCurrentProcess(), access, &mut own), 0);
-            let made = CreateRestrictedToken(own, LUA_TOKEN, 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), &mut normal);
+            assert_ne!(CreateWellKnownSid(WinBuiltinAdministratorsSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut len), 0);
+            let admins = SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr().cast(), Attributes: 0 };
+            let made = CreateRestrictedToken(own, LUA_TOKEN, 1, &admins, 0, std::ptr::null(), 0, std::ptr::null(), &mut normal);
             assert_ne!(made, 0, "{}", std::io::Error::last_os_error());
             let became = ImpersonateLoggedOnUser(normal);
             let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
@@ -381,11 +390,13 @@ mod tests {
             CloseHandle(handle);
         }
         if crate::fullaccess::is_elevated() {
-            // the fault this guards against: Windows' default shuts the normal process out
-            let name = wide(&format!("Local\\KratosTestDefault{}", std::process::id()));
+            // the fault this guards against: open to administrators only, as Windows makes the
+            // objects of an administrator's process on an ordinary PC
+            let name = wide(&format!("Local\\KratosTestAdmins{}", std::process::id()));
             // SAFETY: as above.
             unsafe {
-                let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+                let admins_only = Shared::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)").expect("a valid descriptor");
+                let handle = CreateMutexW(&admins_only.attributes(), 1, name.as_ptr());
                 assert!(!handle.is_null());
                 let opened = opens_without_admin_rights(&name);
                 CloseHandle(handle);
