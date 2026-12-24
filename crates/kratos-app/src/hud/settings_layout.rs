@@ -400,7 +400,7 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
                 bottom += 4.0 * u + h;
             }
         }
-        Control::Multiline { text, placeholder, editing, counter, offset, buttons: labels } => {
+        Control::Multiline { text, placeholder, counter, offset, buttons: labels, .. } => {
             let room = inner - 24.0 * u;
             let line = m.line(Font::Desc);
             let all = wrap(m, if text.is_empty() { placeholder } else { text }, Font::Desc, room);
