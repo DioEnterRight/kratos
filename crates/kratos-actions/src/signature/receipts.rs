@@ -1,7 +1,7 @@
 //! Receipts: what was asked, what was done, how each step was checked and
 //! what is still unsure. Built from the outcomes the engine already has;
-//! secrets are removed. Emitted as an event so the HUD can show it, and read
-//! back by "prove it".
+//! secrets are removed. Read back by "prove it", and emitted as an event for
+//! any surface that wants to show it (the HUD draws none yet).
 
 use crate::engine::{outcome, Args, CapabilityEngine};
 use kratos_core::history::{Receipt, ReceiptStep};
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 const KEEP: usize = 30;
 const MAX_STEPS: usize = 40;
-const FILE: &str = "receipts.json";
+pub(super) const FILE: &str = "receipts.json";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,10 +62,17 @@ const OWN_WORDS: &[&str] = &[
 const FILE_ACTS: &[&str] =
     &["move", "rename", "copy", "trash", "delete", "mkdir", "create", "organize", "undo", "undo_organize", "restore"];
 
+/// What a pointed command ("close this") was asked to do.
+fn pointed_verb(cap: &str, args: &Value) -> Option<String> {
+    let a = Args(args);
+    (cap == "desktop_control" && a.op("") == "this").then(|| a.str("verb").unwrap_or_else(|| "what".into()).to_lowercase())
+}
+
 /// The line kept and spoken for a result. Anything that may quote the screen,
 /// the clipboard, a file, a command or a service gets a fixed one.
 pub(crate) fn line(cap: &str, args: &Value, summary: &str) -> String {
-    let op = Args(args).op("");
+    let verb = pointed_verb(cap, args);
+    let op = verb.clone().unwrap_or_else(|| Args(args).op(""));
     let own = match cap {
         "desktop_control" => matches!(op.as_str(), "minimize" | "maximize" | "restore" | "focus" | "close" | "tile" | "move"),
         "file_controller" => FILE_ACTS.contains(&op.as_str()),
@@ -75,6 +82,17 @@ pub(crate) fn line(cap: &str, args: &Value, summary: &str) -> String {
         return crate::truncate(&redact_secrets(summary), 160);
     }
     let name = crate::registry::find(cap).map_or(cap, |c| c.name);
+    if let Some(verb) = verb {
+        // the verb comes from the caller: only known ones are repeated
+        let did = match verb.as_str() {
+            "what" => "name",
+            "open" => "open",
+            "copy" => "copy",
+            "delete" => "delete",
+            _ => "act on",
+        };
+        return format!("{name}: {did} what you pointed at");
+    }
     format!("{name}: {}", if op.is_empty() { "done" } else { op.as_str() }.replace('_', " "))
 }
 
@@ -84,7 +102,7 @@ fn is_about_history(cap: &str, args: &Value) -> bool {
 }
 
 /// How this result was checked; empty when nothing checked it.
-pub(crate) fn check_of(args: &Value, out: &CapabilityOutcome, journalled: Option<&super::rewind::Change>) -> &'static str {
+pub(crate) fn check_of(cap: &str, args: &Value, out: &CapabilityOutcome, journalled: Option<&super::rewind::Change>) -> &'static str {
     use super::rewind::Change;
     if let Some(seen) = out.data.get("verified").and_then(Value::as_bool) {
         return if seen { "saw the result on screen" } else { "" };
@@ -93,7 +111,7 @@ pub(crate) fn check_of(args: &Value, out: &CapabilityOutcome, journalled: Option
         Some(Change::Files { .. } | Change::Made { .. }) => "checked on disk",
         Some(Change::Kept { .. }) => "",
         Some(_) => "read back afterwards",
-        None if is_read(args) => "read directly",
+        None if is_read(args) || pointed_verb(cap, args).as_deref() == Some("what") => "read directly",
         None => "",
     }
 }
@@ -111,8 +129,23 @@ impl Book {
             }
         };
         let receipt = &mut self.receipts[at];
+        let good = |s: &ReceiptStep| s.ok && !s.checked.is_empty();
         if receipt.steps.len() < MAX_STEPS {
             receipt.steps.push(step);
+        } else if !good(&step) {
+            // full: what went wrong is worth more than a step that went well
+            let steps = &receipt.steps;
+            let gives_way = steps.iter().rposition(|s| good(s) && !s.undoable).or_else(|| steps.iter().rposition(good)).or_else(|| {
+                if step.ok {
+                    None
+                } else {
+                    steps.iter().rposition(|s| s.ok)
+                }
+            });
+            if let Some(at) = gives_way {
+                receipt.steps.remove(at);
+                receipt.steps.push(step);
+            }
         }
         receipt.clone()
     }
@@ -123,14 +156,18 @@ pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &Capabili
     if out.needs_confirmation || is_about_history(cap, args) {
         return;
     }
+    // the call it handed the work to has left its own step already
+    if cap == "desktop_control" && out.data.get(super::pointing::HANDED_ON).is_some() {
+        return;
+    }
     let (task, asked) = e.signature.task_now();
     let what = line(cap, args, &out.summary);
     let change = lines.first().map(|(_, c)| c);
     let step = ReceiptStep {
         what,
         ok: out.ok,
-        checked: if out.ok { check_of(args, out, change).to_string() } else { String::new() },
-        undoable: lines.iter().any(|(_, c)| !matches!(c, super::rewind::Change::Kept { .. })),
+        checked: if out.ok { check_of(cap, args, out, change).to_string() } else { String::new() },
+        undoable: lines.iter().any(|(_, c)| super::rewind::can_undo(e, c)),
     };
     // the book has its own lock; never keep it while emitting
     let receipt = with_book(e, |book| book.add(task, kratos_core::unix_ms(), &asked, step));
@@ -165,7 +202,7 @@ pub fn say(receipt: &Receipt) -> String {
         text.push_str(&format!("{} ({how}). ", step.what.trim_end_matches('.')));
     }
     if receipt.steps.len() > shown {
-        text.push_str(&format!("And {} more steps. ", receipt.steps.len() - shown));
+        text.push_str(&format!("And {}. ", super::plural(receipt.steps.len() - shown, "more step")));
     }
     let (failed, unverified) = (receipt.failed(), receipt.unverified());
     if failed == 0 && unverified == 0 {

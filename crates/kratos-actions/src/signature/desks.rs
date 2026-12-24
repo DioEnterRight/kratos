@@ -8,7 +8,7 @@
 use super::world::{self, Win, WinState};
 use crate::engine::{outcome, Args, CapabilityEngine};
 use crate::host::{launch_risk, validate_url};
-use kratos_connectors::apiconn::redact::redact_url;
+use kratos_connectors::apiconn::redact::{redact_url, MASK};
 use kratos_core::{CapabilityOutcome, KratosError, MonitorInfo, Rect, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,6 +22,10 @@ const MAX_ITEMS: usize = 40;
 /// How long a launched app gets to show its window.
 const APPEAR: Duration = Duration::from_secs(12);
 const BROWSERS: &[&str] = &["chrome", "msedge", "brave", "vivaldi", "opera", "firefox", "chromium"];
+
+/// Sites whose addresses carry a document's id, which redaction takes for a
+/// token. The id opens nothing the owner's own sign-in does not.
+const DOCUMENT_SITES: &[&str] = &["docs.google.com", "drive.google.com", "www.notion.so", "www.figma.com"];
 
 /// The screen an item was on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -65,7 +69,35 @@ pub struct Store {
 }
 
 pub(crate) fn load(e: &CapabilityEngine) -> Store {
-    std::fs::read(e.data_dir().join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut store: Store = std::fs::read(e.data_dir().join(FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // older desks kept addresses with a part masked out: those open nothing
+    for item in store.desks.values_mut().flat_map(|d| &mut d.items).filter(|i| is_masked(&i.url)) {
+        item.url.clear();
+    }
+    store
+}
+
+fn is_masked(url: &str) -> bool {
+    url.contains(MASK) || url.to_ascii_lowercase().contains("%5bredacted%5d")
+}
+
+/// The address a desk keeps for a page: without secrets, and only when it
+/// still opens that page. Empty: the item reopens as an app.
+fn page_of(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let clean = redact_url(raw);
+    if !is_masked(&clean) {
+        return clean;
+    }
+    let document = url::Url::parse(raw).ok().filter(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| DOCUMENT_SITES.contains(&h)));
+    let Some(mut page) = document else { return String::new() };
+    let _ = page.set_username("");
+    let _ = page.set_password(None);
+    page.set_query(None);
+    page.set_fragment(None);
+    page.to_string()
 }
 
 pub(crate) fn save_store(e: &CapabilityEngine, store: &Store) -> Result<()> {
@@ -89,7 +121,7 @@ fn item_of(w: &Win, monitors: &[MonitorInfo]) -> Item {
         exe: w.exe.clone(),
         title: kratos_core::safety::redact_secrets(&w.title),
         folder: w.folder.clone(),
-        url: if w.url.is_empty() { String::new() } else { redact_url(&w.url) },
+        url: page_of(&w.url),
         screen: Screen { index: monitor.index, primary: monitor.primary, width: monitor.bounds.width, height: monitor.bounds.height },
         at: [
             (w.rect.x - work.x) as f32 / width,
@@ -112,6 +144,31 @@ pub fn screen_for(saved: Screen, monitors: &[MonitorInfo]) -> Option<(&MonitorIn
         return Some((m, false));
     }
     monitors.iter().find(|m| m.primary).or_else(|| monitors.first()).map(|m| (m, true))
+}
+
+/// Each saved screen of a desk with the connected one that stands in for it;
+/// `true` when the saved one is gone. No connected screen stands in for two.
+fn screens_of(items: &[Item], monitors: &[MonitorInfo]) -> Vec<(Screen, MonitorInfo, bool)> {
+    let mut saved: Vec<Screen> = Vec::new();
+    for item in items {
+        if !saved.contains(&item.screen) {
+            saved.push(item.screen);
+        }
+    }
+    // the very same screens first, so a look-alike never takes their place
+    saved.sort_by_key(|s| !monitors.iter().any(|m| m.index == s.index && m.primary == s.primary));
+    let mut out: Vec<(Screen, MonitorInfo, bool)> = Vec::new();
+    for screen in saved {
+        let free: Vec<MonitorInfo> = monitors.iter().filter(|m| !out.iter().any(|(_, used, _)| used.index == m.index)).copied().collect();
+        let stand_in = match screen_for(screen, &free) {
+            Some((m, false)) => Some((*m, false)),
+            _ => monitors.iter().find(|m| m.primary).or_else(|| monitors.first()).map(|m| (*m, true)),
+        };
+        if let Some((monitor, elsewhere)) = stand_in {
+            out.push((screen, monitor, elsewhere));
+        }
+    }
+    out
 }
 
 /// Where the item goes on `monitor`.
@@ -137,7 +194,7 @@ fn fit(item: &Item, w: &Win) -> Option<u32> {
         return w.folder.eq_ignore_ascii_case(&item.folder).then_some(8);
     }
     if !item.url.is_empty() {
-        let same_page = !w.url.is_empty() && redact_url(&w.url) == item.url;
+        let same_page = !w.url.is_empty() && page_of(&w.url) == item.url;
         return (same_page || same_title).then_some(if same_page { 8 } else { 6 });
     }
     let words = |t: &str| -> Vec<String> {
@@ -220,7 +277,7 @@ fn save(e: &CapabilityEngine, name: &str) -> Result<CapabilityOutcome> {
     store.desks.insert(name.clone(), Desk { name: name.clone(), saved_at: kratos_core::unix_secs(), items });
     save_store(e, &store)?;
     let verb = if replaced { "Updated" } else { "Saved" };
-    let mut said = format!("{verb} the {name} desk: {count} windows.");
+    let mut said = format!("{verb} the {name} desk: {}.", super::plural(count, "window"));
     if vague > 0 {
         said.push_str(" Apps reopen as apps; only folders and readable web pages reopen exactly.");
     }
@@ -278,18 +335,22 @@ fn open(e: &CapabilityEngine, name: &str, tidy: bool, wait: Duration) -> Result<
 
     let mut placed = 0;
     let mut moved_screens = false;
+    let screens = screens_of(&desk.items, &monitors);
     // back to front, so the stacking order comes out as saved
     for (item, window) in desk.items.iter().zip(&found).rev() {
         if super::stopped(e, since) {
             break;
         }
         let Some(window) = window else { continue };
-        let Some((monitor, elsewhere)) = screen_for(item.screen, &monitors) else { continue };
-        moved_screens |= elsewhere;
+        let Some((_, monitor, elsewhere)) = screens.iter().find(|(saved, _, _)| *saved == item.screen) else { continue };
+        moved_screens |= *elsewhere;
         let done = if item.state == WinState::Minimized {
             world::place(hooks, window.id, None, Some(WinState::Minimized))
         } else {
-            world::place(hooks, window.id, Some(rect_on(item, monitor)), Some(item.state)).and_then(|()| world::focus(hooks, window.id))
+            world::place(hooks, window.id, Some(rect_on(item, monitor)), Some(item.state)).map(|()| {
+                // placed all the same when Windows keeps another one in front
+                let _ = world::focus(hooks, window.id);
+            })
         };
         match done {
             Ok(()) => placed += 1,
@@ -318,7 +379,7 @@ fn open(e: &CapabilityEngine, name: &str, tidy: bool, wait: Duration) -> Result<
         return Err(KratosError::Denied(format!("stopped with the {name} desk partly up; \"take me back\" undoes it")));
     }
 
-    let mut said = format!("The {name} desk is up: {placed} windows placed.");
+    let mut said = format!("The {name} desk is up: {} placed.", super::plural(placed, "window"));
     if !missing.is_empty() {
         said.push_str(&format!(" Couldn't restore: {}.", missing.join(", ")));
     }
@@ -367,7 +428,7 @@ fn back(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
     store.before = now.iter().map(Win::bare).collect();
     store.launched.clear();
     save_store(e, &store)?;
-    let mut said = format!("Back to how it was: {restored} windows.");
+    let mut said = format!("Back to how it was: {}.", super::plural(restored, "window"));
     if gone > 0 {
         said.push_str(&format!(" {gone} had been closed since."));
     }

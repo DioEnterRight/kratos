@@ -7,6 +7,7 @@ use crate::engine::CapabilityEngine;
 use crate::host::PlatformHooks;
 use kratos_core::{KratosError, MonitorInfo, Rect, Result};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug)]
@@ -31,6 +32,15 @@ pub struct State {
     pub closed: Vec<u64>,
     pub focused: Vec<u64>,
     pub next_id: u64,
+    pub plan: String,
+    /// Windows keeps another window in front.
+    pub refuse_focus: bool,
+    /// Asked to close, a window stays (it asks to save first).
+    pub refuse_close: bool,
+    /// The radios stay as they are, whatever is asked.
+    pub stuck_radios: bool,
+    /// Moves still on their way: one lands before each look at the windows.
+    pub arriving: VecDeque<(u64, Rect)>,
 }
 
 pub struct World(pub Mutex<State>);
@@ -78,6 +88,11 @@ impl World {
             closed: Vec::new(),
             focused: Vec::new(),
             next_id: 1000,
+            plan: "balanced".into(),
+            refuse_focus: false,
+            refuse_close: false,
+            stuck_radios: false,
+            arriving: VecDeque::new(),
         })))
     }
 
@@ -129,7 +144,28 @@ impl PlatformHooks for World {
     fn system_control(&self, op: &str, arg: &Value) -> Result<Value> {
         let mut s = self.state();
         Ok(match op {
-            "desk_windows" => serde_json::to_value(&s.windows)?,
+            "desk_windows" => {
+                if let Some((id, rect)) = s.arriving.pop_front() {
+                    if let Some(w) = s.windows.iter_mut().find(|w| w.id == id) {
+                        w.rect = rect;
+                    }
+                }
+                serde_json::to_value(&s.windows)?
+            }
+            "tile_all" => {
+                let ids: Vec<u64> = s.windows.iter().map(|w| w.id).collect();
+                s.arriving = ids.iter().zip(0..).map(|(id, n)| (*id, Rect { x: 300 * n, y: 500, width: 300, height: 300 })).collect();
+                json!({ "tiled": ids.len(), "monitors": 1 })
+            }
+            "power_plan" => {
+                s.plan = if arg["performance"] == true { "high" } else { "balanced" }.into();
+                json!({ "summary": "power plan set" })
+            }
+            "power_plan_state" => json!({ "scheme": s.plan }),
+            "power_plan_restore" => {
+                s.plan = arg["scheme"].as_str().unwrap_or("").to_string();
+                json!({ "summary": "power plan restored" })
+            }
             "desk_place" => {
                 let id = id_of(arg);
                 let w = s.windows.iter_mut().find(|w| w.id == id).ok_or_else(gone)?;
@@ -144,6 +180,9 @@ impl PlatformHooks for World {
             "desk_focus" => {
                 let id = id_of(arg);
                 s.windows.iter().find(|w| w.id == id).ok_or_else(gone)?;
+                if s.refuse_focus {
+                    return Ok(json!({ "ok": false }));
+                }
                 for w in &mut s.windows {
                     w.focused = w.id == id;
                 }
@@ -152,6 +191,9 @@ impl PlatformHooks for World {
             }
             "desk_close" => {
                 let id = id_of(arg);
+                if s.refuse_close {
+                    return Ok(json!({ "ok": true }));
+                }
                 s.windows.iter().position(|w| w.id == id).map(|i| s.windows.remove(i)).ok_or_else(gone)?;
                 s.closed.push(id);
                 json!({})
@@ -215,7 +257,7 @@ impl PlatformHooks for World {
             "radio" => {
                 let wifi = arg["kind"] == "wifi";
                 let was = if wifi { s.radios.0 } else { s.radios.1 };
-                if let Some(on) = arg.get("on").and_then(Value::as_bool) {
+                if let Some(on) = arg.get("on").and_then(Value::as_bool).filter(|_| !s.stuck_radios) {
                     if wifi {
                         s.radios.0 = on;
                     } else {

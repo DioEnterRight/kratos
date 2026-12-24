@@ -22,7 +22,7 @@ use rewind::{Journal, Scope};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -45,14 +45,30 @@ pub struct Signature {
     /// The pointer trail behind "this" and "there".
     pub ears: Arc<pointing::Ears>,
     journal: Mutex<Option<Journal>>,
-    /// Earlier clipboard texts, in RAM only (they may be passwords), keyed by
-    /// a hash of the text that replaced them.
-    clips: Mutex<HashMap<u64, String>>,
+    /// Earlier clipboard texts, oldest first and in RAM only (they may be
+    /// passwords), each with a hash of the text that replaced it.
+    clips: Mutex<VecDeque<(u64, String)>>,
     task: Mutex<TaskClock>,
     /// Receipts of recent tasks (loaded on first use).
     book: Mutex<Option<receipts::Book>>,
     /// Steps of the current request, for playbooks.
     pub(crate) run: Mutex<crate::selflearn::playbooks::Pending>,
+}
+
+/// "1 window", "3 windows".
+pub(crate) fn plural(n: usize, thing: &str) -> String {
+    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The next task number. The first one of a launch comes from the clock:
+/// journal and receipts outlive the process, and a number that came back would
+/// mix this request with one from an earlier day.
+fn next_task(id: u64) -> u64 {
+    if id == 0 {
+        kratos_core::unix_ms().max(1)
+    } else {
+        id + 1
+    }
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -96,7 +112,7 @@ impl Signature {
     /// A new request from the user: what changes next belongs together.
     pub fn begin_task(&self, asked: &str) {
         let mut task = lock(&self.task);
-        task.id += 1;
+        task.id = next_task(task.id);
         task.asked = kratos_core::safety::redact_secrets(asked.trim());
         task.last_ms = kratos_core::unix_ms();
         TURN.with(|t| t.set(task.id));
@@ -135,7 +151,7 @@ impl Signature {
         let now = kratos_core::unix_ms();
         let mut task = lock(&self.task);
         if task.id == 0 || now.saturating_sub(task.last_ms) > TASK_GAP_MS {
-            task.id += 1;
+            task.id = next_task(task.id);
             task.asked.clear();
         }
         task.last_ms = now;
@@ -144,14 +160,22 @@ impl Signature {
 
     pub(crate) fn keep_clipboard(&self, replaced_by: u64, previous: String) {
         let mut clips = lock(&self.clips);
+        clips.retain(|(key, _)| *key != replaced_by);
         if clips.len() >= 8 {
-            clips.clear();
+            clips.pop_front();
         }
-        clips.insert(replaced_by, previous);
+        clips.push_back((replaced_by, previous));
     }
 
     pub(crate) fn take_clipboard(&self, replaced_by: u64) -> Option<String> {
-        lock(&self.clips).remove(&replaced_by)
+        let mut clips = lock(&self.clips);
+        let at = clips.iter().position(|(key, _)| *key == replaced_by)?;
+        clips.remove(at).map(|(_, text)| text)
+    }
+
+    /// An earlier text is kept that could replace the one with this hash.
+    pub(crate) fn has_clipboard(&self, replaced_by: u64) -> bool {
+        lock(&self.clips).iter().any(|(key, text)| *key == replaced_by && !text.is_empty())
     }
 }
 
@@ -334,14 +358,21 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
             say_undo(e, scope)
         }
         "changes" => {
-            let list = with_journal(e, |j| rewind::changes(j, 20));
-            let lines: Vec<&str> = list.iter().take(5).filter_map(|v| v["what"].as_str()).collect();
-            let said = if lines.is_empty() {
+            let (list, live) = with_journal(e, |j| {
+                let live: Vec<String> = j.entries.iter().rev().filter(|x| !x.settled).map(|x| x.what.clone()).collect();
+                (rewind::changes(j, 20), live)
+            });
+            let said = if !e.signature.rewind_on.load(Ordering::Relaxed) {
+                "Rewind is switched off, so I keep no list of what I change.".to_string()
+            } else if list.is_empty() {
                 "I haven't changed anything.".to_string()
+            } else if live.is_empty() {
+                "Nothing I changed is left to take back.".to_string()
             } else {
-                let more = list.len().saturating_sub(lines.len());
+                let more = live.len().saturating_sub(5);
                 let tail = if more > 0 { format!("; and {more} before that") } else { String::new() };
-                format!("Latest first: {}{tail}. Say \"undo that\" to take back the latest.", lines.join("; "))
+                let latest = live.iter().take(5).map(String::as_str).collect::<Vec<_>>().join("; ");
+                format!("Latest first: {latest}{tail}. Say \"undo that\" to take back the latest.")
             };
             outcome(said, json!({ "changes": list }))
         }
@@ -358,6 +389,15 @@ pub(crate) fn run(e: &CapabilityEngine, cap: &str, a: &Args, confirmed: bool) ->
             lock(&e.signature.clips).clear();
             e.signature.ears.clear();
             receipts::with_book(e, |book| book.receipts.clear());
+            // whatever the memory mode is now, an earlier one may have left files
+            for name in ["rewind.json", "rewind.tmp", receipts::FILE, "receipts.tmp"] {
+                match std::fs::remove_file(e.data_dir().join(name)) {
+                    Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(KratosError::Denied(format!("I forgot it for now, but could not delete {name}: {err}")));
+                    }
+                    _ => {}
+                }
+            }
             outcome("History cleared. What I did before can no longer be undone or recalled.", json!({ "cleared": true }))
         }
         _ => Err(unknown_op(cap, &a.op(""), "rewind {scope?, n?} | changes | receipt | history_clear")),

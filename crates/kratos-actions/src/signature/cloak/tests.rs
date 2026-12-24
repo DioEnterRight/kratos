@@ -47,7 +47,7 @@ fn what_you_changed_while_cloaked_stays_yours() {
     e.proactive.set_dnd(true);
     assert_eq!(run(&e, "cloak"), "Cloaked: 2 windows away.");
     w.state().windows.retain(|x| x.id != 1); // closed meanwhile
-    assert_eq!(run(&e, "uncloak"), "Uncloaked: 1 windows back.");
+    assert_eq!(run(&e, "uncloak"), "Uncloaked: 1 window back.");
     assert!(w.state().volume.1, "was muted before cloak: stays muted");
     assert!(!w.state().playing && e.proactive.dnd());
 }

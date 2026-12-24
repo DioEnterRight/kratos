@@ -241,6 +241,12 @@ fn minimize_titled_this_uses_the_pointer_and_the_model_gets_a_note() {
     assert_eq!(grounding(&e, "what is the weather"), None);
     // ordinary talk never sends a window title to the model
     assert_eq!(grounding(&e, "remind me that I need milk this evening"), None);
+    for talk in ["is there any rain today", "there are too many emails", "hello there", "there's a bug somewhere"] {
+        point_and_say(&e, (900, 100), None, talk);
+        assert_eq!(grounding(&e, talk), None, "{talk}");
+    }
+    point_and_say(&e, (900, 100), None, "what does it say there");
+    assert!(grounding(&e, "what does it say there").is_some());
 }
 
 #[test]
@@ -254,4 +260,90 @@ fn final_only_transcripts_are_each_stamped_afresh() {
     assert_eq!(ears.words(at(600, start))[0].points[0], (10, 10), "delivered twice");
     ears.hear(at(5_000, start), "minimize this", true, Duration::ZERO);
     assert_eq!(ears.words(at(5_100, start))[0].points[0], (900, 10));
+}
+
+#[test]
+fn a_slowly_typed_command_keeps_where_each_word_was_meant() {
+    let ears = Ears::new(true);
+    let start = Instant::now();
+    ears.arm(start);
+    ears.sample(start, (10, 10));
+    ears.hear(at(100, start), "move this", false, Duration::ZERO);
+    ears.sample(at(3_000, start), (900, 40));
+    ears.hear(at(5_000, start), "move this there", false, Duration::ZERO);
+    ears.hear(at(5_200, start), "move this there", true, Duration::ZERO);
+    // the turn repeats the text, long after "this" was typed
+    ears.sample(at(5_300, start), (500, 500));
+    ears.hear(at(5_400, start), "move this there", true, SPEECH_LAG);
+    let words = ears.words(at(5_500, start));
+    assert_eq!((words[0].points[0], words[1].points[0]), ((10, 10), (900, 40)));
+}
+
+#[test]
+fn an_unclear_target_never_suggests_a_command_that_does_something_else() {
+    let said = |verb: &str| ask(verb, "Chrome", "Notepad").expect("asks").summary;
+    assert_eq!(said("what"), "Chrome or Notepad? Point at one and say it again.");
+    assert!(!said("open").contains("open chrome"));
+    assert!(said("close").contains("\"close chrome\""));
+}
+
+#[test]
+fn focus_says_so_when_windows_keeps_another_window_in_front() {
+    let (_d, e, w) = desk();
+    w.state().refuse_focus = true;
+    point_and_say(&e, (100, 100), None, "focus this");
+    let out = act(&e, json!({ "op": "this", "verb": "focus" }));
+    assert!(!out.ok && out.summary.contains("kept another window in front"), "{}", out.summary);
+}
+
+#[test]
+fn a_file_with_nowhere_to_go_gets_a_question_and_its_window_can_change_screens() {
+    let (d, e, w) = desk();
+    w.state().monitors.push(monitor(1, 1920, 1280, 720));
+    let file = d.path().join("report.pdf");
+    std::fs::write(&file, "x").expect("write");
+    let spot = Spot {
+        path: file.to_string_lossy().into_owned(),
+        folder: d.path().to_string_lossy().into_owned(),
+        kind: "file".into(),
+        ..Spot::default()
+    };
+    w.state().spots.push((Rect { x: 0, y: 0, width: 50, height: 50 }, spot));
+    point_and_say(&e, (10, 10), Some((10, 10)), "move this there");
+    let out = act(&e, json!({ "op": "this", "verb": "move" }));
+    assert!(out.ok && out.summary.starts_with("Where to? Point at a folder"), "{}", out.summary);
+    // another point over the folder it is in already
+    point_and_say(&e, (10, 10), Some((40, 40)), "move this there");
+    let out = act(&e, json!({ "op": "this", "verb": "move" }));
+    assert!(out.summary.starts_with("Where to?"), "{}", out.summary);
+    assert!(file.exists());
+
+    point_and_say(&e, (10, 10), None, "move this to the other screen");
+    let out = act(&e, json!({ "op": "this", "verb": "move", "to": "other_screen" }));
+    assert_eq!(out.summary, "Moved Notepad.");
+    assert!(w.win(1).rect.x >= 1920, "{:?}", w.win(1).rect);
+}
+
+#[test]
+fn a_receipt_names_the_window_and_lists_handed_on_work_once() {
+    let (_d, e, w) = desk();
+    let prove = || e.invoke("macro_protocol", &json!({ "op": "receipt" })).summary;
+    e.signature.begin_task("minimize this");
+    point_and_say(&e, (100, 100), None, "minimize this");
+    act(&e, json!({ "op": "this", "verb": "minimize" }));
+    assert!(prove().contains("Minimised Notepad (read back afterwards)."), "{}", prove());
+
+    let button = Spot { name: "Send".into(), kind: "button".into(), ..Spot::default() };
+    w.state().spots.push((Rect { x: 900, y: 100, width: 50, height: 20 }, button));
+    e.signature.begin_task("what is this");
+    point_and_say(&e, (910, 105), None, "what is this");
+    act(&e, json!({ "op": "this", "verb": "what" }));
+    assert!(prove().contains("Desktop control: name what you pointed at (read directly). Everything checked out."), "{}", prove());
+
+    e.signature.begin_task("copy this");
+    point_and_say(&e, (910, 105), None, "copy this");
+    assert!(act(&e, json!({ "op": "this", "verb": "copy" })).ok);
+    assert_eq!(w.state().clipboard, "Send");
+    let receipt = crate::signature::receipts::with_book(&e, |b| b.receipts.last().cloned()).expect("receipt");
+    assert_eq!(receipt.steps.len(), 1, "{:?}", receipt.steps);
 }

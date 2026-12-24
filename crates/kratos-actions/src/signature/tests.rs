@@ -394,3 +394,242 @@ fn a_setting_that_waits_for_the_hold_is_not_called_undone() {
     assert!(e.ctx.gate.pending().is_some() && e.signature.history().receipts);
     assert!(with_journal(&e, |j| !j.entries[0].settled), "it can be asked for again");
 }
+
+/// A second start of KRATOS over the same data folder.
+fn restarted(d: &tempfile::TempDir, w: &std::sync::Arc<super::testworld::World>) -> (tempfile::TempDir, CapabilityEngine) {
+    // task numbers come from the clock
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let (own, mut again) = crate::engine::test_support::engine_with(w.clone());
+    again.data_dir = d.path().join("data");
+    (own, again)
+}
+
+#[test]
+fn undo_after_a_restart_takes_back_only_the_latest_request() {
+    let (d, e, w) = rig();
+    e.signature.begin_task("volume");
+    run(&e, "audio_matrix", json!({ "op": "set", "percent": 90 }));
+    let (_own, again) = restarted(&d, &w);
+    again.signature.begin_task("mute the mic");
+    run(&again, "computer_settings", json!({ "op": "mic", "mute": true }));
+    let proof = run(&again, "macro_protocol", json!({ "op": "receipt" }));
+    assert!(proof.starts_with("You asked: mute the mic."), "{proof}");
+    assert_eq!(undo(&again), "Undone: microphone live again.");
+    assert_eq!(w.state().volume.0, 90, "the request of the earlier start is untouched");
+    assert_eq!(undo(&again), "Undone: volume back to 40%.");
+}
+
+#[test]
+fn clearing_history_removes_the_files_in_every_memory_mode() {
+    let (d, e, w) = rig();
+    e.signature.begin_task("volume");
+    run(&e, "audio_matrix", json!({ "op": "set", "percent": 90 }));
+    let kept = |name: &str| e.data_dir().join(name).exists();
+    assert!(kept("rewind.json") && kept("receipts.json"));
+    let (_own, again) = restarted(&d, &w);
+    run(&again, "cerebro_memory", json!({ "op": "mode", "mode": "short_term" }));
+    run(&again, "macro_protocol", json!({ "op": "history_clear" }));
+    assert!(!kept("rewind.json") && !kept("receipts.json"));
+}
+
+#[test]
+fn what_did_you_change_lists_only_what_still_stands() {
+    let (_d, e, _w) = rig();
+    let ask = |e: &CapabilityEngine| run(e, "macro_protocol", json!({ "op": "changes" }));
+    for n in 0..25 {
+        with_journal(&e, |j| j.push(kratos_core::unix_ms(), n + 1, format!("change {n}"), Change::Cloak));
+    }
+    let said = ask(&e);
+    assert!(said.starts_with("Latest first: change 24;") && said.contains("and 20 before that"), "{said}");
+    with_journal(&e, |j| j.entries.iter_mut().skip(1).for_each(|x| x.settled = true));
+    assert!(ask(&e).starts_with("Latest first: change 0. Say"), "{}", ask(&e));
+    with_journal(&e, |j| j.entries[0].settled = true);
+    assert_eq!(ask(&e), "Nothing I changed is left to take back.");
+    run(&e, SETTINGS_TOOL, json!({ "op": "set", "key": "rewind_history", "value": false }));
+    assert!(ask(&e).starts_with("Rewind is switched off"), "{}", ask(&e));
+}
+
+#[test]
+fn sound_brightness_and_radios_say_what_really_came_back() {
+    let (_d, e, w) = rig();
+    let changes = |e: &CapabilityEngine| run(e, "macro_protocol", json!({ "op": "changes" }));
+    e.signature.begin_task("mute");
+    run(&e, "audio_matrix", json!({ "op": "mute" }));
+    assert_eq!(undo(&e), "Undone: sound on again.");
+    w.state().volume.1 = true;
+    e.signature.begin_task("unmute");
+    run(&e, "audio_matrix", json!({ "op": "unmute" }));
+    assert!(changes(&e).starts_with("Latest first: unmuted the sound."), "{}", changes(&e));
+    assert_eq!(undo(&e), "Undone: sound muted again.");
+
+    e.signature.begin_task("bluetooth off");
+    run(&e, "computer_settings", json!({ "op": "bluetooth", "on": false }));
+    w.state().stuck_radios = true;
+    assert_eq!(undo(&e), "Left alone: Windows left Bluetooth off.");
+    w.state().stuck_radios = false;
+    assert_eq!(undo(&e), "Undone: Bluetooth on again.", "it can be tried again");
+
+    let mixed = Change::Brightness { before: 40, after: 60, mixed: true };
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), 1, "brightness".into(), mixed));
+    assert!(undo(&e).contains("the others had their own level"));
+}
+
+#[test]
+fn a_picture_on_the_clipboard_is_not_promised_back_and_old_texts_drop_one_by_one() {
+    let (_d, e, w) = rig();
+    e.signature.begin_task("copy hello");
+    run(&e, "clipboard_control", json!({ "op": "write", "text": "hello" }));
+    assert!(undo(&e).starts_with("Can't undo: the clipboard held no text before"));
+    assert_eq!(w.state().clipboard, "hello");
+    for n in 0..9 {
+        e.signature.keep_clipboard(n, format!("text {n}"));
+    }
+    assert!(!e.signature.has_clipboard(0) && e.signature.has_clipboard(1));
+    assert_eq!(e.signature.take_clipboard(8).as_deref(), Some("text 8"));
+}
+
+#[test]
+fn every_way_to_ask_for_a_change_is_recorded() {
+    use super::rewind::{capture, Pre};
+    let (d, e, w) = rig();
+    w.add(window(1, "notepad.exe", "notes", 0, 0, 600, 600));
+    let kept = |cap: &str, args: Value| matches!(capture(&e, cap, &args), Some(Pre::Kept(_)));
+    for op in ["close", "quit", "exit", "kill", "force_close", "force_quit"] {
+        assert!(kept("open_app", json!({ "op": op, "app": "x" })), "{op}");
+    }
+    for op in ["kill", "end", "terminate"] {
+        assert!(kept("process_manager", json!({ "op": op, "name": "x" })), "{op}");
+    }
+    for op in ["sleep", "restart", "reboot", "shutdown", "shut_down", "lock"] {
+        assert!(kept("power_controls", json!({ "op": op })), "{op}");
+    }
+    for op in ["plan", "power_plan", "performance", "overdrive", "high_performance", "balanced", "eco", "power_saver"] {
+        assert!(matches!(capture(&e, "power_controls", &json!({ "op": op })), Some(Pre::PowerPlan(_))), "{op}");
+    }
+    for op in ["forget", "delete", "remove", "forget_all", "forget_everything", "wipe"] {
+        assert!(kept("cerebro_memory", json!({ "op": op })), "{op}");
+    }
+    for op in ["tile", "arrange"] {
+        assert!(matches!(capture(&e, "war_room", &json!({ "op": op })), Some(Pre::Windows(_))), "{op}");
+    }
+    for op in ["resize_image", "resize", "thumbnail"] {
+        let made = capture(&e, "file_processor", &json!({ "op": op, "path": d.path().join("photo.jpg"), "size": 200 }));
+        assert!(matches!(made, Some(Pre::Made(p)) if p.ends_with("photo-200.png")), "{op}");
+    }
+    let act = |action: Value| capture(&e, "desktop_control", &json!({ "op": "act", "action": action }));
+    assert!(matches!(act(json!({ "type": "click", "x": 1, "y": 1 })), Some(Pre::Kept(why)) if why.contains("clicks")));
+    assert!(matches!(act(json!({ "type": "shell", "command": "echo hi" })), Some(Pre::Kept(why)) if why.contains("command")));
+    assert!(matches!(act(json!({ "type": "minimize_window", "title": "notes" })), Some(Pre::Windows(_))));
+    assert!(matches!(act(json!({ "type": "open_app", "app": "zz" })), Some(Pre::Launch { .. })));
+    assert!(act(json!({ "type": "wait", "ms": 1 })).is_none() && act(json!({ "type": "capability", "id": "x" })).is_none());
+}
+
+#[test]
+fn files_moved_or_removed_by_the_motor_come_back() {
+    let (d, e, _w) = rig();
+    let (a, b) = (d.path().join("a.txt"), d.path().join("b.txt"));
+    std::fs::write(&a, "x").expect("write");
+    e.signature.begin_task("move it");
+    run(&e, "desktop_control", json!({ "op": "act", "action": { "type": "file_move", "from": a, "to": b } }));
+    assert!(b.exists());
+    assert_eq!(undo(&e), "Undone: a.txt is back where it was.");
+    e.signature.begin_task("bin it");
+    run(&e, "desktop_control", json!({ "op": "act", "action": { "type": "file_delete", "path": a } }));
+    assert!(!a.exists());
+    assert_eq!(undo(&e), "Undone: a.txt is back where it was.");
+    assert!(a.exists());
+}
+
+#[test]
+fn undoing_a_restore_takes_the_file_that_came_back() {
+    let (d, e, _w) = rig();
+    let file = |dir: &str| d.path().join(dir).join("x.txt");
+    for dir in ["one", "two"] {
+        std::fs::create_dir_all(d.path().join(dir)).expect("dir");
+        std::fs::write(file(dir), dir).expect("write");
+        run(&e, "file_controller", json!({ "op": "trash", "path": file(dir) }));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for _ in 0..2 {
+        e.signature.begin_task("restore x.txt");
+        run(&e, "file_controller", json!({ "op": "restore", "name": "x.txt" }));
+    }
+    assert!(file("one").exists() && file("two").exists());
+    // the second restore brought back the older one
+    assert_eq!(undo(&e), "Undone: x.txt is in the KRATOS trash again.");
+    assert!(!file("one").exists() && file("two").exists());
+}
+
+#[test]
+fn a_war_room_gives_back_every_window_and_the_power_plan() {
+    let (_d, e, w) = rig();
+    for id in 1..=3 {
+        w.add(window(id, "notepad.exe", "notes", 10 * id as i32, 10, 600, 400));
+    }
+    e.signature.begin_task("war room");
+    // the windows arrive one after the other
+    run(&e, "war_room", json!({ "op": "engage" }));
+    assert_eq!(w.state().plan, "high");
+    let said = undo(&e);
+    assert_eq!(said, "Undone 2 changes: your earlier power plan is back; 3 windows are back where they were.");
+    assert_eq!(w.state().plan, "balanced");
+    assert!((1..=3).all(|id| w.win(id).rect.x == 10 * id as i32));
+}
+
+#[test]
+fn a_maximised_window_returns_to_its_own_screen() {
+    use super::rewind::{commit, Pre};
+    let (_d, e, w) = rig();
+    let mut here = window(1, "chrome.exe", "Docs", 100, 100, 800, 600);
+    here.state = WinState::Maximized;
+    w.add(here.clone());
+    w.state().windows[0].rect.x = 2020;
+    let out = kratos_core::CapabilityOutcome { ok: true, summary: "Moved.".into(), data: json!({}), needs_confirmation: false };
+    let lines = commit(&e, "desktop_control", Pre::Windows(vec![here]), &json!({ "op": "throw" }), &out);
+    assert_eq!(lines.len(), 1, "the other screen is another place");
+    with_journal(&e, |j| {
+        for (what, change) in lines {
+            j.push(kratos_core::unix_ms(), 1, what, change);
+        }
+    });
+    assert_eq!(undo(&e), "Undone: Chrome is back where it was.");
+    assert_eq!((w.win(1).rect.x, w.win(1).state), (100, WinState::Maximized));
+}
+
+#[test]
+fn an_app_that_asks_before_closing_is_not_called_closed() {
+    let (_d, e, w) = rig();
+    w.state().launches.push(("zzapp".into(), window(0, "zzapp.exe", "Zz", 0, 0, 400, 300)));
+    e.signature.begin_task("open zzapp");
+    run(&e, "open_app", json!({ "op": "open", "app": "zzapp" }));
+    w.state().refuse_close = true;
+    assert_eq!(undo(&e), "Left alone: Zzapp is still open and may be asking about unsaved work.");
+}
+
+#[test]
+fn sense_settings_go_back_and_an_unset_voice_is_not_guessed() {
+    let (_d, e, _w) = rig();
+    e.signature.begin_task("sounds off");
+    run(&e, SETTINGS_TOOL, json!({ "op": "set", "key": "sounds", "value": false }));
+    assert!(!e.sense.config().sounds);
+    assert_eq!(undo(&e), "Undone: sounds back to on.");
+    assert!(e.sense.config().sounds);
+    let voice = Change::Setting { key: "tts_voice".into(), before: json!(""), after: json!("Microsoft Zira") };
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), 1, "voice".into(), voice));
+    assert!(undo(&e).starts_with("Can't undo: no voice was chosen before"));
+}
+
+#[test]
+fn one_file_is_one_file_and_a_huge_copy_is_not_called_changed() {
+    let (d, e, _w) = rig();
+    let desk = d.path().join("loose");
+    std::fs::create_dir_all(&desk).expect("dir");
+    std::fs::write(desk.join("a.png"), "x").expect("write");
+    e.signature.begin_task("organize");
+    run(&e, "file_controller", json!({ "op": "organize", "path": desk, "dry_run": false }));
+    let said = run(&e, "macro_protocol", json!({ "op": "changes" }));
+    assert!(said.contains("organised 1 file."), "{said}");
+    let copy = super::rewind::Made { path: desk, empty_folder: false, print: None };
+    with_journal(&e, |j| j.push(kratos_core::unix_ms(), u64::MAX, "copied".into(), Change::Made { items: vec![copy] }));
+    assert_eq!(undo(&e), "Left alone: loose is too large for me to check, so I left it.");
+}

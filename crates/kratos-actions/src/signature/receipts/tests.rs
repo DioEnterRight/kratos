@@ -107,3 +107,33 @@ fn old_receipts_drop_off() {
     }
     assert_eq!((book.receipts.len(), book.receipts[0].id), (KEEP, 5));
 }
+
+#[test]
+fn a_later_failure_is_kept_when_the_receipt_is_full() {
+    let mut book = Book::default();
+    let step = |what: &str, ok: bool| ReceiptStep {
+        what: what.into(),
+        ok,
+        checked: if ok { "read directly" } else { "" }.into(),
+        undoable: false,
+    };
+    for _ in 0..MAX_STEPS {
+        book.add(1, 1, "a long task", step("fine", true));
+    }
+    let receipt = book.add(1, 1, "a long task", step("broken", false));
+    assert_eq!((receipt.steps.len(), receipt.failed()), (MAX_STEPS, 1));
+    assert!(!say(&receipt).contains("Everything checked out"), "{}", say(&receipt));
+    let kept = book.add(1, 1, "a long task", step("fine too", true));
+    assert_eq!(kept, receipt, "a good step pushes nothing out");
+}
+
+#[test]
+fn five_steps_leave_one_more_step() {
+    let mut book = Book::default();
+    let step = ReceiptStep { what: "x".into(), ok: true, checked: "read directly".into(), undoable: false };
+    let mut said = String::new();
+    for _ in 0..5 {
+        said = say(&book.add(1, 1, "ask", step.clone()));
+    }
+    assert!(said.contains("And 1 more step. "), "{said}");
+}

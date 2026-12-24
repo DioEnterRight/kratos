@@ -81,7 +81,7 @@ pub(crate) fn cloak(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
     }
     store(e, &hidden)?;
 
-    let mut parts = vec![format!("{} windows away", hidden.windows.len())];
+    let mut parts = vec![format!("{} away", super::plural(hidden.windows.len(), "window"))];
     if hidden.muted {
         parts.push("sound muted".into());
     }
@@ -129,10 +129,10 @@ pub(crate) fn uncloak(e: &CapabilityEngine) -> Result<CapabilityOutcome> {
         let _ = e.ctx.memory.kv_set("proactive:dnd", &json!(false));
     }
     if failed > 0 {
-        return Err(KratosError::Denied(format!("{failed} windows would not come back; say \"uncloak\" again")));
+        return Err(KratosError::Denied(format!("{} would not come back; say \"uncloak\" again", super::plural(failed, "window"))));
     }
     e.ctx.memory.kv_delete(KEY).map_err(|x| KratosError::Other(x.to_string()))?;
-    outcome(format!("Uncloaked: {restored} windows back."), json!({ "restored": restored }))
+    outcome(format!("Uncloaked: {} back.", super::plural(restored, "window")), json!({ "restored": restored }))
 }
 
 #[cfg(test)]

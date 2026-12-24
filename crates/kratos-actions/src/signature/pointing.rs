@@ -25,6 +25,8 @@ const WORDS_FRESH: Duration = Duration::from_secs(20);
 /// Transcripts trail the voice by about this much.
 const SPEECH_LAG: Duration = Duration::from_millis(250);
 const UNKNOWN: u64 = u64::MAX;
+/// Marks a result whose work another call did, and noted, already.
+pub(crate) const HANDED_ON: &str = "handed_on";
 /// The same closing text this soon is the same request delivered twice.
 const REPEAT: Duration = Duration::from_secs(2);
 
@@ -48,6 +50,8 @@ struct Trail {
     words: Vec<Heard>,
     armed_at: Option<Instant>,
     closed: bool,
+    /// When the closing text first arrived.
+    closed_at: Option<Instant>,
     /// The last text heard, to tell a repeat from a new request.
     said: String,
 }
@@ -173,17 +177,19 @@ impl Ears {
         }
         let words = pointing_words(text);
         let mut trail = self.trail();
-        if trail.closed {
-            // a new request unless this is the closing text repeated
-            let repeat = closed && trail.said == text && trail.words.iter().all(|w| now.saturating_duration_since(w.at) <= REPEAT);
-            if !repeat {
-                trail.words.clear();
-                trail.closed = false;
-                // nobody is listening any more: an old trail says nothing about now
-                if !self.armed.load(Ordering::Relaxed) && trail.armed_at.is_none_or(|at| now.saturating_duration_since(at) > KEEP * 3) {
-                    trail.samples.clear();
-                }
+        // the closing text delivered twice is one request, however long ago its words were said
+        let repeat =
+            trail.closed && closed && trail.said == text && trail.closed_at.is_some_and(|at| now.saturating_duration_since(at) <= REPEAT);
+        if trail.closed && !repeat {
+            trail.words.clear();
+            trail.closed = false;
+            // nobody is listening any more: an old trail says nothing about now
+            if !self.armed.load(Ordering::Relaxed) && trail.armed_at.is_none_or(|at| now.saturating_duration_since(at) > KEEP * 3) {
+                trail.samples.clear();
             }
+        }
+        if closed && !repeat {
+            trail.closed_at = Some(now);
         }
         if words.len() < trail.words.len() {
             trail.words.truncate(words.len());
@@ -358,7 +364,12 @@ fn sentence(text: &str) -> String {
 }
 
 fn ask(verb: &str, a: &str, b: &str) -> Result<CapabilityOutcome> {
-    let said = format!("{a} or {b}? Say \"{verb} {}\" or \"{verb} {}\".", a.to_lowercase(), b.to_lowercase());
+    // only a window verb means the same with the app's name after it
+    let said = if matches!(verb, "close" | "minimize" | "maximize" | "restore" | "focus") {
+        format!("{a} or {b}? Say \"{verb} {}\" or \"{verb} {}\".", a.to_lowercase(), b.to_lowercase())
+    } else {
+        format!("{a} or {b}? Point at one and say it again.")
+    };
     outcome(said, json!({ "ambiguous": [a, b] }))
 }
 
@@ -366,9 +377,22 @@ fn denied<T>(msg: &str) -> Result<T> {
     Err(KratosError::Denied(msg.to_string()))
 }
 
+/// The nested call leaves its own step in the receipt; this one must not add another.
+fn handed_on(mut out: CapabilityOutcome) -> CapabilityOutcome {
+    if !out.needs_confirmation {
+        if out.data.is_null() {
+            out.data = json!({});
+        }
+        if let Value::Object(map) = &mut out.data {
+            map.insert(HANDED_ON.into(), json!(true));
+        }
+    }
+    out
+}
+
 /// Run a follow-up through the normal capability path (safety and journal included).
 fn call(e: &CapabilityEngine, id: &str, args: Value) -> Result<CapabilityOutcome> {
-    Ok(e.invoke(id, &args))
+    Ok(handed_on(e.invoke(id, &args)))
 }
 
 fn window_verb(e: &CapabilityEngine, confirmed: bool, verb: &str, window: &Win) -> Result<CapabilityOutcome> {
@@ -442,7 +466,7 @@ fn press(e: &CapabilityEngine, confirmed: bool, (x, y): Point, name: &str, windo
         }
     }
     let args = json!({ "op": "double_click", "x": x, "y": y, "target": name });
-    Ok(if confirmed { e.invoke_confirmed("desktop_control", &args) } else { e.invoke("desktop_control", &args) })
+    Ok(handed_on(if confirmed { e.invoke_confirmed("desktop_control", &args) } else { e.invoke("desktop_control", &args) }))
 }
 
 /// `desktop_control {op: "this", verb, ..}`: act on what was pointed at.
@@ -528,7 +552,7 @@ pub(crate) fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
                     _ => world::cursor(e.ctx.hooks.as_ref()).and_then(|p| look(e, p)),
                 }
             };
-            if !spot.path.is_empty() {
+            if !other && !spot.path.is_empty() {
                 let folder =
                     target.as_ref().map(
                         |t| {
@@ -539,7 +563,16 @@ pub(crate) fn run(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
                             }
                         },
                     );
+                // the same spot, the file itself or the folder it is in already
+                let nowhere = |f: &str| {
+                    let (file, folder) = (Path::new(&spot.path), Path::new(f));
+                    file == folder || file.parent() == Some(folder)
+                };
+                let unmoved = target.as_ref().is_some_and(|t| (t.x, t.y) == (spot.x, spot.y));
                 return match folder.filter(|f| !f.is_empty()) {
+                    folder if unmoved || folder.as_deref().is_some_and(nowhere) => {
+                        outcome("Where to? Point at a folder and say \"move this there\".", json!({}))
+                    }
                     Some(folder) => call(e, "file_controller", json!({ "op": "move", "from": spot.path, "to": folder })),
                     None => denied("point at a folder for it to go into"),
                 };
@@ -569,6 +602,10 @@ fn talk_only(text: &str) -> bool {
         let after = words.get(i + 1).map_or("", String::as_str);
         (words[i] == "that" && matches!(before, "me" | "so" | "sure" | "say" | "said" | "know" | "think" | "him" | "her" | "them"))
             || (words[i] == "this" && matches!(after, "morning" | "afternoon" | "evening" | "week" | "weekend" | "month" | "year" | "time"))
+            // "is there any rain", "there are two", "hello there"
+            || (words[i] == "there"
+                && (matches!(before, "is" | "are" | "was" | "were" | "if" | "will" | "hello" | "hi" | "hey")
+                    || matches!(after, "is" | "are" | "was" | "were" | "will" | "any" | "s")))
     };
     (0..words.len()).filter(|&i| pointing(i)).all(talk)
 }

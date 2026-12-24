@@ -47,7 +47,7 @@ fn missing_apps_are_launched_and_what_fails_is_said() {
     editor.exe = "C:\\Program Files\\notepad.exe".into();
     w.state().launches.push(("notepad".into(), editor));
     let said = open_now(&e, "physics", false);
-    assert_eq!(said, "The physics desk is up: 1 windows placed. Couldn't restore: Chrome (no window appeared).");
+    assert_eq!(said, "The physics desk is up: 1 window placed. Couldn't restore: Chrome (no window appeared).");
     let opened = w.state().opened.clone();
     assert!(opened.iter().any(|(t, a)| t.ends_with("chrome.exe") && a == &["--new-window", "https://example.org/orbits"]), "{opened:?}");
 }
@@ -72,7 +72,7 @@ fn take_me_back_restores_the_arrangement_and_parks_what_was_launched() {
     w.state().launches.push(("chrome".into(), window(0, "chrome.exe", "Orbits - Chrome", 0, 0, 300, 300)));
     open_now(&e, "physics", false);
     let launched = w.state().windows.iter().find(|x| x.app == "chrome.exe").expect("launched").id;
-    assert_eq!(run(&e, json!({ "op": "desk_back" })), "Back to how it was: 1 windows.");
+    assert_eq!(run(&e, json!({ "op": "desk_back" })), "Back to how it was: 1 window.");
     assert_eq!(w.win(1).rect, Rect { x: 10, y: 20, width: 500, height: 400 });
     assert_eq!(w.win(launched).state, WinState::Minimized);
     assert!(w.state().closed.is_empty(), "nothing is ever closed");
@@ -165,4 +165,55 @@ fn a_stop_ends_take_me_back_and_it_can_be_finished_later() {
     e.ctx.gate.clear_stop_locally();
     run(&e, json!({ "op": "desk_back" }));
     assert_eq!(w.win(1).rect, Rect { x: 10, y: 20, width: 500, height: 400 });
+}
+
+#[test]
+fn a_document_reopens_exactly_and_a_masked_address_is_never_opened() {
+    let (_d, e, w) = rig();
+    let id = "aB3d".repeat(11);
+    let mut docs = window(1, "chrome.exe", "Essay - Google Docs", 0, 0, 640, 680);
+    docs.url = format!("https://docs.google.com/document/d/{id}/edit?authkey=x#heading");
+    let mut other = window(2, "chrome.exe", "Account", 700, 0, 640, 680);
+    other.url = format!("https://example.org/session/{id}/home");
+    w.add(docs);
+    w.add(other);
+    let said = run(&e, json!({ "op": "desk_save", "name": "essay" }));
+    assert!(said.contains("Apps reopen as apps"), "one page cannot reopen exactly: {said}");
+    let urls: Vec<String> = load(&e).desks["essay"].items.iter().map(|i| i.url.clone()).collect();
+    assert_eq!(urls, [format!("https://docs.google.com/document/d/{id}/edit"), String::new()]);
+    w.state().windows.clear();
+    open_now(&e, "essay", false);
+    let opened = w.state().opened.clone();
+    assert!(opened.iter().any(|(_, a)| a.contains(&urls[0])), "{opened:?}");
+    assert!(!opened.iter().flat_map(|(_, a)| a).any(|a| is_masked(a)), "{opened:?}");
+
+    // a desk saved before that kept the mask
+    let mut store = load(&e);
+    let desk = store.desks.get_mut("essay").expect("desk");
+    desk.items[0].url = format!("https://docs.google.com/document/d/{MASK}/edit");
+    save_store(&e, &store).expect("saves");
+    assert!(load(&e).desks["essay"].items[0].url.is_empty());
+}
+
+#[test]
+fn two_equal_screens_with_one_unplugged_are_not_piled_up_in_silence() {
+    let (_d, e, w) = rig();
+    w.state().monitors.push(monitor(1, 1920, 1920, 1080));
+    w.state().monitors.push(monitor(2, 3840, 1920, 1080));
+    w.add(window(1, "notepad.exe", "left", 2000, 0, 600, 500));
+    w.add(window(2, "mspaint.exe", "right", 4000, 0, 600, 500));
+    run(&e, json!({ "op": "desk_save", "name": "wide" }));
+    assert!(!open_now(&e, "wide", false).contains("isn't connected"));
+    w.state().monitors.truncate(2);
+    let said = open_now(&e, "wide", false);
+    assert!(said.contains("isn't connected"), "{said}");
+    assert_eq!((w.win(1).rect.x, w.win(2).rect.x), (2000, 160), "the lost screen's window is on the main one");
+}
+
+#[test]
+fn a_window_windows_keeps_behind_is_still_placed() {
+    let (_d, e, w) = physics();
+    run(&e, json!({ "op": "desk_save", "name": "physics" }));
+    w.state().refuse_focus = true;
+    assert_eq!(open_now(&e, "physics", false), "The physics desk is up: 2 windows placed.");
 }

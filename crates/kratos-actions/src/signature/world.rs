@@ -68,9 +68,10 @@ impl Win {
         Win { title: self.name(), folder: String::new(), url: String::new(), ..self.clone() }
     }
 
-    /// Still where `other` says it was.
+    /// Still where `other` says it was. A maximised window keeps its restore
+    /// frame on the screen it fills, so that frame tells the screens apart.
     pub fn same_place(&self, other: &Win) -> bool {
-        self.state == other.state && (self.state != WinState::Normal || near(self.rect, other.rect))
+        self.state == other.state && (self.state == WinState::Minimized || near(self.rect, other.rect))
     }
 }
 
@@ -147,8 +148,13 @@ pub fn place(hooks: &dyn PlatformHooks, id: u64, rect: Option<Rect>, state: Opti
     hooks.system_control("desk_place", &json!({ "id": id, "rect": rect, "state": state })).map(|_| ())
 }
 
+/// Bring a window to the front; an error when Windows kept another one there.
 pub fn focus(hooks: &dyn PlatformHooks, id: u64) -> Result<()> {
-    hooks.system_control("desk_focus", &json!({ "id": id })).map(|_| ())
+    let seen = hooks.system_control("desk_focus", &json!({ "id": id }))?;
+    if seen.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(KratosError::Denied("Windows kept another window in front".into()));
+    }
+    Ok(())
 }
 
 /// Ask a window to close (the app may still ask to save).
