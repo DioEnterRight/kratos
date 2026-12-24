@@ -1,0 +1,217 @@
+name: mobile-ios
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+    paths:
+      - "mobile/ios/**"
+      - "mobile/protocol/**"
+      - ".github/workflows/mobile-ios.yml"
+  pull_request:
+    paths:
+      - "mobile/ios/**"
+      - "mobile/protocol/**"
+      - ".github/workflows/mobile-ios.yml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-ios-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+# Side by side: the tests with the unsigned app, and the screens of two phones.
+jobs:
+  test:
+    name: Tests and unsigned app
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: mobile/ios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate the project
+        run: |
+          brew install xcodegen
+          mkdir -p Tests/Resources build
+          cp ../protocol/vectors.json Tests/Resources/vectors.json
+          xcodegen generate
+          xcodebuild -version
+
+      - name: Pick a simulator
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          devs = json.load(sys.stdin)['devices']
+          phones = [d for rt, ds in sorted(devs.items()) if 'iOS' in rt for d in ds if d['name'].startswith('iPhone') and d.get('isAvailable', True)]
+          pro = [d for d in phones if 'Pro' in d['name'] and 'Max' not in d['name']]
+          print((pro or phones)[-1]['udid'])
+          ")
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+
+      - name: Unit tests
+        run: |
+          set -o pipefail
+          xcodebuild test -project Kratos.xcodeproj -scheme Kratos \
+            -destination "platform=iOS Simulator,id=$UDID" -only-testing:KratosTests \
+            -resultBundlePath build/unit.xcresult CODE_SIGNING_ALLOWED=NO > build/unit.log 2>&1 \
+            || { grep -E "error:|failed|Failing" build/unit.log | head -60; tail -40 build/unit.log; exit 1; }
+          grep -E "Executed [0-9]+ tests" build/unit.log | tail -1
+
+      - name: Link server e2e (a tag fails without link_server)
+        run: |
+          if [ ! -f ../../crates/kratos-phone/examples/link_server.rs ]; then
+            if [[ "$GITHUB_REF" == refs/tags/* ]]; then echo "::error::a release must be tested against the PC side"; exit 1; fi
+            echo "::notice::crates/kratos-phone/examples/link_server.rs is not in this checkout: e2e not run"
+            exit 0
+          fi
+          (cd ../.. && cargo build --release -p kratos-phone --example link_server)
+          ../../target/release/examples/link_server --port 47815 --seconds 900 > build/server.log 2>&1 &
+          SERVER=$!
+          trap 'kill $SERVER 2>/dev/null || true; echo "--- link_server"; cat build/server.log' EXIT
+          LINK=""
+          for i in $(seq 1 60); do
+            LINK=$(grep -m1 -o 'kratos://pair?[^ ]*' build/server.log || true)
+            [ -n "$LINK" ] && break
+            sleep 1
+          done
+          if [ -z "$LINK" ]; then echo "::error::link_server printed no kratos://pair link"; exit 1; fi
+          export TEST_RUNNER_KRATOS_LINK_URL="$LINK"
+          export TEST_RUNNER_KRATOS_LINK_EXPECT_DO=1
+          set -o pipefail
+          xcodebuild test -project Kratos.xcodeproj -scheme Kratos \
+            -destination "platform=iOS Simulator,id=$UDID" -only-testing:KratosTests/EndToEndTests \
+            -resultBundlePath build/e2e.xcresult CODE_SIGNING_ALLOWED=NO > build/e2e.log 2>&1 \
+            || { grep -E "error:|failed" build/e2e.log | head -40; exit 1; }
+          if grep -q "testRealPC.*skipped" build/e2e.log; then echo "::error::e2e was skipped"; exit 1; fi
+          grep -q "did ok=true" build/server.log || { echo "::error::the PC never got an answer to its do"; exit 1; }
+
+      - name: Unsigned device build
+        run: |
+          set -o pipefail
+          VERSION=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then VERSION=(MARKETING_VERSION="${GITHUB_REF_NAME#v}" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"); fi
+          xcodebuild build -project Kratos.xcodeproj -scheme Kratos -configuration Release \
+            -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" ${VERSION[@]+"${VERSION[@]}"} > build/device.log 2>&1 \
+            || { grep -E "error:" build/device.log | head -40; tail -40 build/device.log; exit 1; }
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R build/dd/Build/Products/Release-iphoneos/Kratos.app build/ipa/Payload/
+          (cd build/ipa && zip -qry ../kratos-ios-unsigned.ipa Payload)
+          (cd build && shasum -a 256 kratos-ios-unsigned.ipa > kratos-ios-unsigned.ipa.sha256 && cat kratos-ios-unsigned.ipa.sha256 && ls -l kratos-ios-unsigned.ipa)
+
+      - name: Upload ipa
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kratos-ios
+          path: |
+            mobile/ios/build/kratos-ios-unsigned.ipa
+            mobile/ios/build/kratos-ios-unsigned.ipa.sha256
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kratos-ios-logs-test
+          path: mobile/ios/build/*.log
+
+  screens:
+    name: Screens, ${{ matrix.phone }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        phone: [large-phone, small-phone]
+    defaults:
+      run:
+        working-directory: mobile/ios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate the project
+        run: |
+          brew install xcodegen
+          mkdir -p Tests/Resources build
+          cp ../protocol/vectors.json Tests/Resources/vectors.json
+          xcodegen generate
+          xcodebuild -version
+
+      - name: Start the ${{ matrix.phone }} simulator
+        env:
+          PHONE: ${{ matrix.phone }}
+        run: |
+          UDID=$(python3 - <<'PY'
+          import json, os, subprocess
+          def ctl(*a): return subprocess.run(["xcrun", "simctl", *a], check=True, capture_output=True, text=True).stdout
+          runtimes = [r for r in json.loads(ctl("list", "runtimes", "-j"))["runtimes"] if ".iOS-" in r["identifier"] and r.get("isAvailable")]
+          newest = max(runtimes, key=lambda r: [int(x) for x in r["version"].split(".")])["identifier"]
+          # The smallest screen iOS 17 runs on, and a current large one.
+          kinds = ["iPhone-SE-3rd-generation"] if os.environ["PHONE"] == "small-phone" else ["iPhone-16-Pro", "iPhone-15-Pro"]
+          for kind in kinds:
+              try:
+                  print(ctl("create", "kratos-" + os.environ["PHONE"], "com.apple.CoreSimulator.SimDeviceType." + kind, newest).strip())
+                  break
+              except subprocess.CalledProcessError:
+                  continue
+          else:
+              raise SystemExit("no simulator for " + os.environ["PHONE"])
+          PY
+          )
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+          # The software keyboard, as on a phone.
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+
+      - name: Screens and behaviour
+        run: |
+          set -o pipefail
+          TEST_RUNNER_SHOT_DIR="$PWD/build/shots" xcodebuild test -project Kratos.xcodeproj -scheme Kratos \
+            -destination "platform=iOS Simulator,id=$UDID" -only-testing:KratosUITests \
+            -resultBundlePath build/ui.xcresult CODE_SIGNING_ALLOWED=NO > build/ui.log 2>&1 \
+            || { grep -E "error:|failed" build/ui.log | head -60; tail -40 build/ui.log; exit 1; }
+          ls build/shots | wc -l
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kratos-ios-screens-${{ matrix.phone }}
+          path: mobile/ios/build/shots
+          if-no-files-found: warn
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kratos-ios-logs-${{ matrix.phone }}
+          path: mobile/ios/build/*.log
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, screens]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kratos-ios
+          path: dist
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "Release $TAG" || true
+          gh release upload "$TAG" dist/kratos-ios-unsigned.ipa dist/kratos-ios-unsigned.ipa.sha256 --repo "$REPO" --clobber
