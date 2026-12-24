@@ -12,6 +12,9 @@ use crate::activity;
 use crate::runtime::KratosRuntime;
 use chrono::{DateTime, Local};
 use kratos_actions::brain::{Brain, ChatMessage};
+use kratos_core::connectors::ConnState;
+use kratos_core::KratosError;
+use kratos_memory::Reminder;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -76,13 +79,12 @@ impl kratos_actions::sentinel::CalendarSource for GoogleCalendar {
 
     fn upcoming(&self, within: Duration) -> kratos_core::Result<Vec<kratos_actions::sentinel::Meeting>> {
         let secs = i64::try_from(within.as_secs()).unwrap_or(3600);
-        Ok(self
-            .hub
-            .upcoming("google", secs)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, title, starts_at)| kratos_actions::sentinel::Meeting { id, title, starts_at })
-            .collect())
+        let Some(events) = self.hub.upcoming("google", secs) else {
+            // the hub gives no reason: signed out is no news, a signed-in calendar without an answer is a failure
+            let signed_in = self.hub.snapshot().items.iter().any(|i| i.id == "google" && i.state == ConnState::Connected);
+            return if signed_in { Err(KratosError::Backend("Google Calendar did not answer".into())) } else { Ok(Vec::new()) };
+        };
+        Ok(events.into_iter().map(|(id, title, starts_at)| kratos_actions::sentinel::Meeting { id, title, starts_at }).collect())
     }
 }
 
@@ -236,18 +238,28 @@ pub fn template_lines(f: &MorningFacts) -> Vec<String> {
         first = format!("{}. {}. {w}.", f.greeting, f.when);
     }
     lines.push(first);
-    let mut today = Vec::new();
-    if !f.events.is_empty() {
-        today.push(format!("{} meeting{}, first {}", f.events.len(), if f.events.len() == 1 { "" } else { "s" }, f.events[0]));
-    }
-    if let Some(n) = f.unread_mail.filter(|n| *n > 0) {
-        today.push(format!("{n} unread mail"));
-    }
+    // what matters most first: a part that does not fit is left out, never cut in half
+    let mut parts = Vec::new();
     if let Some(r) = f.reminders.first() {
-        today.push(format!("reminder: {r}"));
+        parts.push(r.clone());
     }
     if f.reminders_unavailable {
-        today.push("reminders unavailable".into());
+        parts.push("reminders unavailable".into());
+    }
+    if !f.events.is_empty() {
+        parts.push(format!("{} meeting{}, first {}", f.events.len(), if f.events.len() == 1 { "" } else { "s" }, f.events[0]));
+    }
+    if let Some(n) = f.unread_mail.filter(|n| *n > 0) {
+        parts.push(format!("{n} unread mail"));
+    }
+    let mut today: Vec<String> = Vec::new();
+    let mut room = MAX_WORDS - 1;
+    for part in parts {
+        let words = part.split_whitespace().count();
+        if words <= room {
+            room -= words;
+            today.push(part);
+        }
     }
     if !today.is_empty() {
         lines.push(format!("Today: {}.", today.join(", ")));
@@ -306,6 +318,33 @@ fn greeting(now: DateTime<Local>) -> &'static str {
     }
 }
 
+/// A reminder this many seconds past its time was announced and is over.
+const REMINDER_LATE_SECS: i64 = 120;
+/// Longest reminder text in the briefing; the time always follows whole.
+const REMINDER_CHARS: usize = 40;
+const REMINDER_WORDS: usize = 8;
+
+/// What is still to come before `horizon`, soonest first: "pay rent at 11:00".
+/// Reminders from earlier days that nobody ticked off are not today's.
+fn todays_reminders(open: &[Reminder], now: i64, horizon: i64) -> Vec<String> {
+    open.iter()
+        .filter(|r| r.due_at >= now - REMINDER_LATE_SECS && r.due_at < horizon)
+        .take(3)
+        .map(|r| {
+            let words: Vec<&str> = r.text.split_whitespace().collect();
+            let mut text = words.iter().take(REMINDER_WORDS).copied().collect::<Vec<_>>().join(" ");
+            if words.len() > REMINDER_WORDS {
+                text.push('…');
+            }
+            let text = short(&text, REMINDER_CHARS);
+            match chrono::DateTime::from_timestamp(r.due_at, 0) {
+                Some(at) => format!("{text} at {}", at.with_timezone(&Local).format("%H:%M")),
+                None => text,
+            }
+        })
+        .collect()
+}
+
 /// Collect the facts from the runtime's real stores.
 pub fn gather(rt: &KratosRuntime, now: DateTime<Local>) -> MorningFacts {
     let cfg = rt.live_config();
@@ -341,18 +380,9 @@ pub fn gather(rt: &KratosRuntime, now: DateTime<Local>) -> MorningFacts {
             .collect();
     }
     let horizon = end + 24 * 3600;
-    match rt.memory.reminders_open(20) {
-        Ok(open) => {
-            f.reminders = open
-                .iter()
-                .filter(|r| r.due_at < horizon)
-                .map(|r| {
-                    let at = chrono::DateTime::from_timestamp(r.due_at, 0).map(|d| d.with_timezone(&Local).format("%H:%M").to_string());
-                    short(&format!("{}{}", r.text, at.map(|a| format!(" at {a}")).unwrap_or_default()), 50)
-                })
-                .take(3)
-                .collect();
-        }
+    // the oldest come first, so ask for enough to get past those that were never ticked off
+    match rt.memory.reminders_open(500) {
+        Ok(open) => f.reminders = todays_reminders(&open, now.timestamp(), horizon),
         Err(err) => {
             tracing::warn!("morning briefing: reminders could not be read: {err}");
             f.reminders_unavailable = true;
@@ -391,6 +421,7 @@ pub fn compose(rt: &KratosRuntime, facts: &MorningFacts) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     fn facts() -> MorningFacts {
         MorningFacts {
@@ -415,11 +446,45 @@ mod tests {
         assert!(lines.len() <= MAX_LINES && lines.len() >= 3, "{lines:?}");
         assert!(lines[0].contains("08:12") && lines[0].contains("18°C"));
         assert!(lines[1].contains("2 meetings") && lines[1].contains("7 unread"));
+        assert!(lines[1].contains("pay rent at 11:00"), "a reminder keeps its time: {}", lines[1]);
         assert!(lines[2].contains("Code 3h10") && lines[2].contains("RobloxStudio 1h15"));
         assert!(lines.iter().all(|l| l.split_whitespace().count() <= MAX_WORDS + 1));
         let bare = MorningFacts { when: "x".into(), greeting: "Morning".into(), ..MorningFacts::default() };
         assert!(bare.is_empty());
         assert!(!facts().is_empty());
+    }
+
+    #[test]
+    fn what_does_not_fit_is_left_out_whole_and_never_the_reminder() {
+        let mut f = facts();
+        f.events[0] = "10:00 Quarterly design review with the whole hardware team in Pune".into();
+        let line = template_lines(&f)[1].clone();
+        assert_eq!(line, "Today: pay rent at 11:00, 7 unread mail.");
+        f.reminders.clear();
+        f.reminders_unavailable = true;
+        assert!(template_lines(&f)[1].starts_with("Today: reminders unavailable"));
+    }
+
+    #[test]
+    fn only_todays_reminders_count_and_they_keep_their_time() {
+        let noon = Local.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).earliest().unwrap();
+        let due = |text: &str, minutes: i64| Reminder {
+            id: 1,
+            text: text.into(),
+            due_at: noon.timestamp() + minutes * 60,
+            created_at: 0,
+            done: false,
+            notified: minutes < 0,
+        };
+        let open = [
+            due("call the plumber", -5 * 24 * 60),
+            due("water the plants", -60),
+            due("send the signed rental agreement to the landlord", 90),
+            due("next week", 7 * 24 * 60),
+        ];
+        let said = todays_reminders(&open, noon.timestamp(), noon.timestamp() + 12 * 3600);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("send the signed rental") && said[0].ends_with(" at 13:30"), "{said:?}");
     }
 
     #[test]
