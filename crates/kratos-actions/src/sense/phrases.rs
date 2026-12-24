@@ -74,11 +74,17 @@ const MISSED: &[&str] = &[
 fn throw(t: &str) -> Option<Intent> {
     let words: Vec<&str> = t.split_whitespace().collect();
     // a command, not a sentence that happens to mention a screen
-    if words.len() > 9 {
+    if words.len() > 9 || crate::whole::has_tail(t) {
         return None;
     }
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
     if has(&["mouse", "cursor", "pointer", "file", "folder", "brightness", "record", "screenshot"]) {
+        return None;
+    }
+    // "isko dusri screen pe mat bhejo" asks for the opposite
+    // ("bhejo na" at the end only softens it)
+    let softened = words.last() == Some(&"na");
+    if has(&["mat", "nahi", "nahin", "not", "don't", "dont", "never"]) || (has(&["na"]) && !softened) {
         return None;
     }
     let verb = has(&["throw", "move", "send", "push", "put", "shift", "fling"])
@@ -89,11 +95,24 @@ fn throw(t: &str) -> Option<Intent> {
     }
     // the word that picks the screen sits right beside "screen"
     let screen = |w: &str| matches!(w, "screen" | "monitor" | "display");
-    let number = words.windows(2).find_map(|w| screen(w[0]).then(|| w[1].parse::<u64>().ok()).flatten());
+    let ordinal = |w: &str| match w {
+        "first" => Some(1),
+        "second" => Some(2),
+        "third" => Some(3),
+        _ => None,
+    };
+    // the last one named is where it goes: "from screen 1 to screen 2"
+    let number = words.windows(2).rev().find_map(|w| match (w[0], w[1]) {
+        (s, n) if screen(s) => n.parse::<u64>().ok(),
+        (n, s) if screen(s) => ordinal(n),
+        _ => None,
+    });
     let hindi = words.windows(2).any(|w| matches!(w[0], "dusri" | "doosri" | "dusre" | "doosre" | "agli" | "agle") && screen(w[1]));
-    let other = hindi || words.windows(2).any(|w| matches!(w[0], "other" | "next" | "second" | "another") && screen(w[1]));
+    let other = hindi || words.windows(2).any(|w| matches!(w[0], "other" | "next" | "another") && screen(w[1]));
     let subject = has(&["this", "it", "window", "ye", "yeh", "isko", "ise", "isse"]) || words.first().is_some_and(|w| *w == "throw");
     match number {
+        // two screens named and no telling which one is meant
+        Some(_) if other => None,
         Some(n) if subject => cap("desktop_control", json!({ "op": "throw", "screen": n })),
         // "dusri screen pe bhejo" needs no subject
         None if other && (subject || hindi) => cap("desktop_control", json!({ "op": "throw" })),
@@ -148,6 +167,7 @@ mod tests {
             "kratos, move this window to the next monitor",
             "send it to the other screen",
             "dusri screen pe bhejo",
+            "dusri screen pe bhejo na",
             "isko doosri screen par daalo",
             "ye dusre monitor pe le jao",
         ] {
@@ -155,9 +175,15 @@ mod tests {
             assert!(is_reflex(&intent), "{said}");
             assert_eq!(call(intent), ("desktop_control", json!({"op": "throw"})), "{said}");
         }
-        assert_eq!(call(p("move this to screen 2")).1, json!({"op": "throw", "screen": 2}));
+        for two in ["move this to screen 2", "move this window from screen 1 to screen 2", "move this to the second screen"] {
+            assert_eq!(call(p(two)).1, json!({"op": "throw", "screen": 2}), "{two}");
+        }
         for not in [
             "move the mouse to the other screen",
+            "isko dusri screen pe mat bhejo",
+            "throw this to screen 2 and open chrome",
+            "move this from screen 1 to the other screen",
+            "move this to the other screen and play music",
             "what is on my other screen",
             "send the file to the other screen folder",
             "put it on the screen share for the next call",

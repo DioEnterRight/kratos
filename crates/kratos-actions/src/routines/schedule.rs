@@ -57,12 +57,14 @@ impl Schedule {
                     Err("intervals must be 5 minutes to 7 days".into())
                 }
             }
+            Schedule::Once { at } if *at <= Utc::now().timestamp() => Err("that time is already past".into()),
             Schedule::Once { .. } => Ok(()),
-            Schedule::Cron { expr } => Cron::parse(expr).map(|_| ()),
+            Schedule::Cron { expr } if !Cron::parse(expr)?.has_a_date() => Err(format!("`{expr}` never comes: no month has that day")),
+            Schedule::Cron { .. } => Ok(()),
         }
     }
 
-    /// "daily 09:00", "Mon–Fri 08:30", "every 30 min", "once 2026-12-20 07:00", "cron 0 9 * * 1-5".
+    /// "daily 09:00", "weekdays 08:30", "every 30 min", "once 2026-12-20 07:00", "cron 0 9 * * 1-5".
     pub fn describe(&self) -> String {
         match self {
             Schedule::Day { at } => format!("daily {at}"),
@@ -169,13 +171,14 @@ pub struct Cron {
     dom: Vec<u32>,
     months: Vec<u32>,
     dow: Vec<u32>,
-    dom_any: bool,
-    dow_any: bool,
+    /// The field starts with `*` (`*` or `*/2`).
+    dom_star: bool,
+    dow_star: bool,
 }
 
 fn field(text: &str, lo: u32, hi: u32, name: &str) -> Result<(Vec<u32>, bool), String> {
     let mut out = Vec::new();
-    let any = text == "*" || text == "?";
+    let star = text.starts_with(['*', '?']);
     for part in text.split(',') {
         let (range, step) = match part.split_once('/') {
             Some((r, s)) => (r, s.parse::<u32>().map_err(|_| format!("bad step in {name} `{part}`"))?),
@@ -199,7 +202,7 @@ fn field(text: &str, lo: u32, hi: u32, name: &str) -> Result<(Vec<u32>, bool), S
     }
     out.sort_unstable();
     out.dedup();
-    Ok((out, any))
+    Ok((out, star))
 }
 
 impl Cron {
@@ -210,9 +213,9 @@ impl Cron {
         }
         let (minutes, _) = field(parts[0], 0, 59, "minute")?;
         let (hours, _) = field(parts[1], 0, 23, "hour")?;
-        let (dom, dom_any) = field(parts[2], 1, 31, "day")?;
+        let (dom, dom_star) = field(parts[2], 1, 31, "day")?;
         let (months, _) = field(parts[3], 1, 12, "month")?;
-        let (mut dow, dow_any) = field(parts[4], 0, 7, "weekday")?;
+        let (mut dow, dow_star) = field(parts[4], 0, 7, "weekday")?;
         // 0 and 7 are both Sunday.
         for d in dow.iter_mut() {
             if *d == 7 {
@@ -221,7 +224,7 @@ impl Cron {
         }
         dow.sort_unstable();
         dow.dedup();
-        Ok(Cron { minutes, hours, dom, months, dow, dom_any, dow_any })
+        Ok(Cron { minutes, hours, dom, months, dow, dom_star, dow_star })
     }
 
     fn times(&self) -> Vec<NaiveTime> {
@@ -234,13 +237,24 @@ impl Cron {
         }
         let dom = self.dom.contains(&d.day());
         let dow = self.dow.contains(&d.weekday().num_days_from_sunday());
-        // Vixie cron: when both fields are restricted, either may match.
-        match (self.dom_any, self.dow_any) {
-            (true, true) => true,
-            (true, false) => dow,
-            (false, true) => dom,
-            (false, false) => dom || dow,
+        // Vixie cron: a field that starts with `*` only narrows the other one;
+        // when neither does, either may match.
+        if self.dom_star || self.dow_star {
+            dom && dow
+        } else {
+            dom || dow
         }
+    }
+
+    /// False for a date no year has, such as 31 February.
+    fn has_a_date(&self) -> bool {
+        let longest = |month: u32| match month {
+            2 => 29,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        let by_weekday = !self.dom_star && !self.dow_star;
+        by_weekday || self.months.iter().any(|m| self.dom.iter().any(|d| *d <= longest(*m)))
     }
 }
 
@@ -376,6 +390,16 @@ pub(crate) mod tests {
         let or = Schedule::Cron { expr: "0 12 1 * 0".into() };
         let n = or.next_after(&ist(), utc(2026, 12, 21, 0, 0), None).unwrap().with_timezone(&ist());
         assert_eq!((n.day(), n.weekday()), (27, Weekday::Sun));
+        // */2 starts with a star: odd days that are Mondays, not either.
+        let and = Schedule::Cron { expr: "0 9 */2 * 1".into() };
+        let n = and.next_after(&ist(), utc(2026, 12, 21, 12, 0), None).unwrap().with_timezone(&ist());
+        assert_eq!((n.month(), n.day(), n.weekday()), (1, 11, Weekday::Mon));
+        for never in ["0 9 31 2 *", "0 9 30 2 *", "0 9 31 4,6 *"] {
+            assert!(Schedule::Cron { expr: never.into() }.validate().is_err(), "{never}");
+        }
+        for fine in ["0 9 31 2 1", "0 9 29 2 *", "0 9 31 2,3 *"] {
+            assert!(Schedule::Cron { expr: fine.into() }.validate().is_ok(), "{fine}");
+        }
         let sunday7 = Cron::parse("0 0 * * 7").unwrap();
         assert_eq!(sunday7.dow, vec![0]);
         // Feb 29 only.
@@ -393,6 +417,8 @@ pub(crate) mod tests {
         // Asleep for hours: the next slot after now, not a burst.
         assert_eq!(s.next_after(&Utc, now, Some(utc(2026, 12, 19, 7, 10))).unwrap(), utc(2026, 12, 19, 12, 10));
         assert!(Schedule::Interval { minutes: 1 }.validate().is_err());
+        assert!(Schedule::Once { at: Utc::now().timestamp() - 1 }.validate().is_err(), "a past time never fires");
+        assert!(Schedule::Once { at: Utc::now().timestamp() + 60 }.validate().is_ok());
         let once = Schedule::Once { at: now.timestamp() + 60 };
         assert_eq!(once.next_after(&Utc, now, None), Some(now + Duration::seconds(60)));
         assert_eq!(once.next_after(&Utc, now + Duration::seconds(61), None), None);

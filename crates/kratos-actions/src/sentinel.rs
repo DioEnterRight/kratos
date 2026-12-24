@@ -30,17 +30,32 @@ pub struct Alert {
     /// Caveman text: facts first, a few words.
     pub text: String,
     pub critical: bool,
+    /// The condition had cleared since its last alert: this is a new
+    /// occurrence, not a repeat.
+    #[serde(default)]
+    pub rearmed: bool,
 }
 
 impl Alert {
     pub fn new(kind: AlertKind, key: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { kind, key: key.into(), text: text.into(), critical: false }
+        Self { kind, key: key.into(), text: text.into(), critical: false, rearmed: false }
     }
 
     pub fn critical(mut self) -> Self {
         self.critical = true;
         self
     }
+
+    fn rearmed(mut self, yes: bool) -> Self {
+        self.rearmed = yes;
+        self
+    }
+}
+
+/// Is this kind of alert wanted at all? A sentinel that is not heard does not
+/// mark anything as sent, so switching alerts on still tells what is wrong now.
+fn wanted(cfg: &ProactiveConfig, kind: AlertKind) -> bool {
+    cfg.enabled && cfg.alert_enabled(kind)
 }
 
 /// How the policy lets an alert out.
@@ -79,6 +94,9 @@ fn dedupe_window(kind: AlertKind) -> Duration {
     })
 }
 
+/// A new occurrence only waits this long (a loose charger plug).
+const REARMED_WINDOW: Duration = Duration::from_secs(120);
+
 const BUDGET_WINDOW: Duration = Duration::from_secs(600);
 
 pub struct AlertPolicy {
@@ -99,7 +117,8 @@ impl AlertPolicy {
             return Delivery::Suppressed("switched off");
         }
         if let Some(t) = self.last.get(&alert.key) {
-            if now.duration_since(*t) < dedupe_window(alert.kind) {
+            let window = if alert.rearmed { REARMED_WINDOW.min(dedupe_window(alert.kind)) } else { dedupe_window(alert.kind) };
+            if now.duration_since(*t) < window {
                 return Delivery::Suppressed("duplicate");
             }
         }
@@ -145,27 +164,42 @@ impl AlertPolicy {
 pub struct BatterySentinel {
     low_sent: bool,
     critical_sent: bool,
+    low_cleared: bool,
+    critical_cleared: bool,
 }
 
 impl BatterySentinel {
+    /// The alert with this key was not delivered: raise it again.
+    pub fn rearm(&mut self, key: &str) {
+        match key {
+            "battery:low" => self.low_sent = false,
+            "battery:critical" => self.critical_sent = false,
+            _ => {}
+        }
+    }
+
     pub fn observe(&mut self, percent: u8, on_ac: bool, cfg: &ProactiveConfig) -> Vec<Alert> {
         let mut out = Vec::new();
         if on_ac || percent > cfg.battery_low.saturating_add(3) {
-            self.low_sent = false;
+            self.low_cleared |= std::mem::take(&mut self.low_sent);
         }
         if on_ac || percent > cfg.battery_critical.saturating_add(3) {
-            self.critical_sent = false;
+            self.critical_cleared |= std::mem::take(&mut self.critical_sent);
         }
-        if on_ac {
+        if on_ac || !wanted(cfg, AlertKind::Battery) {
             return out;
         }
         if percent <= cfg.battery_critical && !self.critical_sent {
             self.critical_sent = true;
             self.low_sent = true;
-            out.push(Alert::new(AlertKind::Battery, "battery:critical", format!("Battery {percent}%. Plug in now.")).critical());
+            let again = std::mem::take(&mut self.critical_cleared);
+            out.push(
+                Alert::new(AlertKind::Battery, "battery:critical", format!("Battery {percent}%. Plug in now.")).critical().rearmed(again),
+            );
         } else if percent <= cfg.battery_low && !self.low_sent {
             self.low_sent = true;
-            out.push(Alert::new(AlertKind::Battery, "battery:low", format!("Battery {percent}%. Plug in.")));
+            let again = std::mem::take(&mut self.low_cleared);
+            out.push(Alert::new(AlertKind::Battery, "battery:low", format!("Battery {percent}%. Plug in.")).rearmed(again));
         }
         out
     }
@@ -195,9 +229,15 @@ impl DiskReading {
 #[derive(Debug, Default)]
 pub struct DiskSentinel {
     flagged: Vec<String>,
+    cleared: Vec<String>,
 }
 
 impl DiskSentinel {
+    /// The alert with this key was not delivered: raise it again.
+    pub fn rearm(&mut self, key: &str) {
+        self.flagged.retain(|m| key.strip_prefix("disk:") != Some(m.as_str()));
+    }
+
     pub fn observe(&mut self, disks: &[DiskReading], cfg: &ProactiveConfig) -> Vec<Alert> {
         let mut out = Vec::new();
         for d in disks.iter().filter(|d| !d.removable && d.total_gb >= 4.0) {
@@ -206,16 +246,16 @@ impl DiskSentinel {
             let mount = if mount.is_empty() { "/".to_string() } else { mount };
             let flagged = self.flagged.contains(&mount);
             if pct < f64::from(cfg.disk_free_percent) {
-                if !flagged {
+                if !flagged && wanted(cfg, AlertKind::Disk) {
                     self.flagged.push(mount.clone());
-                    out.push(Alert::new(
-                        AlertKind::Disk,
-                        format!("disk:{mount}"),
-                        format!("Disk {mount} {pct:.0}% free ({:.1} GB). Clean up.", d.free_gb),
-                    ));
+                    let again = self.cleared.contains(&mount);
+                    self.cleared.retain(|m| *m != mount);
+                    let text = format!("Disk {mount} {pct:.0}% free ({:.1} GB). Clean up.", d.free_gb);
+                    out.push(Alert::new(AlertKind::Disk, format!("disk:{mount}"), text).rearmed(again));
                 }
             } else if flagged && pct > f64::from(cfg.disk_free_percent) + 2.0 {
                 self.flagged.retain(|m| *m != mount);
+                self.cleared.push(mount);
             }
         }
         out
@@ -260,6 +300,15 @@ pub struct ThermalSentinel {
 }
 
 impl ThermalSentinel {
+    /// The alert with this key was not delivered: raise it again.
+    pub fn rearm(&mut self, key: &str) {
+        match key {
+            "thermal:cpu" => self.sent_cpu = false,
+            "thermal:gpu" => self.sent_gpu = false,
+            _ => {}
+        }
+    }
+
     pub fn observe(&mut self, temps: &[TempReading], cfg: &ProactiveConfig) -> Vec<Alert> {
         let mut out = Vec::new();
         let max = |gpu: bool| temps.iter().filter(|t| t.is_gpu() == gpu).map(|t| t.celsius).fold(f32::NAN, f32::max);
@@ -272,7 +321,7 @@ impl ThermalSentinel {
             }
             if t >= limit {
                 *hot += 1;
-                if *hot >= 2 && !*sent {
+                if *hot >= 2 && !*sent && wanted(cfg, AlertKind::Thermal) {
                     *sent = true;
                     let what = if gpu { "GPU" } else { "CPU" };
                     out.push(Alert::new(
@@ -317,13 +366,18 @@ impl NetworkSentinel {
         if was != Some(false) && was.is_some() {
             self.down_since = Some(now);
         }
-        if let Some(since) = self.down_since {
-            if !self.announced_down && now.duration_since(since) >= Self::DEBOUNCE {
-                self.announced_down = true;
-                out.push(Alert::new(AlertKind::Network, "network:down", "Net down."));
-            }
-        }
+        out.extend(self.tick(now));
         out
+    }
+
+    /// The clock alone: Windows reports a lost connection once, and only time
+    /// tells whether it stays lost. Call this every few seconds.
+    pub fn tick(&mut self, now: Instant) -> Option<Alert> {
+        let since = self.down_since.filter(|_| !self.announced_down)?;
+        (now.duration_since(since) >= Self::DEBOUNCE).then(|| {
+            self.announced_down = true;
+            Alert::new(AlertKind::Network, "network:down", "Net down.")
+        })
     }
 }
 
@@ -331,19 +385,29 @@ impl NetworkSentinel {
 #[derive(Debug, Default)]
 pub struct HeadsetSentinel {
     sent: Vec<String>,
+    cleared: Vec<String>,
 }
 
 impl HeadsetSentinel {
+    /// The alert with this key was not delivered: raise it again.
+    pub fn rearm(&mut self, key: &str) {
+        self.sent.retain(|n| key.strip_prefix("headset:") != Some(n.as_str()));
+    }
+
     pub fn observe(&mut self, devices: &[(String, u8)], cfg: &ProactiveConfig) -> Vec<Alert> {
         let mut out = Vec::new();
         for (name, pct) in devices {
             if *pct <= cfg.headset_battery {
-                if !self.sent.contains(name) {
+                if !self.sent.contains(name) && wanted(cfg, AlertKind::Headset) {
                     self.sent.push(name.clone());
-                    out.push(Alert::new(AlertKind::Headset, format!("headset:{name}"), format!("{name} battery {pct}%. Charge it.")));
+                    let again = self.cleared.contains(name);
+                    self.cleared.retain(|n| n != name);
+                    let text = format!("{name} battery {pct}%. Charge it.");
+                    out.push(Alert::new(AlertKind::Headset, format!("headset:{name}"), text).rearmed(again));
                 }
-            } else if *pct > cfg.headset_battery.saturating_add(5) {
+            } else if *pct > cfg.headset_battery.saturating_add(5) && self.sent.contains(name) {
                 self.sent.retain(|n| n != name);
+                self.cleared.push(name.clone());
             }
         }
         out
@@ -369,20 +433,27 @@ pub trait CalendarSource: Send + Sync {
 
 #[derive(Debug, Default)]
 pub struct MeetingSentinel {
+    /// Alert keys: the event and its start, so a moved meeting is announced again.
     announced: Vec<String>,
 }
 
 impl MeetingSentinel {
+    /// The alert with this key was not delivered: raise it again.
+    pub fn rearm(&mut self, key: &str) {
+        self.announced.retain(|k| k != key);
+    }
+
     pub fn observe(&mut self, meetings: &[Meeting], now_unix: i64, cfg: &ProactiveConfig) -> Vec<Alert> {
         let lead = i64::from(cfg.meeting_lead_minutes.max(1)) * 60;
         let mut out = Vec::new();
         for m in meetings {
             let left = m.starts_at - now_unix;
-            if (0..=lead).contains(&left) && !self.announced.contains(&m.id) {
-                self.announced.push(m.id.clone());
+            let key = format!("meeting:{}@{}", m.id, m.starts_at);
+            if (0..=lead).contains(&left) && !self.announced.contains(&key) && wanted(cfg, AlertKind::Meeting) {
+                self.announced.push(key.clone());
                 let mins = (left + 59) / 60;
                 let title = crate::host::truncate(m.title.trim(), 60);
-                out.push(Alert::new(AlertKind::Meeting, format!("meeting:{}", m.id), format!("{title} in {mins} min.")));
+                out.push(Alert::new(AlertKind::Meeting, key, format!("{title} in {mins} min.")));
             }
         }
         if self.announced.len() > 200 {
@@ -401,25 +472,23 @@ pub struct WatchedProcess {
     pub since: Instant,
 }
 
-/// Exits of watched processes: `(name, ran)` for those gone from `alive`.
+/// Exits of watched processes, for those gone from `alive`. The owner asked
+/// for each of them, so every one is told; the time since the request is
+/// added when it was at least `min` (how long the process ran is not known).
 pub fn finished(watched: &mut Vec<WatchedProcess>, alive: &[u32], now: Instant, min: Duration) -> Vec<Alert> {
     let mut out = Vec::new();
     watched.retain(|w| {
         if alive.contains(&w.pid) {
             return true;
         }
-        let ran = now.duration_since(w.since);
-        if ran >= min {
-            out.push(Alert::new(
-                AlertKind::Process,
-                format!("process:{}", w.pid),
-                format!(
-                    "{} done after {}.",
-                    crate::apps::display_name(&w.name),
-                    crate::timeparse::format_duration(Duration::from_secs(ran.as_secs()))
-                ),
-            ));
-        }
+        let waited = now.duration_since(w.since);
+        let name = crate::apps::display_name(&w.name);
+        let text = if waited >= min {
+            format!("{name} is done, {} after you asked.", crate::timeparse::format_duration(Duration::from_secs(waited.as_secs())))
+        } else {
+            format!("{name} is done.")
+        };
+        out.push(Alert::new(AlertKind::Process, format!("process:{}", w.pid), text));
         false
     });
     out
@@ -565,15 +634,61 @@ mod tests {
         assert!(m.observe(&meet, 10_000 - 1200, &c).is_empty());
         assert_eq!(m.observe(&meet, 10_000 - 540, &c)[0].text, "Standup in 9 min.");
         assert!(m.observe(&meet, 10_000 - 300, &c).is_empty());
+        let moved = vec![Meeting { starts_at: 11_800, ..meet[0].clone() }];
+        assert_eq!(m.observe(&moved, 11_800 - 600, &c).len(), 1, "a moved meeting is announced again");
 
         let mut w = vec![
             WatchedProcess { pid: 1, name: "cargo".into(), since: t },
             WatchedProcess { pid: 2, name: "blender".into(), since: t + Duration::from_secs(590) },
         ];
         let done = finished(&mut w, &[], t + Duration::from_secs(600), Duration::from_secs(60));
-        assert_eq!(done.len(), 1, "the 10-second run is not announced");
-        assert!(done[0].text.starts_with("Cargo done after") || done[0].text.contains("done after 10"), "{}", done[0].text);
+        let said: Vec<&str> = done.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(said, ["Cargo is done, 10 minutes after you asked.", "Blender is done."], "each one was asked for");
         assert!(w.is_empty());
+    }
+
+    #[test]
+    fn a_condition_that_cleared_and_came_back_is_told_again() {
+        let c = cfg();
+        let (mut s, mut p) = (BatterySentinel::default(), AlertPolicy::new(cfg()));
+        let t = Instant::now();
+        let at = |mins: u64| t + Duration::from_secs(mins * 60);
+        let first = s.observe(10, false, &c).remove(0);
+        assert_eq!(p.admit(&first, day(720), at(0), false), Delivery::Speak);
+        assert!(s.observe(12, true, &c).is_empty());
+        let again = s.observe(10, false, &c).remove(0);
+        assert_eq!(p.admit(&again, day(720), at(1), false), Delivery::Suppressed("duplicate"), "a loose plug");
+        assert_eq!(p.admit(&again, day(720), at(10), false), Delivery::Speak, "still inside the 30 minutes");
+    }
+
+    #[test]
+    fn an_alert_nobody_got_is_raised_again() {
+        let mut off = cfg();
+        off.alert_battery = false;
+        let mut s = BatterySentinel::default();
+        assert!(s.observe(18, false, &off).is_empty());
+        assert_eq!(s.observe(15, false, &cfg()).len(), 1, "switched on at 15%");
+        s.rearm("battery:low");
+        assert_eq!(s.observe(14, false, &cfg()).len(), 1);
+
+        let mut m = MeetingSentinel::default();
+        let meet = [Meeting { id: "e1".into(), title: "Standup".into(), starts_at: 10_000 }];
+        let key = m.observe(&meet, 9_500, &cfg()).remove(0).key;
+        assert!(m.observe(&meet, 9_510, &cfg()).is_empty());
+        m.rearm(&key);
+        assert_eq!(m.observe(&meet, 9_520, &cfg()).len(), 1);
+    }
+
+    #[test]
+    fn a_lost_network_is_told_by_the_clock_after_one_event() {
+        let mut n = NetworkSentinel::default();
+        let t = Instant::now();
+        n.observe(true, t);
+        assert!(n.observe(false, t).is_empty() && n.tick(t + Duration::from_secs(14)).is_none());
+        assert_eq!(n.tick(t + Duration::from_secs(15)).unwrap().text, "Net down.");
+        assert!(n.tick(t + Duration::from_secs(60)).is_none(), "once");
+        assert_eq!(n.observe(true, t + Duration::from_secs(90))[0].text, "Net back.");
+        assert!(n.tick(t + Duration::from_secs(200)).is_none());
     }
 
     #[test]

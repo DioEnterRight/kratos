@@ -315,7 +315,11 @@ fn mask(kind: ValueKind, value: &str) -> String {
         value.chars().skip(len.saturating_sub(n)).collect::<String>()
     };
     match kind {
-        ValueKind::Upi => format!("{}…@{}", take(2), value.rsplit('@').next().unwrap_or("")),
+        ValueKind::Upi => {
+            let (name, handle) = value.rsplit_once('@').unwrap_or((value, ""));
+            // a short name is not shown almost whole
+            format!("{}…@{handle}", take(if name.chars().count() < 4 { 1 } else { 2 }))
+        }
         ValueKind::Account => format!("{}…{}", take(2), tail(3)),
         _ => format!("{}…{}", take(6), tail(4)),
     }
@@ -355,7 +359,9 @@ impl ClipGuard {
             return None;
         };
         let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
-        if self.last.as_ref().is_some_and(|l| l.digest == digest) {
+        if let Some(same) = self.last.as_mut().filter(|l| l.digest == digest) {
+            // copied again: a swap is measured from this copy
+            same.at_ms = now_ms;
             return None;
         }
         let shown = mask(kind, &value);
@@ -449,6 +455,20 @@ mod tests {
         let swap = g.observe(&btc_b(), 1_040, 40).unwrap();
         assert_eq!(swap.kind, ValueKind::Bitcoin);
         assert_eq!((swap.was.as_str(), swap.now.as_str()), ("1BvBMS…NVN2", "3J98t1…WNLy"));
+    }
+
+    #[test]
+    fn a_swap_after_copying_the_same_value_again_is_reported() {
+        let mut g = ClipGuard::default();
+        g.observe(&btc_a(), 1_000, 0);
+        assert_eq!(g.observe(&btc_a(), 60_000, 0), None);
+        assert!(g.observe(&btc_b(), 60_040, 40).is_some());
+    }
+
+    #[test]
+    fn a_masked_upi_id_is_never_the_whole_id() {
+        assert_eq!(mask(ValueKind::Upi, "ab@ybl"), "a…@ybl");
+        assert_eq!(mask(ValueKind::Upi, "shop.name@okaxis"), "sh…@okaxis");
     }
 
     #[test]

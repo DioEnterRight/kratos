@@ -41,12 +41,14 @@ impl super::Sense {
     /// Lock, unlock and return events from the platform.
     pub fn observe_presence(&self, e: &CapabilityEngine, event: &SystemEvent) {
         let now = unix_secs();
-        let since = {
+        // Windows often locks by itself: the owner left when the input stopped, not when it locked
+        let idle_ms = matches!(event, SystemEvent::Lock).then(|| Self::input_idle_ms(e)).flatten().unwrap_or(0);
+        let (since, held) = {
             let mut a = super::lock(&self.away);
-            match event {
+            let since = match event {
                 SystemEvent::Lock => {
                     a.locked = true;
-                    a.tracker.locked(now);
+                    a.tracker.locked(now.saturating_sub(i64::try_from(idle_ms / 1000).unwrap_or(0)));
                     None
                 }
                 SystemEvent::Unlock => {
@@ -57,10 +59,16 @@ impl super::Sense {
                     a.tracker.returned(i64::try_from(*idle_secs).unwrap_or(i64::MAX), now, self.away_secs())
                 }
                 _ => None,
-            }
+            };
+            // too short an absence for a card: what was held back is still news
+            let here = since.is_none() && !a.locked && matches!(event, SystemEvent::Unlock | SystemEvent::Returned { .. });
+            let held = if here { std::mem::take(&mut a.noticed) } else { Vec::new() };
+            (since, held)
         };
         if let Some(since) = since {
             self.back(e, since, now);
+        } else if !held.is_empty() {
+            self.notify(e, Notice { text: held.join(" "), urgency: Urgency::Normal, speak: true });
         }
     }
 
@@ -133,6 +141,46 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn an_alert_during_a_short_lock_is_told_at_the_unlock_and_not_hours_later() {
+        let hooks = Arc::new(SenseHooks::default());
+        let (_d, mut e) = engine(hooks.clone(), |c| {
+            c.proactive.quiet_hours = String::new();
+            c.sense.away_after_mins = 10;
+        });
+        let (bus, events) = kratos_core::EventBus::channel();
+        e.ctx.bus = bus;
+        e.sense.set_gating(true);
+        hooks.set_idle(Some(0));
+        e.sense.observe_presence(&e, &SystemEvent::Lock);
+        e.proactive.alert(&e, Alert::new(AlertKind::Disk, "disk:C", "Disk C: 6% free."), false);
+        assert_eq!((e.sense.waiting(), hooks.spoken().len()), (0, 0), "nobody is there");
+        e.sense.observe_presence(&e, &SystemEvent::Unlock);
+        assert_eq!(e.sense.waiting(), 1, "told at the next break");
+        assert!(cards(&events).is_empty());
+        e.sense.observe_presence(&e, &SystemEvent::Returned { idle_secs: 6_000 });
+        assert!(cards(&events).is_empty(), "not again as news of a later absence");
+    }
+
+    #[test]
+    fn an_absence_begins_when_the_input_stopped_not_when_windows_locked() {
+        let hooks = Arc::new(SenseHooks::default());
+        let (_d, mut e) = engine(hooks.clone(), |c| {
+            c.proactive.quiet_hours = String::new();
+            c.sense.away_after_mins = 10;
+        });
+        let (bus, events) = kratos_core::EventBus::channel();
+        e.ctx.bus = bus;
+        // eleven minutes without input, then Windows locks by itself
+        hooks.set_idle(Some(11 * 60_000));
+        e.sense.observe_presence(&e, &SystemEvent::Lock);
+        e.sense.noticed_while_away("Headset 10%.");
+        e.sense.observe_presence(&e, &SystemEvent::Unlock);
+        let got = cards(&events);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].away_secs >= 11 * 60, "{}", got[0].away_secs);
     }
 
     #[test]
