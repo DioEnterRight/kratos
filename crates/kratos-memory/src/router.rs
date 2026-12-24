@@ -163,7 +163,7 @@ pub struct MemoryRouter {
 
 /// `kv` keys and key prefixes that hold a personal trail. "Forget everything"
 /// deletes them all; a new trail belongs in this list.
-pub const PERSONAL_KV: [&str; 3] = [ACTIVITY_KEY, "activity/", "habit:book"];
+pub const PERSONAL_KV: [&str; 5] = [ACTIVITY_KEY, "activity/", "habit:book", "playbooks", "task:active"];
 
 impl MemoryRouter {
     pub fn new(disk: Arc<Cerebro>, mode: MemoryMode) -> Self {
@@ -403,7 +403,6 @@ impl MemoryRouter {
                     }
                 }
                 let _ = s.learn_clear()?;
-                let _ = s.kv_delete("playbooks")?;
                 let _ = s.maintain(u64::MAX);
                 Ok(WipeReport { memories, turns })
             })?
@@ -870,11 +869,11 @@ mod tests {
     fn a_wipe_takes_every_personal_trail() {
         let (_dir, _path, c) = disk();
         let r = MemoryRouter::new(c.clone(), MemoryMode::LongTerm);
-        for key in ["activity/2026-12-24", "activity:log", "habit:book", "clipboard:history"] {
+        for key in ["activity/2026-12-24", "activity:log", "habit:book", "playbooks", "task:active", "clipboard:history"] {
             c.kv_set(key, &serde_json::json!(["x"])).unwrap();
         }
         r.forget_everything().unwrap();
-        assert!(c.kv_keys("activity").unwrap().is_empty() && c.kv_get("habit:book").unwrap().is_none());
+        assert_eq!(c.kv_keys("").unwrap(), ["clipboard:history"]);
         assert!(c.kv_get("clipboard:history").unwrap().is_some(), "operational state stays");
     }
 

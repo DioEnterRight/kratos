@@ -241,7 +241,7 @@ pub(crate) fn front_before(e: &CapabilityEngine, cap: &str, args: &Value) -> Str
 
 /// One finished call of the current request.
 pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &CapabilityOutcome, changes: &[(String, Change)], front: String) {
-    if !e.mind.mode().stores() || about_history(cap, args) || !own_turn(e) {
+    if !e.mind.mode().stores() || e.mind.off_record() || about_history(cap, args) || !own_turn(e) {
         return;
     }
     let (task, asked) = e.signature.task_now();

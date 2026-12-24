@@ -2166,6 +2166,8 @@ mod tests {
         let keys = mem.kv_keys("").unwrap();
         agent.engine.mind.skip_next_capture();
         agent.remember_turn("off the record", "Understood.");
+        crate::taskstore::save(&agent.engine, Some(&ActiveTask::new("move my salary slips")));
+        assert!(crate::taskstore::load(&agent.engine).is_none(), "nor is the task in progress");
         agent.remember_turn("my name is Dexter and my salary is 50 lakh", "I see.");
         let s = mem.stats().unwrap();
         assert_eq!((s.turns, s.memories), (0, 0));

@@ -14,10 +14,11 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// Store or clear the task. Only long-term memory writes it to disk.
+/// Store or clear the task. Only long-term memory writes it to disk, and an
+/// off-the-record request never gets there.
 pub fn save(engine: &CapabilityEngine, task: Option<&ActiveTask>) {
     let memory = &engine.ctx.memory;
-    let result = match task.filter(|_| engine.mind.mode() == MemoryMode::LongTerm) {
+    let result = match task.filter(|_| engine.mind.mode() == MemoryMode::LongTerm && !engine.mind.off_record()) {
         Some(task) => {
             let mut task = task.clone();
             task.request = redact_secrets(&task.request);
