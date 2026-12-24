@@ -19,7 +19,11 @@ pub fn sender_name(from: &str) -> String {
             "no-reply" | "noreply" | "do-not-reply" | "donotreply" | "notifications" | "info" | "support"
         ) && !domain.is_empty()
         {
-            let org = domain.split('.').find(|p| !matches!(*p, "mail" | "email" | "e" | "m" | "news")).unwrap_or(domain);
+            // mail.amazon.co.uk → amazon; mail.com → mail, never the "com".
+            let base = crate::apiconn::spec::site_base(domain);
+            let below = domain.split('.').count().saturating_sub(base.split('.').count());
+            let own = domain.split('.').nth(below).unwrap_or(domain);
+            let org = domain.split('.').take(below).find(|p| !matches!(*p, "mail" | "email" | "e" | "m" | "news")).unwrap_or(own);
             capitalize(org)
         } else {
             local.to_string()
@@ -75,6 +79,10 @@ mod tests {
         assert_eq!(sender_name("no-reply@accounts.google.com"), "Accounts");
         assert_eq!(sender_name("noreply@github.com"), "Github");
         assert_eq!(sender_name("dev.k@gmail.com"), "dev.k");
+        assert_eq!(sender_name("noreply@mail.com"), "Mail");
+        assert_eq!(sender_name("info@email.com"), "Email");
+        assert_eq!(sender_name("no-reply@mail.amazon.co.uk"), "Amazon");
+        assert_eq!(sender_name("info@localhost"), "Localhost");
         assert_eq!(join_names(&["A".into(), "a".into(), "B".into()]), "A and B");
         assert_eq!(join_names(&["A".into(), "B".into(), "C".into(), "D".into()]), "A, B and 2 others");
         assert_eq!(count(1, "mail", "mails"), "1 mail");
