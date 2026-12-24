@@ -82,6 +82,10 @@ fn filaments(rel: vec2<f32>, reach: f32, sweep: f32, collapse: f32, t: f32) -> f
 // Particle streams: one particle per angular sector per layer, falling inward.
 fn streams(rel: vec2<f32>, reach: f32, sweep: f32, collapse: f32, count: f32, t: f32) -> f32 {
     let d = length(rel);
+    // no budget (reduced motion): no particles at all
+    if (count < 0.5) {
+        return 0.0;
+    }
     let ang = atan2(rel.y, rel.x) / TAU + 0.5;
     var acc = 0.0;
     for (var layer = 0; layer < 3; layer = layer + 1) {
@@ -143,7 +147,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let wake_band = ring(d, sr - 18.0 * scale, 22.0 * scale) * 0.35;
         let cellp = 46.0 * scale;
         let g = abs(fract(p / cellp) - 0.5);
-        let grid_line = 1.0 - smoothstep(0.0, 1.2 * scale / cellp, min(g.x, g.y) - (0.5 - 1.0 / cellp));
+        // g is 0 at a cell centre and 0.5 on a line
+        let grid_line = smoothstep(0.5 - 1.2 * scale / cellp, 0.5, max(g.x, g.y));
         let grid = grid_line * ring(d, sr - 30.0 * scale, 70.0 * scale) * (1.0 - scan);
         // tick marks on the scan ring
         let ang = atan2(rel.y, rel.x);
@@ -177,7 +182,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 5. the orb (at the centre, then flying) with its motion trail
     let orb_r = max(u.orb.z, 4.0);
     let od = length(p - u.orb.xy);
-    let orb_on = max(gather, flight);
+    // lit from the collapse to the landing
+    let orb_on = max(collapse, flight);
     let body = 1.0 - smoothstep(orb_r * 0.55, orb_r, od);
     let halo = glow(od, orb_r * 2.2);
     light = light + (vec3<f32>(1.0) * body * 1.6 + accent * halo * 1.3) * orb_on;

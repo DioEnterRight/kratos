@@ -321,8 +321,9 @@ fn p_shell(i: u32, j: u32, n: u32) -> P {
   let g_mem = (0.18 + 1.0 * smoothstep(0.55, 1.0, stripes)) * (1.0 + 2.2 * radial);
   let h_mem = 0.34 + 0.36 * stripes;
 
-  // plasma: sparkle dust filling the glass, sheared by the vortex
-  let twist = u.clock2.x * (0.35 + 0.65 * (1.0 - abs(d.y)));
+  // plasma: sparkle dust filling the glass, sheared by the vortex (whole turns
+  // per orbit-clock wrap, so nothing jumps; that clock speeds up with thinking)
+  let twist = TAU * (4.0 + floor((1.0 - abs(d.y)) * 8.0 + rnd(i, 14u))) * u.clock.y / 60.0;
   let d_pl = vec3<f32>(d.x * cos(twist) - d.z * sin(twist), d.y, d.x * sin(twist) + d.z * cos(twist));
   let r_pl = mix(1.0, pow(rnd(i, 9u), 0.4), 0.5);
   let g_pl = 0.1 + 0.18 * rnd(i, 10u);
@@ -358,11 +359,12 @@ fn p_inner(i: u32) -> P {
   let axis = sphere_dir(rnd(i, 32u), rnd(i, 33u));
   let e1 = ortho(axis);
   let e2 = cross(axis, e1);
-  let base_cycles = select(2.0 + floor(rnd(i, 35u) * 6.0), 16.0 + floor(rnd(i, 35u) * 28.0), is_core);
-  // thinking: the inner cloud spins up into an orbiting swirl
-  let swirl = 1.0 + 1.6 * u.mode_a.z;
-  let cycles = base_cycles * swirl * select(1.0, -1.0, rnd(i, 36u) > 0.5);
-  let a = rnd(i, 34u) * TAU + TAU * cycles * u.clock.y / 60.0;
+  // whole turns per wrap of each clock, never scaled by the state: the inner
+  // cloud spins up while thinking because the spin phase itself runs faster
+  let way = select(1.0, -1.0, rnd(i, 36u) > 0.5);
+  let cycles = way * select(2.0 + floor(rnd(i, 35u) * 6.0), 4.0 + floor(rnd(i, 35u) * 28.0), is_core);
+  let swirl = way * select(1.0, 8.0, is_core);
+  let a = rnd(i, 34u) * TAU + TAU * cycles * u.clock.y / 60.0 + swirl * u.clock.w;
   let throb = 1.0 + 0.14 * e * sin(u.clock.x * TAU * 90.0 / 60.0 + rr * 9.0) + 0.12 * u.audio.y + 0.1 * u.audio.x;
   var o: P;
   o.pos = to_view((e1 * cos(a) + e2 * sin(a)) * rr * global_scale() * throb);
@@ -732,7 +734,7 @@ fn fs_halo(in: HVsOut) -> @location(0) vec4<f32> {
     light = light + ramp(0.4 + 0.58 * min(acc * 1.5, 1.0), ice_px) * acc * (0.6 + 2.4 * acc) * wisp_gain * inside;
   }
 
-  // sealed: lightning crackling around the rim (a new pattern every 1/12 s)
+  // sealed: lightning crackling around the rim (a new pattern every 1/14 s)
   let crackle = u.e_deep.w * sealed;
   if (crackle > 0.001 && dq > gs * 0.85 && dq < gs * 1.35) {
     let theta = atan2(ps.y, ps.x);
