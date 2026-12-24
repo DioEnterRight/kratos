@@ -55,7 +55,7 @@ pub fn live_model_candidates(preferred: Option<&str>, configured: &str) -> Vec<S
     let mut out: Vec<String> = Vec::new();
     let all = preferred.into_iter().chain(std::iter::once(configured)).chain(FALLBACK_LIVE_MODELS.iter().copied());
     for model in all {
-        let mut m = normalize_model_name(model);
+        let mut m = crate::models::full_name(model);
         if kratos_core::config::is_retired_live_model(&m) {
             m = FALLBACK_LIVE_MODELS[0].to_string();
         }

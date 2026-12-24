@@ -5,6 +5,7 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 ## Unreleased
 
 ### Added
+- Qwen (`qwen3.8-omni-flash-realtime`) as the live voice when no Gemini model is left or when you choose it: a Model Studio key and its workspace id in Settings.
 - KRATOS on the iPhone (`mobile/ios`): paired with your PC over your own network, or on its own; voice, typing and sharing into it, with the same rule that a phone can stop work but never approve it.
 - Long texts, pages and mails can be read to their end (`read_more`), and a question KRATOS asks, or a card you approve, carries the same task on.
 - The Kratos trash can be emptied (`file_controller empty_trash`, always with your hold).

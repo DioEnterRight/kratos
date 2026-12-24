@@ -3,6 +3,7 @@
 
 use crate::duplex::{self, DuplexSink, DuplexStream};
 use crate::models::{protocol, Protocol};
+use crate::omni::{self, OmniSink, OmniStream};
 use crate::realtime::{self, LiveConfig, LiveEvent};
 use serde_json::Value;
 
@@ -41,12 +42,14 @@ pub(crate) fn frame_line(value: &Value) -> String {
 pub enum LiveSink {
     Bidi(realtime::LiveSink),
     Duplex(DuplexSink),
+    Omni(OmniSink),
 }
 
 /// Read half of a live session.
 pub enum LiveStream {
     Bidi(realtime::LiveStream),
     Duplex(DuplexStream),
+    Omni(OmniStream),
 }
 
 /// Open a session with `cfg.model` in the protocol that model speaks.
@@ -60,6 +63,10 @@ pub async fn connect_split(cfg: &LiveConfig) -> Result<(LiveSink, LiveStream), S
             let (sink, stream) = duplex::connect_split(cfg).await?;
             (LiveSink::Duplex(sink), LiveStream::Duplex(stream))
         }
+        Protocol::Omni => {
+            let (sink, stream) = omni::connect_split(cfg).await?;
+            (LiveSink::Omni(sink), LiveStream::Omni(stream))
+        }
     })
 }
 
@@ -68,6 +75,7 @@ macro_rules! each {
         match $self {
             Self::Bidi($s) => $call,
             Self::Duplex($s) => $call,
+            Self::Omni($s) => $call,
         }
     };
 }
@@ -86,6 +94,7 @@ impl LiveSink {
         match self {
             Self::Bidi(s) => s.send_json(realtime_video(jpeg)).await,
             Self::Duplex(s) => s.send_video(jpeg).await,
+            Self::Omni(s) => s.send_video(jpeg).await,
         }
     }
 
@@ -109,7 +118,7 @@ impl LiveSink {
     /// The session will not be carried on: let the service forget it.
     pub async fn finish(&mut self) -> Result<(), String> {
         match self {
-            Self::Bidi(_) => Ok(()),
+            Self::Bidi(_) | Self::Omni(_) => Ok(()),
             Self::Duplex(s) => s.finish().await,
         }
     }

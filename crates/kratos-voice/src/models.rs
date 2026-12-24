@@ -20,19 +20,27 @@ pub enum Protocol {
     Bidi,
     /// The Live Interactions API ([`crate::duplex`]).
     Duplex,
+    /// Qwen Omni on Model Studio ([`crate::omni`]).
+    Omni,
 }
 
 pub fn protocol(model: &str) -> Protocol {
-    if model.trim().trim_start_matches("models/").starts_with("gemini-live-duplex") {
+    let name = model.trim().trim_start_matches("models/");
+    if name.starts_with("gemini-live-duplex") {
         Protocol::Duplex
+    } else if name.starts_with("qwen") {
+        Protocol::Omni
     } else {
         Protocol::Bidi
     }
 }
 
-/// The full resource name of a live model.
+/// The name a live model is listed under (Gemini models with their `models/` prefix).
 pub fn full_name(model: &str) -> String {
-    crate::realtime::normalize_model_name(model)
+    match protocol(model) {
+        Protocol::Omni => model.trim().to_string(),
+        _ => crate::realtime::normalize_model_name(model),
+    }
 }
 
 /// Whether text can be sent into an open session. The duplex models only listen.
@@ -43,7 +51,7 @@ pub fn takes_text(model: &str) -> bool {
 /// Whether the service said that the free limit of this model is used up.
 pub fn limit_used_up(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
-    ["quota", "exhausted", "rate_limit", "rate limit", "too_many_requests", "too many requests", "http 429", "429 too many"]
+    ["quota", "exhausted", "rate_limit", "rate limit", "too_many_requests", "too many requests", "http 429", "429 too many", "throttling"]
         .iter()
         .any(|mark| e.contains(mark))
 }
@@ -51,7 +59,7 @@ pub fn limit_used_up(error: &str) -> bool {
 /// A limit that passes by itself in a minute or two.
 fn limit_is_short(error: &str) -> bool {
     let e = error.to_ascii_lowercase();
-    ["concurrent", "perminute", "per minute", "per_minute"].iter().any(|mark| e.contains(mark))
+    ["concurrent", "perminute", "per minute", "per_minute", "throttling.ratequota"].iter().any(|mark| e.contains(mark))
 }
 
 /// Time until the next midnight Pacific, when the daily limits of the Gemini
@@ -149,6 +157,11 @@ mod tests {
         assert_eq!(protocol("models/gemini-live-duplex-1"), Protocol::Duplex);
         assert_eq!(protocol("gemini-live-duplex-1"), Protocol::Duplex);
         assert_eq!(protocol("models/gemini-live-1"), Protocol::Bidi);
+        assert_eq!(protocol(crate::omni::MODEL), Protocol::Omni);
+        assert_eq!(
+            (full_name("gemini-live-1").as_str(), full_name(crate::omni::MODEL).as_str()),
+            ("models/gemini-live-1", crate::omni::MODEL)
+        );
         assert!(!takes_text("models/gemini-live-duplex-1") && takes_text("models/gemini-live-1"));
     }
 

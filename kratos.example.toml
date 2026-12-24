@@ -123,7 +123,7 @@ persona_notes = ""
 [voice]
 # Master switch for microphone capture and spoken replies.
 enabled = true
-# gemini_live | whisper | openai_stt | windows_speech | auto
+# gemini_live | qwen_live | whisper | openai_stt | windows_speech | auto
 # Without a Gemini key or a reachable Whisper server, KRATOS listens with the built-in
 # Windows speech recognizer (windows_speech) automatically.
 stt_provider = "gemini_live"
@@ -198,6 +198,10 @@ wake_sensitivity = "normal"
 # Patience: how long a pause (ms, 600..2000) must last before KRATOS treats your
 # sentence as finished. Gemini Live end-of-speech and the local VAD both follow it.
 patience_ms = 1000
+# Workspace id of your Alibaba Cloud Model Studio account (Singapore region; not a secret).
+# With it and the secret DASHSCOPE_API_KEY, Qwen is the live voice when no Gemini model is
+# left, or always with stt_provider = "qwen_live".
+qwen_workspace = ""
 
 # ---------------------------------------------------------------------------
 # Safety: hardware-gated brakes and local confirmations.

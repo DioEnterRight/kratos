@@ -10,14 +10,15 @@ use crate::settings::validate_url;
 use serde::{Deserialize, Serialize};
 
 /// Speech-to-text routes offered by the sheet (`[voice].stt_provider`).
-pub const STT_ROUTES: [&str; 3] = ["gemini_live", "windows_speech", "whisper"];
+pub const STT_ROUTES: [&str; 4] = ["gemini_live", "windows_speech", "whisper", "qwen_live"];
 /// What the sheet calls them.
-pub const STT_LABELS: [&str; 3] = ["GEMINI LIVE", "WINDOWS", "WHISPER SERVER"];
+pub const STT_LABELS: [&str; 4] = ["GEMINI LIVE", "WINDOWS", "WHISPER SERVER", "QWEN LIVE"];
 /// One line under each route.
-pub const STT_HINTS: [&str; 3] = [
+pub const STT_HINTS: [&str; 4] = [
     "Online, best · needs the free Gemini key",
     "Built into Windows · no key · turn on online speech recognition",
     "Advanced · your own Whisper-compatible server URL",
+    "Online · needs a Model Studio key and its workspace id",
 ];
 
 /// Everything the WAKE · STARTUP sheet shows and edits.
@@ -74,6 +75,7 @@ impl WakePrefs {
             stt_provider: match stt.as_str() {
                 "windows_speech" => "windows_speech".into(),
                 "whisper" | "openai_stt" => "whisper".into(),
+                "qwen_live" => "qwen_live".into(),
                 _ => "gemini_live".into(),
             },
             whisper_url: cfg.voice.whisper_url.clone(),

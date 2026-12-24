@@ -321,6 +321,8 @@ fn provider_name(p: &str) -> &str {
         "deepseek" => "DeepSeek",
         "openrouter" => "OpenRouter",
         "groq" => "Groq",
+        "cerebras" => "Cerebras",
+        "qwen" => "Qwen",
         other => other,
     }
 }
@@ -328,6 +330,7 @@ fn provider_name(p: &str) -> &str {
 fn plain_route(route: &str) -> String {
     match route.split('\u{b7}').next().unwrap_or_default().trim() {
         "gemini_live" => "Gemini live voice.".into(),
+        "qwen_live" => "Qwen live voice.".into(),
         "windows_speech" | "windows_sapi" | "onecore" => "Windows speech on this PC.".into(),
         "whisper" => "Your own speech server.".into(),
         "openai_tts" => "OpenAI voice.".into(),
@@ -338,7 +341,7 @@ fn plain_route(route: &str) -> String {
 
 /// Words people type that the labels do not contain.
 fn keywords(row: u32) -> &'static str {
-    const WORDS: [(&str, &str); 18] = [
+    const WORDS: [(&str, &str); 22] = [
         ("general.hotkey", "shortcut hotkey open"),
         ("general.startup", "boot login autostart"),
         ("voice.ptt_hotkey", "shortcut hotkey push to talk ptt"),
@@ -352,6 +355,10 @@ fn keywords(row: u32) -> &'static str {
         ("safety.confirm_destructive", "confirm approval confirmation"),
         ("gemini", "api key token password"),
         ("openai", "api key token password"),
+        ("groq", "api key token password"),
+        ("cerebras", "api key token password"),
+        ("openrouter", "api key token password"),
+        ("qwen", "api key token password alibaba dashscope"),
         ("memory.wipe", "delete clear history"),
         ("sense.sounds", "beep cue audio mute"),
         ("sense.away_card", "summary back idle"),
@@ -727,12 +734,13 @@ impl Build<'_> {
             "voice.stt_provider",
             "Speech to text",
             "What turns your speech into text.",
-            &[("gemini_live", "Gemini"), ("windows_speech", "Windows"), ("whisper", "Own server")],
+            &[("gemini_live", "Gemini"), ("qwen_live", "Qwen"), ("windows_speech", "Windows"), ("whisper", "Own server")],
         );
         if let Some(row) = self.rows.last_mut() {
             row.desc = match p.string("voice.stt_provider").as_str() {
                 "windows_speech" => "Built in, no key. Turn on online speech recognition in Windows.",
                 "whisper" => "Uses a Whisper server you run.",
+                "qwen_live" => "Live voice from Alibaba Cloud. Needs a Model Studio key and workspace ID.",
                 _ => "Best quality. Needs a free Gemini key.",
             }
             .into();
@@ -826,7 +834,8 @@ impl Build<'_> {
     fn brain(&mut self) {
         let p = self.panel;
         let s = &p.snapshot;
-        let key = s.accounts.iter().any(|a| (a.id == "gemini" || a.id == "openai") && a.set);
+        let brains = ["gemini", "openai", "groq", "cerebras", "openrouter", "qwen"];
+        let key = s.accounts.iter().any(|a| brains.contains(&a.id.as_str()) && a.set);
         if !key && !p.on("brain.local_model") {
             self.push(Row::buttons(
                 "brain.none",
@@ -898,6 +907,8 @@ impl Build<'_> {
                 ("deepseek", "DeepSeek"),
                 ("openrouter", "OpenRouter"),
                 ("groq", "Groq"),
+                ("cerebras", "Cerebras"),
+                ("qwen", "Qwen"),
                 ("ollama", "Ollama"),
                 ("lmstudio", "LM Studio"),
                 ("offline", "Offline only"),
@@ -985,6 +996,11 @@ impl Build<'_> {
         }
         self.secret("gemini", "Gemini key", "Live voice and the cloud brain. What you say then goes to Google.");
         self.secret("openai", "OpenAI key", "Optional. OpenAI voice and brain.");
+        self.secret("groq", "Groq key", "Optional. Answers when Gemini is used up. From console.groq.com.");
+        self.secret("cerebras", "Cerebras key", "Optional. Another fast backup. From cloud.cerebras.ai.");
+        self.secret("openrouter", "OpenRouter key", "Optional. Free backup models. From openrouter.ai.");
+        self.secret("qwen", "Model Studio key", "Optional. Qwen backup voice. From modelstudio.console.alibabacloud.com.");
+        self.text("voice.qwen_workspace", "Model Studio workspace ID", "Needed for the Qwen voice.", "Workspace ID");
         self.secret("brave", "Brave Search key", "Optional. Better web search.");
         self.push(Row::heading("accounts.services", "Services"));
         self.secret("google_id", "Google client ID", "For Gmail, Calendar and Drive. Create a free desktop OAuth client.");
