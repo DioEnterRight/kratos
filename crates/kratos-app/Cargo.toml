@@ -67,6 +67,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Environment",
   "Win32_System_IO",
+  "Win32_System_Kernel",
   "Win32_System_LibraryLoader",
   "Win32_System_Memory",
   "Win32_System_Power",
@@ -113,3 +114,5 @@ windows = { version = "0.61", features = [
   # IShellWindows: the folder an Explorer window shows (desks, "this file")
   "Win32_UI_Shell",
 ] }
+# `windows::core::implement` (the UI Automation provider) names this crate in its output.
+windows-core = "0.61"

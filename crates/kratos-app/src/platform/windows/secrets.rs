@@ -91,10 +91,8 @@ pub fn store(name: &str, value: &str) -> Result<String> {
     let blob = protect(&plain);
     wipe(&mut plain);
     let blob = blob?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| KratosError::Backend(format!("cannot create {}: {e}", dir.display())))?;
-    }
-    std::fs::write(&path, &blob).map_err(|e| KratosError::Backend(format!("cannot write {}: {e}", path.display())))?;
+    // swapped in whole: a crash while replacing a key keeps the old one
+    kratos_core::configstore::write_atomic(&path, &blob).map_err(KratosError::Backend)?;
     // The new file supersedes any blob stored under the legacy name.
     if let Some(legacy) = legacy_path(name) {
         let _ = std::fs::remove_file(legacy);

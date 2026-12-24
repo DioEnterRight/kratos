@@ -25,7 +25,7 @@ use crate::link::HudInfo;
 use crate::platform::NativeHooks;
 use crate::runtime::{count_plugins, host_label, with_vault, VOICE_DISABLED};
 use chrono::Timelike;
-use kratos_actions::timeparse::describe_due;
+use kratos_actions::timeparse::reminders_line;
 use kratos_actions::{build_brain, CapabilityEngine, EngineContext, PlatformHooks, CAPABILITIES};
 use kratos_core::{
     ActiveContext, EventBus, FeedEntry, FeedKind, KratosConfig, KratosEvent, LiveStats, SafetyGate, Secrets, Speaker, SystemSnapshot,
@@ -360,12 +360,7 @@ fn compact_briefing(
     reminders: Option<&[Reminder]>,
     now: chrono::DateTime<chrono::Local>,
 ) -> String {
-    let greeting = match now.hour() {
-        5..=11 => "Good morning",
-        12..=16 => "Good afternoon",
-        17..=21 => "Good evening",
-        _ => "Working late",
-    };
+    let greeting = kratos_core::firsthour::day_greeting(now.hour());
     let name = if cfg.general.user_name.trim().is_empty() { cfg.address() } else { cfg.general.user_name.trim().to_string() };
     let mut parts = vec![if name.is_empty() { format!("{greeting}.") } else { format!("{greeting}, {name}.") }];
     parts.push(format!("It's {} on {}.", now.format("%H:%M"), now.format("%A, %-d %B")));
@@ -376,15 +371,7 @@ fn compact_briefing(
     if let Some(list) = reminders {
         let now_unix = now.timestamp();
         let soon: Vec<&Reminder> = list.iter().filter(|r| r.due_at <= now_unix + REMINDER_HORIZON_SECS).collect();
-        if let Some(next) = soon.first() {
-            parts.push(format!(
-                "{} reminder{} ahead; next: {} {}.",
-                soon.len(),
-                if soon.len() == 1 { "" } else { "s" },
-                next.text.trim_end_matches('.'),
-                describe_due(next.due_at, now_unix)
-            ));
-        }
+        parts.extend(reminders_line(&soon, now_unix));
     }
     parts.push("Standing by.".to_string());
     parts.join(" ")

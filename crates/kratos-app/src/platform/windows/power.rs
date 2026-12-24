@@ -102,6 +102,66 @@ pub fn active_plan_name() -> Option<String> {
     }
 }
 
+fn guid_text(g: &GUID) -> String {
+    let head = (u128::from(g.data1) << 96) | (u128::from(g.data2) << 80) | (u128::from(g.data3) << 64);
+    format!("{:032x}", head | u128::from(u64::from_be_bytes(g.data4)))
+}
+
+fn parse_guid(text: &str) -> Option<GUID> {
+    u128::from_str_radix(text, 16).ok().map(GUID::from_u128)
+}
+
+fn active_scheme() -> Option<GUID> {
+    let mut guid: *mut GUID = std::ptr::null_mut();
+    // SAFETY: Windows allocates the GUID with LocalAlloc; it is copied, then freed.
+    unsafe {
+        if PowerGetActiveScheme(std::ptr::null_mut(), &mut guid) != 0 || guid.is_null() {
+            return None;
+        }
+        let scheme = *guid;
+        LocalFree(guid as _);
+        Some(scheme)
+    }
+}
+
+/// The power-mode slider's current position, when this Windows has one.
+fn active_overlay() -> Option<GUID> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type GetOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
+    let dll = wide("powrprof.dll");
+    // SAFETY: powrprof.dll is a system DLL; the export takes one out pointer
+    // to a GUID, which outlives the call.
+    unsafe {
+        let module = LoadLibraryW(dll.as_ptr());
+        if module.is_null() {
+            return None;
+        }
+        let f = GetProcAddress(module, c"PowerGetActualOverlayScheme".as_ptr() as *const u8)?;
+        let f: GetOverlay = std::mem::transmute::<unsafe extern "system" fn() -> isize, GetOverlay>(f);
+        let mut guid = OVERLAY_BALANCED;
+        (f(&mut guid) == 0).then_some(guid)
+    }
+}
+
+/// The plan and power mode in use, in a form [`restore_plan`] takes back.
+pub fn plan_state() -> Result<Value> {
+    let scheme = active_scheme().ok_or_else(|| KratosError::Backend("Windows did not tell its active power plan".into()))?;
+    Ok(json!({ "scheme": guid_text(&scheme), "overlay": active_overlay().map(|g| guid_text(&g)) }))
+}
+
+/// Return to a plan and power mode [`plan_state`] recorded.
+pub fn restore_plan(state: &Value) -> Result<String> {
+    let guid = |key: &str| state.get(key).and_then(Value::as_str).and_then(parse_guid);
+    let scheme = guid("scheme").ok_or_else(|| KratosError::Denied("no recorded power plan".into()))?;
+    if !set_scheme(&scheme) {
+        return Err(KratosError::Backend("Windows refused to restore the previous power plan".into()));
+    }
+    if let Some(overlay) = guid("overlay") {
+        set_overlay(&overlay);
+    }
+    Ok("previous power plan restored".into())
+}
+
 /// Switch to maximum performance or back to balanced.
 pub fn set_plan(performance: bool) -> Result<String> {
     if performance {
@@ -249,5 +309,20 @@ pub fn trim_working_set() -> Result<String> {
         Ok("working set trimmed".into())
     } else {
         Err(KratosError::Backend(format!("EmptyWorkingSet failed: {}", std::io::Error::last_os_error())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recorded_plan_survives_the_round_trip() {
+        for g in [BALANCED, HIGH_PERFORMANCE, OVERLAY_BALANCED] {
+            let back = parse_guid(&guid_text(&g)).unwrap();
+            assert_eq!((back.data1, back.data2, back.data3, back.data4), (g.data1, g.data2, g.data3, g.data4));
+        }
+        assert_eq!(guid_text(&BALANCED), "381b4222f69441f09685ff5bb260df2e");
+        assert!(restore_plan(&json!({})).is_err());
     }
 }

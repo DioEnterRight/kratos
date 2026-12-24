@@ -68,6 +68,7 @@ pub fn active_app_window() -> Result<Value> {
 
 /// Move a window so its visible frame fills the given rectangle.
 pub fn place_window(arg: &Value) -> Result<Value> {
+    super::input::check()?;
     let n = |k: &str| arg.get(k).and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
     let (Some(id), Some(x), Some(y), Some(w), Some(h)) = (arg.get("id").and_then(Value::as_u64), n("x"), n("y"), n("w"), n("h")) else {
         return Err(KratosError::Denied("`id`, `x`, `y`, `w` and `h` are required".into()));

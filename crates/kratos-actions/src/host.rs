@@ -139,8 +139,18 @@ pub trait PlatformHooks: Send + Sync {
         }
     }
 
+    /// The window with the keyboard. The list leaves out dialogs and
+    /// KRATOS's own windows; the backend's `input_target` names them too.
     fn active_window(&self) -> Result<Option<WindowInfo>> {
-        Ok(self.list_windows()?.into_iter().find(|w| w.focused))
+        if let Some(w) = self.list_windows()?.into_iter().find(|w| w.focused) {
+            return Ok(Some(w));
+        }
+        let Ok(v) = self.system_control("input_target", &json!({})) else { return Ok(None) };
+        let Ok(target) = serde_json::from_value::<kratos_core::gate::InputTarget>(v) else { return Ok(None) };
+        let w = target.window;
+        let [x, y, width, height] = w.rect;
+        let rect = kratos_core::Rect { x, y, width: width.max(0) as u32, height: height.max(0) as u32 };
+        Ok((w.hwnd != 0).then_some(WindowInfo { title: w.title, app: w.process, rect, focused: true }))
     }
 
     /// Start watching for a launched app's window; call it *before* the

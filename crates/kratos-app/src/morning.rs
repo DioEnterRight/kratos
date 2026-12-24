@@ -5,8 +5,11 @@
 //! here, so this compiles without them), KRATOS's own memory (yesterday's
 //! directives, notes and today's reminders), yesterday's foreground apps from
 //! the activity log, and recently opened files (names only) from the Windows
-//! Recent folder. Gemini turns them into at most four caveman lines when a
-//! language model is configured; otherwise a local template does.
+//! Recent folder (the last two only while "Remember my activity" is on).
+//!
+//! What leaves the PC: only the clock, the weather and today's agenda, and only
+//! when a language model is configured ([`MorningFacts::prompt`]). Everything
+//! about yesterday is written here by [`recap_lines`] and never sent anywhere.
 
 use crate::activity;
 use crate::runtime::KratosRuntime;
@@ -18,7 +21,7 @@ use std::time::{Duration, SystemTime};
 
 /// Lines the briefing may have.
 pub const MAX_LINES: usize = 4;
-/// Words per line (caveman: short).
+/// Words per line.
 pub const MAX_WORDS: usize = 14;
 
 /// Today's agenda from a connector (calendar, mail).
@@ -159,7 +162,14 @@ impl MorningFacts {
             && self.files.is_empty()
     }
 
-    /// The facts as plain text for the model (no instructions inside).
+    /// There is an agenda worth asking a model to phrase.
+    fn has_agenda(&self) -> bool {
+        self.weather.is_some() || !self.events.is_empty() || self.unread_mail.is_some() || !self.reminders.is_empty()
+    }
+
+    /// The facts a model may see, as plain text (no instructions inside): the
+    /// clock, the weather and today's agenda. Never yesterday's apps, window
+    /// titles, file names, requests or notes.
     pub fn prompt(&self) -> String {
         let mut out = vec![format!("Now: {}.", self.when)];
         if let Some(w) = &self.weather {
@@ -177,22 +187,6 @@ impl MorningFacts {
         if self.reminders_unavailable {
             out.push("Reminders: unavailable (the reminder store could not be read).".into());
         }
-        if !self.apps.is_empty() {
-            let apps: Vec<String> = self.apps.iter().take(5).map(|(a, m)| format!("{a} {}", minutes(*m))).collect();
-            out.push(format!("Yesterday's apps: {}.", apps.join(", ")));
-        }
-        if !self.titles.is_empty() {
-            out.push(format!("Yesterday's main windows: {}.", self.titles.iter().take(5).cloned().collect::<Vec<_>>().join("; ")));
-        }
-        if !self.files.is_empty() {
-            out.push(format!("Recent files: {}.", self.files.iter().take(6).cloned().collect::<Vec<_>>().join(", ")));
-        }
-        if !self.asked.is_empty() {
-            out.push(format!("Asked KRATOS yesterday: {}.", self.asked.iter().take(5).cloned().collect::<Vec<_>>().join("; ")));
-        }
-        if !self.notes.is_empty() {
-            out.push(format!("Notes saved yesterday: {}.", self.notes.iter().take(4).cloned().collect::<Vec<_>>().join("; ")));
-        }
         out.join("\n")
     }
 }
@@ -207,9 +201,9 @@ fn minutes(m: u32) -> String {
 
 /// System prompt for the summary (the facts follow as the user turn).
 pub const SYSTEM: &str = "You are KRATOS, a desktop assistant giving the owner a spoken morning briefing. \
-Caveman style: short plain words, no filler, no greetings beyond one word, no markdown, no lists markers. \
-At most 4 lines, each under 12 words. Line 1: time and weather. Then today's calendar, mail or reminders if any. \
-Then what the owner worked on yesterday, by name. Only use the facts given; never invent anything.";
+Calm, polite and brief: short plain sentences, no filler, no markdown, no list markers. \
+At most 2 lines, each under 14 words. Line 1: a greeting, the time and the weather. Line 2: today's calendar, mail or \
+reminders, if any. Only use the facts given; never invent anything.";
 
 /// Clean model output into at most [`MAX_LINES`] short lines.
 pub fn clamp_lines(text: &str) -> Vec<String> {
@@ -228,8 +222,14 @@ pub fn clamp_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The local template (no model): ≤ 4 caveman lines.
+/// The local template (no model): at most four short lines.
 pub fn template_lines(f: &MorningFacts) -> Vec<String> {
+    let mut lines = agenda_lines(f);
+    lines.extend(recap_lines(f));
+    clamp_lines(&lines.join("\n"))
+}
+
+fn agenda_lines(f: &MorningFacts) -> Vec<String> {
     let mut lines = Vec::new();
     let mut first = format!("{}. {}.", f.greeting, f.when);
     if let Some(w) = &f.weather {
@@ -252,6 +252,12 @@ pub fn template_lines(f: &MorningFacts) -> Vec<String> {
     if !today.is_empty() {
         lines.push(format!("Today: {}.", today.join(", ")));
     }
+    lines
+}
+
+/// Yesterday in two lines, written here so none of it leaves the PC.
+fn recap_lines(f: &MorningFacts) -> Vec<String> {
+    let mut lines = Vec::new();
     if !f.apps.is_empty() {
         let apps: Vec<String> = f.apps.iter().take(3).map(|(a, m)| format!("{a} {}", minutes(*m))).collect();
         lines.push(format!("Yesterday: {}.", apps.join(", ")));
@@ -260,7 +266,7 @@ pub fn template_lines(f: &MorningFacts) -> Vec<String> {
     if let Some(item) = focus {
         lines.push(format!("Last work: {item}."));
     }
-    clamp_lines(&lines.join("\n"))
+    lines
 }
 
 /// Shortcut names in the Windows Recent folder modified after `since`, newest first (names only).
@@ -298,12 +304,7 @@ fn short(text: &str, max: usize) -> String {
 }
 
 fn greeting(now: DateTime<Local>) -> &'static str {
-    match chrono::Timelike::hour(&now) {
-        5..=11 => "Morning",
-        12..=16 => "Afternoon",
-        17..=21 => "Evening",
-        _ => "Late",
-    }
+    kratos_core::firsthour::day_greeting(chrono::Timelike::hour(&now))
 }
 
 /// Collect the facts from the runtime's real stores.
@@ -315,7 +316,7 @@ pub fn gather(rt: &KratosRuntime, now: DateTime<Local>) -> MorningFacts {
         ..MorningFacts::default()
     };
     let w = &cfg.weather;
-    if w.latitude.is_some() || !w.place.trim().is_empty() {
+    if kratos_actions::network::weather_place_known(w) {
         if let Ok(v) = kratos_actions::network::weather(w.latitude, w.longitude, &w.place) {
             f.weather = v["summary"].as_str().map(|s| short(s, 60));
         }
@@ -362,23 +363,27 @@ pub fn gather(rt: &KratosRuntime, now: DateTime<Local>) -> MorningFacts {
         let sum = activity::summarize(&activity::day_via(&rt.engine.mind, y));
         f.apps = sum.apps.into_iter().take(5).collect();
         f.titles = sum.titles.into_iter().take(5).collect();
-    }
-    if let Some(dir) = recent_dir() {
-        let since = SystemTime::now() - Duration::from_secs(36 * 3600);
-        f.files = recent_files(&dir, since, 6);
+        // what was opened is activity too: the same switch rules it
+        if let Some(dir) = recent_dir() {
+            let since = SystemTime::now() - Duration::from_secs(36 * 3600);
+            f.files = recent_files(&dir, since, 6);
+        }
     }
     f
 }
 
-/// Lines to speak: Gemini (or the configured model) when one is up, else the template.
+/// Lines to speak: the model phrases today's agenda when one is up, the recap
+/// of yesterday is always added here on the PC.
 pub fn compose(rt: &KratosRuntime, facts: &MorningFacts) -> Vec<String> {
-    if rt.brain.has_language_model() {
+    if facts.has_agenda() && rt.brain.has_language_model() {
         let messages = [ChatMessage::system(SYSTEM), ChatMessage::user(facts.prompt())];
         match rt.brain.chat(&messages, &[]) {
             Ok(reply) if !reply.provider.starts_with("offline") => {
-                let lines = clamp_lines(&kratos_actions::brain::strip_think(&reply.text));
+                let mut lines = clamp_lines(&kratos_actions::brain::strip_think(&reply.text));
                 if !lines.is_empty() {
-                    return lines;
+                    lines.truncate(MAX_LINES - 2);
+                    lines.extend(recap_lines(facts));
+                    return clamp_lines(&lines.join("\n"));
                 }
             }
             Ok(_) => {}
@@ -395,7 +400,7 @@ mod tests {
     fn facts() -> MorningFacts {
         MorningFacts {
             when: "Saturday 19 December, 08:12".into(),
-            greeting: "Morning".into(),
+            greeting: "Good morning".into(),
             weather: Some("18°C, clear".into()),
             events: vec!["10:00 Design review".into(), "15:00 Investor call".into()],
             unread_mail: Some(7),
@@ -417,14 +422,14 @@ mod tests {
         assert!(lines[1].contains("2 meetings") && lines[1].contains("7 unread"));
         assert!(lines[2].contains("Code 3h10") && lines[2].contains("RobloxStudio 1h15"));
         assert!(lines.iter().all(|l| l.split_whitespace().count() <= MAX_WORDS + 1));
-        let bare = MorningFacts { when: "x".into(), greeting: "Morning".into(), ..MorningFacts::default() };
+        let bare = MorningFacts { when: "x".into(), greeting: "Good morning".into(), ..MorningFacts::default() };
         assert!(bare.is_empty());
         assert!(!facts().is_empty());
     }
 
     #[test]
     fn a_reminder_store_error_says_unavailable_instead_of_none() {
-        let f = MorningFacts { when: "x".into(), greeting: "Morning".into(), reminders_unavailable: true, ..MorningFacts::default() };
+        let f = MorningFacts { when: "x".into(), greeting: "Good morning".into(), reminders_unavailable: true, ..MorningFacts::default() };
         assert!(!f.is_empty(), "an unreadable store is still news");
         assert!(f.prompt().contains("Reminders: unavailable"));
         assert!(template_lines(&f).iter().any(|l| l.contains("reminders unavailable")), "{:?}", template_lines(&f));
@@ -434,7 +439,12 @@ mod tests {
     #[test]
     fn prompt_carries_only_facts_and_model_output_is_clamped() {
         let p = facts().prompt();
-        assert!(p.contains("Unread mail: 7.") && p.contains("Code 3h10") && p.contains("MOU draft.docx"));
+        assert!(p.contains("Unread mail: 7.") && p.contains("10:00 Design review") && p.contains("pay rent"));
+        // the promise "never uploaded": nothing about yesterday is in what the model gets
+        for private in ["Code", "RobloxStudio", "main.rs - kratos", "MOU draft.docx", "open roblox studio"] {
+            assert!(!p.contains(private), "`{private}` would leave the PC: {p}");
+        }
+        assert!(recap_lines(&facts()).join(" ").contains("main.rs - kratos"), "it is still said, from here");
         let raw = "**Morning.** 08:12, clear.\n- Two meetings: design 10, investors 15.\n\n* Yesterday: Code three hours, Roblox Studio, MOU draft and a whole lot more words that run on and on.\nExtra line.\nOne too many.";
         let lines = clamp_lines(raw);
         assert_eq!(lines.len(), MAX_LINES);

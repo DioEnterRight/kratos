@@ -80,15 +80,19 @@ impl Spotify {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> CResult<Value> {
-        let token = VaultBearer::new(host.clone(), token_secret_name("spotify"))?
-            .access_token()
-            .ok_or_else(|| ConnError::NotConfigured("sign in to Spotify in Settings › Connectors".into()))?;
+        let token = VaultBearer::new(host.clone(), token_secret_name("spotify"))?.token_for("Spotify")?;
         let http = crate::http_client(Duration::from_secs(15))?;
+        let write = method != reqwest::Method::GET;
         let mut req = http.request(method, format!("{}{path}", self.api)).bearer_auth(token).query(query);
         req = match body {
             Some(b) => req.json(&b),
             None => req.header("Content-Length", "0"),
         };
+        if write {
+            crate::cancel::begin_write()?;
+        } else {
+            crate::cancel::check()?;
+        }
         let resp = req.send().map_err(|e| ConnError::Transport(format!("Spotify unreachable: {e}")))?;
         let status = resp.status().as_u16();
         let text = resp.text().unwrap_or_default();
@@ -144,7 +148,7 @@ impl Builtin for Spotify {
 
     fn sign_in(&self, host: &Arc<dyn ConnectorHost>) -> CResult<String> {
         let client = self.client(host.as_ref())?;
-        let http = crate::http_client(Duration::from_secs(20))?;
+        let http = crate::http_client_direct(Duration::from_secs(20))?;
         let tokens = oauth::run_flow(
             host.as_ref(),
             &http,

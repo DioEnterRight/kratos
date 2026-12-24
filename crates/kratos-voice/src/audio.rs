@@ -329,22 +329,23 @@ pub fn open_capture(device_name: Option<&str>, strict: bool) -> Result<CaptureHa
     })
 }
 
-/// Record `seconds` of mono audio from the default (or named) microphone.
+/// Record up to `seconds` of mono audio from the default (or named)
+/// microphone; `stop` ends it early and keeps what was heard so far.
 /// Returns the samples and their sample rate.
-pub fn record_seconds(seconds: f32, device_name: Option<&str>) -> Result<(Vec<f32>, u32), String> {
+pub fn record_seconds(seconds: f32, device_name: Option<&str>, stop: &dyn Fn() -> bool) -> Result<(Vec<f32>, u32), String> {
     let capture = start_capture(device_name)?;
     let rate = capture.sample_rate;
     let wanted = (seconds.max(0.1) * rate as f32) as usize;
     let mut samples = Vec::with_capacity(wanted);
     let deadline = Instant::now() + Duration::from_secs_f32(seconds + 3.0);
-    while samples.len() < wanted {
+    while samples.len() < wanted && !stop() {
         if Instant::now() > deadline {
             return Err("the microphone stopped delivering audio".into());
         }
         if capture.has_failed() {
             return Err(format!("capture stream closed: {}", capture.failure()));
         }
-        if let Some((_, chunk)) = capture.recv_chunk_timeout(Duration::from_millis(500)) {
+        if let Some((_, chunk)) = capture.recv_chunk_timeout(Duration::from_millis(250)) {
             samples.extend_from_slice(&chunk);
         }
     }

@@ -53,6 +53,8 @@ pub fn route_system(op: &str, arg: &Value) -> SystemRoute {
         }
         "startup" => SystemRoute::Deny("the sign-in entry can only be changed locally (`kratos startup enable|disable`)".into()),
         "act" => SystemRoute::Deny("use the `act` tool so destructive input gets a local confirmation".into()),
+        // the raw backend call presses without asking; the capability asks first
+        "ui_act" => SystemRoute::Deny("use the `desktop_control` capability with op `ui_act`, which asks the safety gate first".into()),
         "power_state" => {
             let state = arg.get("state").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             match state.as_str() {
@@ -61,9 +63,18 @@ pub fn route_system(op: &str, arg: &Value) -> SystemRoute {
                 other => SystemRoute::Deny(format!("unknown power state `{other}` (sleep, restart, shutdown, abort)")),
             }
         }
-        "window_control" if arg.get("operation").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case("close")) => {
-            SystemRoute::Act(Action::CloseWindow { title: arg.get("title").and_then(Value::as_str).unwrap_or("active").to_string() })
-        }
+        // read the way the backend reads it; what is not known to be harmless does not pass
+        "window_control" => match arg.get("operation").and_then(Value::as_str).unwrap_or("").trim().to_lowercase().as_str() {
+            "focus" | "activate" | "show" | "switch" | "minimize" | "minimise" | "hide" | "maximize" | "maximise" | "restore"
+            | "unmaximize" | "tile" | "snap" => SystemRoute::Pass,
+            "close" => {
+                SystemRoute::Act(Action::CloseWindow { title: arg.get("title").and_then(Value::as_str).unwrap_or("active").to_string() })
+            }
+            other => SystemRoute::Deny(format!(
+                "unknown window operation `{}` (focus, minimize, maximize, restore, close, tile)",
+                truncate(other, 40)
+            )),
+        },
         _ => SystemRoute::Pass,
     }
 }
@@ -166,9 +177,7 @@ impl RuntimeBridge {
 
     fn refuse_when_stopped(&self) -> Result<()> {
         if self.stopped() {
-            Err(KratosError::Denied(
-                "hard stop is latched: only the local user can resume (HUD RESUME or `resume` typed in the HUD)".into(),
-            ))
+            Err(KratosError::Denied(format!("hard stop is on. {}", kratos_core::firsthour::RESUME_IS_LOCAL)))
         } else {
             Ok(())
         }
@@ -195,7 +204,16 @@ impl RuntimeBridge {
                 pending_confirmation: None,
             };
         }
-        let view = self.gate().request_confirmation(action, reason);
+        let summary = action.summary();
+        let Some(view) = self.gate().request_confirmation(action, reason) else {
+            return ActOutcome {
+                ok: false,
+                summary: format!("the hard stop is latched; nothing was queued for: {summary}"),
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                revision: self.revision(),
+                pending_confirmation: None,
+            };
+        };
         self.bus().confirm(Some(view.clone()));
         self.bus().feed(FeedKind::Safety, "Confirmation required", format!("MCP · {} — {}", view.summary, view.reason), None, None);
         ActOutcome {
@@ -205,6 +223,39 @@ impl RuntimeBridge {
             revision: self.bump(),
             pending_confirmation: Some(view),
         }
+    }
+}
+
+/// Input and window closing: what they do depends on what is on screen, so
+/// the engine's gate looks there first and pins what its card names.
+fn is_input(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Type { .. }
+            | Action::Key { .. }
+            | Action::Hotkey { .. }
+            | Action::Click { .. }
+            | Action::DoubleClick { .. }
+            | Action::ButtonDown { .. }
+            | Action::ButtonUp { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::CloseWindow { .. }
+    )
+}
+
+impl RuntimeBridge {
+    /// One raw input step of an MCP client, through the same gate as every other route.
+    fn input(&self, action: &Action) -> CapabilityOutcome {
+        let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Mcp);
+        self.bus().feed(FeedKind::Tool, format!("MCP · {}", action.summary()), "", None, None);
+        let out = self.engine.invoke("desktop_control", &json!({ "op": "act", "action": action }));
+        if !self.shared_gate && out.needs_confirmation {
+            if let Ok(view) = serde_json::from_value::<ConfirmView>(out.data.clone()) {
+                return self.refuse_headless(&view);
+            }
+        }
+        out
     }
 }
 
@@ -246,6 +297,11 @@ impl DesktopBridge for RuntimeBridge {
                 revision: self.revision(),
                 pending_confirmation: Some(existing),
             });
+        }
+        if is_input(&action) {
+            let out = self.input(&action);
+            let revision = self.bump();
+            return Ok(self.act_outcome(&out, started, revision));
         }
         if let Some(reason) = local_confirmation_reason(&action) {
             return Ok(self.request_confirmation(action, reason, started));
@@ -386,6 +442,22 @@ mod tests {
     }
 
     #[test]
+    fn an_mcp_client_cannot_spell_its_way_to_the_run_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, b, hooks) = bridge(dir.path());
+        for action in [
+            Action::Key { key: "win+r".into() },
+            Action::Hotkey { keys: vec!["R".into(), "Windows".into()] },
+            Action::Hotkey { keys: vec!["f4".into(), "alt".into()] },
+        ] {
+            let out = b.act(action.clone()).unwrap();
+            assert!(!out.ok && out.pending_confirmation.is_some(), "{action:?} {}", out.summary);
+            rt.gate.cancel_local(None);
+        }
+        assert_eq!(hooks.count("sys:act"), 0);
+    }
+
+    #[test]
     fn every_shell_command_waits_for_local_confirmation_then_runs_exactly_once() {
         let dir = tempfile::tempdir().unwrap();
         let (rt, b, hooks) = bridge(dir.path());
@@ -463,7 +535,7 @@ mod tests {
         assert!(matches!(b.capability("system_monitor", json!({})), Err(KratosError::Denied(_))));
         assert!(!b.resume().unwrap());
         let reply = b.command("resume").unwrap();
-        assert!(reply["text"].as_str().unwrap().contains("only be released from the HUD"), "{reply}");
+        assert_eq!(reply["text"], kratos_core::firsthour::RESUME_IS_LOCAL, "{reply}");
         assert_eq!(rt.gate.mode(), SafetyMode::Stopped);
         assert!(rt.resume_local(), "the local HUD path releases it");
         assert!(b.act(Action::OpenApp { app: "calc".into(), args: vec![] }).unwrap().ok);
@@ -507,6 +579,7 @@ mod tests {
         assert!(matches!(route_system("secret_store", &json!({})), SystemRoute::Deny(_)));
         assert!(matches!(route_system("startup", &json!({"enabled": true})), SystemRoute::Deny(_)));
         assert!(matches!(route_system("act", &json!({"type": "click"})), SystemRoute::Deny(_)));
+        assert!(matches!(route_system("ui_act", &json!({"action": "invoke"})), SystemRoute::Deny(_)));
         assert_eq!(
             route_system("power_state", &json!({"state": "shutdown"})),
             SystemRoute::Capability("power_controls", json!({"op": "shutdown"}))
@@ -516,11 +589,23 @@ mod tests {
             SystemRoute::Capability("power_controls", json!({"op": "cancel_shutdown"}))
         );
         assert!(matches!(route_system("power_state", &json!({"state": "explode"})), SystemRoute::Deny(_)));
-        assert_eq!(
-            route_system("window_control", &json!({"title": "Notepad", "operation": "CLOSE"})),
-            SystemRoute::Act(Action::CloseWindow { title: "Notepad".into() })
-        );
-        assert_eq!(route_system("window_control", &json!({"title": "Notepad", "operation": "focus"})), SystemRoute::Pass);
+        for operation in ["CLOSE", " close ", "close\n", "\u{a0}Close"] {
+            assert_eq!(
+                route_system("window_control", &json!({"title": "Notepad", "operation": operation, "hwnd": 7})),
+                SystemRoute::Act(Action::CloseWindow { title: "Notepad".into() }),
+                "{operation:?}"
+            );
+        }
+        for operation in ["focus", " Minimize ", "maximise", "restore", "tile", "snap"] {
+            assert_eq!(
+                route_system("window_control", &json!({"title": "Notepad", "operation": operation})),
+                SystemRoute::Pass,
+                "{operation}"
+            );
+        }
+        for arg in [json!({"title": "Notepad"}), json!({"operation": "end"}), json!({"operation": 7})] {
+            assert!(matches!(route_system("window_control", &arg), SystemRoute::Deny(_)), "{arg}");
+        }
         for op in ["snapshot", "volume", "media", "battery", "list_windows", "monitors", "now_playing", "ocr", "clipboard"] {
             assert_eq!(route_system(op, &json!({})), SystemRoute::Pass, "{op}");
         }

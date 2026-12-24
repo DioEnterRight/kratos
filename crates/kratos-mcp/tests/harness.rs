@@ -585,7 +585,7 @@ fn session_resume_never_reaches_the_bridge_and_stop_always_does() {
     let mut server = latest();
     let resume = call(&mut server, "session_resume", json!({}));
     assert_eq!(resume["structuredContent"]["resumed"], false);
-    assert!(resume["structuredContent"]["reason"].as_str().unwrap().contains("HUD"));
+    assert!(resume["structuredContent"]["reason"].as_str().unwrap().contains("only be cleared on this PC"));
     assert_eq!(server.bridge().resumed.load(Ordering::SeqCst), 0, "MCP must never clear a hard stop");
     let stop = call(&mut server, "session_stop", json!({}));
     assert_eq!(stop["structuredContent"]["stopped"], true);

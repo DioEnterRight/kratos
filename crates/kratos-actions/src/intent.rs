@@ -433,12 +433,20 @@ fn web_fast_path(t: &str) -> Option<Intent> {
 /// time", "that was slow"). It is never an instruction to repeat the action.
 pub fn is_feedback(cleaned: &str) -> bool {
     let t = cleaned.trim();
-    if t.contains("remind") {
+    if t.contains("remind") || crate::whole::asks(t) {
         return false;
     }
     let pace = ["faster", "quicker", "slow", "too long", "speed up", "hurry"].iter().any(|w| t.contains(w));
     if t.contains("next time") {
-        return true;
+        // about how I work, not about the next time something happens
+        let words = crate::whole::tokens(t);
+        let manner =
+            ["better", "louder", "quieter", "shorter", "softer", "sooner", "properly"].iter().any(|m| words.iter().any(|w| w == m));
+        let mine = ["do it", "do that", "be", "don't", "please"].iter().any(|v| {
+            let rest = t.trim_start_matches("next time").trim_start_matches([',', ' ']);
+            rest.strip_prefix(v).is_some_and(|r| r.is_empty() || r.starts_with(' '))
+        });
+        return words.len() <= 10 && (pace || (manner && mine));
     }
     pace && (t.starts_with("do it")
         || t.starts_with("be ")
@@ -458,7 +466,6 @@ pub fn is_feedback(cleaned: &str) -> bool {
         || t.starts_with("that took"))
 }
 
-/// Parse one utterance.
 /// "any new mail", "what's on my calendar today", "mera aaj ka schedule".
 /// "make a connector for notion.so" → the site ("notion.so"). The build
 /// itself always waits for the local confirmation card.
@@ -548,6 +555,23 @@ fn connector_intent(t: &str) -> Option<Value> {
     None
 }
 
+/// "Remind me …" in its forms. `Some(false)`: it speaks of reminding but is no
+/// request to store one here ("remind me what he said", "… yaad dilana").
+fn reminder_request(t: &str) -> Option<bool> {
+    if let Some(rest) = t.strip_prefix("remind me") {
+        let next = rest.split_whitespace().next().unwrap_or("");
+        return Some(!matches!(next, "" | "what" | "who" | "how" | "where" | "why" | "which" | "whose" | "of"));
+    }
+    if ["set a reminder", "set reminder", "add a reminder", "create a reminder", "make a reminder"].iter().any(|p| t.starts_with(p)) {
+        return Some(true);
+    }
+    if let Some(rest) = t.strip_prefix("reminder ") {
+        return Some(!rest.trim().is_empty() && !matches!(rest.trim(), "list" | "settings"));
+    }
+    let hindi = ["yaad dila", "yaad dilana", "yaad dilao", "yad dila", "remind kar"].iter().any(|p| t.contains(p));
+    (hindi || t.starts_with("don't let me forget")).then_some(false)
+}
+
 /// "Cancel the shutdown", "don't restart the PC", "shutdown mat karo": the
 /// whole sentence calls off a shutdown or restart and says nothing else.
 fn calls_off_power(t: &str) -> bool {
@@ -566,7 +590,47 @@ fn calls_off_power(t: &str) -> bool {
     called_off && words.iter().all(|w| power(w) || off(w) || off_after(w) || filler(w))
 }
 
+/// Understand one utterance. A command is returned only when the sentence is
+/// clearly and completely that command ([`crate::whole`]); everything else is
+/// [`Intent::None`] and belongs to the language model.
 pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
+    let t = clean(text);
+    let (said, intent) = match crate::whole::opening(&t) {
+        // "thanks, now send it to Rahul": the request counts, not the thanks
+        Some(crate::whole::Opening::Then(rest)) if kratos_core::stop_command(text).is_none() => (rest, propose(rest, ctx)),
+        _ => (t.as_str(), propose(text, ctx)),
+    };
+    match intent {
+        Intent::Capability { id, ref args } if !crate::whole::is_whole(said, text, id, args) => Intent::None,
+        intent => intent,
+    }
+}
+
+/// The best local reading of a sentence for the time no model can be reached.
+/// It may look something up on a loose match, but never change anything.
+pub fn guess(text: &str, ctx: &IntentContext) -> Intent {
+    let looks = |id: &str, args: &Value| kratos_core::tool_lane::capability_lane(id, args) == kratos_core::tool_lane::Lane::Read;
+    match parse(text, ctx) {
+        // a trigger word only names a capability for the model, and there is none
+        Intent::Capability { id, ref args }
+            if id != "web_search" && args.get("op").is_none() && args.get("query").is_some() && !looks(id, args) =>
+        {
+            Intent::None
+        }
+        Intent::None => match propose(text, ctx) {
+            Intent::Capability { id, args }
+                if looks(id, &args) && !crate::whole::forbids(&clean(text)) && !crate::whole::has_tail(&clean(text)) =>
+            {
+                Intent::Capability { id, args }
+            }
+            _ => Intent::None,
+        },
+        intent => intent,
+    }
+}
+
+/// What a sentence looks like by its words. Not enough to act on: see [`parse`].
+fn propose(text: &str, ctx: &IntentContext) -> Intent {
     let t = clean(text);
     if t.is_empty() {
         return Intent::Reply(format!("At your service, {}.", ctx.address));
@@ -594,6 +658,19 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
         "resume" | "resume control" | "resume operations" | "release the brake" | "unlock controls" | "you may continue"
     ) {
         return Intent::Resume;
+    }
+    // ---- a reminder never runs now, whatever it is about ----
+    match reminder_request(&t) {
+        Some(true) => {
+            let raw = ["set a reminder", "set reminder", "add a reminder", "create a reminder", "make a reminder"]
+                .iter()
+                .find_map(|p| t.strip_prefix(p))
+                .map_or_else(|| t.clone(), |rest| format!("remind me{rest}"));
+            return crate::routines::nl::intent_for(&t).unwrap_or_else(|| cap("reminder", json!({"op": "add", "text": raw})));
+        }
+        // "har roz 9 baje yaad dilana" can still be a routine; the rest is for the model
+        Some(false) => return crate::routines::nl::intent_for(&t).unwrap_or(Intent::None),
+        None => {}
     }
     // ---- rewind, desks, cloak, receipts, "this" and "there" (local) ----------
     if let Some(intent) = crate::signature::nl::intent_for(&t) {
@@ -635,33 +712,69 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     if matches!(t.as_str(), "hi" | "hello" | "hey" | "yo" | "hello there" | "you there" | "are you there" | "wake up" | "daddy's home") {
         return Intent::Reply(format!("Online and at your service, {a}. What do you need?"));
     }
-    if t.starts_with("good morning") || t.starts_with("good afternoon") || t.starts_with("good evening") {
-        return cap("proactive", json!({"op": "briefing"}));
+    match crate::whole::opening(&t) {
+        Some(crate::whole::Opening::Greeting) => return cap("proactive", json!({"op": "briefing"})),
+        Some(crate::whole::Opening::Thanks) => return Intent::Reply(format!("Always a pleasure, {a}.")),
+        _ => {}
     }
-    if t.starts_with("thank") || t == "thanks" || t == "cheers" || t == "nice work" || t == "good job" {
-        return Intent::Reply(format!("Always a pleasure, {a}."));
+    if matches!(
+        t.as_str(),
+        "who are you"
+            | "what are you"
+            | "who are you exactly"
+            | "what's your name"
+            | "whats your name"
+            | "what is your name"
+            | "introduce yourself"
+            | "tum kaun ho"
+            | "aap kaun ho"
+            | "aap kaun hain"
+            | "tumhara naam kya hai"
+            | "aapka naam kya hai"
+    ) {
+        return Intent::Reply(kratos_core::firsthour::identity(&ctx.assistant));
     }
-    if t.contains("who are you") || t.contains("what are you") || t.contains("your name") || t == "introduce yourself" {
-        return Intent::Reply(format!(
-            "I'm {}, your native desktop intelligence. I run the voice matrix, memory core and fifty-three workstation capabilities on this machine, {a}.",
-            ctx.assistant
-        ));
+    if matches!(
+        t.as_str(),
+        "help" | "what can you do" | "what all can you do" | "capabilities" | "list your capabilities" | "tum kya kar sakte ho"
+    ) {
+        return Intent::Reply(kratos_core::firsthour::HELP.to_string());
     }
-    if t == "help" || t.contains("what can you do") || t == "capabilities" || t.contains("list your capabilities") {
-        return Intent::Reply(format!(
-            "Fifty-three capabilities across autonomy, voice, desktop, files, security, web and integrations, {a}. Try: open spotify, system status, remind me in ten minutes to stretch, read my screen, coding mode, or scan the network."
-        ));
-    }
-    if t == "time" || t.contains("what time is it") || t.contains("what's the time") || t == "current time" {
+    if matches!(
+        t.as_str(),
+        "time"
+            | "what time is it"
+            | "what's the time"
+            | "whats the time"
+            | "what is the time"
+            | "tell me the time"
+            | "current time"
+            | "kitne baje hain"
+            | "kitne baje hai"
+            | "kitna baja hai"
+            | "time kya hua hai"
+            | "kya time hua hai"
+    ) {
         let now = chrono::Local::now();
         return Intent::Reply(format!("It's {}, {a}.", now.format("%H:%M")));
     }
-    if t.contains("what's the date")
-        || t.contains("what is the date")
-        || t.contains("what day is it")
-        || t == "date"
-        || t.contains("today's date")
-    {
+    if matches!(
+        t.as_str(),
+        "date"
+            | "today's date"
+            | "what's the date"
+            | "whats the date"
+            | "what is the date"
+            | "what's the date today"
+            | "what is the date today"
+            | "what's today's date"
+            | "what is today's date"
+            | "what day is it"
+            | "what day is it today"
+            | "aaj ki date kya hai"
+            | "aaj kya date hai"
+            | "aaj kaunsa din hai"
+    ) {
         let now = chrono::Local::now();
         return Intent::Reply(format!("Today is {}, {a}.", now.format("%A, %d %B %Y")));
     }
@@ -704,39 +817,32 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     }
 
     // ---- audio / media --------------------------------------------------------
-    if t == "mute" || t == "mute audio" || t == "mute the volume" || t == "silence" {
+    if matches!(
+        t.as_str(),
+        "mute"
+            | "mute audio"
+            | "mute the volume"
+            | "mute the sound"
+            | "silence"
+            | "mute karo"
+            | "awaaz band karo"
+            | "awaz band karo"
+            | "volume band karo"
+    ) {
         return cap("audio_matrix", json!({"op": "mute"}));
     }
     if t == "unmute" || t == "unmute audio" {
         return cap("audio_matrix", json!({"op": "unmute"}));
     }
-    if (t.contains("volume") && !t.contains("setting") && !t.contains("mixer"))
-        || t == "louder"
-        || t == "quieter"
-        || t == "turn it up"
-        || t == "turn it down"
-    {
-        if let Some(n) = first_number(&t) {
-            if t.contains(" up by") || t.contains("increase") {
-                return cap("audio_matrix", json!({"op": "up", "step": n}));
-            }
-            if t.contains(" down by") || t.contains("decrease") {
-                return cap("audio_matrix", json!({"op": "down", "step": n}));
-            }
-            return cap("audio_matrix", json!({"op": "set", "percent": n.min(100)}));
-        }
-        if t.contains("up") || t.contains("louder") || t.contains("increase") || t.contains("raise") {
-            return cap("audio_matrix", json!({"op": "up"}));
-        }
-        if t.contains("down") || t.contains("quieter") || t.contains("decrease") || t.contains("lower") {
-            return cap("audio_matrix", json!({"op": "down"}));
-        }
-        if t.contains("max") {
-            return cap("audio_matrix", json!({"op": "set", "percent": 100}));
-        }
-        return cap("audio_matrix", json!({"op": "get"}));
+    if let Some(intent) = volume_intent(&t) {
+        return intent;
     }
-    if t.contains("what's playing") || t.contains("what is playing") || t.contains("what song is this") || t.contains("now playing") {
+    if t.contains("what's playing")
+        || t.contains("what is playing")
+        || t == "kya chal raha hai"
+        || t.contains("what song is this")
+        || t.contains("now playing")
+    {
         return cap("media_controller", json!({"op": "now_playing"}));
     }
     if matches!(t.as_str(), "next" | "skip" | "next track" | "next song" | "skip track" | "skip song" | "skip this song") {
@@ -795,8 +901,32 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
             .split(" in ")
             .nth(1)
             .or_else(|| t.split(" for ").nth(1))
-            .map(|p| p.trim().trim_end_matches(" today").trim_end_matches(" tomorrow").to_string())
-            .filter(|p| !p.is_empty());
+            .map(|p| p.trim().trim_end_matches(" today").to_string())
+            .filter(|p| !p.is_empty() && p != "today");
+        // the local answer is about today, here or in one named place
+        let words = crate::whole::tokens(&t);
+        const OTHER_DAY: &[&str] = &[
+            "tomorrow",
+            "kal",
+            "parso",
+            "weekend",
+            "week",
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+            "yesterday",
+            "next",
+            "later",
+            "hourly",
+        ];
+        const INDOORS: &[&str] = &["cpu", "gpu", "pc", "laptop", "computer", "fan", "room", "oven", "body", "water"];
+        if words.iter().any(|w| OTHER_DAY.contains(&w.as_str()) || INDOORS.contains(&w.as_str())) {
+            return Intent::None;
+        }
         return cap("weather_report", json!({"op": "now", "place": place}));
     }
 
@@ -817,12 +947,11 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     }
 
     // ---- reminders / timers / memory -----------------------------------------------
-    if t.starts_with("remind me") || t.starts_with("set a reminder") || t.starts_with("reminder ") {
-        let raw = t.replacen("set a reminder to", "remind me to", 1).replacen("set a reminder", "remind me", 1);
-        return cap("reminder", json!({"op": "add", "text": raw}));
-    }
     if t.contains("my reminders") || t.contains("list reminders") || t.contains("any reminders") || t == "reminders" {
         return cap("reminder", json!({"op": "list"}));
+    }
+    if t.contains("pomodoro") && (t.starts_with("stop") || t.starts_with("cancel") || t.starts_with("end")) {
+        return cap("quick_timer", json!({"op": "cancel"}));
     }
     if t.contains("pomodoro") {
         return cap("quick_timer", json!({"op": "start", "duration": "25 minutes", "label": "pomodoro"}));
@@ -831,9 +960,7 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
         return cap("quick_timer", json!({"op": "cancel"}));
     }
     if t.contains("timer") {
-        if let Some(d) =
-            crate::timeparse::parse_duration(&t.replace("timer", " ").replace("set a", " ").replace("start a", " ").replace("for", " "))
-        {
+        if let Some(d) = crate::timeparse::parse_duration(&t.replace("timer", " ").replace("set a", " ").replace("start a", " ")) {
             return cap("quick_timer", json!({"op": "start", "seconds": d.as_secs()}));
         }
         let asks = !(t.starts_with("start") || t.starts_with("set") || t.starts_with("create") || t.starts_with("make"));
@@ -886,13 +1013,13 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     if t == "open settings" || t == "settings" {
         return cap("computer_settings", json!({"op": "open", "page": "home"}));
     }
-    if let Some(name) = strip_any(&t, &["switch to ", "focus on ", "bring up "]) {
+    if let Some(name) = strip_any(&t, &["switch to ", "focus on ", "bring up "]).filter(|n| looks_like_app_name(n)) {
         return cap("desktop_control", json!({"op": "focus", "title": name}));
     }
-    if let Some(name) = strip_any(&t, &["minimize ", "minimise "]) {
+    if let Some(name) = strip_any(&t, &["minimize ", "minimise "]).filter(|n| looks_like_app_name(n)) {
         return cap("desktop_control", json!({"op": "minimize", "title": name}));
     }
-    if let Some(name) = strip_any(&t, &["maximize ", "maximise "]) {
+    if let Some(name) = strip_any(&t, &["maximize ", "maximise "]).filter(|n| looks_like_app_name(n)) {
         return cap("desktop_control", json!({"op": "maximize", "title": name}));
     }
     if let Some(rest) = t.strip_prefix("type ") {
@@ -997,11 +1124,12 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     {
         return cap("airspace_sentinel", json!({"op": "scan"}));
     }
-    if t.contains("arm sentry") || t.contains("sentry mode") || t.contains("watch the room") || t.contains("guard my desk") {
-        return cap("sentry_protocol", json!({"op": "arm"}));
-    }
+    // before the arm rule: "disarm sentry" holds "arm sentry"
     if t.contains("disarm") {
         return cap("sentry_protocol", json!({"op": "disarm"}));
+    }
+    if t.contains("arm sentry") || t.contains("sentry mode") || t.contains("watch the room") || t.contains("guard my desk") {
+        return cap("sentry_protocol", json!({"op": "arm"}));
     }
     if t.contains("who is there") || t.contains("who's there") || t.contains("who is at my desk") || t.contains("look through the camera") {
         return cap("biometric_sentinel", json!({"op": "describe"}));
@@ -1081,7 +1209,7 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
             return cap("open_app", json!({"op": "open", "app": target}));
         }
     }
-    if let Some(target) = strip_any(&t, &["close ", "quit ", "exit "]) {
+    if let Some(target) = strip_any(&t, &["close ", "quit ", "exit "]).filter(|n| looks_like_app_name(n)) {
         return cap("open_app", json!({"op": "close", "app": target}));
     }
 
@@ -1094,6 +1222,43 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
         }
     }
     Intent::None
+}
+
+/// "Volume 30", "volume kam karo", "increase the volume by 10". A sentence
+/// that only mentions the volume is none of them.
+fn volume_intent(t: &str) -> Option<Intent> {
+    let words = crate::whole::tokens(t);
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    let names_it = has(&["volume", "awaaz", "awaz", "aawaz"]) && !has(&["setting", "settings", "mixer"]);
+    let bare =
+        ["louder", "quieter", "turn it up", "turn it down", "make it louder", "make it quieter", "tez karo", "aur tez karo"].contains(&t);
+    if !names_it && !bare {
+        return None;
+    }
+    let up = has(&["up", "louder", "increase", "raise", "badhao", "badha", "badhado", "tez", "zyada", "jyada", "more"]);
+    let down = has(&["down", "quieter", "decrease", "lower", "reduce", "kam", "ghatao", "dheere", "less"]);
+    let op = match (up, down) {
+        (true, false) => Some("up"),
+        (false, true) => Some("down"),
+        (true, true) => return None,
+        _ => None,
+    };
+    if let Some(n) = first_number(t) {
+        return match op {
+            // "by 10" is a step; "to 80", "80 percent", "80 kar do" is where it goes
+            Some(op) if has(&["by"]) => Some(cap("audio_matrix", json!({"op": op, "step": n}))),
+            Some(_) if !(has(&["to", "percent", "kar", "karo", "pe", "par"]) || t.contains('%')) => None,
+            _ => Some(cap("audio_matrix", json!({"op": "set", "percent": n.min(100)}))),
+        };
+    }
+    if has(&["max", "maximum", "full"]) {
+        return Some(cap("audio_matrix", json!({"op": "set", "percent": 100})));
+    }
+    if let Some(op) = op {
+        return Some(cap("audio_matrix", json!({"op": op})));
+    }
+    let asks = t == "volume" || has(&["what", "what's", "whats", "how", "kitna", "kitni", "current", "check", "get"]);
+    asks.then(|| cap("audio_matrix", json!({"op": "get"})))
 }
 
 /// The paired phone, in English and Hinglish. Deliberately narrow: whole
@@ -1261,6 +1426,10 @@ fn looks_like_app_name(target: &str) -> bool {
         " before ",
     ];
     let padded = format!(" {target} ");
+    // "open it", "close that": the model knows what is meant
+    if matches!(target.split_whitespace().next(), Some("it" | "this" | "that" | "them" | "these" | "those" | "what" | "another" | "one")) {
+        return false;
+    }
     !target.is_empty() && target.len() <= 48 && target.split_whitespace().count() <= 4 && !GLUE.iter().any(|g| padded.contains(g))
 }
 
@@ -1661,6 +1830,12 @@ mod tests {
     #[test]
     fn mail_and_calendar_phrases_go_to_connectors() {
         let ctx = IntentContext { assistant: "KRATOS".into(), address: "sir".into(), workspaces: vec![] };
+        // who KRATOS is, never mixed up with what it is doing, and in plain words
+        for ask in ["who are you", "what are you", "what's your name"] {
+            assert_eq!(parse(ask, &ctx), Intent::Reply(kratos_core::firsthour::identity("KRATOS")), "{ask}");
+        }
+        assert_ne!(parse("what are you doing", &ctx), Intent::Reply(kratos_core::firsthour::identity("KRATOS")));
+        assert_eq!(parse("help", &ctx), Intent::Reply(kratos_core::firsthour::HELP.into()));
         let args = |text: &str| match parse(text, &ctx) {
             Intent::Capability { id: "connectors", args } => Some(args),
             _ => None,
@@ -1804,6 +1979,9 @@ mod tests {
         assert_eq!(p("do it faster next time"), Intent::Feedback);
         assert_eq!(p("that was slow"), Intent::Feedback);
         assert_eq!(p("next time open it faster"), Intent::Feedback);
+        assert_eq!(p("next time, be quieter"), Intent::Feedback);
+        assert_ne!(p("next time Priya mails me, tell me"), Intent::Feedback);
+        assert_ne!(p("when is the next time India plays"), Intent::Feedback);
         assert_ne!(p("open chrome"), Intent::Feedback);
         assert_eq!(p("resume"), Intent::Resume);
     }
@@ -1834,6 +2012,254 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn ordinary_sentences_never_run_a_local_command() {
+        let mut ran = Vec::new();
+        for said in [
+            // questions
+            "Is the Bluetooth on?",
+            "is the wifi on",
+            "is dark mode on",
+            "Why is my mic off?",
+            "is dark mode better for my eyes",
+            "wifi on hai kya",
+            "kya bluetooth on hai",
+            "Bluetooth on?",
+            "what's the volume of a cup",
+            "what is the volume of a sphere with radius 3",
+            "how do I increase the volume of my hair",
+            "how long does a car battery last",
+            "what temperature should I bake bread at",
+            "what's my CPU temperature",
+            "why does my laptop fan start when I open Chrome",
+            "how do I open a new tab in Chrome",
+            "should I restart my PC",
+            "why does my computer restart at night",
+            "what time is it in New York",
+            "what's the date of the next solar eclipse",
+            "when is the next time India plays?",
+            "what are you doing?",
+            "what are you looking at",
+            "how much free memory do I have",
+            "is my battery dying because of Chrome",
+            "what's the best timer app",
+            "how do I take a screenshot on a Mac",
+            "who is there in the meeting tomorrow",
+            "do you think light mode is healthier",
+            "how do gesture controls work",
+            "should I turn off the wifi at night",
+            "kya mujhe dark mode use karna chahiye",
+            // negations
+            "Don't turn off the wifi",
+            "do not mute the mic",
+            "wifi band mat karo",
+            "volume mat badhao",
+            "don't open chrome",
+            "don't restart the server tonight",
+            "chrome mat kholo",
+            "never mute my microphone",
+            "please don't lock my screen",
+            "don't take a screenshot",
+            // later, not now
+            "turn off the wifi at 10",
+            "turn down the volume at 10",
+            "turn off the wifi in ten minutes",
+            "mute the mic when the meeting starts tomorrow",
+            "take a screenshot in 5 seconds",
+            "lock the screen after this download",
+            "wifi band karna yaad dilana",
+            "9 baje volume kam karna yaad dila dena",
+            // two requests
+            "Set the volume to 30 and play lofi on YouTube",
+            "Take a screenshot and send it to Priya",
+            "Thanks, now send it to Rahul",
+            "thank you, and tell Priya I'm late",
+            "Good morning message for my team, write one",
+            "volume 30 karo aur gaana chalao",
+            "search for flights to Goa and book the cheapest",
+            "play lofi on youtube and set the volume to 20",
+            "type hello and press enter",
+            "mute the mic and lock the screen",
+            "turn on dark mode, then open notepad",
+            "close chrome and shut down",
+            "set a timer for 5 minutes and dim the screen",
+            "type hello and hit enter",
+            "type my address and submit it",
+            "type hello then hit tab",
+            "type the code and go to the next field",
+            "find the file budget.xlsx and email it to Rahul",
+            "find the file budget.xlsx and forward it to Rahul",
+            "remember that my flight is at 6 and set an alarm for 4",
+            "set a timer for 5 minutes and one for 10 minutes",
+            "set a 5 minute timer and a 10 minute timer",
+            "set 5 and 10 minute timers",
+            // a screenshot that is already there
+            "analyze this screenshot",
+            "read the screenshot",
+            "look at my screenshot",
+            // a step or a level
+            "reduce the brightness by half",
+            "check the weather and tell Mum to take an umbrella",
+            // the words mean something else
+            "summarise volume 2 of Dune",
+            "read volume 3 aloud",
+            "my screen is too dim",
+            "dim the lights",
+            "write about dark mode",
+            "Next time Priya mails me, tell me",
+            "next time I'm in Pune find me a good cafe",
+            "sign it with your name",
+            "the battery in my car died",
+            "draft a note about the battery recall",
+            "compare the weather in three towns and plot it",
+            "weather for tomorrow",
+            "what's the weather in Pune tomorrow",
+            "will it be going to rain tomorrow in Pune",
+            "the temperature of the CPU worries me",
+            "find a timer app for my phone",
+            "my timer app is broken",
+            "how to make a pomodoro timer in python",
+            "write a git status alias",
+            "the clipboard on my desk is broken",
+            "explain the gesture he made",
+            "my meetings are too long, what should I do",
+            "restart the server on my work computer",
+            "the system status page of GitHub is down",
+            "find free space in my calendar",
+            "update games list in my sheet",
+            "disarm him with a joke",
+            "open it",
+            "turn on the wifi hotspot for my phone",
+            "make the orb red and bigger",
+            "bluetooth speakers under 2000 rupees",
+            "mic for streaming under 5000",
+            "remind me what Rahul said",
+            "write a thank you note",
+            "the volume is awful today",
+            "awaaz thodi ajeeb hai",
+            "tell me a story about a battle station",
+            "watch the room prices in Goa",
+            "scan the network diagram and explain it",
+            "lock in the price before Friday",
+            "read the screen recording guidelines",
+        ] {
+            let intent = p(said);
+            // a trigger word may still name a capability for the model
+            if is_reflex(&intent) {
+                ran.push(format!("{said}: {intent:?}"));
+            }
+        }
+        assert!(ran.is_empty(), "{}", ran.join("\n"));
+        // whatever the pointer is on, never an app called "that"
+        assert_eq!(id_op(&p("close that")), ("desktop_control", "this".into()));
+        // the one local answer to this is to call a shutdown off, never to start one
+        assert_eq!(p("don't restart the computer"), Intent::Capability { id: "power_controls", args: json!({ "op": "cancel_shutdown" }) });
+    }
+
+    #[test]
+    fn whole_commands_still_run_at_once() {
+        for (said, id, op) in [
+            ("turn off the wifi", "computer_settings", "wifi"),
+            ("Can you turn off the Wi-Fi?", "computer_settings", "wifi"),
+            ("wifi band karo", "computer_settings", "wifi"),
+            ("bluetooth chalu karo", "computer_settings", "bluetooth"),
+            ("turn on dark mode", "computer_settings", "theme"),
+            ("dark mode", "computer_settings", "theme"),
+            ("mute my mic", "computer_settings", "mic"),
+            ("brightness 40 percent", "computer_settings", "brightness"),
+            ("make the screen brighter", "computer_settings", "brightness"),
+            ("do not disturb on", "computer_settings", "dnd"),
+            ("disturb mat karo", "computer_settings", "dnd"),
+            ("switch the sound output to headphones", "computer_settings", "audio_device"),
+            ("volume kam karo", "audio_matrix", "down"),
+            ("volume badhao", "audio_matrix", "up"),
+            ("awaaz tez karo", "audio_matrix", "up"),
+            ("increase the volume to 80", "audio_matrix", "set"),
+            ("volume 30 kar do", "audio_matrix", "set"),
+            ("increase the volume by 10", "audio_matrix", "up"),
+            ("what's the volume", "audio_matrix", "get"),
+            ("what's my battery level", "power_controls", "battery"),
+            ("lock my pc", "power_controls", "lock"),
+            ("weather in Pune", "weather_report", "now"),
+            ("what's the weather today", "weather_report", "now"),
+            ("what's on my screen", "screen_processor", "describe"),
+            ("take a screenshot please", "screen_processor", "capture"),
+            ("system status", "system_monitor", "snapshot"),
+            ("how is my pc doing", "system_monitor", "snapshot"),
+            ("what's using my cpu", "process_manager", "list"),
+            ("set a timer for 25 minutes", "quick_timer", "start"),
+            ("set a timer for one and a half hours", "quick_timer", "start"),
+            ("set a timer for one hour and one minute", "quick_timer", "start"),
+            ("set a timer for forty minutes", "quick_timer", "start"),
+            ("cancel the timer", "quick_timer", "cancel"),
+            ("disarm sentry", "sentry_protocol", "disarm"),
+            ("disarm sentry mode", "sentry_protocol", "disarm"),
+            ("arm sentry mode", "sentry_protocol", "arm"),
+            ("increase the brightness by 10", "computer_settings", "brightness"),
+            ("find the file budget.xlsx", "file_controller", "search"),
+            ("scan the network", "network_scanner", "scan"),
+            ("any new mail", "connectors", "inbox"),
+            ("Thanks, open Notepad", "open_app", "open"),
+            ("good morning", "proactive", "briefing"),
+        ] {
+            let intent = p(said);
+            assert!(is_reflex(&intent), "{said}: {intent:?}");
+            assert_eq!(id_op(&intent), (id, op.to_string()), "{said}: {intent:?}");
+        }
+        assert_eq!(p("increase the volume to 80"), cap("audio_matrix", json!({"op": "set", "percent": 80})));
+        assert_eq!(p("decrease the volume to 20"), cap("audio_matrix", json!({"op": "set", "percent": 20})));
+        assert_eq!(
+            p("increase the brightness by 10"),
+            cap("computer_settings", json!({"op": "brightness", "direction": "up", "step": 10}))
+        );
+        assert_eq!(p("set a timer for one and a half hours"), cap("quick_timer", json!({"op": "start", "seconds": 5400})));
+        assert_eq!(p("set a timer for forty minutes"), cap("quick_timer", json!({"op": "start", "seconds": 2400})));
+        for thanks in ["thanks", "Thank you so much, Kratos!", "thanks for the help", "nice work"] {
+            assert!(matches!(p(thanks), Intent::Reply(_)), "{thanks}");
+        }
+        match p("who are you") {
+            Intent::Reply(said) => assert!(!said.contains("capabilities"), "{said}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reminder_is_stored_and_never_runs_now() {
+        for what in [
+            "turn off the wifi at 10",
+            "turn down the volume at 10",
+            "check the weather at 6",
+            "take a screenshot at 5pm",
+            "mute the mic in 5 minutes",
+            "lock my pc at 6",
+            "turn on dark mode tonight",
+            "charge the battery in an hour",
+            "move this window to the other screen at 4",
+            "play lofi on youtube at 9",
+            "scan the network tomorrow",
+            "restart the computer at 11pm",
+            "draw a circle around the date",
+            "start a pomodoro at 3",
+        ] {
+            for lead in ["remind me to", "Kratos, remind me to", "set a reminder to", "thanks, remind me to"] {
+                let said = format!("{lead} {what}");
+                assert_eq!(id_op(&p(&said)), ("reminder", "add".into()), "{said}");
+            }
+        }
+        assert_eq!(id_op(&p("remind me at 5 to call mum")), ("reminder", "add".into()));
+        assert!(!matches!(p("har roz 9 baje volume kam karna yaad dilana"), Intent::Capability { id: "audio_matrix", .. }));
+    }
+
+    #[test]
+    fn without_a_model_a_loose_match_may_look_but_not_touch() {
+        let ctx = IntentContext::default();
+        assert_eq!(id_op(&guess("what's the weather like for a picnic in Pune", &ctx)).0, "weather_report");
+        for said in ["is the bluetooth on", "set the volume to 30 and play lofi", "don't mute the mic", "my screen is too dim"] {
+            assert_eq!(guess(said, &ctx), Intent::None, "{said}");
+        }
+        assert_eq!(guess("volume 30", &ctx), cap("audio_matrix", json!({"op": "set", "percent": 30})));
     }
 
     #[test]

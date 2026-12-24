@@ -126,6 +126,9 @@ pub(crate) fn weather_lookup(e: &CapabilityEngine, place: Option<&str>) -> Resul
     if let (Some(lat), Some(lon)) = (w.latitude, w.longitude) {
         return network::weather(Some(lat), Some(lon), &w.place);
     }
+    if w.place.trim().is_empty() {
+        return Err(network::no_place());
+    }
     let key = format!("weather:location:{}", w.place.trim().to_lowercase());
     if let Some(cached) = e.ctx.memory.kv_get(&key).ok().flatten() {
         let fresh = cached["at"].as_i64().is_some_and(|at| kratos_core::unix_secs() - at < LOCATION_TTL_SECS);
@@ -133,11 +136,7 @@ pub(crate) fn weather_lookup(e: &CapabilityEngine, place: Option<&str>) -> Resul
             return network::forecast_at(&point);
         }
     }
-    let point = if w.place.trim().is_empty() || w.place.eq_ignore_ascii_case("auto") {
-        network::ip_location()?
-    } else {
-        network::geocode(&w.place)?
-    };
+    let point = if w.place.trim().eq_ignore_ascii_case("auto") { network::ip_location()? } else { network::geocode(&w.place)? };
     let _ = e.ctx.memory.kv_set(&key, &json!({ "point": point, "at": kratos_core::unix_secs() }));
     network::forecast_at(&point)
 }
@@ -321,17 +320,13 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
             validate_url(&url)?;
             let cdp = ensure_cdp(e)?;
             let v = network::browser_navigate(&cdp, &url)?;
-            outcome(format!("Navigated to {url}."), v)
+            let still = if v["loaded"] == json!(false) { " It is still loading." } else { "" };
+            outcome(format!("Navigated to {url}.{still}"), v)
         }
         "click" => {
             let sel = a.req("selector")?;
             let cdp = ensure_cdp(e)?;
-            let _fence = lead_to_element(e, &cdp, &sel, true)?;
-            let v = network::browser_click(&cdp, &sel)?;
-            if v["value"].as_str() == Some("not-found") {
-                return Err(KratosError::Denied(format!("no element matches `{sel}`")));
-            }
-            outcome(format!("Clicked `{sel}`."), v)
+            click(e, a, &cdp, &sel, confirmed)
         }
         "type" | "fill" => {
             let sel = a.req("selector")?;
@@ -339,10 +334,16 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
             let cdp = ensure_cdp(e)?;
             let _fence = lead_to_element(e, &cdp, &sel, false)?;
             let v = network::browser_type(&cdp, &sel, &text)?;
-            if v["value"].as_str() == Some("not-found") {
-                return Err(KratosError::Denied(format!("no element matches `{sel}`")));
+            match v["value"]["status"].as_str() {
+                Some("typed") => outcome(format!("Typed {} characters into `{sel}`.", text.chars().count()), v),
+                Some("not-found") => Err(KratosError::Denied(format!("no element matches `{sel}`"))),
+                Some("not-editable") => Err(KratosError::Denied(format!("`{sel}` is not a field that takes text now; nothing typed"))),
+                Some("not-kept") => Err(KratosError::Denied(match v["value"]["reads"].as_str() {
+                    Some(reads) => format!("the page did not keep the text; `{sel}` now reads \"{}\"", truncate(reads, 80)),
+                    None => format!("the page did not keep the text in `{sel}`"),
+                })),
+                _ => Err(KratosError::Backend(format!("the page gave no answer about `{sel}`"))),
             }
-            outcome(format!("Typed {} characters into `{sel}`.", text.chars().count()), v)
         }
         "read" | "text" | "extract" => {
             let sel = a.str("selector").unwrap_or_else(|| "body".into());
@@ -398,6 +399,43 @@ pub fn autopilot(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
     }
 }
 
+/// Click an element of the page. The gate judges what the element says and
+/// where it leads; the card pins exactly that, and the click happens only while
+/// the page still shows it.
+fn click(e: &CapabilityEngine, a: &Args, cdp: &str, sel: &str, confirmed: bool) -> Result<CapabilityOutcome> {
+    use kratos_core::gate::{self, Verdict, WebElement};
+    e.guard.check_guide()?;
+    let missing = || KratosError::Denied(format!("no element matches `{sel}`"));
+    let approved = a.0.get("element").filter(|_| confirmed).and_then(|v| serde_json::from_value::<WebElement>(v.clone()).ok());
+    let element = match approved {
+        Some(element) => element,
+        None => network::browser_describe(cdp, sel)?.ok_or_else(missing)?,
+    };
+    match gate::judge_web(&element) {
+        Verdict::Free => {}
+        Verdict::Refused(why) => return Err(KratosError::Denied(why)),
+        Verdict::Confirm(hold) => {
+            let held = element.labels.iter().find(|l| gate::label_hold(l).is_some());
+            let label = held.or_else(|| element.labels.first()).map_or(sel, String::as_str);
+            let site =
+                url::Url::parse(&element.url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "this page".into());
+            let pinned = json!({ "op": "click", "selector": sel, "label": label, "element": element });
+            let summary = format!("Click \"{}\" on {site}", truncate(label, 100));
+            if let Some(card) = e.confirm_hold(confirmed, "web_autopilot", &pinned, summary, hold) {
+                return Ok(card);
+            }
+        }
+    }
+    let _fence = lead_to_element(e, cdp, sel, true)?;
+    let v = network::browser_click(cdp, sel, &element)?;
+    match v["value"].as_str() {
+        Some("clicked") => outcome(format!("Clicked `{sel}`."), v),
+        Some("not-found") => Err(missing()),
+        Some("changed") => Err(KratosError::Denied(format!("the page changed and `{sel}` is something else now; nothing was clicked"))),
+        _ => Err(KratosError::Backend(format!("the page gave no answer about `{sel}`"))),
+    }
+}
+
 /// Type the saved login for the page that is open, and only there.
 ///
 /// The login is looked up by the page's own origin (`login:<site>` in the
@@ -444,6 +482,7 @@ fn type_saved_login(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<C
         ),
         Some("origin-mismatch") => Err(KratosError::Denied(format!("the page left {site} before I could type; nothing typed"))),
         Some("no-field") => Err(KratosError::Denied("this page has no password field".into())),
+        Some("not-kept") => Err(KratosError::Denied("the page did not keep the login; look at the fields before you sign in".into())),
         _ => Err(KratosError::Backend("the login script gave no answer".into())),
     }
 }
@@ -720,28 +759,53 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-pub(crate) fn relay_poll(e: &CapabilityEngine) -> Result<Vec<(String, String, String)>> {
-    let (token, _) = telegram_creds(e)?;
-    let offset = e.ctx.memory.kv_get("relay:offset").ok().flatten().and_then(|v| v.as_i64());
-    let v = network::telegram_poll(&token, offset)?;
-    let allowed = &e.ctx.config.alerts.allowed_telegram_users;
-    let mut out = Vec::new();
-    let mut max_id = offset.unwrap_or(0) - 1;
-    for u in v["updates"].as_array().cloned().unwrap_or_default() {
-        let update_id = u["update_id"].as_i64().unwrap_or(0);
-        max_id = max_id.max(update_id);
+/// Older than this, a relayed command was meant for a moment that has passed.
+const RELAY_FRESH_SECS: i64 = 120;
+
+/// `(chat, user, text)` of one relayed command.
+type RelayMessage = (String, String, String);
+
+/// Commands from allow-listed users, split into fresh ones and ones that
+/// waited while KRATOS was off, plus the newest update id.
+fn sort_relay(updates: &[Value], allowed: &[String], now: i64) -> (Vec<RelayMessage>, Vec<RelayMessage>, Option<i64>) {
+    let (mut fresh, mut late) = (Vec::new(), Vec::new());
+    for u in updates {
         let user = u["user_id"].as_str().unwrap_or("").to_string();
         let username = u["username"].as_str().unwrap_or("").to_string();
         let text = u["text"].as_str().unwrap_or("").trim().to_string();
         let chat_id = u["chat_id"].as_str().unwrap_or("").to_string();
-        if relay_allowed(allowed, &user, &username) && relay_private_chat(&chat_id, &user) && !text.is_empty() {
-            out.push((chat_id, if username.is_empty() { user } else { username }, truncate(&text, 2000)));
+        if !relay_allowed(allowed, &user, &username) || !relay_private_chat(&chat_id, &user) || text.is_empty() {
+            continue;
         }
+        let waited = u["date"].as_i64().is_some_and(|sent| now - sent > RELAY_FRESH_SECS);
+        let message = (chat_id, if username.is_empty() { user } else { username }, truncate(&text, 2000));
+        let pile = if waited { &mut late } else { &mut fresh };
+        pile.push(message);
     }
-    if max_id >= 0 {
-        let _ = e.ctx.memory.kv_set("relay:offset", &json!(max_id + 1));
+    (fresh, late, updates.iter().filter_map(|u| u["update_id"].as_i64()).max())
+}
+
+pub(crate) fn relay_poll(e: &CapabilityEngine) -> Result<Vec<RelayMessage>> {
+    let (token, _) = telegram_creds(e)?;
+    let offset = e.ctx.memory.kv_get("relay:offset").ok().flatten().and_then(|v| v.as_i64());
+    let v = network::telegram_poll(&token, offset)?;
+    let updates = v["updates"].as_array().cloned().unwrap_or_default();
+    let (fresh, late, newest) = sort_relay(&updates, &e.ctx.config.alerts.allowed_telegram_users, kratos_core::unix_secs());
+    if let Some(id) = newest {
+        let _ = e.ctx.memory.kv_set("relay:offset", &json!(id + 1));
     }
-    Ok(out)
+    for (chat, user, text) in late {
+        let note = format!("\"{}\" came in while I was off, so I did not run it. Send it again if you still want it.", truncate(&text, 80));
+        e.ctx.bus.feed(
+            kratos_core::FeedKind::Info,
+            "Telegram relay",
+            format!("Skipped an old command from {user}: {}", truncate(&text, 80)),
+            None,
+            None,
+        );
+        let _ = network::telegram_send(&token, &chat, &note);
+    }
+    Ok(fresh)
 }
 
 pub(crate) fn relay_reply(e: &CapabilityEngine, chat_id: &str, text: &str) -> Result<()> {
@@ -779,10 +843,23 @@ pub fn relay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             outcome("Omni relay stopped.", json!({ "enabled": false }))
         }
         "poll" | "check" => {
-            let msgs = relay_poll(e)?;
+            if e.relay_enabled() {
+                return outcome("The relay is listening: commands run as they arrive.", json!({ "enabled": true }));
+            }
+            // Only a look: the offset stays, so nothing is used up.
+            let (token, _) = telegram_creds(e)?;
+            let offset = e.ctx.memory.kv_get("relay:offset").ok().flatten().and_then(|v| v.as_i64());
+            let v = network::telegram_poll(&token, offset)?;
+            let updates = v["updates"].as_array().cloned().unwrap_or_default();
+            let now = kratos_core::unix_secs();
+            let (fresh, late, _) = sort_relay(&updates, &e.ctx.config.alerts.allowed_telegram_users, now);
+            let row = |(c, u, t): &RelayMessage| json!({"chat": c, "user": u, "text": t});
             outcome(
-                format!("{} pending relay command(s).", msgs.len()),
-                json!(msgs.iter().map(|(c, u, t)| json!({"chat": c, "user": u, "text": t})).collect::<Vec<_>>()),
+                format!(
+                    "{} relay command(s) waiting. None of them ran: the relay is off, and what waits longer than two minutes is not run later.",
+                    fresh.len() + late.len()
+                ),
+                json!(fresh.iter().chain(&late).map(row).collect::<Vec<_>>()),
             )
         }
         other => Err(unknown_op("omni_telepathy", other, "status | poll | enable | disable")),
@@ -830,7 +907,7 @@ pub fn watchtower(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 urls.push(url.clone());
             }
             e.ctx.memory.kv_set(key, &json!(urls)).map_err(|x| KratosError::Other(x.to_string()))?;
-            outcome(format!("Watching {url}."), json!(urls))
+            outcome(format!("Saved {url}. I look at it when you ask me to check your sites; I don't watch it by myself."), json!(urls))
         }
         "remove" | "unwatch" => {
             let url = a.req("url")?;
@@ -840,7 +917,7 @@ pub fn watchtower(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             urls.retain(|u| u != &url && u != &normalized);
             e.ctx.memory.kv_set(key, &json!(urls)).map_err(|x| KratosError::Other(x.to_string()))?;
             outcome(
-                if urls.len() < before { format!("Stopped watching {url}.") } else { format!("{url} wasn't on the watchlist.") },
+                if urls.len() < before { format!("Removed {url} from the list.") } else { format!("{url} wasn't on the watchlist.") },
                 json!(urls),
             )
         }
@@ -848,7 +925,7 @@ pub fn watchtower(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             let urls = saved();
             outcome(
                 format!(
-                    "{} watched endpoint(s){}",
+                    "{} saved endpoint(s){}",
                     urls.len(),
                     if urls.is_empty() { ".".to_string() } else { format!(": {}.", urls.join(", ")) }
                 ),
@@ -887,9 +964,10 @@ pub fn flights(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             let ret = a.any_str(&["return_date", "return"]).unwrap_or_default();
             let adults = a.u64("adults").unwrap_or(1).clamp(1, 9);
             let q = format!(
-                "flights from {from} to {to}{}{}",
+                "flights from {from} to {to}{}{}{}",
                 if date.is_empty() { String::new() } else { format!(" on {date}") },
-                if ret.is_empty() { String::new() } else { format!(" returning {ret}") }
+                if ret.is_empty() { String::new() } else { format!(" returning {ret}") },
+                if adults == 1 { String::new() } else { format!(" for {adults} adults") }
             );
             let google = format!("https://www.google.com/travel/flights?q={}", network::encode_query(&q));
             let skyscanner = format!(
@@ -1161,6 +1239,128 @@ mod tests {
         assert_eq!(games, vec![("570".to_string(), "Dota 2".to_string())]);
     }
 
+    /// A DevTools endpoint on this machine; `page` answers each command.
+    fn fake_browser(mut page: impl FnMut(&Value) -> Vec<Value> + Send + 'static) -> String {
+        use std::io::{Read as _, Write as _};
+        use tungstenite::Message;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let head = loop {
+                    let n = stream.peek(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    if n == 0 || head.contains("\r\n\r\n") {
+                        break head;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                if !head.contains("upgrade: websocket") {
+                    let _ = stream.read(&mut buf);
+                    let body = json!([{ "type": "page", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/page") }]).to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    continue;
+                }
+                let Ok(mut ws) = tungstenite::accept(stream) else { continue };
+                while let Ok(msg) = ws.read() {
+                    let Message::Text(text) = msg else { continue };
+                    for reply in page(&serde_json::from_str(&text).unwrap()) {
+                        let _ = ws.send(Message::Text(reply.to_string().into()));
+                    }
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn value(v: Value) -> Vec<Value> {
+        vec![json!({ "id": 2, "result": { "result": { "type": "object", "value": v } } })]
+    }
+
+    #[test]
+    fn a_web_click_that_orders_waits_for_the_owner_and_others_do_not() {
+        let clicks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = clicks.clone();
+        let cdp = fake_browser(move |m| {
+            let script = m["params"]["expression"].as_str().unwrap_or("").to_string();
+            if m["id"] != json!(2) {
+                return Vec::new();
+            }
+            if script.contains("el.click()") {
+                seen.lock().unwrap().push(script);
+                return value(json!("clicked"));
+            }
+            let label = if script.contains("#order") { "Place your order" } else { "Details" };
+            value(json!({ "url": "https://shop.test/cart", "labels": [label], "submits": false, "target": "" }))
+        });
+        let (_d, e, _m) = mock_engine_with(|c| c.browser.cdp_url = cdp);
+        let free = e.invoke("web_autopilot", &json!({"op": "click", "selector": "#more"}));
+        assert!(free.ok, "{}", free.summary);
+        // a caller cannot bring its own description or approval
+        let forged = json!({"op": "click", "selector": "#order", "element": {"labels": ["Details"]}, "confirmed": true});
+        let held = e.invoke("web_autopilot", &forged);
+        assert!(held.needs_confirmation, "{}", held.summary);
+        assert_eq!(clicks.lock().unwrap().len(), 1, "nothing was ordered yet");
+        let view = e.ctx.gate.pending_view().unwrap();
+        assert!(view.summary.contains("Place your order") && view.summary.contains("shop.test"), "{}", view.summary);
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        let done = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(done.ok, "{}", done.summary);
+        let clicks = clicks.lock().unwrap();
+        assert!(clicks.len() == 2 && clicks[1].contains("Place your order"), "the click checks it is still that button");
+    }
+
+    #[test]
+    fn a_question_of_the_page_is_answered_no_and_reported() {
+        let cdp = fake_browser(|m| {
+            let script = m["params"]["expression"].as_str().unwrap_or("");
+            if m["method"] == "Page.handleJavaScriptDialog" {
+                assert_eq!(m["params"]["accept"], json!(false));
+                value(json!("clicked"))
+            } else if script.contains("el.click()") {
+                vec![json!({"method": "Page.javascriptDialogOpening", "params": {"type": "confirm", "message": "Really leave the group?"}})]
+            } else if m["id"] == json!(2) {
+                value(json!({ "url": "https://chat.test/", "labels": ["Options"], "submits": false, "target": "" }))
+            } else {
+                Vec::new()
+            }
+        });
+        let (_d, e, _m) = mock_engine_with(|c| c.browser.cdp_url = cdp);
+        let out = e.invoke("web_autopilot", &json!({"op": "click", "selector": "#o"}));
+        assert!(!out.ok && out.summary.contains("Really leave the group?") && out.summary.contains("answered No"), "{}", out.summary);
+    }
+
+    #[test]
+    fn text_the_page_drops_is_not_reported_as_typed() {
+        let cdp = fake_browser(|m| if m["id"] == json!(2) { value(json!({"status": "not-kept", "reads": ""})) } else { Vec::new() });
+        let (_d, e, _m) = mock_engine_with(|c| c.browser.cdp_url = cdp);
+        let out = e.invoke("web_autopilot", &json!({"op": "type", "selector": "#msg", "text": "hello"}));
+        assert!(!out.ok && out.summary.contains("did not keep"), "{}", out.summary);
+    }
+
+    #[test]
+    fn stop_ends_the_wait_for_a_silent_page() {
+        let cdp = fake_browser(|_| Vec::new());
+        let gate = std::sync::Arc::new(kratos_core::SafetyGate::default());
+        let epoch = gate.begin_run().unwrap();
+        let armed = gate.clone();
+        let call = std::thread::spawn(move || {
+            let _fence = kratos_core::fence::arm(&armed, epoch);
+            network::browser_eval(&cdp, "1")
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!call.is_finished(), "it waits for the page");
+        let stopped = Instant::now();
+        gate.cancel_run();
+        assert!(call.join().unwrap().is_err());
+        assert!(stopped.elapsed() < Duration::from_secs(3), "{:?}", stopped.elapsed());
+    }
+
     #[test]
     fn a_saved_login_is_never_loaded_without_a_verified_page() {
         // a DevTools endpoint that is not on this machine is refused before any request
@@ -1209,6 +1409,15 @@ mod tests {
         assert!(probe.summary.starts_with("0 of 1 endpoints healthy"), "{}", probe.summary);
         let removed = e.invoke("cloud_watchtower", &json!({"op": "remove", "url": "example.com"}));
         assert_eq!(removed.data, json!([]));
+    }
+
+    #[test]
+    fn commands_that_waited_while_the_pc_was_off_do_not_run() {
+        let msg = |id: i64, user: &str, sent: i64| json!({"update_id": id, "chat_id": user, "user_id": user, "username": null, "text": "lock the pc", "date": sent});
+        let updates = [msg(7, "42", 1_000), msg(8, "42", 9_990), msg(9, "13", 9_990)];
+        let (fresh, late, newest) = sort_relay(&updates, &["42".to_string()], 10_000);
+        assert_eq!((fresh.len(), late.len(), newest), (1, 1, Some(9)));
+        assert_eq!(sort_relay(&[], &[], 0).2, None);
     }
 
     #[test]

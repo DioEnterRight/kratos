@@ -603,7 +603,10 @@ fn finish(
                 let out = press_item(e, obs, &item, "set_value", Some(&q), confirmed)?;
                 if out.ok && !out.needs_confirmation {
                     kratos_core::fence::check()?;
-                    run_action_for(e, Action::Key { key: "enter".into() }, false, Some(&item.name))?;
+                    let entered = run_action_for(e, Action::Key { key: "enter".into() }, false, Some(&item.name))?;
+                    if !entered.ok {
+                        return Ok(entered);
+                    }
                     detail = format!(" for \"{}\"", crate::host::truncate(&q, 60));
                 }
                 out

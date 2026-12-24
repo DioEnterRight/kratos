@@ -35,7 +35,7 @@ pub struct KeySlot {
 
 /// The credentials offered by the panel, in display order.
 pub const KEY_SLOTS: [KeySlot; 4] = [
-    KeySlot { id: "gemini", label: "GEMINI API KEY", hint: "free at aistudio.google.com/apikey" },
+    KeySlot { id: "gemini", label: "GEMINI API KEY", hint: "free at aistudio.google.com/apikey · what you say then goes to Google" },
     KeySlot { id: "openai", label: "OPENAI API KEY", hint: "optional · OpenAI voice and brain" },
     KeySlot { id: "brave", label: "BRAVE SEARCH KEY", hint: "optional · web search · brave.com/search/api" },
     KeySlot { id: "home_assistant", label: "HOME ASSISTANT TOKEN", hint: "optional · long-lived token from your HA profile" },
@@ -211,6 +211,9 @@ pub struct SettingsSnapshot {
     /// Every credential the panel manages, stored or not (never the value).
     #[serde(default)]
     pub accounts: Vec<KeyStatus>,
+    /// How to talk to KRATOS right now ([`crate::firsthour::talk_hint`]), filled in by the runtime.
+    #[serde(default)]
+    pub talk_hint: String,
     /// Microphones and speakers Windows offers, by name.
     #[serde(default)]
     pub input_devices: Vec<String>,
@@ -310,6 +313,7 @@ impl SettingsSnapshot {
             input_devices: Vec::new(),
             output_devices: Vec::new(),
             diagnostics: Vec::new(),
+            talk_hint: String::new(),
         }
     }
 
@@ -815,7 +819,9 @@ pub const SETTINGS: &[Setting] = &[
     live("general.user_name", SettingKind::Text { max: 40 }),
     next_start("general.greet_on_start", ON),
     next_start("general.speak_on_start", ON),
-    restart("weather.place", SettingKind::Name { max: 80 }),
+    restart("weather.place", SettingKind::Text { max: 80 }),
+    live("general.briefing_projects", ON),
+    live("general.update_check", ON),
     live("hud.pace", SettingKind::Choice(&crate::config::PACES)),
     live("sense.sounds", ON),
     live("sense.sound_volume", SettingKind::Float { min: 0.0, max: 1.0 }),

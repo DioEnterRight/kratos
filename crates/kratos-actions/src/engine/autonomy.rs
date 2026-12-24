@@ -97,6 +97,8 @@ pub struct ChronosState {
     pub day: String,
     pub overdrive_active: bool,
     pub overdrive_last_seen: Option<Instant>,
+    /// Raising the plan failed: not tried (or announced) again in this stretch.
+    pub overdrive_refused: bool,
     pub nudged_minutes: u64,
     pub last_emit: Option<Instant>,
     pub last_persist: Option<Instant>,
@@ -171,6 +173,64 @@ pub fn categorize(app: &str) -> &'static str {
     }
 }
 
+/// The owner's power plan from before overdrive, kept on disk so that a quit
+/// or a crash cannot lose it.
+const PLAN_BEFORE: &str = "chronos:plan_before";
+
+/// Switch to the fast power plan and remember the one it replaces.
+fn raise_plan(e: &CapabilityEngine) -> Result<String> {
+    let state = || e.ctx.hooks.system_control("power_plan_state", &Value::Null).ok();
+    let kv = &e.ctx.memory;
+    let already = kv.kv_get(PLAN_BEFORE).ok().flatten().is_some();
+    let before = if already { None } else { state() };
+    if let Some(before) = &before {
+        // On disk before anything changes.
+        kv.kv_set(PLAN_BEFORE, &json!({ "before": before })).map_err(|x| KratosError::Other(x.to_string()))?;
+    }
+    match e.ctx.hooks.power_plan(true) {
+        Ok(msg) => {
+            if let Some(before) = before {
+                let _ = kv.kv_set(PLAN_BEFORE, &json!({ "before": before, "after": state() }));
+            }
+            Ok(msg)
+        }
+        Err(err) => {
+            if before.is_some() {
+                let _ = kv.kv_delete(PLAN_BEFORE);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Put back exactly the plan [`raise_plan`] replaced, unless the owner chose
+/// another one since.
+fn give_plan_back(e: &CapabilityEngine) -> Result<String> {
+    let kv = &e.ctx.memory;
+    let Some(saved) = kv.kv_get(PLAN_BEFORE).ok().flatten() else { return e.ctx.hooks.power_plan(false) };
+    let now = e.ctx.hooks.system_control("power_plan_state", &Value::Null)?;
+    let chosen_since = saved.get("after").is_some_and(|after| !after.is_null() && *after != now);
+    if !chosen_since {
+        e.ctx.hooks.system_control("power_plan_restore", &saved["before"])?;
+    }
+    let _ = kv.kv_delete(PLAN_BEFORE);
+    Ok(if chosen_since { "you changed the power plan yourself, so I left it" } else { "your own power plan is back" }.into())
+}
+
+/// Undo overdrive when KRATOS quits, and at the next start after a crash.
+pub(crate) fn restore_power_plan(e: &CapabilityEngine) {
+    if e.ctx.memory.kv_get(PLAN_BEFORE).ok().flatten().is_none() {
+        return;
+    }
+    match give_plan_back(e) {
+        Ok(msg) => tracing::info!("overdrive ended: {msg}"),
+        Err(err) => tracing::warn!("the power plan could not be restored: {err}"),
+    }
+    if let Ok(mut st) = e.chronos.lock() {
+        st.overdrive_active = false;
+    }
+}
+
 pub(crate) fn chronos_tick(e: &CapabilityEngine) -> Option<ActiveContext> {
     let cfg = &e.ctx.config.chronos;
     if !cfg.enabled {
@@ -183,7 +243,9 @@ pub(crate) fn chronos_tick(e: &CapabilityEngine) -> Option<ActiveContext> {
     let mut st = e.chronos.lock().ok()?;
     if st.day != today {
         st.day = today.clone();
-        st.focus_today.clear();
+        // What was counted before a restart still counts.
+        let saved = e.ctx.memory.kv_get(&format!("chronos:focus:{today}")).ok().flatten();
+        st.focus_today = saved.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
     }
     let dt = st.last_tick.map(|t| now.duration_since(t).as_secs()).unwrap_or(0).min(30);
     st.last_tick = Some(now);
@@ -206,23 +268,30 @@ pub(crate) fn chronos_tick(e: &CapabilityEngine) -> Option<ActiveContext> {
     // Overdrive: engage on a heavy app, release after an idle window.
     if overdrive {
         st.overdrive_last_seen = Some(now);
-        if !st.overdrive_active && cfg.switch_power_plan {
-            st.overdrive_active = true;
-            let msg = match e.ctx.hooks.power_plan(true) {
-                Ok(_) => format!("{app} is in front — overdrive power plan engaged, {address}."),
-                Err(err) => format!("{app} detected; overdrive unavailable ({err})."),
+        if !st.overdrive_active && !st.overdrive_refused && cfg.switch_power_plan {
+            let raised = raise_plan(e);
+            st.overdrive_active = raised.is_ok();
+            st.overdrive_refused = raised.is_err();
+            let msg = match raised {
+                Ok(_) => format!("{app} is in front, so I've switched to full power."),
+                Err(err) => format!("{app} is in front, but Windows wouldn't switch to full power ({err})."),
             };
             if cfg.trim_working_set {
                 let _ = e.ctx.hooks.trim_working_set();
             }
             e.ctx.bus.feed(FeedKind::Proactive, "Chronos", msg, Some(true), None);
         }
-    } else if st.overdrive_active
+    } else if (st.overdrive_active || st.overdrive_refused)
         && st.overdrive_last_seen.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(cfg.idle_release_secs.max(30)))
     {
-        st.overdrive_active = false;
-        if e.ctx.hooks.power_plan(false).is_ok() {
-            e.ctx.bus.feed(FeedKind::Proactive, "Chronos", "Heavy workload ended — back to the balanced plan.", Some(true), None);
+        let was_active = std::mem::take(&mut st.overdrive_active);
+        st.overdrive_refused = false;
+        if was_active {
+            let (msg, ok) = match give_plan_back(e) {
+                Ok(msg) => (format!("The heavy work is done: {msg}."), true),
+                Err(err) => (format!("The heavy work is done, but the power plan could not be restored ({err})."), false),
+            };
+            e.ctx.bus.feed(FeedKind::Proactive, "Chronos", msg, Some(ok), None);
         }
     }
 
@@ -236,6 +305,7 @@ pub(crate) fn chronos_tick(e: &CapabilityEngine) -> Option<ActiveContext> {
                     "You've been in {} for {mark} minutes, {address}. A two-minute stretch keeps the edge sharp.",
                     capitalize(app.trim_end_matches(".exe"))
                 );
+                let text = kratos_core::firsthour::tidy_address(&text, &address);
                 e.ctx.bus.feed(FeedKind::Proactive, "Chronos", text.clone(), None, None);
                 e.ctx.bus.toast(kratos_core::ToastLevel::Info, text);
             }
@@ -277,7 +347,7 @@ pub fn chronos(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
         }
         "overdrive" => {
             let on = a.bool("on").unwrap_or(true);
-            let msg = e.ctx.hooks.power_plan(on)?;
+            let msg = if on { raise_plan(e)? } else { give_plan_back(e)? };
             if let Ok(mut st) = e.chronos.lock() {
                 st.overdrive_active = on;
                 st.overdrive_last_seen = Some(Instant::now());
@@ -354,32 +424,21 @@ fn reminders_part(open: kratos_memory::Result<Vec<kratos_memory::Reminder>>, now
             return Some(REMINDERS_UNAVAILABLE.into());
         }
     };
-    let horizon = now + 18 * 3600;
-    let soon: Vec<_> = reminders.iter().filter(|r| r.due_at <= horizon).collect();
-    let first = soon.first()?;
-    Some(format!(
-        "{} reminder{} ahead; next: {} {}.",
-        soon.len(),
-        if soon.len() == 1 { "" } else { "s" },
-        first.text,
-        crate::timeparse::describe_due(first.due_at, now)
-    ))
+    let soon: Vec<_> = reminders.iter().filter(|r| r.due_at <= now + 18 * 3600).collect();
+    crate::timeparse::reminders_line(&soon, now)
 }
 
 pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> String {
     let now = chrono::Local::now();
     let hour = chrono::Timelike::hour(&now);
-    let greeting = match hour {
-        5..=11 => "Good morning",
-        12..=16 => "Good afternoon",
-        17..=21 => "Good evening",
-        _ => "Working late",
-    };
+    let greeting = kratos_core::firsthour::day_greeting(hour);
     let cfg = &e.ctx.config;
     let address = if cfg.general.user_name.trim().is_empty() { e.address() } else { cfg.general.user_name.trim().to_string() };
-    let mut parts = vec![format!("{greeting}, {address}. It's {} on {}.", now.format("%H:%M"), now.format("%A, %-d %B"))];
+    let hello = kratos_core::firsthour::tidy_address(&format!("{greeting}, {address}."), &address);
+    let mut parts = vec![format!("{hello} It's {} on {}.", now.format("%H:%M"), now.format("%A, %-d %B"))];
 
-    if include_weather {
+    // no place set = nothing is looked up
+    if include_weather && crate::network::weather_place_known(&cfg.weather) {
         let w = &cfg.weather;
         if let Ok(v) = crate::network::weather(w.latitude, w.longitude, &w.place) {
             if let Some(s) = v["summary"].as_str() {
@@ -391,10 +450,10 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
     let snap = e.snapshot();
     let mem = snap.memory_fraction() * 100.0;
     let vitals = if snap.cpu_percent > 85.0 || mem > 90.0 {
-        format!("Heads up: CPU at {:.0}% and memory at {mem:.0}%.", snap.cpu_percent)
+        format!("The PC is working hard: processor {:.0}%, memory {mem:.0}%.", snap.cpu_percent)
     } else {
         format!(
-            "All systems nominal — CPU {:.0}%, memory {mem:.0}%{}.",
+            "All is well: processor {:.0}%, memory {mem:.0}%{}.",
             snap.cpu_percent,
             if snap.disk_total_gb > 0.0 { format!(", disks {:.0}% full", snap.disk_fraction() * 100.0) } else { String::new() }
         )
@@ -406,9 +465,11 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
     }
     let timers = e.timers();
     if !timers.is_empty() {
-        parts.push(format!("{} timer(s) running.", timers.len()));
+        parts.push(format!("{} timer{} running.", timers.len(), if timers.len() == 1 { "" } else { "s" }));
     }
-    if let Ok(out) = super::knowledge::git_cap(e, &Args(&json!({"op": "scan"}))) {
+    if !cfg.general.briefing_projects {
+        // walking the project folders is for owners who asked for it
+    } else if let Ok(out) = super::knowledge::git_cap(e, &Args(&json!({"op": "scan"}))) {
         let dirty: Vec<String> = out
             .data
             .as_array()
@@ -420,7 +481,7 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
             })
             .unwrap_or_default();
         if !dirty.is_empty() {
-            parts.push(format!("Uncommitted work in {}.", dirty.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+            parts.push(format!("Unsaved Git work in {}.", dirty.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
         }
     }
     if let Some(day) = chrono::Local::now().date_naive().pred_opt() {
@@ -433,7 +494,7 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
     }
     if let Ok(recent) = e.mind.recent_turns(1) {
         if let Some(t) = recent.first().filter(|t| t.role == "user") {
-            parts.push(format!("Last directive: \"{}\".", truncate(&t.content, 60)));
+            parts.push(format!("You last asked: “{}”.", truncate(&t.content, 60)));
         }
     }
     parts.push("Standing by.".into());
@@ -458,8 +519,10 @@ pub fn proactive(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
 fn swarm_safe(id: &str, args: &Value) -> bool {
     let op = Args(args).op("");
     match id {
-        "web_search" | "weather_report" | "cloud_watchtower" | "git_sentinel" | "network_auditor" | "system_monitor" | "code_helper"
-        | "background_monitor" | "system_utility" | "airspace_sentinel" | "network_scanner" => true,
+        "web_search" => matches!(op.as_str(), "" | "search" | "query" | "web"),
+        "cloud_watchtower" => matches!(op.as_str(), "" | "check" | "status" | "probe" | "test" | "list"),
+        "weather_report" | "git_sentinel" | "network_auditor" | "system_monitor" | "code_helper" | "background_monitor"
+        | "system_utility" | "airspace_sentinel" | "network_scanner" => true,
         "process_manager" => matches!(op.as_str(), "" | "list" | "find"),
         "file_controller" => matches!(op.as_str(), "list" | "search" | "trash_list"),
         "file_processor" => matches!(op.as_str(), "" | "info" | "hash" | "preview" | "duplicates"),
@@ -561,7 +624,10 @@ mod tests {
         let (_d, e) = engine();
         let text = e.briefing(false);
         assert!(text.contains("It's"));
-        assert!(text.contains("CPU"));
+        assert!(text.contains("processor"));
+        assert!(!text.contains(", ."), "no gap where a form of address would be: {text}");
+        assert!(!text.contains("Outside:"), "no weather lookup without a place: {text}");
+        assert!(!text.contains("Git"), "the project folders are not walked unasked: {text}");
         assert!(!text.contains("unavailable"), "a healthy store never says unavailable: {text}");
     }
 
@@ -579,8 +645,13 @@ mod tests {
             done: false,
             notified: false,
         };
-        let line = reminders_part(Ok(vec![r]), now).expect("one reminder ahead");
+        let line = reminders_part(Ok(vec![r.clone()]), now).expect("one reminder ahead");
         assert!(line.starts_with("1 reminder ahead") && line.contains("call the plumber"), "{line}");
+        // one whose time has passed is not "ahead"
+        let old = kratos_memory::Reminder { text: "pay rent".into(), due_at: now - 7200, notified: true, ..r.clone() };
+        let line = reminders_part(Ok(vec![old, r]), now).unwrap();
+        assert!(line.starts_with("1 reminder ahead; next: call the plumber"), "{line}");
+        assert!(line.contains("1 reminder not marked done; latest: pay rent was due"), "{line}");
     }
 
     #[test]
@@ -601,5 +672,65 @@ mod tests {
         let (_d, e) = engine();
         let out = e.invoke("chronos_predictive", &json!({"op": "status"}));
         assert!(out.ok, "{}", out.summary);
+    }
+
+    /// Remembers a power plan like Windows does.
+    struct Plans(std::sync::Mutex<String>);
+    impl crate::host::PlatformHooks for Plans {
+        fn system_control(&self, op: &str, arg: &Value) -> Result<Value> {
+            let mut plan = self.0.lock().unwrap();
+            match op {
+                "power_plan_state" => return Ok(json!({ "scheme": *plan })),
+                "power_plan" if *plan == "locked" => return Err(KratosError::Denied("policy".into())),
+                "power_plan" => *plan = if arg["performance"] == json!(true) { "high" } else { "balanced" }.into(),
+                "power_plan_restore" => *plan = arg["scheme"].as_str().unwrap().into(),
+                _ => return Err(KratosError::NotConfigured(op.into())),
+            }
+            Ok(json!({ "summary": "done" }))
+        }
+    }
+
+    #[test]
+    fn overdrive_gives_back_the_plan_it_replaced() {
+        let plans = std::sync::Arc::new(Plans(std::sync::Mutex::new("vendor-silent".into())));
+        let (_d, e) = super::super::test_support::engine_with(plans.clone());
+        let now = || plans.0.lock().unwrap().clone();
+        let overdrive = |on: bool| e.invoke("chronos_predictive", &json!({"op": "overdrive", "on": on}));
+        assert!(overdrive(true).ok && now() == "high");
+        assert!(overdrive(true).ok, "twice must not remember the fast plan as the owner's");
+        assert!(overdrive(false).ok);
+        assert_eq!(now(), "vendor-silent");
+        // quit (or crash) in overdrive
+        overdrive(true);
+        restore_power_plan(&e);
+        assert_eq!(now(), "vendor-silent");
+        // the owner picked another plan meanwhile
+        overdrive(true);
+        *plans.0.lock().unwrap() = "saver".into();
+        restore_power_plan(&e);
+        assert_eq!(now(), "saver");
+        // Windows refuses: nothing is remembered, nothing is "restored"
+        *plans.0.lock().unwrap() = "locked".into();
+        assert!(!overdrive(true).ok);
+        restore_power_plan(&e);
+        assert_eq!(now(), "locked");
+    }
+
+    #[test]
+    fn focus_time_survives_a_restart() {
+        let (_d, e, _m) = super::super::test_support::mock_engine();
+        let today = chrono::Local::now().format("%Y-%m-%d");
+        e.ctx.memory.kv_set(&format!("chronos:focus:{today}"), &json!({ "Code.exe": 18_000 })).unwrap();
+        e.tick_chronos();
+        let out = e.invoke("chronos_predictive", &json!({"op": "history"}));
+        assert!(out.data["Code.exe"].as_u64() >= Some(18_000), "{}", out.data);
+    }
+
+    #[test]
+    fn the_swarm_only_reads() {
+        assert!(swarm_safe("web_search", &json!({"query": "x"})));
+        assert!(!swarm_safe("web_search", &json!({"op": "open", "query": "x"})));
+        assert!(swarm_safe("cloud_watchtower", &json!({"op": "check"})));
+        assert!(!swarm_safe("cloud_watchtower", &json!({"op": "add", "url": "x"})));
     }
 }

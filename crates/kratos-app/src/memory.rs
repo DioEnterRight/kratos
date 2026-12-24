@@ -214,6 +214,15 @@ pub fn live_tool_route(name: &str, args: &Value) -> Option<(String, Value)> {
 pub fn on_live_turn(agent: &Agent, user: &str, reply: &str) {
     let (user, reply) = (kratos_core::safety::redact_secrets(user.trim()), kratos_core::safety::redact_secrets(reply.trim()));
     let mind = &agent.engine.mind;
+    // a reply on its own belongs to the exchange before it
+    let continued = user.is_empty();
+    let private = if continued { mind.private_turn() } else { mind.take_skip_capture() };
+    let forget = agent.take_forget(continued);
+    // off the record, or just forgotten: nothing of this exchange is written anywhere
+    if private || forget.done {
+        agent.discard_learning(&user);
+        return;
+    }
     for (role, text) in [("user", &user), ("assistant", &reply)] {
         if text.is_empty() {
             continue;
@@ -224,7 +233,7 @@ pub fn on_live_turn(agent: &Agent, user: &str, reply: &str) {
     }
     // a turn that used verified UI steps leaves a navigation lesson (same rule as a typed turn)
     agent.finish_learning(&user, &reply);
-    if !user.is_empty() && kratos_actions::memory_pipeline::command_intent(&user).is_none() {
+    if !user.is_empty() && !forget.asked && kratos_actions::memory_pipeline::command_intent(&user).is_none() {
         // the same capture rule as a typed turn (rules, the broad personal-statement
         // gate and the model pass), whichever route heard it
         let legacy = agent.live_config().memory.auto_capture && kratos_actions::agent::should_auto_capture(&user);

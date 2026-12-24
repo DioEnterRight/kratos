@@ -38,6 +38,7 @@ use kratos_actions::timeparse::format_duration;
 use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
+use kratos_core::firsthour::{KeyVerdict, STOPPED};
 use kratos_core::phrases::plain_reason;
 use kratos_core::presence::{IssueSource, Outcome, StepState, UpItem, UpKind};
 use kratos_core::sense::pause::{Notice, Urgency};
@@ -154,6 +155,8 @@ pub struct KratosRuntime {
     setting_jobs: Mutex<(VecDeque<HudCommand>, bool)>,
     /// The last "Run checks" report (Settings › About).
     diagnostics: Mutex<Vec<Diagnostic>>,
+    /// Asks the provider about a new key (tests answer themselves).
+    key_check: Mutex<crate::firsthour::KeyCheck>,
     speak_replies: AtomicBool,
     busy: AtomicBool,
     stopping: AtomicBool,
@@ -196,6 +199,10 @@ impl KratosRuntime {
             config.double_esc_window(),
             Duration::from_secs(config.safety.confirm_ttl_secs),
         ));
+        // whoever pulls it (a spoken "halt", a runaway loop), every KRATOS process of this session stops
+        gate.on_hard_stop(|| {
+            platform::set_global_stop(true);
+        });
         let memory = open_memory(&config, &config_path)?;
         let phone = crate::phone::PhoneLink::new(hooks.clone());
         let pruned = match memory.prune(config.memory.max_entries) {
@@ -257,6 +264,7 @@ impl KratosRuntime {
             reload: Mutex::new(()),
             setting_jobs: Mutex::new((VecDeque::new(), false)),
             diagnostics: Mutex::new(Vec::new()),
+            key_check: Mutex::new(crate::firsthour::default_check()),
             bus,
             gate,
             memory,
@@ -278,6 +286,18 @@ impl KratosRuntime {
         // `kratos_settings` saves through the SETTINGS panel's own path
         runtime.engine.set_settings_port(Some(Arc::new(RuntimeSettings(Arc::downgrade(&runtime)))));
         Ok(runtime)
+    }
+
+    /// The check a new key has to pass.
+    pub fn key_check(&self) -> crate::firsthour::KeyCheck {
+        self.key_check.lock().map(|check| *check).unwrap_or_else(|_| crate::firsthour::default_check())
+    }
+
+    #[cfg(test)]
+    pub fn set_key_check(&self, check: crate::firsthour::KeyCheck) {
+        if let Ok(mut slot) = self.key_check.lock() {
+            *slot = check;
+        }
     }
 
     /// The voice engine, when this runtime was built with voice.
@@ -453,6 +473,7 @@ impl KratosRuntime {
         }
         snap.full_access = crate::fullaccess::cached();
         snap.diagnostics = self.diagnostics.lock().map(|d| d.clone()).unwrap_or_default();
+        snap.talk_hint = crate::firsthour::talk_hint(self);
         snap
     }
 
@@ -477,23 +498,31 @@ impl KratosRuntime {
 
     /// Store or remove one of the Settings credentials in the vault and rebuild
     /// whatever uses it.
-    pub fn set_secret(&self, name: &str, value: Option<&kratos_core::SecretValue>) -> Result<(), String> {
+    /// A new key is checked with its provider first; a refused one stores nothing.
+    /// Returns what to tell the owner.
+    pub fn set_secret(&self, name: &str, value: Option<&kratos_core::SecretValue>) -> Result<String, String> {
         let cfg = self.live_config();
         if !ACCOUNT_SLOTS.iter().any(|(id, _)| account_env(&cfg, id).as_deref() == Some(name)) {
             return Err("That is not a key Settings manages.".into());
         }
-        let hooks = self.engine.ctx.hooks.clone();
-        match value {
+        let keys = match value {
             Some(value) => {
                 let clean = validate_key(value.expose()).map_err(|e| format!("The key was not saved: {e}."))?;
-                hooks.system_control("secret_store", &json!({ "name": name, "value": clean }))
+                Some(crate::firsthour::store_keys(self, &[(name.to_string(), kratos_core::SecretValue::new(clean))])?)
             }
-            None => hooks.system_control("secret_remove", &json!({ "name": name })),
-        }
-        .map_err(|e| format!("Windows could not update the key: {e}"))?;
-        let _serial = self.reload.lock();
-        self.reload_with((*self.live_config()).clone(), true);
-        Ok(())
+            None => {
+                let hooks = self.engine.ctx.hooks.as_ref();
+                hooks
+                    .system_control("secret_remove", &json!({ "name": name }))
+                    .map_err(|e| format!("Windows could not update the key: {e}"))?;
+                None
+            }
+        };
+        self.rebuild_engine();
+        Ok(match keys {
+            Some(keys) => crate::firsthour::stored_line(self, &keys).unwrap_or_else(|| "Key saved.".into()),
+            None => "Key removed.".into(),
+        })
     }
 
     /// Save a row change on the settings worker, keeping the order of changes.
@@ -539,12 +568,7 @@ impl KratosRuntime {
                     }
                 }
             }),
-            HudCommand::Secret { name, value } => {
-                let removed = value.is_none();
-                self.set_secret(&name, value.as_ref()).map(|()| {
-                    self.bus.toast(ToastLevel::Info, if removed { "Key removed." } else { "Key saved." });
-                })
-            }
+            HudCommand::Secret { name, value } => self.set_secret(&name, value.as_ref()).map(|line| self.bus.toast(ToastLevel::Info, line)),
             _ => Ok(()),
         };
         if let Err(e) = outcome {
@@ -610,13 +634,7 @@ impl KratosRuntime {
     /// atomically and hot-reload, serialized with every other settings save.
     pub fn save_config_with(&self, edit: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), String> {
         let _serial = self.reload.lock();
-        let existing = match std::fs::read_to_string(&self.config_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot read {}: {e}", self.config_path.display())),
-        };
-        let text = edit(existing.as_deref())?;
-        write_atomically(&self.config_path, &text)?;
+        let text = kratos_core::configstore::update(&self.config_path, edit)?;
         self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?, false);
         Ok(())
     }
@@ -628,17 +646,24 @@ impl KratosRuntime {
         self.reload_with((*self.live_config()).clone(), true);
     }
 
+    /// Like [`Self::save_config_with`] for a switch that is already in force:
+    /// the file and the live configuration follow, nothing is restarted.
+    pub fn save_applied_config(&self, edit: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), String> {
+        let _serial = self.reload.lock();
+        let text = kratos_core::configstore::update(&self.config_path, edit)?;
+        let cfg = Arc::new(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?);
+        if let Ok(mut live) = self.live_config.lock() {
+            *live = cfg.clone();
+        }
+        self.agent.set_live_config(cfg);
+        Ok(())
+    }
+
     /// Switch `[voice].voice_lock` in kratos.toml and hot-reload the voice
     /// engine (enrollment finished / voice lock reset).
     pub fn set_voice_lock(&self, on: bool) -> Result<(), String> {
         let _serial = self.reload.lock();
-        let existing = match std::fs::read_to_string(&self.config_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot read {}: {e}", self.config_path.display())),
-        };
-        let text = kratos_core::settings::set_voice_lock_in_toml(existing.as_deref(), on)?;
-        write_atomically(&self.config_path, &text)?;
+        let text = kratos_core::configstore::update(&self.config_path, |old| kratos_core::settings::set_voice_lock_in_toml(old, on))?;
         // a re-recorded voiceprint must be loaded even when the switch did not move
         self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?, true);
         Ok(())
@@ -652,31 +677,23 @@ impl KratosRuntime {
         }
     }
 
-    /// Apply a SETTINGS panel save on its own thread (vault writes, the
-    /// kratos.toml write, the Whisper probe and the voice restart never hold
-    /// up the dispatcher), then report and refresh the panel.
-    /// Keys → DPAPI vault, everything else → kratos.toml, then hot reload.
-    /// Returns the new voice route label.
-    pub fn apply_settings(&self, mut update: SettingsUpdate) -> Result<String, String> {
+    /// [`Self::apply_checked`], returning the new voice route label.
+    pub fn apply_settings(&self, update: SettingsUpdate) -> Result<String, String> {
+        self.apply_checked(update)?;
+        Ok(self.voice_route())
+    }
+
+    /// Keys → checked with their provider, then the DPAPI vault; everything
+    /// else → kratos.toml; then hot reload. A refused key saves nothing.
+    fn apply_checked(&self, mut update: SettingsUpdate) -> Result<Vec<(&'static str, KeyVerdict)>, String> {
         validate_update(&mut update)?;
-        let hooks = self.engine.ctx.hooks.clone();
-        for (name, value) in &update.keys {
-            hooks
-                .system_control("secret_store", &json!({ "name": name, "value": value.expose() }))
-                .map_err(|e| format!("{name} not stored: {e}"))?;
-        }
+        let keys = crate::firsthour::store_keys(self, &update.keys)?;
         let path = &self.config_path;
-        let existing = match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-        };
-        let text = apply_to_toml(existing.as_deref(), &update)?;
-        write_atomically(path, &text)?;
+        let text = kratos_core::configstore::update(path, |old| apply_to_toml(old, &update))?;
         let cfg = KratosConfig::from_toml(&text).map_err(|e| e.to_string())?;
         tracing::info!(keys = update.keys.len(), path = %path.display(), "settings saved");
         self.reload_with(cfg, !update.keys.is_empty());
-        Ok(self.voice_route())
+        Ok(keys)
     }
 
     /// Apply `cfg` to the running app. The brain chain and the voice engine are
@@ -768,6 +785,13 @@ impl KratosRuntime {
             self.bus.toast(ToastLevel::Info, "Finish (or cancel) voice lock enrollment first.");
             return;
         }
+        // a stopped or blocked microphone says what to do instead of failing in silence
+        if matches!(cmd, VoiceCommand::Listen | VoiceCommand::Toggle) && !self.mic_open() {
+            if let Some(line) = crate::firsthour::mic_refusal(self) {
+                crate::firsthour::show_refusal(self, line);
+                return;
+            }
+        }
         match self.voice() {
             Some(voice) => voice.send(cmd),
             None if notify_missing => {
@@ -776,7 +800,7 @@ impl KratosRuntime {
                     route: self.voice_route(),
                     detail: "Voice is off for this session.".into(),
                 });
-                self.bus.toast(ToastLevel::Warning, "Voice is unavailable — type your directive instead.");
+                self.bus.toast(ToastLevel::Warning, "Voice is off for this session. Type what you need instead.");
             }
             None => {}
         }
@@ -864,13 +888,7 @@ impl KratosRuntime {
         self.bus.emit(KratosEvent::Halted { reason: reason.to_string() });
         self.engine.stop_pending_power();
         self.bus.confirm(None);
-        self.bus.feed(
-            FeedKind::Safety,
-            "HARD STOP",
-            format!("{reason}. Every action is blocked until you resume locally."),
-            Some(true),
-            None,
-        );
+        self.bus.feed(FeedKind::Safety, "HARD STOP", format!("{reason}. {STOPPED}"), Some(true), None);
         if let Some(voice) = self.voice() {
             voice.send(VoiceCommand::Interrupt);
         }
@@ -886,19 +904,24 @@ impl KratosRuntime {
         if local || shared {
             self.bus.emit(KratosEvent::Resumed);
             self.bus.mode(AssistantMode::Idle);
-            self.bus.feed(FeedKind::Safety, "RESUMED", "Controls released from the local HUD.", Some(true), None);
-            self.announce("Back online.", self.speak_replies());
+            self.bus.feed(FeedKind::Safety, "RESUMED", "You lifted the hard stop.", Some(true), None);
+            self.announce("I'm back.", self.speak_replies());
             true
         } else {
-            self.announce("Nothing to resume. All live.", false);
+            self.announce("Nothing was stopped; all is well.", false);
             false
         }
     }
 
     /// Dismiss the pending confirmation (`None` = whatever is pending).
     pub fn cancel(&self, id: Option<&str>) -> bool {
+        let card = self.gate.pending_view().map(|v| v.id);
         let cancelled = self.gate.cancel_local(id);
         self.bus.confirm(self.gate.pending_view());
+        if let Some(card) = card.filter(|_| cancelled) {
+            self.agent.withdrawn(&card, "declined by the owner");
+            self.tell_live("(KRATOS system note: the owner declined that card on this PC; it did not run. Do not ask for it again.)");
+        }
         if cancelled {
             self.bus.task_finish(true);
             self.bus.feed(FeedKind::Safety, "Cancelled", "The pending action was dismissed; nothing ran.", Some(true), None);
@@ -914,7 +937,7 @@ impl KratosRuntime {
         let Some(ticket) = self.gate.confirm_local(id) else {
             self.bus.confirm(self.gate.pending_view());
             self.bus.feed(FeedKind::Safety, "Confirmation unavailable", "It expired or was replaced; nothing ran.", Some(false), None);
-            self.announce("Confirm expired. Ask again.", false);
+            self.announce("That waited too long, so nothing ran. Please ask again.", false);
             return None;
         };
         let action = ticket.action().clone();
@@ -922,7 +945,11 @@ impl KratosRuntime {
         self.bus.mode(AssistantMode::Executing);
         self.bus.feed(FeedKind::Safety, "CONFIRMED", action.summary(), Some(true), None);
         let started = Instant::now();
-        let outcome = execute_action(&self.engine, &action);
+        let outcome = {
+            // the owner's hold covers exactly this action
+            let _approved = kratos_core::gate::approve();
+            execute_action(&self.engine, &action)
+        };
         self.gate.end_run();
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let kind = if outcome.ok { FeedKind::Result } else { FeedKind::Error };
@@ -935,12 +962,32 @@ impl KratosRuntime {
         };
         self.bus.task_settle(&sentence, step);
         self.bus.activity(sentence, result);
-        self.bus.task_finish(false);
-        let line = if outcome.ok { outcome.summary.clone() } else { format!("Failed. {}", outcome.summary) };
+        let line = if outcome.ok { outcome.summary.clone() } else { format!("I couldn't do that. {}", outcome.summary) };
         self.announce(&truncate(&line, 400), self.speak_replies());
+        // the rest of the request, or word to the live voice model
+        match self.agent.approved(id, &outcome) {
+            Some(reply) if self.speak_replies() && !reply.text.trim().is_empty() => self.speak(&reply.text),
+            Some(_) => {}
+            None => {
+                let how = if outcome.ok { "ran" } else { "failed" };
+                self.tell_live(&format!(
+                    "(KRATOS system note: the owner approved the card on this PC and the step {how}; the result was shown and spoken. \
+Do what is left of the request. If nothing is left, stay silent.)"
+                ));
+            }
+        }
+        // after the rest of the request: its steps belong to the same task
+        self.bus.task_finish(false);
         self.settle_mode();
         self.publish_stats(false);
         Some(outcome)
+    }
+
+    /// A note for the open live voice session, if there is one.
+    fn tell_live(&self, note: &str) {
+        if let Some(voice) = self.voice().filter(|v| v.status().live.load(Ordering::SeqCst)) {
+            voice.send(VoiceCommand::Note(note.to_string()));
+        }
     }
 
     /// Cut off speech (a Stop from somewhere other than the HUD).
@@ -980,6 +1027,8 @@ impl KratosRuntime {
                 actions: Vec::new(),
                 pending: self.gate.pending_view(),
                 halted: false,
+                failed: false,
+                acted: false,
                 elapsed_ms: 0.0,
             };
         }
@@ -1007,6 +1056,8 @@ impl KratosRuntime {
 
     /// Start the HUD session workers and the boot sequence.
     pub fn start(self: &Arc<Self>, commands: Receiver<HudCommand>, opts: StartOptions) {
+        // an overdrive the last run could not end (crash, power cut)
+        self.engine.restore_power_plan();
         let (jobs_tx, jobs_rx) = channel::<Job>();
         self.spawn("dispatch", move |rt| rt.dispatch_loop(commands, jobs_tx));
         self.spawn("agent", move |rt| rt.agent_loop(jobs_rx));
@@ -1017,12 +1068,8 @@ impl KratosRuntime {
         self.spawn("sense", crate::sense::run);
         self.start_safety_listener(true);
         self.boot(opts);
+        self.spawn("first-hour", |rt| crate::firsthour::after_start(&rt));
         self.phone.activate();
-    }
-
-    /// The kratos.toml this runtime was started from.
-    pub fn config_path(&self) -> PathBuf {
-        self.config_path.clone()
     }
 
     /// Sleep up to `timeout`; true once the session is shutting down.
@@ -1064,16 +1111,8 @@ impl KratosRuntime {
         self.agent.engine.connectors().start_background();
         crate::morning::register_connector_sources(self.agent.engine.connectors(), &self.engine.proactive);
         let info = self.hud_info();
-        self.bus.feed(
-            FeedKind::Info,
-            "KRATOS ONLINE",
-            format!(
-                "v{} · {} capabilities · brain {} · voice {} · {} plugins · {} memories",
-                info.version, info.capabilities, info.brain, info.voice_route, info.plugins, info.memories
-            ),
-            Some(true),
-            None,
-        );
+        self.bus.feed(FeedKind::Info, "KRATOS ONLINE", format!("Version {}. {}", info.version, info.settings.talk_hint), Some(true), None);
+        tracing::info!(brain = %info.brain, voice = %info.voice_route, plugins = info.plugins, memories = info.memories, "online");
         if self.pruned > 0 {
             self.bus.feed(
                 FeedKind::Info,
@@ -1090,7 +1129,7 @@ impl KratosRuntime {
         self.sync_global_stop();
         match opts.initial_mode {
             // A local start state: this HUD halts, other KRATOS processes don't.
-            AssistantMode::Halted => {
+            AssistantMode::Halted if self.gate.mode() != SafetyMode::Stopped => {
                 self.gate.hard_stop();
                 self.halted_events("Started halted (--mode halted)");
             }
@@ -1113,7 +1152,7 @@ impl KratosRuntime {
             let speak = self.config.general.speak_on_start && !opts.minimized && self.voice().is_some();
             self.spawn("briefing", move |rt| {
                 rt.busy.store(true, Ordering::SeqCst);
-                rt.run_briefing(true, speak, "Boot briefing");
+                crate::firsthour::greet(&rt, speak);
                 rt.busy.store(false, Ordering::SeqCst);
             });
         }
@@ -1178,11 +1217,21 @@ impl KratosRuntime {
                 }
                 // Any other directive is the user waking KRATOS.
                 self.lock.set(false);
+                // a pasted key goes to the vault, never into a caption, the memory or a model
+                if let Some(key) = kratos_core::firsthour::pasted_key(&text) {
+                    let key = kratos_core::SecretValue::new(key);
+                    self.spawn("key", move |rt| crate::firsthour::accept_key(&rt, key.expose()));
+                    return true;
+                }
+                if let Some(errand) = kratos_core::firsthour::errand(&text) {
+                    self.spawn("errand", move |rt| crate::firsthour::run_errand(&rt, errand, &text));
+                    return true;
+                }
                 match self.safety_word(&text) {
                     Some(SafetyWord::Halt) => {
                         self.bus.caption(Speaker::User, &text, false);
                         self.hard_stop("Stop command from the HUD");
-                        self.announce("Hard stop. Say resume.", self.speak_replies());
+                        self.announce(STOPPED, self.speak_replies());
                     }
                     Some(SafetyWord::Stop) => {
                         // Never waits behind the running turn, never reaches a model.
@@ -1194,6 +1243,9 @@ impl KratosRuntime {
                         self.resume_local();
                     }
                     None => {
+                        // a correction, or "stop the dev server": what runs ends
+                        // now, whoever answers the line
+                        self.agent.correct_running(&text);
                         // Mid-conversation with the Live model (microphone
                         // open or KRATOS answering aloud): the typed line
                         // joins that session instead of starting a text turn.
@@ -1202,7 +1254,6 @@ impl KratosRuntime {
                             return true;
                         }
                         if self.busy.load(Ordering::SeqCst) {
-                            self.agent.correct_running(&text);
                             self.bus.feed(FeedKind::Info, "Queued", truncate(&text, 120), None, None);
                         }
                         if jobs.send(Job::Directive(text)).is_err() {
@@ -1382,11 +1433,7 @@ impl KratosRuntime {
                     self.bus.feed(
                         FeedKind::Info,
                         "Sealed",
-                        format!(
-                            "No activity for {}; say \"unlock\" or press {} to wake KRATOS.",
-                            format_duration(after),
-                            self.config.general.hotkey
-                        ),
+                        format!("No activity for {}; press {} or type to open KRATOS.", format_duration(after), self.config.general.hotkey),
                         Some(true),
                         None,
                     );
@@ -1396,6 +1443,9 @@ impl KratosRuntime {
                 if self.gate.reap_expired() {
                     self.bus.task_finish(true);
                     self.bus.confirm(None);
+                    if let Some(card) = self.agent.held_card() {
+                        self.agent.withdrawn(&card, "left without an answer until it expired");
+                    }
                     self.bus.feed(
                         FeedKind::Safety,
                         "Confirmation expired",
@@ -1527,15 +1577,19 @@ impl KratosRuntime {
                 if interactive {
                     self.lock.set(false);
                     self.bus.emit(KratosEvent::Summon);
-                    // the same keys start a session and end it
-                    self.voice_command(VoiceCommand::Toggle, true);
+                    // an open approval is what the owner came for: the card gets the keyboard
+                    // (hold Ctrl+Enter), not the microphone; else the same keys start a session
+                    // and end it
+                    if self.gate.pending().is_none() {
+                        self.voice_command(VoiceCommand::Toggle, true);
+                    }
                 }
             }
             HotkeyEvent::Kill => {
                 // Idempotent: make sure the latch holds even if the hook only armed it.
                 self.gate.hard_stop();
-                self.halted_events("Double-Esc kill switch");
-                self.bus.toast(ToastLevel::Critical, "Kill switch: every action halted. Press RESUME to release.");
+                self.halted_events("You pressed Esc twice");
+                self.bus.toast(ToastLevel::Critical, STOPPED);
             }
             HotkeyEvent::PushToTalk(pressed) => {
                 if !interactive {
@@ -1558,7 +1612,7 @@ impl KratosRuntime {
                     Some(true),
                     None,
                 );
-                self.bus.toast(ToastLevel::Warning, "Paused — you took the controls.");
+                self.bus.toast(ToastLevel::Warning, "Paused: you took the mouse or keyboard.");
             }
         }
     }
@@ -1578,6 +1632,7 @@ impl KratosRuntime {
             voice.send(VoiceCommand::Shutdown);
         }
         self.agent.engine.connectors().shutdown();
+        self.engine.restore_power_plan();
         tracing::info!("runtime shutting down");
     }
 
@@ -1608,14 +1663,18 @@ impl KratosRuntime {
     }
 }
 
-/// Read one credential from the platform vault (DPAPI on Windows).
+/// Read one credential from the platform vault (DPAPI on Windows). A stored
+/// key that cannot be decrypted is reported; it is not the same as "not set".
 pub fn vault_load(hooks: &dyn PlatformHooks, name: &str) -> Option<String> {
-    hooks
-        .system_control("secret_load", &json!({ "name": name }))
-        .ok()
-        .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_string))
+    match hooks.system_control("secret_load", &json!({ "name": name })) {
         // an empty value is no key
-        .filter(|v| !v.is_empty())
+        Ok(v) => v.get("value").and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string),
+        Err(kratos_core::KratosError::Backend(why)) => {
+            tracing::warn!("`{name}` is stored but unreadable, enter it again: {why}");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// Fill every configured secret name the environment left unset from the vault.
@@ -1628,7 +1687,7 @@ pub fn with_vault(secrets: Secrets, cfg: &KratosConfig, hooks: &dyn PlatformHook
 pub fn route_probe(settings: &VoiceSettings) -> RouteProbe {
     let url = settings.whisper_url.trim();
     let whisper_reachable = !url.is_empty() && kratos_voice::whisper_reachable(url, WHISPER_PROBE);
-    RouteProbe { whisper_reachable, system_stt: platform::speech_recognition_status().engine }
+    RouteProbe { whisper_reachable, system_stt: crate::firsthour::look_at_speech().engine }
 }
 
 /// Voice settings from the configuration with the route re-picked for this machine:
@@ -1640,20 +1699,6 @@ pub fn probed_voice_settings(cfg: &KratosConfig, secrets: &Secrets) -> VoiceSett
     settings.voice_lock = crate::voicelock::lock_settings(cfg);
     settings.wake = crate::wakeword::wake_settings(cfg);
     settings
-}
-
-/// Write `text` to `path` through a temporary file and a rename (the parent
-/// folder is created first), so a crash never leaves half a kratos.toml.
-pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    let tmp = path.with_extension("toml.saving");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("cannot replace {}: {e}", path.display())
-    })
 }
 
 fn open_memory(cfg: &KratosConfig, config_path: &Path) -> anyhow::Result<Arc<Cerebro>> {
@@ -1874,7 +1919,7 @@ impl VoiceHost for AppVoiceHost {
         let gate = &engine.ctx.gate;
         let mode = gate.mode();
         if mode == SafetyMode::Stopped {
-            return json!({ "ok": false, "summary": "Hard stop is latched. Resume from the HUD before I act again.", "needs_confirmation": false });
+            return json!({ "ok": false, "summary": STOPPED, "needs_confirmation": false });
         }
         // Fence the call as a run (physical takeover pauses it) unless a typed
         // turn is already running: a second begin_run would fence that turn.
@@ -1962,6 +2007,10 @@ impl VoiceHost for AppVoiceHost {
 
     fn fast_path_claim(&self, text: &str) -> Option<FastClaim> {
         crate::speculate::commit_final(&self.agent, text);
+        // "Chrome" after "Which browser?" belongs to the model that asked
+        if self.agent.answers_question() {
+            return None;
+        }
         let ctx = IntentContext {
             assistant: self.agent.engine.config().general.assistant_name.to_uppercase(),
             address: self.agent.engine.address(),
@@ -2159,7 +2208,7 @@ impl VitalsSentinel {
             ))
         } else if self.hot_memory >= self.samples_needed {
             Some(format!(
-                "Memory pressure: {:.0}% in use for {} seconds. Closing a heavy app or a working-set trim will help.",
+                "Memory pressure: {:.0}% in use for {} seconds. Closing a heavy app will help.",
                 memory * 100.0,
                 Self::WINDOW.as_secs()
             ))
@@ -2442,6 +2491,7 @@ pub(crate) mod testkit {
         cfg.prometheus.plugin_dir = Some(dir.join("plugins").to_string_lossy().to_string());
         cfg.general.workspace_dir = Some(dir.join("workspace").to_string_lossy().to_string());
         cfg.general.greet_on_start = false;
+        cfg.general.honorific = "sir".into();
         cfg.chronos.enabled = false;
         cfg.voice.enabled = false;
         cfg
@@ -2837,6 +2887,24 @@ mod tests {
     }
 
     #[test]
+    fn a_due_reminder_never_takes_the_keyboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, events) = runtime(dir.path());
+        rt.memory.reminder_add("call the bank", kratos_core::unix_secs() - 1).unwrap();
+        assert_eq!(rt.engine.tick_reminders().len(), 1);
+        let seen: Vec<KratosEvent> = events.try_iter().collect();
+        assert!(seen.iter().any(|e| matches!(e, KratosEvent::Attention { text } if text.contains("call the bank"))));
+        assert!(!seen.iter().any(|e| matches!(e, KratosEvent::Summon)), "Summon focuses the HUD: the next keys would go to KRATOS");
+        assert!(rt.engine.invoke("quick_timer", &serde_json::json!({"op": "start", "seconds": 0, "label": "tea"})).ok);
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(rt.engine.tick_timers().len(), 1);
+        assert!(
+            events.try_iter().any(|e| matches!(e, KratosEvent::Attention { text } if text.contains("tea"))),
+            "readable, not only heard"
+        );
+    }
+
+    #[test]
     fn hotkey_events_drive_halt_and_takeover_feedback() {
         let dir = tempfile::tempdir().unwrap();
         let (rt, _, events) = runtime(dir.path());
@@ -2851,7 +2919,7 @@ mod tests {
         assert!(!rt.lock.is_locked());
         rt.on_hotkey(HotkeyEvent::Kill, true);
         assert_eq!(rt.gate.mode(), SafetyMode::Stopped);
-        assert!(wait_for(&events, WAIT, |e| matches!(e, KratosEvent::Halted { reason } if reason.contains("kill switch"))).is_some());
+        assert!(wait_for(&events, WAIT, |e| matches!(e, KratosEvent::Halted { reason } if reason.contains("Esc twice"))).is_some());
     }
 
     #[test]
@@ -2893,6 +2961,7 @@ mod tests {
                 "kratos_help",
                 "ask_user",
                 "self_learn",
+                "read_more",
                 "kratos_settings",
                 "draw",
                 "memory_recall",
@@ -2957,6 +3026,9 @@ mod tests {
         assert_eq!(rt.safety_word("bas karo"), Some(SafetyWord::Stop));
         assert_eq!(rt.safety_word("resume"), Some(SafetyWord::Resume));
         assert_eq!(rt.safety_word("stop the music"), None);
+        // what a paired phone may say about work in progress
+        assert_eq!(rt.safety_word("cancel the transfer"), Some(SafetyWord::Stop));
+        assert_eq!(rt.safety_word("halt the payment"), Some(SafetyWord::Halt));
         assert_eq!(rt.safety_word("open spotify"), None);
     }
 
@@ -3112,12 +3184,35 @@ mod tests {
     }
 
     #[test]
+    fn an_alert_switch_never_replaces_a_config_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _events) = runtime(dir.path());
+        let path = dir.path().join("kratos.toml");
+        // saved as ANSI by another editor while KRATOS runs
+        let ansi = b"[identity]\n# Jos\xe9\n".to_vec();
+        std::fs::write(&path, &ansi).unwrap();
+        let flip = |on| kratos_core::proactive::RoutinesCommand::Alert { kind: "battery".into(), on };
+        crate::proactive::settings_command(&rt, flip(false));
+        assert_eq!(std::fs::read(&path).unwrap(), ansi, "byte-identical");
+        std::fs::write(&path, "# mine\n[memory]\nmode = \"off\"\n").unwrap();
+        crate::proactive::settings_command(&rt, flip(false));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine") && text.contains("alert_battery = false") && text.contains("\"off\""), "{text}");
+        rt.shutdown();
+    }
+
+    #[test]
     fn voice_host_logs_live_turns_and_answers_typed_text_as_hud_input() {
         let dir = tempfile::tempdir().unwrap();
         let (rt, _, events) = runtime(dir.path());
         let host = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone());
         host.on_live_turn("  status report ", "All systems nominal.");
         host.on_live_turn("my token: hunter2-but-longer", "");
+        // off the record: neither the request nor the next exchange is written
+        rt.engine.mind.skip_next_capture();
+        host.on_live_turn("off the record", "Understood.");
+        host.on_live_turn("my salary is fifty lakh", "On it.");
+        host.on_live_turn("", "Your salary is fifty lakh.");
         let turns = rt.memory.recent_turns(5).unwrap();
         let logged: Vec<(String, String)> = turns.iter().map(|t| (t.role.clone(), t.content.clone())).collect();
         assert_eq!(logged[0], ("user".to_string(), "status report".to_string()));
@@ -3218,8 +3313,10 @@ mod tests {
     #[test]
     fn lock_phrases_are_a_local_reflex_and_never_touch_safety() {
         let dir = tempfile::tempdir().unwrap();
-        let (rt, _, events) = runtime(dir.path());
-        assert!(rt.config.hud.lock_on_start, "sealed at start by default");
+        let mut cfg = config(dir.path());
+        cfg.hud.lock_on_start = true;
+        let (rt, _, events) = runtime_with(cfg, dir.path());
+        assert!(rt.config.hud.lock_on_start, "sealed at start when the owner wants it");
         let tx = start(&rt);
         assert!(wait_for(&events, WAIT, |e| matches!(e, KratosEvent::Lock { locked: true })).is_some(), "sealed at boot");
         assert!(rt.lock.is_locked());
@@ -3334,6 +3431,26 @@ mod tests {
         }
         assert_eq!(count_plugins(dir.path()), 2);
         assert_eq!(count_plugins(&dir.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn a_live_exchange_that_forgets_is_not_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _) = runtime(dir.path());
+        let host = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone());
+        host.on_live_turn("the Falcon merger closes in March", "I see.");
+        let asked = host.tool_call("memory_forget", &json!({ "query": "the Falcon merger" }));
+        assert_eq!(asked["needs_confirmation"], true, "{asked}");
+        // the owner holds CONFIRM while the model is still talking
+        let view = rt.engine.ctx.gate.pending_view().unwrap();
+        let ticket = rt.engine.ctx.gate.confirm_local(&view.id).unwrap();
+        assert!(rt.engine.execute_ticket_action(ticket.action()).unwrap().ok);
+        host.on_live_turn("please drop the Falcon merger in March", "On it.");
+        host.on_live_turn("", "The Falcon merger is forgotten.");
+        assert!(rt.memory.recent_turns(9).unwrap().is_empty(), "{:?}", rt.memory.recent_turns(9));
+        host.on_live_turn("status report", "All systems nominal.");
+        assert_eq!(rt.memory.recent_turns(9).unwrap().len(), 2);
+        rt.shutdown();
     }
 
     #[test]

@@ -610,7 +610,14 @@ impl Build<'_> {
             self.toggle("general.greet_on_start", "Greet me on start", "Says hello when it opens.");
             let greet = self.panel.on("general.greet_on_start");
             self.toggle_if(greet, "general.speak_on_start", "Say the greeting aloud", "Uses your chosen voice.");
-            self.text("weather.place", "Weather location", "A city, or \u{201c}auto\u{201d}.", "Automatic");
+            self.text(
+                "weather.place",
+                "Weather location",
+                "A city, or \u{201c}auto\u{201d} to look it up from your internet address.",
+                "Not set",
+            );
+            self.toggle("general.briefing_projects", "Projects in the briefing", "Mentions folders with unsaved Git work.");
+            self.toggle("general.update_check", "Look for updates", "Asks GitHub once a day. Nothing about you is sent.");
             if self.panel.on("sense.sounds") {
                 let volume: Vec<f64> = (0..=20).map(|i| round2(f64::from(i) * 0.05)).collect();
                 self.slider("sense.sound_volume", "Sound volume", "", &volume, false, |v| format!("{:.0}%", v * 100.0));
@@ -976,7 +983,7 @@ impl Build<'_> {
                 .main(),
             );
         }
-        self.secret("gemini", "Gemini key", "Live voice and the cloud brain.");
+        self.secret("gemini", "Gemini key", "Live voice and the cloud brain. What you say then goes to Google.");
         self.secret("openai", "OpenAI key", "Optional. OpenAI voice and brain.");
         self.secret("brave", "Brave Search key", "Optional. Better web search.");
         self.push(Row::heading("accounts.services", "Services"));
@@ -1141,7 +1148,7 @@ impl Build<'_> {
         let line = match mode.as_str() {
             "short_term" => "Remembers until you quit. Nothing is written to disk.",
             "off" => "Memory is off. Nothing is stored.",
-            _ => "Remembers across restarts, on this PC only.",
+            _ => "Remembers across restarts, kept on this PC.",
         };
         self.choices("memory.mode", "Memory", line, &[("long_term", "Long-term"), ("short_term", "This session"), ("off", "Off")]);
         let footnote = Row::info("memory.footnote", "", "Reminders, timers, routines and clipboard history are always saved.");

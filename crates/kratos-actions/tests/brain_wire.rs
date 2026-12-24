@@ -193,6 +193,21 @@ fn short_rate_limits_are_waited_out_and_long_ones_cool_the_brain_down() {
 }
 
 #[test]
+fn a_reasoning_model_gets_room_to_think_and_a_second_try() {
+    let empty = json!({ "choices": [{ "finish_reason": "length", "message": { "role": "assistant", "content": "" } }] });
+    let cut = json!({ "choices": [{ "finish_reason": "length", "message": { "role": "assistant", "content": "The first half" } }] });
+    let server = MockServer::start(vec![Reply::ok(empty), Reply::openai_text("Forty-two, sir."), Reply::ok(cut)]);
+    let url = format!("{}/v1", server.url());
+    let brain = OpenAiCompatible::new("openai", &url, "gpt-5-mini", Some("k".into()), &BrainConfig::default());
+    assert_eq!(brain.chat(&convo(), &tools()).unwrap().text, "Forty-two, sir.");
+    let reqs = server.requests();
+    assert_eq!(reqs[0].body["max_completion_tokens"], 4096);
+    assert_eq!(reqs[1].body["max_completion_tokens"], 16_384);
+    let half = brain.chat(&convo(), &tools()).unwrap().text;
+    assert!(half.starts_with("The first half") && half.contains("go on"), "{half}");
+}
+
+#[test]
 fn local_model_quirks_inline_calls_think_tags_refusals_and_truncation() {
     let server = MockServer::start(vec![
         Reply::openai_text("<think>The user wants status.</think><tool_call>{\"name\": \"capability\", \"arguments\": {\"id\": \"system_monitor\"}}</tool_call>"),
@@ -456,12 +471,13 @@ fn fallback_chain_stops_on_final_errors_and_cools_bad_keys_for_long() {
 
 #[test]
 fn used_up_gemini_quota_moves_to_another_model_then_says_so_once() {
+    // Two hours, so the wording does not depend on how near the daily reset is.
     let daily = || {
         Reply::json(
             429,
             json!({ "error": { "code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED", "details": [
                 { "@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{ "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier" }] },
-                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "30s" }
+                { "@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "7200s" }
             ] } }),
         )
     };

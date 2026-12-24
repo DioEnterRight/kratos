@@ -1,0 +1,148 @@
+<!doctype html>
+<!-- Development only. The GLSL twin of Sources/UI/Orb.metal: every state side by side, without a Mac.
+     Change both together. orb-preview.html#icon draws the 1024 x 1024 app icon. -->
+<meta charset="utf-8"><title>KRATOS orb</title>
+<body style="margin:0;background:#09090b;overflow-x:hidden"><canvas id="out"></canvas>
+<script id="orb" type="x-shader">
+precision highp float;
+uniform vec2 uSize; uniform float uTime, uTurn, uLevel; uniform vec3 uAccent;
+uniform vec4 uA; // listen think speak work
+uniform vec2 uB; // stopped offline
+uniform float uIcon; // 1 = the app icon: larger sphere on the app background
+float hash1(vec3 p){ p=fract(p*0.1031); p+=dot(p,p.zyx+31.32); return fract((p.x+p.y)*p.z); }
+vec3 hash3(vec3 p){ p=fract(p*vec3(0.1031,0.1030,0.0973)); p+=dot(p,p.yxz+33.33); return fract((p.xxy+p.yxx)*p.zyx); }
+float vnoise(vec3 p){ vec3 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+ return mix(mix(mix(hash1(i),hash1(i+vec3(1,0,0)),f.x),mix(hash1(i+vec3(0,1,0)),hash1(i+vec3(1,1,0)),f.x),f.y),
+  mix(mix(hash1(i+vec3(0,0,1)),hash1(i+vec3(1,0,1)),f.x),mix(hash1(i+vec3(0,1,1)),hash1(i+vec3(1,1,1)),f.x),f.y),f.z); }
+float fbm(vec3 p){ return 0.55*vnoise(p)+0.28*vnoise(p*2.1+7.1)+0.17*vnoise(p*4.3+3.7); }
+vec3 turnY(vec3 p,float a){ float c=cos(a),s=sin(a); return vec3(p.x*c+p.z*s,p.y,-p.x*s+p.z*c); }
+vec3 tilt(vec3 p,float a){ float c=cos(a),s=sin(a); return vec3(p.x,p.y*c-p.z*s,p.y*s+p.z*c); }
+// Fine sparks scattered through cells around a point of the sphere.
+float dust(vec3 q,float cells,float size,float px,float t){
+ vec3 g=q*cells; vec3 b=floor(g-0.5); float sum=0.0;
+ for(int i=0;i<8;i++){ vec3 c=b+vec3(float(i-(i/2)*2),float((i/2)-(i/4)*2),float(i/4));
+  vec3 h=hash3(c); vec3 d=g-(c+0.15+0.7*h); float r=size*(0.45+1.1*h.x*h.y);
+  float w=max(r,px*cells); float e=(r*r)/(w*w);
+  float tw=0.7+0.3*sin(t*(0.8+1.6*h.z)+h.x*40.0);
+  sum+=exp(-dot(d,d)/(w*w))*e*tw*(0.35+0.9*h.y); }
+ return sum; }
+// Thin bright threads: the zero set of warped noise.
+float threads(vec3 q,float t,float width){
+ vec3 w=q+0.35*vec3(vnoise(q*1.7+t*0.10),vnoise(q*1.7+9.2-t*0.08),vnoise(q*1.7+4.4))-0.17;
+ float n=vnoise(w*2.6+vec3(0,t*0.05,0))-0.5; float m=vnoise(w*5.1+3.0)-0.5;
+ float a=exp(-abs(n)/width); float b=exp(-abs(m)/(width*0.8));
+ return a*(0.35+0.65*vnoise(q*3.0+11.0))+0.35*b*vnoise(q*2.0+5.0); }
+void main(){
+ vec2 pos=vec2(gl_FragCoord.x,uSize.y-gl_FragCoord.y);
+ float half_=min(uSize.x,uSize.y)*0.5; vec2 uv=(pos-uSize*0.5)/half_; uv.y=-uv.y;
+ float listen=uA.x,think=uA.y,speak=uA.z,work=uA.w,stopped=uB.x,off=uB.y;
+ float live=(1.0-stopped)*(1.0-off); float t=uTime;
+ float breathe=0.012*sin(t*1.1)*live;
+ float R=mix(0.66,0.74,uIcon)*(1.0+breathe+0.05*listen*uLevel+0.03*speak*uLevel)*(1.0-0.42*stopped);
+ float d0=length(uv); float ang=atan(uv.y,uv.x); vec2 dir=uv/max(d0,1e-4);
+ // listening: the shell itself ripples with the voice
+ float rip=listen*(0.010+0.050*uLevel)*(sin(ang*7.0+t*3.1)*0.40+sin(ang*12.0-t*4.3)*0.36+sin(ang*19.0+t*5.7)*0.24);
+ R*=1.0+rip;
+ float r=d0/R; float px=1.0/(half_*R);
+ vec3 light=vec3(0.0); vec3 hot=mix(uAccent,vec3(1.0),0.62); vec3 deep=uAccent*uAccent*0.75;
+ float body=0.0,heat=0.0;
+ if(r<1.0){
+  float z=sqrt(1.0-r*r); vec3 n=vec3(uv/R,z);
+  for(int side=0;side<2;side++){
+   vec3 s=side==0?n:vec3(n.xy,-n.z); float near=side==0?1.0:0.30;
+   vec3 q=turnY(tilt(s,0.36),uTurn);
+   float clump=smoothstep(0.34,0.62,fbm(q*2.9+vec3(0,t*0.03,0)));
+   float limb=mix(0.55,1.0,pow(1.0-abs(s.z),1.5));
+   float thin=1.0-smoothstep(0.86,1.0,r)*0.55;
+   float fine=0.9*dust(q,17.0,0.17,px,t)+1.1*dust(q*1.01+5.0,30.0,0.24,px,t+3.0)+1.2*dust(q*1.02+9.0,46.0,0.30,px,t+6.0);
+   body+=near*fine*(0.16+1.9*clump)*limb*thin; heat+=near*fine*fine*clump*0.10;
+   float th=threads(q,t,0.030+0.012*work);
+   body+=near*th*0.40*(0.15+0.85*clump);
+   heat+=near*th*th*0.5;
+  }
+  // the molten glow under the dust
+  float smoke=fbm(turnY(tilt(n,0.36),uTurn*0.8)*1.9+2.0);
+  body+=(0.03+0.24*smoothstep(0.40,0.72,smoke))*(0.35+0.65*pow(1.0-z,1.2));
+ }
+ // rim light
+ float rough=(fbm(vec3(dir*7.0,t*0.22))-0.5)*0.050+(vnoise(vec3(dir*26.0,t*0.4))-0.5)*0.022;
+ float rimw=0.020+0.012*speak; float rim=exp(-pow((r-0.975-rough)/rimw,2.0))+0.35*exp(-abs(r-0.965-rough)/0.045);
+ float rimn=0.10+0.95*smoothstep(0.30,0.72,fbm(vec3(dir*2.6,t*0.16)))+0.35*speak;
+ float rimGain=0.62+0.75*speak*(0.35+uLevel)+0.45*listen;
+ body+=rim*rimn*rimGain; heat+=rim*rimn*speak*(0.25+0.6*uLevel);
+ // dust and flames leaving the edge
+ float out_=max(r-0.97,0.0);
+ float lick=fbm(vec3(dir*5.0,t*0.35))*0.6+0.4*fbm(vec3(dir*13.0,t*0.5+4.0));
+ float reach=0.055+0.10*lick*lick*2.0+0.05*speak*uLevel;
+ float needle=pow(vnoise(vec3(dir*34.0,t*0.7)),3.0)*1.35;
+ float corona=step(0.97,r)*exp(-out_/reach*1.5)*(smoothstep(0.30,0.8,lick)*0.6+needle);
+ float spark=dust(vec3(dir*(r*1.0+0.0),t*0.02)*1.0-vec3(dir*t*0.012,0.0),30.0,0.22,px,t);
+ body+=corona*0.55+step(0.97,r)*spark*3.0*exp(-out_*8.0)*(0.3+lick);
+ // two or three slow filament arcs, thinking pulls them inward
+ float arcs=0.0;
+ for(int k=0;k<3;k++){ float fk=float(k);
+  float ar=mix(0.80-0.17*fk,0.52-0.13*fk,think)*(1.0+0.03*sin(t*0.7+fk*2.0));
+  float a0=t*(0.16+0.07*fk)*(k==1?-1.0:1.0)*(1.0+2.6*think)+fk*2.2+0.7;
+  float da=mod(ang-a0+3.14159,6.28318)-3.14159;
+  float span=mix(0.95,1.5,think);
+  float wob=0.05*sin(da*2.3+t*0.5+fk)+0.10*think*da/span;
+  float dist=abs(r-(ar+wob)); float w=0.010+0.006*think;
+  float env=smoothstep(span,0.0,abs(da)); 
+  arcs+=(exp(-dist*dist/(w*w))+0.22*exp(-dist/0.05))*env*env*(0.75-0.15*fk); }
+ arcs*=(0.55+1.0*think+0.25*listen); body+=arcs; heat+=arcs*0.35;
+ // working: one bright arc travels around the shell
+ if(work>0.001){ float da=mod(t*1.5-ang*-1.0+3.14159,6.28318); // tail behind the head
+  float tail=da/6.28318; float env=pow(1.0-tail,3.2);
+  float dist=(r-1.13); float w=0.014+0.008*env;
+  float a=exp(-dist*dist/(w*w))*env; float head=exp(-pow(length(vec2(dist,min(da,6.28318-da)*1.13))/0.040,2.0));
+  body+=work*(a*1.3+head*1.2+0.18*exp(-abs(dist)/0.05)*env); heat+=work*(a*0.7+head*1.4); }
+ // the core
+ float c1=exp(-r*r/0.012), c2=exp(-r*r/0.075), c3=exp(-r*r/0.32);
+ float coreGain=0.62+0.35*listen*uLevel+0.45*think+0.5*speak*(0.3+uLevel)+0.2*work;
+ body+=(c1*1.1+c2*0.46+c3*0.10)*coreGain; heat+=(c1*1.6+c2*0.28)*coreGain;
+ // halo around everything
+ float halo=exp(-max(d0-R*0.9,0.0)*5.2)*0.20*(1.0+0.6*listen*uLevel+0.5*speak*uLevel)*mix(0.25,1.0,smoothstep(0.55,1.0,r));
+ vec3 col=mix(deep,uAccent,smoothstep(0.0,0.55,body))*body+hot*heat+uAccent*halo;
+ col*=mix(1.0,0.42,stopped);
+ // offline: only the hollow rim is left
+ float hollow=exp(-pow((r-0.985)/0.012,2.0))*(0.55+0.45*rimn)+0.16*exp(-abs(r-0.985)/0.06);
+ col=mix(col,mix(uAccent,vec3(0.62),0.55)*hollow*0.62,off);
+ col*=1.0-smoothstep(mix(0.86,0.92,uIcon),mix(1.0,1.15,uIcon),d0);
+ col=1.0-exp(-col*1.35);
+ gl_FragColor=vec4(col+vec3(0.035,0.037,0.043)*(1.0-max(col.r,max(col.g,col.b))),1.0);
+}
+</script>
+<script>
+const icon = location.hash === '#icon', W = icon ? 1024 : 480;
+// name, listening/thinking/speaking/working, stopped/offline, level, accent
+const cyan = [0, 0.898, 1];
+const states = icon ? [['icon', [0, 0, 0, 0], [0, 0], 0, cyan]] : [
+  ['ready', [0, 0, 0, 0], [0, 0], 0, cyan], ['listening', [1, 0, 0, 0], [0, 0], 0.7, cyan],
+  ['thinking', [0, 1, 0, 0], [0, 0], 0, cyan], ['speaking', [0, 0, 1, 0], [0, 0], 0.7, cyan],
+  ['working', [0, 0, 0, 1], [0, 0], 0, cyan], ['stopped', [0, 0, 0, 0], [1, 0], 0, cyan],
+  ['offline', [0, 0, 0, 0], [0, 1], 0, cyan], ['violet', [0, 0, 0, 0], [0, 0], 0, [0.651, 0.42, 1]]];
+const out = document.getElementById('out'), cols = icon ? 1 : 4;
+out.width = W * cols; out.height = W * Math.ceil(states.length / cols);
+const flat = out.getContext('2d'), one = document.createElement('canvas');
+one.width = one.height = W;
+const gl = one.getContext('webgl', { preserveDrawingBuffer: true }), program = gl.createProgram();
+for (const [type, source] of [[gl.VERTEX_SHADER, 'attribute vec2 a;void main(){gl_Position=vec4(a,0,1);}'],
+                              [gl.FRAGMENT_SHADER, document.getElementById('orb').textContent]]) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, source); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) document.body.append(gl.getShaderInfoLog(s));
+  gl.attachShader(program, s);
+}
+gl.linkProgram(program); gl.useProgram(program);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const at = name => gl.getUniformLocation(program, name);
+states.forEach(([name, active, rest, level, accent], i) => {
+  gl.uniform2f(at('uSize'), W, W); gl.uniform1f(at('uTime'), 7.3); gl.uniform1f(at('uTurn'), 0.8);
+  gl.uniform1f(at('uLevel'), level); gl.uniform3fv(at('uAccent'), accent); gl.uniform1f(at('uIcon'), icon ? 1 : 0);
+  gl.uniform4fv(at('uA'), active); gl.uniform2fv(at('uB'), rest);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  flat.drawImage(one, (i % cols) * W, Math.floor(i / cols) * W);
+});
+</script>

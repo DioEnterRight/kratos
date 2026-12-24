@@ -21,6 +21,7 @@ mod connectors;
 mod custom_api;
 mod desktop;
 mod draw;
+mod input_gate;
 mod knowledge;
 mod phone;
 mod phone_gate;
@@ -350,6 +351,46 @@ pub(crate) fn is_probe_pending(out: &CapabilityOutcome) -> bool {
     out.needs_confirmation && out.data.get("probe").and_then(Value::as_bool) == Some(true)
 }
 
+/// The call a probed step wants confirmed, exactly as its own card would run
+/// it. A macro or skill pins here where it goes on, so confirming the step
+/// means running this call, never the step's first arguments again.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Ask {
+    pub id: String,
+    pub args: Value,
+    pub summary: String,
+    pub reason: String,
+}
+
+impl Ask {
+    /// What the pending outcome of `id` with `args` asks for.
+    pub(crate) fn of(out: &CapabilityOutcome, id: &str, args: &Value) -> Self {
+        let text = |key: &str| out.data.get(key).and_then(Value::as_str);
+        Self {
+            id: text("id").unwrap_or(id).to_string(),
+            args: out.data.get("args").unwrap_or(args).clone(),
+            summary: text("summary").unwrap_or(&out.summary).to_string(),
+            reason: text("reason").unwrap_or("").to_string(),
+        }
+    }
+
+    /// The probe-mode marker again, without asking the capability.
+    pub(crate) fn outcome(&self) -> CapabilityOutcome {
+        CapabilityOutcome {
+            ok: false,
+            summary: format!("Needs your confirmation: {}", self.summary),
+            data: json!({ "probe": true, "id": self.id, "args": self.args, "summary": self.summary, "reason": self.reason }),
+            needs_confirmation: true,
+        }
+    }
+
+    /// Run it after the owner's hold. A further held step inside it comes back
+    /// as the next question instead of filing a card of its own.
+    pub(crate) fn run(&self, e: &CapabilityEngine) -> CapabilityOutcome {
+        probe(|| e.invoke_confirmed(&self.id, &self.args))
+    }
+}
+
 impl CapabilityEngine {
     pub fn new(ctx: EngineContext) -> Self {
         let data_dir = kratos_core::config::user_data_dir();
@@ -367,7 +408,8 @@ impl CapabilityEngine {
             temp: knowledge::temp_dirs(),
             projects: knowledge::workspace_roots(&ctx.config, &ctx.config_path),
         };
-        let vault = Arc::new(connectors::EngineVault { secrets: ctx.secrets.clone(), hooks: ctx.hooks.clone() });
+        let vault =
+            Arc::new(connectors::EngineVault { secrets: ctx.secrets.clone(), hooks: ctx.hooks.clone(), bus: Some(ctx.bus.clone()) });
         let connectors = kratos_connectors::Hub::new(vault, &ctx.config.connectors);
         // Custom API connectors are read from disk lazily, on first use.
         connectors.set_custom_dir(custom_api::custom_dir(&data_dir));
@@ -495,12 +537,34 @@ impl CapabilityEngine {
         Some(self.file_confirmation(id, args, summary, reason))
     }
 
+    /// File the hold the safety gate asked for. What the gate found travels
+    /// with the call, so Autopilot decides on that and not on the card's words.
+    pub(crate) fn confirm_hold(
+        &self,
+        confirmed: bool,
+        id: &str,
+        args: &Value,
+        summary: String,
+        hold: kratos_core::gate::Hold,
+    ) -> Option<CapabilityOutcome> {
+        let mut args = args.clone();
+        if let Value::Object(map) = &mut args {
+            map.insert("risk".into(), json!(hold.risk));
+        }
+        if hold.always() {
+            self.confirm_always(confirmed, id, &args, summary, hold.reason)
+        } else {
+            self.confirm(confirmed, id, &args, summary, hold.reason)
+        }
+    }
+
     /// Autopilot's verdict ([`kratos_core::autopilot::decide`]) for one
     /// confirmation. A skipped hold is still shown in the feed; a hold that
     /// Autopilot keeps says why on the card.
     fn autopilot_approves(&self, id: &str, args: &Value, summary: &str, reason: &str) -> bool {
         use kratos_core::autopilot::{self, Decision};
-        let enabled = self.ctx.gate.autopilot();
+        // a page or mail this task just read may be what is asking
+        let enabled = self.ctx.gate.autopilot() && !self.ctx.gate.read_untrusted();
         // A probe only asks whether a step would need the hold, and a macro's
         // own pause card is judged step by step ([`Self::autopilot_approves_step`]).
         if !enabled || PROBE.with(Cell::get) || id == "macro_protocol" {
@@ -551,7 +615,13 @@ impl CapabilityEngine {
             };
         }
         let action = Action::Capability { id: id.to_string(), args: args.clone(), summary };
-        let view = self.ctx.gate.request_confirmation(action, reason);
+        let replaced = self.ctx.gate.pending_view();
+        let Some(view) = self.ctx.gate.request_confirmation(action, reason) else {
+            return CapabilityOutcome::error(kratos_core::firsthour::STOPPED);
+        };
+        if let Some(old) = replaced {
+            self.ctx.bus.feed(FeedKind::Safety, "Card replaced", format!("Nothing ran for: {}", old.summary), None, None);
+        }
         self.ctx.bus.confirm(Some(view.clone()));
         self.ctx.bus.feed(FeedKind::Safety, "Confirmation required", format!("{} — {}", view.summary, view.reason), None, None);
         CapabilityOutcome::pending(view)
@@ -578,7 +648,7 @@ impl CapabilityEngine {
         let args = normalize_args(args);
         // Calling off a shutdown is never an action to hold back: it works under a hard stop too.
         if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped && !desktop::cancels_power(id, &args) {
-            return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+            return CapabilityOutcome::error(kratos_core::firsthour::STOPPED);
         }
         // every call a phone's task makes, however it was phrased or whichever tool made it
         if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
@@ -664,6 +734,11 @@ impl CapabilityEngine {
                 needs_confirmation: false,
             },
         };
+        // a call that failed may still quote the page; one that waits for its card read nothing
+        let quotes = !out.ok && matches!(cap.id, "web_autopilot" | "browser_control");
+        if !out.needs_confirmation && (quotes || input_gate::reads_outside(cap.id, &args)) {
+            self.ctx.gate.note_untrusted();
+        }
         if captcha_check(cap.id, &args) && kratos_core::autopilot::captcha_in(&observed_text(&out)) {
             self.pause_for_captcha(&mut out);
         }
@@ -781,7 +856,7 @@ impl CapabilityEngine {
             "network_auditor" => security::network_auditor(self, &a),
             "network_scanner" => security::network_scanner(self, &a),
             "airspace_sentinel" => security::airspace(self, &a),
-            "sentry_protocol" => security::sentry(self, &a),
+            "sentry_protocol" => security::sentry(self, &a, confirmed),
             "biometric_sentinel" => security::biometric(self, &a),
             "background_monitor" => security::background(self, &a),
             "send_message" => web::send_message(self, &a, confirmed),
@@ -832,8 +907,10 @@ impl CapabilityEngine {
             } else {
                 format!("{address}, your {} timer is complete.", t.label)
             };
+            let text = kratos_core::firsthour::tidy_address(&text, &address);
             self.ctx.bus.toast(ToastLevel::Success, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Timer complete", text.clone(), Some(true), None);
+            self.ctx.bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });
             let _ = self.say(&text);
             said.push(text);
         }
@@ -842,14 +919,19 @@ impl CapabilityEngine {
 
     /// Announce reminders whose time has come.
     pub fn tick_reminders(&self) -> Vec<String> {
-        let due = self.ctx.memory.reminders_take_due(kratos_core::unix_secs()).unwrap_or_default();
+        let now = kratos_core::unix_secs();
+        let due = self.ctx.memory.reminders_take_due(now).unwrap_or_default();
         let address = self.address();
         let mut said = Vec::new();
         for r in due {
-            let text = format!("Reminder, {address}: {}.", r.text.trim_end_matches('.'));
+            let mut text = format!("Reminder, {address}: {}.", r.text.trim_end_matches('.'));
+            if now - r.due_at > crate::timeparse::LATE_SECS {
+                text.push_str(&format!(" It {}.", crate::timeparse::describe_due(r.due_at, now)));
+            }
+            let text = kratos_core::firsthour::tidy_address(&text, &address);
             self.ctx.bus.toast(ToastLevel::Warning, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Reminder", text.clone(), None, None);
-            self.ctx.bus.emit(kratos_core::KratosEvent::Summon);
+            self.ctx.bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });
             let _ = self.say(&text);
             said.push(text);
         }
@@ -859,6 +941,11 @@ impl CapabilityEngine {
     /// One Chronos observation: foreground context, focus streak, overdrive.
     pub fn tick_chronos(&self) -> Option<ActiveContext> {
         autonomy::chronos_tick(self)
+    }
+
+    /// Undo an overdrive power plan left on by a quit or a crash.
+    pub fn restore_power_plan(&self) {
+        autonomy::restore_power_plan(self)
     }
 
     /// Background watchdog sweep; emits proactive notes for outliers.
@@ -936,7 +1023,7 @@ impl CapabilityEngine {
         }
         bus.toast(ToastLevel::Warning, "CAPTCHA on screen — over to you.");
         bus.feed(FeedKind::Safety, "CAPTCHA", "Paused: I don't solve CAPTCHAs. Complete it, then tell me to continue.", None, None);
-        bus.emit(kratos_core::KratosEvent::Summon);
+        bus.emit(kratos_core::KratosEvent::Attention { text: "CAPTCHA on screen — over to you.".into() });
         let observed = std::mem::take(&mut out.data);
         out.data = json!({ "captcha": true, "paused": true, "observed": observed });
         out.summary = kratos_core::autopilot::CAPTCHA_PAUSE.to_string();
@@ -1073,6 +1160,40 @@ mod tests {
         // High-stakes: shell commands still need the local confirmation.
         let shell = e.invoke("system_command", &json!({"command": "echo hi"}));
         assert!(shell.needs_confirmation);
+    }
+
+    #[test]
+    fn autopilot_skips_nothing_right_after_reading_somebody_elses_text() {
+        use kratos_core::autopilot::{enter, Origin};
+        let (_d, e, _m) = super::test_support::mock_engine();
+        e.ctx.gate.set_autopilot(true);
+        let _voice = enter(Origin::Voice);
+        let forget = || {
+            let id = e.ctx.memory.remember("temporary note", "note", "test", 0.5).unwrap();
+            e.invoke("cerebro_memory", &json!({"op": "forget", "id": id}))
+        };
+        assert!(!forget().needs_confirmation);
+        e.ctx.gate.note_untrusted();
+        assert!(forget().needs_confirmation, "the page may be what is asking");
+        for (id, args, outside) in [
+            ("web_search", json!({"query": "x"}), true),
+            ("web_search", json!({"op": "open", "query": "x"}), false),
+            ("web_autopilot", json!({"op": "read"}), true),
+            ("connectors", json!({"op": "call", "tool": "x"}), true),
+            ("connectors", json!({"op": "list"}), false),
+            ("system_monitor", json!({}), false),
+        ] {
+            assert_eq!(super::input_gate::reads_outside(id, &args), outside, "{id} {args}");
+        }
+    }
+
+    #[test]
+    fn a_card_after_a_hard_stop_is_an_error_not_a_question() {
+        let (_d, e, _m) = super::test_support::mock_engine();
+        e.ctx.gate.hard_stop();
+        let out = e.file_confirmation("open_app", &json!({}), "Late".into(), "test".into());
+        assert!(!out.ok && !out.needs_confirmation && out.summary.contains("Hard stop"), "{}", out.summary);
+        assert_eq!(e.ctx.gate.mode(), kratos_core::SafetyMode::Stopped);
     }
 
     #[test]

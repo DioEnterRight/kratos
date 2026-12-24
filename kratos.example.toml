@@ -37,12 +37,17 @@ hotkey = "Alt+Space"
 startup = false
 # At sign-in (--startup): after ~8 s idle play the wake sequence and speak a short
 # morning briefing: time, weather, today, and yesterday's work from KRATOS's own memory,
-# activity log and recent files.
+# activity log and recent files (the last two only while activity_log is on, and never
+# sent to a model).
 startup_briefing = true
 # "Remember my activity": once a minute KRATOS notes the foreground app and window title
-# in Cerebro (this PC only, kept 7 days). Never uploaded; summarized into the briefing
-# prompt only when a briefing runs. false stops recording and deletes the log.
-activity_log = true
+# in Cerebro (this PC only, kept 7 days). Never uploaded: the briefing adds yesterday's
+# recap on this PC, no model sees it. false stops recording and deletes the log.
+activity_log = false
+# Mention project folders with uncommitted Git work in the spoken briefing.
+briefing_projects = false
+# Look for a newer version once a day (one request to GitHub, nothing about you is sent).
+update_check = true
 # Spoken/recognised language as a BCP-47 tag (e.g. "en-IN", "hi-IN"), or "auto".
 # Passed to Gemini Live as the language code when not "auto".
 language = "auto"
@@ -54,7 +59,7 @@ animations = true
 # Frame-rate cap while the HUD is animating (1..=240). Idle rate: [hud].idle_fps.
 max_fps = 144
 # How KRATOS addresses you ("sir", "ma'am", a name). Empty falls back to user_name.
-honorific = "sir"
+honorific = ""
 # Your name for briefings. Empty keeps it formal.
 user_name = ""
 # Show the boot briefing (time, weather, reminders, vitals) when the HUD opens.
@@ -167,7 +172,7 @@ onecore_voice = ""
 tts_rate = 1.05
 tts_pitch = 0.9
 # Hold-to-talk keys while voice_mode = "push_to_talk": hold to speak, release to send.
-ptt_hotkey = "Ctrl+Space"
+ptt_hotkey = "Ctrl+Alt+Space"
 # OpenAI-compatible speech endpoint for tts_provider = "openai_tts".
 tts_url = "https://api.openai.com/v1/audio/speech"
 # Voice name sent to tts_url.
@@ -287,8 +292,6 @@ overdrive_apps = [
     "blender.exe",
     "afterfx.exe",
     "premiere.exe",
-    "rustc.exe",
-    "cargo.exe",
     "unity.exe",
     "unrealeditor.exe",
 ]
@@ -326,7 +329,8 @@ frame_interval_ms = 66
 volume_step = 6
 
 [sentry]
-# Allow the camera motion sentry (`sentry_protocol arm`).
+# Standing permission for the camera motion sentry (`sentry_protocol arm`).
+# Without it, every arming needs the local confirmation.
 enabled = false
 # Camera index (0 = first camera).
 camera_index = 0
@@ -334,7 +338,7 @@ camera_index = 0
 motion_threshold = 0.08
 # Seconds between consecutive motion alerts.
 cooldown_secs = 45
-# Send a Telegram alert with a snapshot when motion is detected.
+# Also send alerts (movement with its picture, a blind camera) to your Telegram.
 alert_on_motion = false
 
 # ---------------------------------------------------------------------------
@@ -352,8 +356,9 @@ search_api_key_env = "BRAVE_SEARCH_API_KEY"
 youtube_home = "https://www.youtube.com"
 
 [weather]
-# City for Open-Meteo geocoding, or "auto" for an approximate location from your IP (ip-api.com).
-place = "auto"
+# City for Open-Meteo geocoding, or "auto" for an approximate location from your internet
+# address (ipwho.is). Empty: KRATOS looks nothing up and asks for a city.
+place = ""
 
 # ---------------------------------------------------------------------------
 # HUD window.
@@ -380,7 +385,7 @@ backdrop = "acrylic"
 parallax = true
 # Start in the sealed "SYSTEM LOCKED" vault state; the first wake (Alt+Space, a click on
 # the core or orb, any directive, or saying "unlock") plays the unlock sequence.
-lock_on_start = true
+lock_on_start = false
 # Re-seal the HUD after this many idle seconds (0 = never).
 relock_after_secs = 0
 # Ghost cursor: whenever KRATOS clicks, moves, drags, scrolls or types for you, a
@@ -425,9 +430,6 @@ auto_draw_secs = 6.0
 # how fast KRATOS moves the pointer and types: calm | normal | fast
 pace = "normal"
 
-# The particle orb overlay: an always-on-top orb of GPU particles that takes over
-# from the HUD while you work in other apps. Click it to open the HUD, right-click
-# for colours / listen / hide / quit, drag it anywhere (the position is remembered).
 # Rewind ("undo that"), receipts ("prove it") and the three second pointer trail
 # behind "this" and "there". Each can also be switched off by voice.
 [history]
@@ -435,6 +437,9 @@ rewind = true
 receipts = true
 pointer = true
 
+# The particle orb overlay: an always-on-top orb of GPU particles that takes over
+# from the HUD while you work in other apps. Click it to open the HUD, right-click
+# for colours / listen / hide / quit, drag it anywhere (the position is remembered).
 [orb]
 enabled = true
 # auto = shown while the HUD is not the foreground window | always | never.
@@ -449,7 +454,7 @@ particles = 12000
 corner = "bottom-right"
 # Apply the matching KRATOS cursor theme system-wide while KRATOS runs (your cursors are
 # restored when it exits; `kratos cursor restore` restores them manually).
-system_cursor = true
+system_cursor = false
 
 # ---------------------------------------------------------------------------
 # Workspace matrix presets: "coding mode", `workspace_matrix apply {name}`.
@@ -508,9 +513,9 @@ announce = "Gaming mode. Overdrive power plan is active."
 # Persona: how much KRATOS says.
 # ---------------------------------------------------------------------------
 [persona]
-# caveman = 12 words or fewer, facts first | brief = two short sentences | normal.
+# brief = one or two short sentences | caveman = 12 words or fewer, facts first | normal.
 # Spoken replies are always capped at two sentences; the HUD shows the full text.
-style = "caveman"
+style = "brief"
 # Owner instructions: free text KRATOS always follows, in text and voice, after its
 # safety rules (they can never override those or the HUD confirmations). Up to 4000
 # characters; not a secret. Edit it live in Settings › INSTRUCTIONS.

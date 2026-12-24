@@ -521,6 +521,7 @@ fn status_key(st: &HudState) -> u64 {
     st.halted_reason.hash(&mut h);
     st.prefs.hotkey.hash(&mut h);
     st.prefs.ptt.hash(&mut h);
+    st.info.settings.talk_hint.hash(&mut h);
     st.presence.issues.first().map(issue_line).hash(&mut h);
     st.presence.focus(st.now).and_then(|t| t.current().and_then(|i| t.steps.get(i))).map(|s| &s.label).hash(&mut h);
     h.finish()
@@ -1080,6 +1081,8 @@ fn status_text(state: &HudState) -> String {
     match state.mode {
         AssistantMode::Idle => match state.presence.issues.first() {
             Some(issue) => issue_line(issue),
+            // the runtime knows what is really listening; the HUD only shows it
+            None if !state.info.settings.talk_hint.is_empty() => state.info.settings.talk_hint.clone(),
             None if state.prefs.ptt.trim().is_empty() => "What can I do?".into(),
             None => format!("Hold {} and talk, or type.", state.prefs.ptt.trim()),
         },
@@ -1108,17 +1111,17 @@ fn centre_says_issue(st: &HudState) -> bool {
         && !st.presence.issues.is_empty()
 }
 
-/// Why everything stopped, in one sentence.
+/// Why everything stopped and the way out, in one line.
 fn stopped_line(reason: Option<&str>) -> String {
     let reason = reason.unwrap_or_default().to_ascii_lowercase();
     if reason.contains("esc") {
-        "You pressed Esc twice. Nothing is running.".into()
+        "You pressed Esc twice. Press Resume, or type resume.".into()
     } else if reason.contains("phone") {
-        "Stopped from your phone. Nothing is running.".into()
+        "Stopped from your phone. Press Resume, or type resume.".into()
     } else if reason.contains("stop pressed") {
-        "You pressed Stop. Nothing is running.".into()
+        "You pressed Stop. Press Resume, or type resume.".into()
     } else {
-        "Stopped. Nothing is running.".into()
+        "Stopped. Press Resume, or type resume.".into()
     }
 }
 
@@ -3046,7 +3049,12 @@ mod tests {
         use kratos_core::KratosEvent;
         let mut s = HudState::new(HudInfo::default(), Theme::ion(), true, AssistantMode::Idle);
         s.configure(Prefs { lock_on_start: false, ..Prefs::default() });
-        assert_eq!(status_line(&s), "Hold Ctrl+Space and talk, or type.");
+        assert_eq!(status_line(&s), "Hold Ctrl+Alt+Space and talk, or type.");
+        let key = status_key(&s);
+        s.info.settings.talk_hint = "Type what you need, or type “fix voice”.".into();
+        assert_eq!(status_line(&s), "Type what you need, or type “fix voice”.", "no talk key while voice is blocked");
+        assert_ne!(status_key(&s), key, "the memo sees what is listening");
+        s.info.settings.talk_hint.clear();
         let key = status_key(&s);
         s.apply(KratosEvent::Health { issues: vec![Issue::Offline] });
         assert_eq!(status_line(&s), "No internet. Apps, files and timers still work.");
@@ -3054,14 +3062,14 @@ mod tests {
         s.apply(KratosEvent::Health { issues: Vec::new() });
         let key = status_key(&s);
         s.autopilot = true;
-        assert_eq!(status_line(&s), "Autopilot on · Hold Ctrl+Space and talk, or type.");
+        assert_eq!(status_line(&s), "Autopilot on · Hold Ctrl+Alt+Space and talk, or type.");
         assert_ne!(status_key(&s), key, "the memo sees Autopilot change");
         s.autopilot = false;
         s.lock();
         assert_eq!(status_line(&s), "Locked. Press Alt+Space or click the core.");
         s.apply(KratosEvent::Halted { reason: "Double Esc".into() });
         s.autopilot = true;
-        assert_eq!(status_line(&s), "You pressed Esc twice. Nothing is running.", "a stop is not dressed as Autopilot");
+        assert_eq!(status_line(&s), "You pressed Esc twice. Press Resume, or type resume.", "a stop is not dressed as Autopilot");
     }
 
     #[test]

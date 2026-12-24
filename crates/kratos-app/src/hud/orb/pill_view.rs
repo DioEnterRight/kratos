@@ -17,7 +17,9 @@ const GAP: f32 = 8.0;
 const EYE_W: f32 = 14.0;
 /// Widest text column.
 const MAX_TEXT: f32 = 264.0;
-const MAX_LINES: usize = 2;
+const MAX_LINES: usize = 3;
+/// How the label of a pending approval starts.
+pub const HOLD: &str = "Hold: ";
 /// Room the shadow needs around the capsule.
 pub const SHADOW: f32 = 14.0;
 
@@ -47,6 +49,11 @@ impl Capsule {
                 (title, detail.map(str::to_string), pill.state)
             }
             None => match caption {
+                // more than a title holds: a headline and the whole text below it
+                Some(c) if c.chars().count() > super::panel::CAPTION_CHARS + HOLD.len() => match c.strip_prefix(HOLD) {
+                    Some(what) => ("Hold to approve".to_string(), Some(what.to_string()), pill.state),
+                    None => ("KRATOS".to_string(), Some(c.to_string()), pill.state),
+                },
                 Some(c) => (c.to_string(), None, pill.state),
                 None if hovered => ("Ready".to_string(), None, pill.state),
                 None => return None,
@@ -221,10 +228,15 @@ mod tests {
         assert_eq!((c.title.as_str(), c.detail), ("Working · Opening Chrome", None));
         let c = Capsule::compose(&pill(PillState::Idle, None), Some("Chrome is open."), false).expect("shown");
         assert_eq!((c.title.as_str(), c.detail), ("Chrome is open.", None));
+        let long = "Delete the folder Reports 2019 to 2024 from the shared drive";
+        let c = Capsule::compose(&pill(PillState::Idle, None), Some(&format!("{HOLD}{long}")), false).expect("shown");
+        assert_eq!((c.title.as_str(), c.detail.as_deref()), ("Hold to approve", Some(long)));
+        let c = Capsule::compose(&pill(PillState::Idle, None), Some(long), false).expect("shown");
+        assert_eq!((c.title.as_str(), c.detail.as_deref()), ("KRATOS", Some(long)));
     }
 
     #[test]
-    fn long_text_wraps_to_two_lines_and_stays_bounded() {
+    fn long_text_wraps_and_stays_bounded() {
         let painter = Painter::new();
         let capsule = Capsule {
             title: "Working · Moving every photo from the Downloads folder to the yearly album".into(),

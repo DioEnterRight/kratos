@@ -49,6 +49,8 @@ pub use confirm::OrbPending;
 #[cfg(target_os = "windows")]
 pub use overlay::window_icons;
 pub use overlay::OrbOverlay;
+#[cfg(target_os = "windows")]
+pub use overlay::ORB_WINDOW_CLASS;
 #[allow(unused_imports)] // contract: the wings layer fills these in
 pub use pill::{PillInfo, PillState};
 // the wake sequence (hud::wakefx) opens its windows the same way the orb does
@@ -140,6 +142,8 @@ pub struct OrbPanelInfo {
     pub status: Option<String>,
     /// What the user is saying right now (live partial), shown under the orb while listening.
     pub user: Option<String>,
+    /// Something KRATOS said by itself that the owner has not seen yet: stays until read.
+    pub notice: Option<String>,
     /// The confirmation waiting for the local user (hold the orb to approve it).
     pub pending: Option<OrbPending>,
 }
@@ -215,7 +219,7 @@ mod tests {
         assert_eq!(s.color, kratos_core::config::parse_hex_color(&cfg.orb.color).unwrap());
         assert_eq!((s.size, s.particles), (DEFAULT_SIZE, 12_000), "the old 176 default reads as the compact orb");
         assert_eq!(s.corner, "bottom-right");
-        assert!(s.system_cursor);
+        assert!(!s.system_cursor, "Windows' pointer is the owner's until they ask");
         assert!(s.data_dir.ends_with("Kratos") || s.data_dir.ends_with("kratos"));
         cfg.orb.color = "nonsense".into();
         cfg.orb.particles = 10;

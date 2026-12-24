@@ -24,17 +24,18 @@
 //!   and to verify actions without asking a model.
 
 use kratos_actions::uia::{
-    control_type_for_role, pat, role_from_control_type, ActReply, ElementRequest, Probe, RawElement, RawTree, SnapshotRequest, UiAction,
-    UiEvents, UiTarget, UiWindow, MAX_RAW_ELEMENTS,
+    compare_value, control_type_for_role, pat, role_from_control_type, ActReply, ElementRequest, Probe, RawElement, RawTree,
+    SnapshotRequest, UiAction, UiEvents, UiTarget, UiWindow, MAX_RAW_ELEMENTS, NO_ANSWER, SHOWN_VALUE_CHARS,
 };
+use kratos_core::gate::Control;
 use kratos_core::{KratosError, Result};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -66,10 +67,10 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(2500);
 const ACT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Deadline for one probe.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Deadline for asking a slow app once more what is under the pointer.
+const SECOND_TIMEOUT: Duration = Duration::from_millis(1200);
 /// UIA's own cross-process timeouts (ms).
 const UIA_TIMEOUT_MS: u32 = 1500;
-/// Longest value text read back per element.
-const MAX_VALUE_CHARS: usize = 200;
 /// Object hooks are dropped after this long without a UIA call.
 const HOOK_IDLE: Duration = Duration::from_secs(120);
 
@@ -292,7 +293,9 @@ fn foreign_window(hwnd: i64) -> Result<u32> {
         return Err(KratosError::Denied("that window has closed; take a new ui_snapshot".into()));
     }
     let pid = pid_of(hwnd as isize);
-    if pid == own {
+    // `kratos mcp` and the command line are processes of their own, but the HUD is no less ours
+    let class = super::windows_mgmt::window_class(hwnd as isize as _);
+    if pid == own || class == crate::platform::HUD_WINDOW_CLASS || class == crate::hud::orb::ORB_WINDOW_CLASS {
         return Err(KratosError::Denied("KRATOS does not operate its own windows through UI Automation".into()));
     }
     Ok(pid)
@@ -306,9 +309,17 @@ type Reply<T> = Sender<Result<T>>;
 
 enum Job {
     Snapshot(SnapshotRequest, UiWindow, Reply<RawTree>),
-    Act(ElementRequest, Reply<ActReply>),
+    Act(ElementRequest, Arc<AtomicU8>, Reply<ActReply>),
     Probe(ElementRequest, Reply<Probe>),
+    /// The control at a point, or the one with the keyboard.
+    ControlAt(Option<(i32, i32)>, Reply<Control>),
 }
+
+/// How far an [`Job::Act`] got. The caller that gives up waiting takes a job
+/// that has not started yet back; one that is under way cannot be.
+const QUEUED: u8 = 0;
+const ACTING: u8 = 1;
+const TAKEN_BACK: u8 = 2;
 
 static WORKER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 
@@ -392,6 +403,7 @@ struct Props {
     password: bool,
     process_id: u32,
     patterns: u16,
+    /// All of it; replies carry the start only.
     value: Option<String>,
     read_only: bool,
     toggle: Option<i32>,
@@ -446,9 +458,7 @@ fn read_props(el: &IUIAutomationElement) -> Props {
         }
     }
     let value = (patterns & pat::VALUE != 0 && !password)
-        .then(|| {
-            cached_value(el, UIA_ValueValuePropertyId).and_then(|v| BSTR::try_from(&v).ok()).map(|b| clip(b.to_string(), MAX_VALUE_CHARS))
-        })
+        .then(|| cached_value(el, UIA_ValueValuePropertyId).and_then(|v| BSTR::try_from(&v).ok()).map(|b| b.to_string()))
         .flatten();
     let read_only = patterns & pat::VALUE != 0 && cached_bool(el, UIA_ValueIsReadOnlyPropertyId);
     let toggle = (patterns & pat::TOGGLE != 0).then(|| cached_i32(el, UIA_ToggleToggleStatePropertyId)).flatten();
@@ -549,7 +559,7 @@ impl Worker {
                 focusable: p.focusable,
                 password: p.password,
                 patterns: p.patterns,
-                value: p.value,
+                value: p.value.map(|v| clip(v, SHOWN_VALUE_CHARS)),
                 toggle: p.toggle,
                 expanded: p.expanded,
                 selected: p.selected,
@@ -606,13 +616,84 @@ impl Worker {
             cond = self.uia.CreateAndCondition(&cond, &key)?;
             let root = self.uia.ElementFromHandle(hwnd(req.hwnd))?;
             let found = root.FindAll(TreeScope_Descendants, &cond)?;
+            // the n-th match or none: the last one of a shorter list is another row
             let n = found.Length()?;
-            if n <= 0 {
+            let ordinal = i32::try_from(loc.ordinal).unwrap_or(i32::MAX);
+            if ordinal >= n {
                 return Ok(None);
             }
-            let pick = (loc.ordinal as i32).min(n - 1);
-            found.GetElement(pick).map(Some)
+            found.GetElement(ordinal).map(Some)
         }
+    }
+
+    fn parent(&self, el: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+        // SAFETY: one navigation step on this MTA thread; the root has no parent.
+        unsafe { self.uia.ControlViewWalker().and_then(|w| w.GetParentElementBuildCache(el, &self.one)) }.ok()
+    }
+
+    /// Name of the list row or table line an element stands in.
+    fn row_of(&self, el: &IUIAutomationElement) -> String {
+        let mut at = self.parent(el);
+        for _ in 0..5 {
+            let Some(up) = at else { break };
+            let p = read_props(&up);
+            if matches!(p.role, "listitem" | "dataitem" | "treeitem") && !p.name.trim().is_empty() {
+                return clip(p.name, SHOWN_VALUE_CHARS);
+            }
+            at = self.parent(&up);
+        }
+        String::new()
+    }
+
+    /// Something inside `el` has the keyboard (an editor's text area, a combo box's field).
+    fn holds_focus(&self, el: &IUIAutomationElement) -> bool {
+        // SAFETY: COM calls on this MTA thread.
+        let mut at = unsafe { self.uia.GetFocusedElementBuildCache(&self.one) }.ok();
+        for _ in 0..7 {
+            let Some(up) = at else { return false };
+            // SAFETY: as above.
+            if unsafe { self.uia.CompareElements(&up, el) }.is_ok_and(|same| same.as_bool()) {
+                return true;
+            }
+            at = self.parent(&up);
+        }
+        false
+    }
+
+    /// The control a click or key would press. The text inside a button
+    /// counts as that button, a column of a file list as its row. An app that
+    /// does not answer is an error, never a blank spot.
+    fn control_at(&self, point: Option<(i32, i32)>) -> Result<Control> {
+        // SAFETY: COM calls on this MTA thread.
+        let hit = unsafe {
+            match point {
+                Some((x, y)) => self.uia.ElementFromPointBuildCache(POINT { x, y }, &self.one),
+                None => self.uia.GetFocusedElementBuildCache(&self.one),
+            }
+        };
+        let hit = hit.map_err(backend)?;
+        let own = read_props(&hit);
+        // SAFETY: one property read; only the field with the keyboard is asked.
+        let multiline = own.role == "edit"
+            && point.is_none()
+            && unsafe { hit.CurrentAriaProperties() }.is_ok_and(|p| p.to_string().contains("multiline=true"));
+        // Explorer's columns are fields called "Name" with ids like System.ItemNameDisplay
+        let column = own.role == "edit" && own.automation_id.starts_with("System.");
+        let mut found = Control { name: own.name, role: own.role.to_string(), value: own.value, multiline };
+        if column || matches!(own.role, "text" | "image" | "group" | "custom" | "pane") {
+            let mut at = self.parent(&hit);
+            for _ in 0..4 {
+                let Some(up) = at else { break };
+                let p = read_props(&up);
+                if matches!(p.role, "button" | "splitbutton" | "link" | "menuitem" | "listitem" | "dataitem" | "checkbox" | "tabitem") {
+                    let name = if p.name.trim().is_empty() { found.name.clone() } else { p.name };
+                    found = Control { name, role: p.role.to_string(), ..Control::default() };
+                    break;
+                }
+                at = self.parent(&up);
+            }
+        }
+        Ok(found)
     }
 
     fn resolve(&mut self, req: &ElementRequest) -> Result<Option<IUIAutomationElement>> {
@@ -667,15 +748,23 @@ impl Worker {
             Ok(r) => r,
             Err(_) => return Ok(Probe { exists: false, events: events(), ..Probe::default() }),
         };
+        let pressed = matches!(p.role, "button" | "splitbutton" | "link" | "menuitem" | "checkbox" | "radio" | "image");
+        let row = if req.context && pressed { self.row_of(&el) } else { String::new() };
+        let focused = p.focused || (req.context && !pressed && self.holds_focus(&el));
+        // compared here, where the whole value is; only its start travels
+        let compared = req.expect.as_deref().and_then(|want| p.value.as_deref().map(|value| compare_value(want, value)));
         Ok(Probe {
             exists: true,
             name: p.name,
             role: p.role.to_string(),
             enabled: p.enabled,
-            focused: p.focused,
+            focused,
             password: p.password,
             patterns: p.patterns,
-            value: p.value,
+            value: p.value.map(|v| clip(v, SHOWN_VALUE_CHARS)),
+            value_is: compared.map(|c| c.0),
+            value_has: compared.map(|c| c.1),
+            row,
             toggle: p.toggle,
             expanded: p.expanded,
             selected: p.selected,
@@ -685,9 +774,12 @@ impl Worker {
         })
     }
 
-    fn act(&mut self, req: &ElementRequest) -> Result<ActReply> {
+    fn act(&mut self, req: &ElementRequest, phase: &AtomicU8) -> Result<ActReply> {
         let el = self.resolve(req)?.ok_or_else(|| KratosError::Denied("the element is gone; take a new ui_snapshot".into()))?;
         let (el, p) = self.refreshed(&el)?;
+        if phase.compare_exchange(QUEUED, ACTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Err(KratosError::Denied("the caller gave up waiting; nothing was pressed".into()));
+        }
         let action = req.action.unwrap_or(UiAction::Click);
         let rect = p.rect;
         let done = |method: &str| Ok(ActReply { performed: true, method: method.into(), rect });
@@ -838,10 +930,13 @@ fn worker_main(rx: mpsc::Receiver<Job>) {
                     Job::Snapshot(_, _, tx) => {
                         let _ = tx.send(Err(err()));
                     }
-                    Job::Act(_, tx) => {
+                    Job::Act(_, _, tx) => {
                         let _ = tx.send(Err(err()));
                     }
                     Job::Probe(_, tx) => {
+                        let _ = tx.send(Err(err()));
+                    }
+                    Job::ControlAt(_, tx) => {
                         let _ = tx.send(Err(err()));
                     }
                 }
@@ -852,8 +947,11 @@ fn worker_main(rx: mpsc::Receiver<Job>) {
             Job::Snapshot(req, window, tx) => {
                 let _ = tx.send(w.snapshot(&req, window));
             }
-            Job::Act(req, tx) => {
-                let _ = tx.send(w.act(&req));
+            Job::Act(req, phase, tx) => {
+                let _ = tx.send(w.act(&req, &phase));
+            }
+            Job::ControlAt(point, tx) => {
+                let _ = tx.send(w.control_at(point));
             }
             Job::Probe(req, tx) => {
                 let _ = tx.send(w.probe(&req));
@@ -944,18 +1042,34 @@ pub fn ui_snapshot(arg: &Value) -> Result<Value> {
 
 /// `ui_act`: perform an action through a control pattern (or name the fallback).
 pub fn ui_act(arg: &Value) -> Result<Value> {
+    super::input::check()?;
     let req: ElementRequest = parse(arg)?;
     foreign_window(req.hwnd)?;
-    match call(ACT_TIMEOUT, |tx| Job::Act(req, tx)) {
+    let phase = Arc::new(AtomicU8::new(QUEUED));
+    let job_phase = Arc::clone(&phase);
+    match call(ACT_TIMEOUT, |tx| Job::Act(req, job_phase, tx)) {
         Ok(reply) => to_json(&reply),
-        // A synchronous provider (a button that opens a modal dialog) can hold
-        // Invoke past the deadline after the action already happened; the
-        // engine's verification decides what really took place.
-        Err(KratosError::Backend(msg)) if msg.contains("did not answer") => {
-            to_json(&ActReply { performed: true, method: "pattern (app still busy)".into(), rect: [0; 4] })
-        }
+        Err(KratosError::Backend(msg)) if msg.contains("did not answer") => match gave_up(&phase) {
+            Some(reply) => to_json(&reply),
+            None => Err(KratosError::Backend("the app is not responding; nothing was pressed".into())),
+        },
         Err(e) => Err(e),
     }
+}
+
+/// The app did not answer in time. A job still waiting is taken back, so it
+/// can never press later (`None`). A synchronous provider (a button that opens
+/// a modal dialog) can hold Invoke past the deadline after the action already
+/// happened; the engine's verification decides what really took place.
+fn gave_up(phase: &AtomicU8) -> Option<ActReply> {
+    let waiting = phase.compare_exchange(QUEUED, TAKEN_BACK, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+    (!waiting).then(|| ActReply { performed: true, method: NO_ANSWER.into(), rect: [0; 4] })
+}
+
+/// The control at `point`, or the one that has the keyboard. `patient`: the
+/// app did not answer the first time.
+pub(super) fn control_at(point: Option<(i32, i32)>, patient: bool) -> Result<Control> {
+    call(if patient { SECOND_TIMEOUT } else { PROBE_TIMEOUT }, |tx| Job::ControlAt(point, tx))
 }
 
 /// `ui_probe`: live state of one element plus the counters.
@@ -979,9 +1093,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_job_that_had_not_started_never_presses_later() {
+        let waiting = AtomicU8::new(QUEUED);
+        assert!(gave_up(&waiting).is_none());
+        assert!(waiting.compare_exchange(QUEUED, ACTING, Ordering::SeqCst, Ordering::SeqCst).is_err(), "the worker finds it taken back");
+        let acting = AtomicU8::new(ACTING);
+        assert_eq!(gave_up(&acting).map(|r| r.method).as_deref(), Some(NO_ANSWER));
+    }
+
+    #[test]
     fn rects_and_clips_are_well_formed() {
         assert_eq!(rect_of(RECT { left: 10, top: 20, right: 30, bottom: 25 }), [10, 20, 20, 5]);
         assert_eq!(rect_of(RECT { left: 10, top: 20, right: 5, bottom: 10 }), [10, 20, 0, 0]);
         assert_eq!(clip("abcdef".into(), 3), "abc");
+    }
+
+    #[test]
+    fn work_in_other_windows_asks_the_brakes_first() {
+        use super::super::{sense, windows_mgmt};
+        let gate = std::sync::Arc::new(kratos_core::SafetyGate::default());
+        let epoch = gate.begin_run().expect("a run starts");
+        let _fence = kratos_core::fence::arm(&gate, epoch);
+        assert!(gate.on_physical_activity(), "the user takes over");
+        let nowhere = serde_json::json!({});
+        let refused = [
+            ui_act(&nowhere).map(|_| ()),
+            windows_mgmt::control("no such window 7f3a", "focus", None).map(|_| ()),
+            windows_mgmt::tile_all("no such layout").map(|_| ()),
+            sense::place_window(&nowhere).map(|_| ()),
+        ];
+        for (i, r) in refused.into_iter().enumerate() {
+            let why = r.expect_err("nothing may go on").to_string();
+            assert!(why.contains("took over"), "{i}: {why}");
+        }
     }
 }

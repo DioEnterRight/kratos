@@ -77,12 +77,12 @@ impl Transport for HttpTransport {
     fn send(&self, msg: &Value) -> CResult<()> {
         let body = msg.to_string();
         for attempt in 0..2 {
-            let resp = self
-                .build(reqwest::Method::POST)
-                .header("Content-Type", "application/json")
-                .body(body.clone())
-                .send()
-                .map_err(|e| ConnError::Transport(format!("MCP server unreachable: {e}")))?;
+            // the bearer may have spent a while on a refresh
+            let req = self.build(reqwest::Method::POST).header("Content-Type", "application/json").body(body.clone());
+            if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+                crate::cancel::begin_write()?;
+            }
+            let resp = req.send().map_err(|e| ConnError::Transport(format!("MCP server unreachable: {e}")))?;
             if let Some(sid) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
                 if let Ok(mut s) = self.session.lock() {
                     *s = Some(sid.to_string());

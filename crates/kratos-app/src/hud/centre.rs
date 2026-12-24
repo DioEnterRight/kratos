@@ -243,9 +243,9 @@ pub(super) fn bar(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput
         let text = if st.drop_hover {
             "Drop to add the file".to_string()
         } else if st.sealed {
-            "Say “unlock”".to_string()
+            kratos_core::firsthour::sealed_hint(&super::hotkey_label(&st.prefs.hotkey))
         } else {
-            "Ask or type".to_string()
+            "Type what you need, or paste a key".to_string()
         };
         let fitted = ink.fit(&text, &ph, tw);
         ink.put(&fitted, tx, f.cy() - ink.lh(&ph) * 0.5, &ph);

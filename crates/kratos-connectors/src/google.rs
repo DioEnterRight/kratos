@@ -556,14 +556,17 @@ impl Api {
     }
 
     fn get(&self, url: &str, query: &[(&str, String)]) -> CResult<Value> {
+        crate::cancel::check()?;
         self.send(self.http.get(url).query(query))?.json().map_err(|e| ConnError::Protocol(e.to_string()))
     }
 
     fn post(&self, url: &str, body: &Value) -> CResult<Value> {
+        crate::cancel::begin_write()?;
         self.send(self.http.post(url).json(body))?.json().map_err(|e| ConnError::Protocol(e.to_string()))
     }
 
     fn text(&self, url: &str, query: &[(&str, String)]) -> CResult<(String, bool)> {
+        crate::cancel::check()?;
         let resp = self.send(self.http.get(url).query(query))?;
         let mut bytes = resp.bytes().map_err(|e| ConnError::Transport(e.to_string()))?.to_vec();
         let truncated = bytes.len() > MAX_READ_BYTES;
@@ -584,7 +587,7 @@ impl Google {
 
     fn api(&self, host: &Arc<dyn ConnectorHost>) -> CResult<Api> {
         let bearer = VaultBearer::new(host.clone(), token_secret_name("google"))?;
-        let token = bearer.access_token().ok_or_else(|| ConnError::NotConfigured("sign in to Google in Settings › Connectors".into()))?;
+        let token = bearer.token_for("Google")?;
         Ok(Api { http: crate::http_client(Duration::from_secs(30))?, token })
     }
 
@@ -732,7 +735,7 @@ impl Builtin for Google {
             },
             BuiltinTool {
                 name: "drive_read",
-                description: "Read a Drive file's text by id (Docs as text, Sheets as CSV, text files as is; first 64 KB).",
+                description: "Read a Drive file's text by id (Docs as text, Sheets as CSV, text files as is; first 64 KB). A long text comes in pages; the result says how to get the next one.",
                 schema: obj(json!({ "id": {"type": "string"} }), &["id"]),
                 write: false,
             },
@@ -774,7 +777,7 @@ impl Builtin for Google {
 
     fn sign_in(&self, host: &Arc<dyn ConnectorHost>) -> CResult<String> {
         let client = self.client(host.as_ref())?;
-        let http = crate::http_client(Duration::from_secs(20))?;
+        let http = crate::http_client_direct(Duration::from_secs(20))?;
         let scopes: Vec<String> = SCOPES.iter().map(|s| s.to_string()).collect();
         let tokens = oauth::run_flow(
             host.as_ref(),

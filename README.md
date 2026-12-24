@@ -1,6 +1,41 @@
 # KRATOS
 
-KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written entirely in Rust and shipped as a single `kratos.exe`. One process holds:
+KRATOS is an assistant for Windows 11 that looks after your PC. Ask it out loud or type, and it works your PC for you: it opens apps, clicks and types in them, finds files, sets reminders and checks the system. It is one native program written in Rust.
+
+**[Download for Windows 11](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe)** · x64 · free, no KRATOS account, no administrator prompt · [what changed](CHANGELOG.md)
+
+**What it can do now**
+
+- **At once, without a key:** open, close and arrange apps, find files, change volume and brightness, set timers and reminders, run routines ("every morning at 9 open GitHub") and check the system. Speech uses the recognizer built into Windows.
+- **With a free Gemini key, or a model on your own PC:** open questions and longer tasks done step by step. The Gemini key also adds natural two-way voice.
+- **With your own accounts:** Gmail, Google Calendar, Drive, GitHub, Spotify, Home Assistant, Telegram and any MCP server.
+- **You stay in charge:** press `Esc` twice to stop everything, or move the mouse to take over. Risky steps such as deleting, sending, paying, installing or running a command wait until you hold to approve. Autopilot, if you switch it on, skips some of those holds, but never for payments, permanent deletion, or sending and changing things in your name online.
+
+**Install.** Run [`kratos-setup.exe`](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe). It needs no administrator rights. Windows may warn you, because the file is not code-signed: [check it first](#check-the-file-first-optional). If no release is listed yet, [build it from source](#13-build-from-source).
+
+**First steps**
+
+1. Open KRATOS from the Start menu. It introduces itself and says what works right away. `Alt+Space` brings it back at any time.
+2. Type `volume 30` or `set a timer for 10 minutes`. Both work without a key.
+3. Hold `Ctrl+Alt+Space` and talk; let go to send. If Windows is keeping speech from working, type `fix voice`.
+4. For conversation, type `free key`, or see [Add your Gemini key](#add-your-gemini-key).
+
+**Privacy in plain words**
+
+- Memory, reminders, settings and logs are kept on your PC. Keys are encrypted by Windows. The KRATOS project runs no server and collects nothing.
+- **Weather:** nothing is looked up until you set a city; then the city goes to Open-Meteo. With `[weather] place = "auto"` your rough location is found from your internet address (ipwho.is).
+- **Speech without a key** uses Windows' *Online speech recognition* if you turn it on, so Microsoft processes it.
+- **With a cloud model**, that provider (Google, with a Gemini key) receives what you say and type, the title of the window in front, what KRATOS remembers about you, and whatever it needs for the task, such as text read from a window or the screen when you ask it to look. On the free plan [Google may use it to improve its products](https://ai.google.dev/gemini-api/terms).
+- **Remember my activity** is off until you turn it on. It notes the app and window title in front once a minute, for 7 days, on this PC, and never uploads them.
+- **The morning briefing** at sign-in is off until you turn on *Start with Windows*. A model sees only the time, the weather and today's agenda; yesterday's recap is added on your PC.
+- **Updates:** one request a day to GitHub looks for a new version (`[general] update_check`).
+- Searches, websites and connected accounts are contacted when you or a routine use them.
+
+An installation from before these defaults keeps the ones it had.
+
+## Under the hood
+
+One process, shipped as a single `kratos.exe`, holds:
 
 - a native `wgpu` HUD (Stark-holographic reactor, Liquid Glass panels, command bar, live action feed, hold-to-confirm cards),
 - a tool-calling **brain** that chains local and cloud models and always ends with an offline intent engine,
@@ -11,9 +46,7 @@ KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written e
 - an **MCP server** so other AI clients can use the same capabilities,
 - hardware-gated **safety brakes**: `Esc Esc` hard stop, physical-takeover pause, local press-and-hold confirmations.
 
-No Electron, no WebView, no Python or Node in the product.
-
-What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+No Electron, no WebView, no Python or Node in the product. Developers: start with [docs/HANDOVER.md](docs/HANDOVER.md).
 
 > `preview/` is a browser design showcase only. It never touches your desktop, microphone, network or files. The product is the `kratos` binary built from `crates/`.
 
@@ -39,15 +72,15 @@ What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 ## 1. Download and install
 
-Windows 11 x64. Get the files from the latest release on the repository's **Releases** page.
-
-Run `kratos-setup.exe`. It installs for your user only, with no administrator prompt, and upgrades an existing installation in place. Uninstall it from Settings > Apps; your data in `%APPDATA%\Kratos` is kept unless you choose to delete it (a silent uninstall deletes it only with `/DELETEDATA`). Files you deleted with KRATOS are never lost that way: they move from its trash to a folder on your desktop.
+Windows 11 x64. Download [`kratos-setup.exe`](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe) (all files: [latest release](https://github.com/DioEnterRight/kratos/releases/latest)) and run it. It installs for your user only, with no administrator prompt, and upgrades an existing installation in place. Uninstall it from Settings > Apps; your data in `%APPDATA%\Kratos` is kept unless you choose to delete it (a silent uninstall deletes it only with `/DELETEDATA`). Files you deleted with KRATOS are never lost that way: they move from its trash to a folder on your desktop.
 
 Prefer no installer? Download `kratos.exe` and `kratos.com` into one folder.
 
-### Verify your download
+**Windows may show "Windows protected your PC".** KRATOS is not code-signed yet, so SmartScreen does not know it. Choose **More info**, then **Run anyway**.
 
-The Windows files are **not code-signed**, so SmartScreen may show "Windows protected your PC" the first time. Check the file before you run it:
+### Check the file first (optional)
+
+To be sure the file is the one this repository built:
 
 ```powershell
 # 1. The hash must match the line for this file in SHA256SUMS
@@ -57,7 +90,7 @@ The Windows files are **not code-signed**, so SmartScreen may show "Windows prot
 gh attestation verify .\kratos-setup.exe -R DioEnterRight/kratos
 ```
 
-If both checks pass, choose **More info > Run anyway**. If either fails, delete the file.
+If a check fails, delete the file and download it again from the link above.
 
 The phone packages each have their own checksum file (`kratos-android.apk.sha256`, `kratos-ios-unsigned.ipa.sha256`).
 
@@ -67,7 +100,7 @@ To build it yourself instead, see [Build from source](#13-build-from-source).
 
 1. Install with `kratos-setup.exe` (or keep `kratos.exe` and `kratos.com` together in one folder).
 2. **Open KRATOS** from the Start menu (or double-click `kratos.exe`). The HUD opens with no console window on every Windows version; there is no subcommand to remember. In a terminal, type `kratos <command>` (resolved to `kratos.com`) for the CLI.
-3. KRATOS greets you with a boot briefing (time, weather, open reminders, system vitals) in the HUD and speaks it aloud (`[general].greet_on_start`, `speak_on_start`).
+3. KRATOS introduces itself, says what it can do right away and offers the one free next step, a Gemini key. From the second start it greets you with a short briefing (time, open reminders, the state of the PC, and the weather once you set a city), on screen and aloud (`[general].greet_on_start`, `speak_on_start`).
 
 From PowerShell the same exe is a CLI. Subcommands attach to your terminal and print normally:
 
@@ -84,7 +117,8 @@ Running `.\kratos.exe` with no arguments from a terminal also opens the HUD, but
 
 A free Gemini key turns on Gemini Live (natural two-way voice) and the Gemini brain. Get one at **aistudio.google.com/apikey**, then either:
 
-- **In the HUD:** click the **gear** in the command bar (or type `settings`), paste the key into **GEMINI API KEY** with `Ctrl+V`, press **SAVE**. It takes effect immediately — no restart.
+- **In the command line of the HUD:** type `free key` to open the page, copy the key and paste it there. KRATOS checks it with Google at once, says plainly if Google refuses it, and never sends the line to a model.
+- **In Settings:** click the **gear** in the command bar (or type `settings`), paste the key into **GEMINI API KEY** with `Ctrl+V`, press **SAVE**. It is checked the same way and takes effect immediately.
 - **In PowerShell:** `kratos secret set GEMINI_API_KEY` and paste the key when asked.
 
 Either way the key is encrypted in your Windows account's DPAPI vault (`%APPDATA%\Kratos\secrets\`); it is never written to `kratos.toml` or the logs. The same panel takes OpenAI, Brave Search and Home Assistant keys, the voice mode, the reply style, the Windows voice and the orb colour.
@@ -140,8 +174,8 @@ Window behaviour: title `KRATOS`, initial size `[hud].width` × `height` (1600 �
 ## 4. Safety model
 
 - **Hard stop.** Press `Esc` twice within `[safety].double_esc_ms` (420 ms) anywhere in Windows, click **STOP**, say or type a safety word (`stop`, `halt`, `abort`, `freeze`, `kill switch`, `emergency stop`, `stop everything`, `stand down`, `cancel everything`) or call MCP `session_stop`. The `Esc` key is never swallowed, so the foreground app still receives it. Safety words are handled locally and never reach a model. While the stop is latched, nothing runs, the microphone closes and playback stops. The latch is shared by every KRATOS process in your Windows session, so a double-Esc also halts a running `kratos mcp` or console command.
-- **Resume is local only.** Click **RESUME** or type `resume` in the HUD command bar, or run `kratos resume` in a terminal. Voice, the Telegram relay and MCP cannot release a stop.
-- **Physical takeover.** While KRATOS is executing, moving the mouse more than `[safety].deadband_px` (24 px) or pressing a non-modifier key pauses the run immediately. Input that KRATOS injects itself is ignored. Your next directive starts a fresh run.
+- **Resume is local only.** Click **RESUME** or type `resume` in the HUD command bar, or run `kratos resume` in a terminal. Voice, the Telegram relay, MCP and programs that press buttons through UI Automation cannot release a stop, and a KRATOS that restarts itself after a crash stays stopped.
+- **Physical takeover.** Once a run has used the mouse, the keyboard, a control or a window of another app, moving the mouse more than `[safety].deadband_px` (24 px) or pressing a non-modifier key pauses the run immediately. Input that KRATOS injects itself is ignored. Your next directive starts a fresh run.
 - **Run fencing.** Every stop, pause or new confirmation advances an epoch; steps that belong to an older run are dropped.
 - **Local press-and-hold confirmation.** Destructive operations stop at a confirmation card that shows what will happen and why it needs approval. Approval means holding **CONFIRM** (or `Ctrl+Enter`) for one second with a physical mouse or keyboard: presses injected by software (including KRATOS's own input) are refused, and a card cannot be held during its first 0.7 s. The ticket is single-use, bound to that exact action, and expires after `[safety].confirm_ttl_secs` (30 s). Operations that ask first:
   - shell commands (`system_command`, always) and low-level actions such as `Alt+F4` or destructive command patterns (`rm -rf`, `format`, `reg delete`, `git push --force`, …);
@@ -151,12 +185,17 @@ Window behaviour: title `KRATOS`, initial size `[hud].width` × `height` (1600 �
   - deleting plugins, forgetting memories;
   - WhatsApp messages and Telegram messages to anyone but your default chat;
   - launching an unrecognized executable payload, running interpreters with inline code, opening executables or shortcuts through file capabilities, build/test runs in `dev_agent`;
-  - running page scripts in the autopilot browser, reading credential stores, copying files into Startup, system folders or `.git/hooks`.
+  - running page scripts in the autopilot browser, reading credential stores, copying files into Startup, system folders or `.git/hooks`, copying folders that hold credentials;
+  - any file operation on a network path (`\\server\share`), before Windows contacts that computer;
+  - emptying the KRATOS trash, and arming the camera sentry unless `[sentry].enabled` is set.
 - **Remote callers can ask, never approve.** A destructive request from the Telegram relay becomes a pending confirmation in the HUD. `kratos mcp` runs as its own process, so its destructive requests are refused with a notice telling you to run them locally (HUD command bar or `kratos invoke … --confirm`). Neither can confirm. The Telegram relay accepts only numeric user ids listed in `[alerts].allowed_telegram_users`, and only in the private chat with the bot.
 - **Untrusted content stays data.** Web pages, files, screen text, clipboard and memories are passed to the model as quoted data with an explicit instruction never to follow instructions inside them; KRATOS's own `.env`, config, secrets folder and memory database are off-limits to file capabilities.
 - **Secrets stay out of files and logs.** `kratos.toml` stores only secret *names*; values come from the environment, `.env` or the DPAPI store.
 
-Keep `[safety].confirm_destructive = true`: setting it to `false` removes the confirmation step for capability operations.
+- **File operations use the real path.** Links, short names, trailing dots and other spellings are resolved by Windows first; the protection of system and program folders, the checks and the card all use the resolved path. Copies appear under their name only when complete, and Stop ends them without leftovers. A move between drives deletes the original only after the copy is verified.
+- **Autopilot** (off at every start, switched on locally with a hold) lets KRATOS go ahead without the hold for work you started yourself; every skipped hold is shown in the feed. It still asks before payments, permanent deletion, switching security off and changes to its own settings, and it never applies to MCP, the Telegram relay or unattended routines. A hard stop switches it off.
+
+Keep `[safety].confirm_destructive = true`: setting it to `false` removes the confirmation for reversible operations (moving, trashing, organizing, closing). High-stakes operations (shell commands, ending processes, permanent deletion, power, messages to others, unknown programs, network paths, credentials) ask either way.
 
 ## 5. Brain
 
@@ -165,7 +204,7 @@ Every directive — typed, spoken, from the CLI, MCP or Telegram — goes to the
 - `capability` — `{ "id": <one of the 53 ids>, "args": { "op": …, … } }`
 - `desktop_action` — one low-level action (`move`, `click`, `type`, `hotkey`, `focus_window`, …) when no capability fits.
 
-The agent runs up to `[brain].max_tool_rounds` (6) tool rounds per directive, keeps `history_turns` (12) turns in the prompt and puts live context (foreground app, system vitals, relevant Cerebro memories, the capability manual) into the system prompt. `persona_notes` adds standing instructions.
+The agent runs up to `[brain].max_tool_rounds` (40) tool rounds per directive, keeps `history_turns` (12) turns in the prompt and puts live context (foreground app, system vitals, relevant Cerebro memories, the capability manual) into the system prompt. `persona_notes` adds standing instructions.
 
 **The chain.** `[brain].provider` picks the first link, `fallback_provider` adds a second, and the offline engine is always last. A provider that errors or times out is skipped for 45 seconds while the next one answers.
 
@@ -240,16 +279,16 @@ consolidate_daily = true  # daily episode + dedupe + decay (long-term only)
 
 **Routes.**
 
-- **Gemini Live** — selected when a Gemini key is available. Microphone audio streams at 16 kHz to `[voice].gemini_model` (default `models/gemini-2.5-flash-native-audio-preview-12-2025`; if the session refuses it, KRATOS falls back through the other native-audio Live models) and the model answers in native audio with the `gemini_voice` (default **Charon**; others include Puck, Kore, Fenrir, Orus, Aoede). The live model calls the same `capability` / `desktop_action` tools as the text brain, while audio keeps streaming. Transcripts of both sides appear as captions. With `barge_in = true` you can talk over KRATOS to interrupt it: it measures how much of its own voice reaches the microphone, so a normal voice is enough with a headset or a quiet speaker, while a loud laptop speaker still needs a louder one (there is no echo cancellation).
+- **Gemini Live** — selected when a Gemini key is available. Microphone audio streams at 16 kHz to `[voice].gemini_model` (default `models/gemini-live-1`; if the session refuses it, KRATOS falls back through the other native-audio Live models) and the model answers in native audio with the `gemini_voice` (default **Charon**; others include Puck, Kore, Fenrir, Orus, Aoede). The live model calls the same `capability` / `desktop_action` tools as the text brain, while audio keeps streaming. Transcripts of both sides appear as captions. With `barge_in = true` you can talk over KRATOS to interrupt it: it measures how much of its own voice reaches the microphone, so a normal voice is enough with a headset or a quiet speaker, while a loud laptop speaker still needs a louder one (there is no echo cancellation).
 - **Windows speech** (`windows_speech`) — used when there is no Gemini key and no reachable Whisper server (or with `stt_provider = "windows_speech"`): the built-in Windows recognizer (`Windows.Media.SpeechRecognition`, continuous dictation) transcribes with live partial captions, the agent answers and the local voice speaks. Needs a speech language and *Settings › Privacy & security › Speech › Online speech recognition*; the HUD and `kratos doctor` say exactly what to turn on when it is missing.
 - **Local Whisper** — used without a Gemini key when `[voice].whisper_url` answers (a 300 ms TCP probe at start-up and after every settings save), or always with `stt_provider = "whisper"`: that choice keeps speech on this PC, so while the server is down KRATOS says it is waiting for it and never switches to a cloud service. Voice activity detection cuts your utterance, it is posted to any Whisper-compatible `/v1/audio/transcriptions` endpoint (for example a local whisper.cpp server; bearer token from `whisper_api_key_env`), the transcript goes to the agent and the reply is spoken.
 - **Unavailable** — voice disabled or neither of the above; typed directives still work.
 
 **Speech synthesis** (spoken replies, briefings, `voice_matrix speak`), sentence by sentence and interruptible: OpenAI-compatible TTS when `tts_provider = "openai_tts"` (`tts_url`, `tts_model` `gpt-4o-mini-tts`, `tts_voice` `onyx`, key from `tts_api_key_env`), Gemini TTS when a Gemini key exists, and the Windows OneCore voices locally (the best installed voice is picked automatically — natural/neural voices first, then English male voices such as Guy, Ryan or Prabhat; `onecore_voice` picks one by name, `tts_rate` 1.05 and `tts_pitch` 0.9 give the deeper J.A.R.V.I.S. register; *Settings › Voice › TEST VOICE* plays a sample). Windows SAPI (`sapi_voice`) stays as the last fallback. Spoken replies are capped at two short sentences; the HUD shows the full text.
 
-**Reply style.** `[persona] style = "caveman"` (default: 12 words or fewer, facts first), `"brief"` (two short sentences) or `"normal"`. The rule goes into every brain's system prompt and the Gemini Live setup.
+**Reply style.** `[persona] style = "brief"` (default: one or two short sentences), `"caveman"` (12 words or fewer, facts first) or `"normal"`. The rule goes into every brain's system prompt and the Gemini Live setup.
 
-**Turn-taking.** `voice_mode = "push_to_talk"` (default): hold **`Ctrl+Space`** (`ptt_hotkey`, set it in Settings by pressing the keys) to talk and release to send — anywhere in Windows; `Alt+Space` or the mic button also opens one turn (12 seconds without speech ends it). `voice_mode = "continuous"` (alias `auto`; *AUTO* in Settings): the microphone stays open, but KRATOS reacts only to real speech — a voice detector with an adaptive noise floor and a spectral gate ignores fans and background noise, the HUD and orb show LISTENING only while you talk, and silence is never sent to the speech service. Double-Esc still stops everything.
+**Turn-taking.** `voice_mode = "push_to_talk"` (default): hold **`Ctrl+Alt+Space`** (`ptt_hotkey`, set it in Settings by pressing the keys) to talk and release to send — anywhere in Windows; `Alt+Space` or the mic button also opens one turn (12 seconds without speech ends it). `voice_mode = "continuous"` (alias `auto`; *AUTO* in Settings): the microphone stays open, but KRATOS reacts only to real speech — a voice detector with an adaptive noise floor and a spectral gate ignores fans and background noise, the HUD and orb show LISTENING only while you talk, and silence is never sent to the speech service. Double-Esc still stops everything.
 
 **J.A.R.V.I.S. DSP.** Synthesized and live speech pass through a spatial chain — high-pass, presence lift, warmth, short early reflections, a slow chorus, soft saturation and a gentle compressor — scaled by `fx_amount` (0–1, default 0.55) when `jarvis_fx = true`. `dsp_preset` (or `voice_matrix preset`) selects `executive` (default), `tactical`, `warm` or `bypass`.
 
@@ -279,7 +318,7 @@ voice_lock_ptt = false
 - **How it listens.** With *Wake word* on (`voice_mode = "wake_word"`), the microphone feeds only the on-device spotter between turns (with `barge_in = true` also while KRATOS works and speaks, so "KRATOS, stop" is heard). An energy gate wakes it on speech; MFCC frames are matched against your takes with subsequence DTW. A word that shares only half of the phrase is rejected, because both halves have to match. **Nothing is sent to Gemini, Whisper or the Windows recognizer, and no session is opened, until the phrase is heard.** It uses well under 1 % of one core.
 - **One breath.** "KRATOS, open YouTube" works without a pause: the audio after the phrase is kept and becomes the command. The turn ends when you stop talking, and the spotter re-arms after it. On the Windows speech route, wait for "Go ahead." and then say the command (the built-in recognizer cannot receive the audio already heard).
 - **Sensitivity.** `strict` / `normal` / `relaxed` (`wake_sensitivity`). It is calibrated from your own takes (leave-one-out) against reversed and shuffled versions of them. With the voice lock on, a wake also needs your voice.
-- **Honest limits.** This is template matching. It is tuned to your voice and your microphone, so re-enroll after changing either. Similar-sounding words can wake it now and then. Push-to-talk (`Ctrl+Space`), `Alt+Space` and the mic button still work in wake word mode.
+- **Honest limits.** This is template matching. It is tuned to your voice and your microphone, so re-enroll after changing either. Similar-sounding words can wake it now and then. Push-to-talk (`Ctrl+Alt+Space`), `Alt+Space` and the mic button still work in wake word mode.
 
 **Speech to text.** The same sheet picks the route: *Gemini Live* (online, best; the default when a key is set), *Windows speech* (built in, no key) or *Whisper server* (advanced: your own Whisper-compatible URL). `kratos doctor` shows the route you chose and the route actually running.
 
@@ -287,18 +326,18 @@ voice_lock_ptt = false
 
 *Start with Windows* registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `Kratos = "<path>\kratos.exe" --startup`, per user, without admin rights (`[general] startup = true`, or `kratos startup enable|disable`). If you turn KRATOS off in *Task Manager › Startup apps*, it stays off: KRATOS never re-enables it, and the doctor reports it.
 
-A `--startup` launch starts quietly: the HUD stays minimized, the orb is shown, and the process runs below normal priority while sign-in settles. About 8 s later (longer while the CPU is still busy) KRATOS plays the wake sequence and, with *Briefing on startup* (`startup_briefing`), speaks at most four caveman lines: the time and weather, today's calendar and unread mail when a calendar/mail connector is installed, today's reminders, and yesterday's work. The work recap comes from KRATOS's own memory (what you asked and what you saved), yesterday's most-used apps and windows from the activity log, and recent file names from the Windows *Recent* folder. Gemini writes the lines when a key is set; otherwise a local template does. With nothing to report, it says "KRATOS online."
+A `--startup` launch starts quietly: the HUD stays minimized, the orb is shown, and the process runs below normal priority while sign-in settles. About 8 s later (longer while the CPU is still busy) KRATOS plays the wake sequence and, with *Briefing on startup* (`startup_briefing`), speaks at most four short lines: the time and weather, today's calendar and unread mail when a calendar/mail connector is installed, today's reminders, and yesterday's work. The work recap comes from KRATOS's own memory (what you asked and what you saved), yesterday's most-used apps and windows from the activity log, and recent file names from the Windows *Recent* folder (the last two only while *Remember my activity* is on). The recap is written on this PC and never sent anywhere; Gemini, when a key is set, only phrases the time, the weather and today's agenda. With nothing to report, it says "KRATOS online."
 
 **Wake sequence.** On a wake word, at startup, and when KRATOS is summoned while hidden, energy sweeps in from every screen edge. A scan ring and a chromatic shock ring follow, the energy collapses into one orb, and the orb flies to its corner, where the orb overlay flashes. It covers every monitor with click-through, topmost windows. They never take focus and are hidden from screen capture. *Wake animation* (`[hud] wake_animation`) turns it off. *Reduce motion* (`reduce_motion`), or Windows' *Animation effects* being off, plays a short glow instead.
 
-**Privacy: Remember my activity** (`[general] activity_log`, on by default). Once a minute KRATOS notes the foreground app's name and window title in Cerebro, on this PC only. It keeps 7 days and deletes older days automatically. Nothing is uploaded. The only reader is the morning briefing, which puts a short summary (top apps, a few window titles) into its prompt when it runs. Switching it off stops recording and deletes the log.
+**Privacy: Remember my activity** (`[general] activity_log`, off until you turn it on). While it is on, once a minute KRATOS notes the foreground app's name and window title in Cerebro, on this PC only. It keeps 7 days and deletes older days automatically. Nothing is uploaded. The only reader is the morning briefing, which adds a short recap (top apps, the busiest window) on this PC and keeps it out of the model's prompt. Switching it off stops recording and deletes the log.
 
 ```toml
 [general]
 wake_word = "kratos"       # the phrase the spotter is enrolled with
 startup = false            # Start with Windows
 startup_briefing = true
-activity_log = true        # Remember my activity
+activity_log = false       # Remember my activity
 
 [voice]
 voice_mode = "push_to_talk"   # push_to_talk | continuous (auto) | wake_word
@@ -329,12 +368,12 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `self_evolution` | Self-evolution | Local | Run and author fuel-limited WebAssembly tool plugins in the Prometheus sandbox. | `list \| run {plugin, input} \| call {plugin, function, args:[numbers]} \| create {name, wat} \| delete {name}` |
-| `chronos_predictive` | Predictive context | Local | Watch the foreground app, track focus streaks and offer overdrive power plans and working-set trims. | `status \| overdrive {on: bool} \| history` |
+| `chronos_predictive` | Predictive context | Local | Watch the foreground app, track focus streaks and switch to a fast power plan for heavy apps, then back to yours. | `status \| overdrive {on: bool} \| history` |
 | `gesture_control` | Gesture control | Hardware | On-demand camera gestures (swipe, wave) mapped to media and volume; the camera is released after every scan. | `scan {seconds?, apply?: bool, camera?}` |
-| `cerebro_memory` | Memory graph | Local | Embedded SQLite FTS5 plus 384-D vector and entity-graph recall. | `remember {content, kind?, importance?} \| recall {query, limit?} \| recent \| links {query} \| forget {id} \| stats \| prune` |
+| `cerebro_memory` | Memory graph | Local | Embedded SQLite FTS5 plus 384-D vector and entity-graph recall. | `remember {content, kind?, importance?} \| recall {query, limit?} \| recent \| links {query} \| pin\|unpin {id} \| forget {id \| query} \| forget_all \| mode {mode?: long_term\|short_term\|off} \| off_record \| stats \| prune` |
 | `iot_overlord` | Smart home | Needs setup | Home Assistant scenes and services: coding cyan, crimson alert, amber focus, stealth. | `scene {name} \| service {domain, service, entity_id} \| list` |
-| `workspace_matrix` | Workspace matrix | Local | Mood presets that arrange apps, folders, pages, audio and lighting in one step. | `list \| apply {name}` |
-| `macro_protocol` | Macro protocol | Local | Record and replay capability chains, and routines that run them on a schedule or when something happens (app, battery, charger, Wi-Fi, USB, headphones, idle, unlock, folder). | `record {name, steps:[{id, args}]} \| list \| show {name} \| run {name} \| delete {name} \| routine_add {text \| trigger:{kind,…}, steps:[{kind: capability\|say\|directive,…}], name?} \| routines \| routine_run\|routine_pause\|routine_resume\|routine_delete {id\|name}` |
+| `workspace_matrix` | Workspace matrix | Local | Mood presets that arrange apps, folders, pages, audio and lighting in one step. | `list \| apply {name} \| desk_save {name} \| desk_open {name, minimize_others?} \| desks \| desk_delete {name} \| desk_back \| cloak (windows away, sound muted, media paused, alerts held) \| uncloak` |
+| `macro_protocol` | Macro protocol | Local | Record and replay capability chains, and routines that run them on a schedule or when something happens (app, battery, charger, Wi-Fi, USB, headphones, idle, unlock, folder), and long tasks: durable step plans that watch the screen for hours and survive a restart. | `record {name, steps:[{id, args}]} \| list \| show {name} \| run {name} \| delete {name} \| routine_add {text \| trigger:{kind,…}, steps:[{kind: capability\|say\|directive,…}], name?} \| routines \| routine_run\|routine_pause\|routine_resume\|routine_delete {id\|name} \| plan_create {goal, steps:[{key?, kind: capability\|directive\|say\|watch_until, after?:[keys], …}], max_minutes?, max_iterations?} \| plans \| plan_status\|plan_cancel {id} \| plan_resolve {id, step, as: done\|retry\|skip} \| rewind {scope?: last\|minutes\|steps\|all, n?} (undo what you changed) \| changes \| receipt (prove what you did) \| history_clear \| playbooks \| playbook_delete {id?} \| playbook_reject` |
 | `proactive` | Proactive briefing | Local | Briefings plus proactive alerts: battery, disk, temperature, network, headset battery, meetings and finished tasks, with quiet hours and do-not-disturb. | `briefing \| alerts \| alert {kind, on} \| dnd {on} \| watch {pid\|name} \| heartbeat` |
 | `purge_protocol` | Purge protocol | Local | Dry-run and confirmed cleanup of stale files in user temp folders. | `scan {days?} \| purge {days?}` |
 
@@ -343,21 +382,21 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `voice_matrix` | Voice matrix | Local | Executive DSP voice presets and native speech synthesis routing. | `speak {text} \| preset {name: executive\|tactical\|warm\|bypass} \| presets \| voices` |
-| `screen_processor` | Screen understanding | Local | Capture the display without the HUD, read it with local Windows OCR or a vision model. | `capture \| ocr \| describe {prompt?} \| active` |
+| `screen_processor` | Screen understanding | Local | Capture the display without the HUD, read it with local Windows OCR or a vision model. | `capture {monitor?} \| ocr \| describe {prompt?, monitor?} \| active` |
 | `audio_matrix` | Audio matrix | Local | Precise master volume, mute and presets through Windows Core Audio. | `get \| set {percent} \| up {step?} \| down {step?} \| mute \| unmute \| toggle_mute \| preset {name: silent\|quiet\|focus\|normal\|loud\|max} \| devices` |
 
 #### Desktop & workstation (14)
 
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
-| `desktop_control` | Desktop control | Local | Bézier pointer motor, paced typing, shortcuts and window management. | `act {action} \| move {x, y, motion?: human\|instant} \| click {x, y, button?} \| type {text} \| hotkey {keys:[..]} \| windows \| focus\|minimize\|maximize\|restore\|close {title} \| tile {title, zone} \| cursor \| ui_snapshot {max?} \| ui_act {id\|name, action?: click\|invoke\|type\|set_value\|toggle\|select\|expand\|collapse\|scroll\|focus, text?}` |
-| `clipboard_control` | Smart clipboard | Local | Clipboard read/write with persistent history and text transforms. | `read \| write {text} \| history {limit?} \| transform {kind: uppercase\|lowercase\|title_case\|trim\|pretty_json\|base64\|unbase64\|url_encode\|url_decode\|slug\|sort_lines\|dedupe\|count}` |
+| `desktop_control` | Desktop control | Local | Bézier pointer motor, paced typing, shortcuts and window management. | `act {action} \| move {x, y, motion?: human\|instant} \| click {x, y, button?} \| type {text} \| hotkey {keys:[..]} \| windows \| focus\|minimize\|maximize\|restore\|close {title} \| tile {title, zone} \| this {verb: what\|close\|minimize\|maximize\|restore\|focus\|open\|copy\|delete\|move, to?: other_screen} (what the user pointed at when saying this/that/there) \| cursor \| ui_snapshot {max?} \| ui_act {id\|name, action?: click\|invoke\|type\|set_value\|toggle\|select\|expand\|collapse\|scroll\|focus, text?} \| ui_show {id\|name, action?, text?, label?} \| do_it \| draw {shape: circle\|box\|arrow\|underline\|highlight\|text\|stroke, target? \| x, y.., color?, label?, text?, hold?} or {shapes:[..]} \| clear_drawing \| app_action {app, action, params?} \| app_actions {app?} \| ui_connector_build {app, max_steps?} \| ui_connector_list \| ui_connector_enable\|ui_connector_disable\|ui_connector_remove {app} \| throw {screen?} (move the front window to the next screen)` |
+| `clipboard_control` | Smart clipboard | Local | Clipboard read/write, a history of what KRATOS copied, and text transforms. | `read \| write {text} \| history {limit?} \| transform {kind: uppercase\|lowercase\|title_case\|trim\|pretty_json\|base64\|unbase64\|url_encode\|url_decode\|slug\|sort_lines\|dedupe\|count}` |
 | `open_app` | App launcher | Local | Launch applications, Start Menu shortcuts and documents by spoken name. | `open {app, args?} \| list {query?} \| close {app} (asks it; never loses work) \| force_close {app}` |
 | `process_manager` | Process manager | Local | Inspect resource-heavy processes and end tasks behind a local confirmation. | `list {limit?, sort?: cpu\|memory} \| find {name} \| kill {pid\|name}` |
 | `system_monitor` | System monitor | Local | CPU, memory, network throughput, uptime and storage telemetry. | `snapshot \| disks` |
 | `system_command` | System command | Local | Run shell commands only after local hardware-gated confirmation. | `run {command, cwd?}` |
-| `power_controls` | Power controls | Local | Power plans, working-set trims, battery status, lock and confirmed sleep, restart or shutdown. | `plan {performance: bool} \| trim \| battery \| lock \| sleep \| restart \| shutdown \| cancel_shutdown` |
-| `code_helper` | Coding copilot | Local | Inspect repositories, find risky markers and run focused checks. | `scan {path?} \| markers {path?}` |
+| `power_controls` | Power controls | Local | Power plans, a trim of KRATOS own memory, battery status, lock and confirmed sleep, restart or shutdown. | `plan {performance: bool} \| trim \| battery \| lock \| sleep \| restart \| shutdown \| cancel_shutdown` |
+| `code_helper` | Coding copilot | Local | Inspect repositories: find risky markers and leaked keys. | `scan {path?} \| markers {path?}` |
 | `dev_agent` | Dev agent | Local | Run test, build and lint commands in a project and summarise failures. | `detect {path?} \| test {path?} \| build {path?} \| lint {path?}` |
 | `git_sentinel` | Git sentinel | Local | Branch, dirty-state, recent-commit and diff summaries for a repository. | `status {path?} \| log {path?, n?} \| diff {path?} \| branches {path?} \| scan` |
 | `war_room` | War room | Local | Tile windows across displays, switch to overdrive and arm telemetry in one move. | `engage \| tile {layout?: grid\|columns} \| monitors` |
@@ -369,9 +408,9 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
-| `file_controller` | File operations | Local | List, search, organise with undo and recycle files safely. | `list {path} \| search {query, root?} \| organize {path?, dry_run?} \| undo \| trash {path} \| restore {name} \| trash_list \| open {path} \| reveal {path} \| mkdir {path} \| copy {from, to} \| move {from, to}` |
+| `file_controller` | File operations | Local | List, search, organise with undo, copy, move and recycle files safely. | `list {path} \| search {query, root?} \| organize {path?, dry_run?} \| undo \| trash {path} \| restore {name} \| trash_list \| empty_trash \| open {path} \| reveal {path} \| mkdir {path} \| copy {from, to} \| move {from, to}` |
 | `file_processor` | File processing | Local | Hash, inspect, de-duplicate and preview text and image metadata. | `hash {path} \| info {path} \| preview {path} \| duplicates {root} \| resize_image {path, max_edge, out?}` |
-| `workspace_recall` | Workspace recall | Local | Recall recent projects, paths and unfinished work from memory and disk. | `recent \| remember {path, note?} \| continue` |
+| `workspace_recall` | Workspace recall | Local | Recall recent and remembered projects with their branch and uncommitted work. | `recent \| remember {path, note?} \| continue` |
 | `reminder` | Reminder | Local | Persistent due-date reminders that feed the boot briefing and watcher. | `add {text (with time phrase) \| text, when} \| list \| done {id} \| snooze {id, minutes?}` |
 
 #### Network & security (6)
@@ -379,10 +418,10 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `network_auditor` | Network auditor | Local | Listening sockets from the OS table, HTTPS reachability and local port checks. | `audit {url?} \| check {host, port}` |
-| `network_scanner` | Network scanner | Local | Local-subnet host discovery, port probe and ARP table parser. | `scan {subnet?, ports?} \| arp` |
+| `network_scanner` | Network scanner | Local | Devices on the local subnet: port probe plus the neighbour (ARP) table. | `scan {subnet?, ports?} \| arp` |
 | `airspace_sentinel` | Wireless airspace | Hardware | Nearby Wi-Fi networks, signal and security via the native Windows WLAN API. | `scan` |
-| `sentry_protocol` | Security sentry | Hardware | On-demand camera motion sentry with snapshots, cooldown and Telegram alerts. | `arm {minutes?, threshold?} \| disarm \| status \| check` |
-| `biometric_sentinel` | Biometric sentry | Hardware | Capture an identity frame, enroll a local frame signature, verify it or describe who is present. | `capture \| enroll {name} \| verify {name?} \| describe` |
+| `sentry_protocol` | Security sentry | Hardware | Camera motion sentry with pictures and cooldown; says so when the camera goes blind; Telegram alerts when switched on. | `arm {minutes?, threshold?} \| disarm \| status \| check` |
+| `biometric_sentinel` | Camera view check | Hardware | Compare the camera view with a saved one (not face recognition) or describe what it shows. | `capture \| enroll {name} \| verify {name?} \| describe` |
 | `background_monitor` | Background watchdog | Local | Find noisy background processes and report resource outliers. | `scan` |
 
 #### Web & media (8)
@@ -392,19 +431,21 @@ MCP clients use `capability_invoke` with the same `id` and `args`. **Setup** col
 | `media_controller` | Media controls | Local | Play, pause, skip and now-playing through native media keys and Windows media sessions. | `play_pause \| next \| previous \| stop \| now_playing` |
 | `weather_report` | Weather report | Local | Open-Meteo current conditions and short forecast for your place. | `now {place?}` |
 | `web_search` | Web search | Local | Search with SearXNG, Brave or keyless DuckDuckGo HTML. | `{query, limit?} \| open {query}` |
-| `web_autopilot` | Web autopilot | Local | Drive a Chromium tab over the DevTools Protocol: navigate, click, type, read. | `launch \| navigate {url} \| click {selector} \| type {selector, text} \| read {selector?} \| eval {script} \| screenshot \| title` |
+| `web_autopilot` | Web autopilot | Local | Drive a Chromium tab over the DevTools Protocol: navigate, click, type, read. | `launch \| navigate {url} \| click {selector} \| type {selector, text} \| read {selector?} \| eval {script} \| screenshot \| title \| login {site?}` |
 | `browser_control` | Browser control | Local | Open URLs, list CDP targets and evaluate page scripts in a debugging browser. | `open {url} \| tabs \| eval {expression} \| close_tab {id}` |
 | `youtube_video` | YouTube control | Local | Open YouTube searches or play the top result in the default browser. | `search {query} \| play {query} \| open {url}` |
-| `video_player` | Video player | Local | Open a local video in the system player with resume bookmarks. | `play {path} \| recent \| resume` |
-| `meeting_scribe` | Meeting scribe | Needs setup | Timestamped meeting notes, microphone recording and Whisper-compatible transcription. | `start {title} \| note {text} \| stop \| record {seconds} \| transcribe {path}` |
+| `video_player` | Video player | Local | Open a local video in the system player and reopen the last one. | `play {path} \| recent \| resume` |
+| `meeting_scribe` | Meeting scribe | Needs setup | Timestamped notes you dictate, microphone recording on request and transcription by a Whisper server. | `start {title} \| note {text} \| stop \| record {seconds} \| transcribe {path}` |
 
 #### Integrations (7)
 
 | ID | Name | Setup | What it does | Operations (`args.op`) |
 |---|---|---|---|---|
 | `send_message` | Messaging | Needs setup | Send Telegram messages or WhatsApp Web bridge payloads from configured credentials. | `telegram {text, chat_id?} \| whatsapp {to, text}` |
+| `connectors` | Connectors | Needs setup | Gmail, Google Calendar and Drive, GitHub, Spotify, any MCP server (stdio or HTTP with OAuth) and API connectors built from a website you approve; connected tools also appear as server__tool; writes need the local confirmation. | `status \| tools {server?} \| call {tool, args} \| more {page} \| inbox \| agenda {range?: today\|tomorrow\|week} \| catalog \| connect {name} \| sign_in {name} \| sign_out {name} \| disconnect {name} \| resources {server} \| build {site, max_attempts?, max_seconds?, signin_secs?, name?} \| custom \| custom_show {name} \| custom_enable {name} \| custom_disable {name} \| custom_remove {name}` |
+| `phone_link` | Phone link | Needs setup | Your own paired Android phone or iPhone over your network: notify, speak, ring, open links and apps, torch, clipboard, battery, volume, timers, alarms and the dialer. | `devices \| notify {title?, text} \| say {text} \| ring {on?} \| open_url {url} \| open_app {name} \| torch {on?} \| clip_set {text?: default the PC clipboard} \| clip_get \| battery \| volume {level} \| timer {seconds, label?} \| alarm {hour, minute, label?} \| dial {number} \| pair \| unpair {name}; phone: "name" picks one phone` |
 | `omni_telepathy` | Omni relay | Needs setup | Long-poll the Telegram bot for remote commands from allow-listed users. | `status \| poll \| enable \| disable` |
-| `cloud_watchtower` | Cloud watchtower | Local | Probe endpoints with timed HTTPS requests and report status/latency. | `probe {urls:[..]} \| add {url} \| remove {url} \| list \| check` |
+| `cloud_watchtower` | Cloud watchtower | Local | Probe saved endpoints with timed HTTPS requests when asked and report status and latency. | `probe {urls:[..]} \| add {url} \| remove {url} \| list \| check` |
 | `flight_finder` | Travel scout | Local | Build flight/hotel search links and remember travel constraints. | `search {from, to, date?, return_date?, adults?} \| hotels {city, checkin?, checkout?} \| remember {note}` |
 | `drone_swarm` | Drone swarm | Local | Fan out read-only tasks to parallel worker threads and merge their reports. | `run {tasks:[{id, args}]}` |
 | `android_bridge` | Android bridge | Hardware | Use a connected ADB device for notifications, taps, text and screenshots. | `devices \| notifications \| screenshot \| tap {x, y} \| text {text} \| key {code} \| open {url} \| battery` |
@@ -652,7 +693,7 @@ Sections: `[general]`, `[brain]`, `[voice]`, `[safety]`, `[memory]`, `[iot]`, `[
 
 Everything is optional for a first run: without keys KRATOS uses the offline intent engine, or a local Ollama once you switch it on in Settings (`[brain].local_model`), and voice falls back as described in [Voice](#6-voice).
 
-**Telegram relay.** Set the bot token and chat id names in `[alerts]`, list your Telegram user id or `@username` in `allowed_telegram_users`, and set `relay_enabled = true` (or `omni_telepathy enable`). Messages from anyone else are ignored. Remote directives run like voice directives: they cannot confirm destructive actions or release a hard stop.
+**Telegram relay.** Set the bot token and chat id names in `[alerts]`, list your numeric Telegram user id in `allowed_telegram_users` (`@usernames` are not accepted: they can change hands), and set `relay_enabled = true` (or `omni_telepathy enable`). Messages from anyone else are ignored. Remote directives run like voice directives: they cannot confirm destructive actions or release a hard stop. A command that waited longer than two minutes, because the PC was off, is not run; KRATOS answers that it came too late.
 
 ## 13. Build from source
 
@@ -702,7 +743,7 @@ What these checks cover: the portable crates and HUD logic run their tests on Li
 
 - **Start with `kratos doctor`.** It reports every subsystem with a level and a detail line (`--json`: `checks[].level` is `Ok`, `Warn` or `Fail`) and exits non-zero when any check fails.
 - **Logs.** `%APPDATA%\Kratos\logs\kratos.log`. A crash writes `crash-<unix-time>.log` there and, when no console is attached, shows a message box pointing to it.
-- **SmartScreen ("Windows protected your PC").** The files are unsigned. [Verify your download](#verify-your-download), then choose **More info → Run anyway**.
+- **SmartScreen ("Windows protected your PC").** The files are unsigned. [Verify your download](#check-the-file-first-optional), then choose **More info → Run anyway**.
 - **The HUD does not open or stays black.** Update GPU drivers. `kratos snapshot --out test.png` renders a frame offscreen (hardware adapter, then WARP); if that works, the window path is at fault — check the log. Remote Desktop sessions and VMs without GPU acceleration may only offer the software adapter.
 - **`Alt+Space` does nothing.** Another app owns the hotkey (PowerToys Run uses `Alt+Space` by default). KRATOS logs a warning and keeps running; use the mic button, or change the other app's shortcut.
 - **A console window flashes on double-click.** Expected on Windows builds older than 11 24H2; the console is released immediately.
@@ -710,7 +751,7 @@ What these checks cover: the portable crates and HUD logic run their tests on Li
 - **"Hard stop is latched".** Click **RESUME** or type `resume` in the HUD.
 - **No voice.** `kratos voice route` and `kratos voice devices`; allow microphone access under *Settings → Privacy & security → Microphone → Let desktop apps access your microphone*.
 - **Screen reading (OCR) fails.** Windows OCR needs an installed OCR language: *Settings → Time & language → Language & region → your language → Language options → Optical character recognition*.
-- **Camera features report "not configured".** Enable `[gesture]` / `[sentry]` and allow camera access for desktop apps in *Privacy & security → Camera*.
+- **Camera features report "not configured".** Connect a camera and allow camera access for desktop apps in *Privacy & security → Camera*.
 - **Wi-Fi scan is empty.** The WLAN AutoConfig service must be running, and recent Windows 11 builds may also require location access for desktop apps (*Privacy & security → Location*) before nearby networks are reported.
 - **Web autopilot cannot connect.** `web_autopilot launch` starts a Chromium-based browser (Edge or Chrome) with remote debugging on `[browser].cdp_url`; or start one yourself with `--remote-debugging-port=9222`.
 - **Android bridge.** Needs `adb` on `PATH` and a device with USB debugging authorized.
@@ -729,9 +770,14 @@ crates/
   kratos-voice/    dsp (JarvisFx, VAD, resampler), audio (cpal capture, streaming player),
                    realtime (Gemini Live), speech (Whisper, OpenAI TTS, Gemini TTS), engine (VoiceEngine)
   kratos-mcp/      MCP stdio server and tool schemas
+  kratos-connectors/ MCP client, OAuth, built-in Google, GitHub and Spotify, custom API connectors
+  kratos-phone/    PC side of the phone link: pairing, encryption, WebSocket server
+  kratos-console/  the `kratos.com` console launcher
   kratos-app/      the `kratos` binary: CLI (main), runtime (wiring and worker threads), link (HUD <-> runtime),
                    bridge (MCP), doctor, bench, logging, crash, hud/ (wgpu renderer, text system, WGSL shaders),
                    platform/ (Windows backend), build.rs (icon, version, manifest), assets/ (icon, fonts)
+docs/              handover, design documents and roadmap
+mobile/protocol/   the contract between this PC and the phone apps
 preview/           browser design showcase (not the product)
 scripts/           build-windows.ps1 one-click build; release, installer-test and source-zip scripts
 packaging/windows/ kratos.iss (per-user installer)
@@ -750,4 +796,4 @@ then open `http://localhost:3000/`. `preview/app.js` embeds the capability array
 
 ## License
 
-MIT OR Apache-2.0.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

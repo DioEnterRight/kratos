@@ -104,7 +104,12 @@ fn tree_text(tree: &crate::uia::RawTree) -> String {
 fn read_text(hooks: &dyn PlatformHooks, window: Option<&str>, hwnd: &mut Option<i64>) -> Option<Seen> {
     if let Some(h) = *hwnd {
         match hooks.ui_snapshot(&SnapshotRequest { hwnd: Some(h), max_raw: MAX_WALK }) {
-            Ok(tree) => return Some(Seen { text: tree_text(&tree), via: "uia" }),
+            // The handle outlives its page (a browser tab switch, a handle reused after a restart).
+            Ok(tree) if window.is_none_or(|w| title_matches(&tree.window.title, &tree.window.process, w)) => {
+                return Some(Seen { text: tree_text(&tree), via: "uia" });
+            }
+            // It shows something else now: kept for when the watched page is back, never read.
+            Ok(_) => {}
             // closed or replaced: find it again below
             Err(_) => *hwnd = None,
         }
@@ -414,6 +419,29 @@ pub(crate) mod tests {
         let mut restored = WatchState::from_json(&arm(&Desk::chat("Me: on my way"), &cond, 5, 0).to_json());
         assert_eq!(restored.baseline_count, Some(1));
         assert!(check(&d, &cond, &mut restored, 1).0.is_some());
+    }
+
+    #[test]
+    fn another_tab_in_the_watched_window_is_not_an_answer() {
+        let d = Desk::chat("Pepper: ok");
+        let gone = Condition::TextGone { text: "Pepper".into(), window: Some("whatsapp".into()) };
+        let changes = Condition::TextChanges { window: Some("whatsapp".into()) };
+        let conds = [appears("ok"), gone, changes];
+        let mut states: Vec<WatchState> = conds.iter().map(|c| arm(&d, c, 5, 0)).collect();
+        *d.title.lock().unwrap() = "Cats - YouTube - Google Chrome".into();
+        d.set_chat("funny cats");
+        for (c, st) in conds.iter().zip(&mut states) {
+            assert_eq!(check(&d, c, st, 1), (None, false), "{c:?}");
+            assert!(st.note.contains("not readable"), "{}", st.note);
+        }
+        // the chat is back, unchanged: nobody answered
+        *d.title.lock().unwrap() = "WhatsApp - Google Chrome".into();
+        d.set_chat("Pepper: ok");
+        for (c, st) in conds.iter().zip(&mut states) {
+            assert_eq!(check(&d, c, st, 2).0, None, "{c:?}");
+        }
+        d.set_chat("Pepper: ok\nPepper: ok, coming");
+        assert!(check(&d, &conds[0], &mut states[0], 3).0.is_some());
     }
 
     #[test]

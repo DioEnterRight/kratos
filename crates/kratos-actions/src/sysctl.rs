@@ -45,6 +45,31 @@ fn first_number(t: &str) -> Option<u64> {
     t.split(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty()).and_then(|s| s.parse().ok())
 }
 
+/// Whether the sentence orders a change now. A question ("is the wifi off"),
+/// a remark ("my wifi is off", "wifi band hai"), a "don't", and anything with a
+/// condition or a time ("turn off wifi at ten") is not an order: those need an
+/// answer or a plan, never a switch.
+pub(crate) fn is_order(t: &str) -> bool {
+    // "do not disturb" is the name of a switch, not a prohibition
+    let t = ["do not disturb", "do-not-disturb", "disturb mat"].iter().fold(t.to_string(), |s, name| s.replace(name, "dnd"));
+    const ASKS: &[&str] = &[
+        "is", "are", "was", "were", "am", "did", "does", "do", "has", "have", "had", "should", "why", "when", "how", "what", "what's",
+        "which", "where", "who", "whose",
+    ];
+    if t.split_whitespace().next().is_some_and(|w| ASKS.contains(&w)) {
+        return false;
+    }
+    const NOT_NOW: &[&str] = &[
+        // remarks and questions
+        "is", "are", "was", "were", "isn't", "went", "keeps", "why", "hai", "hain", "tha", "thi", "kya", "kyu", "kyun", "kyon", "kaise",
+        // prohibitions
+        "not", "don't", "dont", "never", "without", "mat", "nahi", "nahin", "mana", // conditions, times, notes to self
+        "if", "when", "whenever", "while", "unless", "until", "before", "after", "every", "later", "tomorrow", "tonight", "agar", "jab",
+        "baad", "remind", "reminder", "remember", "minute", "minutes", "hour", "hours", "second", "seconds",
+    ];
+    !has_any(&t, NOT_NOW) && (!t.contains(" at ") || t.contains("bright"))
+}
+
 /// The fast path: `None` when the sentence is not a system control.
 pub fn parse(t: &str) -> Option<Intent> {
     let t = t.trim();
@@ -55,10 +80,29 @@ pub fn parse(t: &str) -> Option<Intent> {
     if t.ends_with(" settings") || t.starts_with("open ") {
         return None;
     }
+    if !is_order(t) {
+        // Reading the brightness is the one question the backend answers by itself.
+        let asks = has_any(t, &["what", "what's", "how"]) && has_any(t, &["brightness"]);
+        return asks.then(|| cap(json!({"op": "brightness"})));
+    }
     // ---- brightness ----------------------------------------------------
     if has_any(t, &["brightness", "brighter", "dimmer", "dim", "brighten", "roshni"]) || t.contains("screen bright") {
+        let up = has_any(t, &["up", "increase", "raise", "brighter", "brighten", "more", "badhao", "badha", "zyada", "jyada"]);
+        let down = has_any(t, &["down", "decrease", "lower", "reduce", "dim", "dimmer", "less", "kam", "ghatao"]);
+        let by = has_any(t, &["by"]);
         if let Some(n) = first_number(t) {
-            return Some(cap(json!({"op": "brightness", "percent": n.min(100)})));
+            return match (up, down) {
+                // "by 10" is a step, "to 80" is where it goes, "increase it 10" could be either
+                (true, false) if by => Some(cap(json!({"op": "brightness", "direction": "up", "step": n.min(100)}))),
+                (false, true) if by => Some(cap(json!({"op": "brightness", "direction": "down", "step": n.min(100)}))),
+                (false, false) if !by => Some(cap(json!({"op": "brightness", "percent": n.min(100)}))),
+                _ if !by && has_any(t, &["to", "at", "pe", "par", "tak"]) => Some(cap(json!({"op": "brightness", "percent": n.min(100)}))),
+                _ => None,
+            };
+        }
+        // "reduce it by half" is not "set it to half"
+        if by && has_any(t, &["half", "max", "maximum", "full", "min", "minimum"]) {
+            return None;
         }
         let level = if has_any(t, &["max", "maximum", "full", "100"]) {
             Some(100)
@@ -72,8 +116,6 @@ pub fn parse(t: &str) -> Option<Intent> {
         if let Some(level) = level {
             return Some(cap(json!({"op": "brightness", "percent": level})));
         }
-        let up = has_any(t, &["up", "increase", "raise", "brighter", "brighten", "more", "badhao", "badha", "zyada", "jyada"]);
-        let down = has_any(t, &["down", "decrease", "lower", "reduce", "dim", "dimmer", "less", "kam", "ghatao"]);
         return match (up, down) {
             (true, false) => Some(cap(json!({"op": "brightness", "direction": "up"}))),
             (false, true) => Some(cap(json!({"op": "brightness", "direction": "down"}))),
@@ -188,8 +230,10 @@ pub fn run(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             match target {
                 Some(p) => {
                     let out = hooks.system_control("brightness", &json!({ "set": p }))?;
-                    let got = data_percent(&out).unwrap_or(p);
-                    outcome(format!("Brightness {got}%."), out)
+                    match data_percent(&out) {
+                        Some(got) => outcome(format!("Brightness {got}%."), out),
+                        None => outcome(format!("Asked for {p}% brightness; the display did not report back."), out),
+                    }
                 }
                 None => {
                     let out = hooks.system_control("brightness", &json!({}))?;
@@ -213,13 +257,22 @@ pub fn run(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             })?;
             let out = hooks.system_control("radio", &json!({ "kind": op, "on": on }))?;
             let label = if op == "wifi" { "Wi-Fi" } else { "Bluetooth" };
-            outcome(format!("{label} {}.", if on { "on" } else { "off" }), out)
+            let word = |on: bool| if on { "on" } else { "off" };
+            match out.get("on").and_then(Value::as_bool) {
+                Some(now) if now != on => Err(KratosError::Backend(format!("Windows left {label} {}", word(now)))),
+                Some(_) if op == "wifi" && !on => outcome("Wi-Fi off. Without another connection my cloud answers and voice are off too.", out),
+                Some(now) => outcome(format!("{label} {}.", word(now)), out),
+                None => outcome(format!("Asked Windows to turn {label} {}; it did not report the new state.", word(on)), out),
+            }
         }
         "mic" => {
             let mute = a.bool("mute").or_else(|| a.bool("muted")).or_else(|| a.bool("on").map(|on| !on));
             let out = hooks.system_control("mic_mute", &json!({ "mute": mute }))?;
-            let muted = out.get("muted").and_then(Value::as_bool).unwrap_or(mute.unwrap_or(true));
-            outcome(if muted { "Mic muted." } else { "Mic live." }.to_string(), out)
+            match out.get("muted").and_then(Value::as_bool) {
+                Some(true) => outcome("Mic muted.", out),
+                Some(false) => outcome("Mic live.", out),
+                None => Err(KratosError::Backend("Windows did not say whether the microphone is muted".into())),
+            }
         }
         "dnd" => {
             let on = a.bool("on").or_else(|| a.bool("enabled")).unwrap_or(!e.proactive.dnd());
@@ -271,6 +324,18 @@ mod tests {
         assert_eq!(op("brightness up").unwrap().1["direction"], "up");
         assert_eq!(op("dim the screen").unwrap().1["direction"], "down");
         assert_eq!(op("brightness max").unwrap().1["percent"], 100);
+        for (said, direction, step) in [
+            ("increase the brightness by 10", "up", 10),
+            ("reduce the brightness by 20 percent", "down", 20),
+            ("make the screen brighter by 10", "up", 10),
+        ] {
+            let args = op(said).unwrap().1;
+            assert_eq!((args["direction"].as_str(), args["step"].as_u64()), (Some(direction), Some(step)), "{said}");
+            assert!(args.get("percent").is_none(), "{said}");
+        }
+        assert_eq!(op("reduce the brightness to 20 percent").unwrap().1["percent"], 20);
+        assert!(op("increase the brightness 10 percent").is_none(), "a step or a level: the model decides");
+        assert!(op("reduce the brightness by half").is_none());
         assert_eq!(op("brightness kam karo").unwrap().1["direction"], "down");
         assert_eq!(op("turn on dark mode").unwrap().1["mode"], "dark");
         assert_eq!(op("switch to light theme").unwrap().1["mode"], "light");
@@ -310,5 +375,62 @@ mod tests {
         assert!(!m.invoke("computer_settings", &json!({"op": "wifi"})).ok);
         // Settings pages still open as before.
         assert!(m.invoke("computer_settings", &json!({"op": "open", "page": "sound"})).ok);
+    }
+
+    #[test]
+    fn questions_remarks_prohibitions_and_conditions_flip_nothing() {
+        for t in [
+            "is the wifi off",
+            "is bluetooth off",
+            "did you turn the wifi off",
+            "why is my wifi off",
+            "my wifi is off",
+            "the wifi went off",
+            "don't turn off the wifi",
+            "do not turn off wifi",
+            "never turn off bluetooth",
+            "kya wifi band hai",
+            "wifi band hai",
+            "bluetooth band mat karo",
+            "turn off wifi at ten",
+            "turn off wifi when i leave",
+            "remind me to turn off bluetooth",
+            "turn off wifi in 10 minutes",
+            "is dark mode on",
+            "is do not disturb on",
+            "is the mic off",
+            "why is the screen so dim",
+        ] {
+            assert!(op(t).is_none(), "{t}");
+        }
+        assert_eq!(op("what is the brightness").unwrap().1, json!({"op": "brightness"}));
+        for t in ["turn off the wifi", "switch bluetooth off", "wifi band kar do", "disable wifi now", "do not disturb on"] {
+            assert!(op(t).is_some(), "{t}");
+        }
+    }
+
+    /// A backend whose switches do not always do what they were asked.
+    struct Stubborn(Value);
+    impl crate::host::PlatformHooks for Stubborn {
+        fn system_control(&self, _op: &str, _arg: &Value) -> Result<Value> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn a_switch_reports_what_windows_did_not_what_was_asked() {
+        use crate::engine::test_support::engine_with;
+        let say = |answer: Value, args: Value| {
+            let (_d, e) = engine_with(std::sync::Arc::new(Stubborn(answer)));
+            e.invoke("computer_settings", &args)
+        };
+        let left_on = say(json!({"on": true}), json!({"op": "wifi", "on": false}));
+        assert!(!left_on.ok && left_on.summary.contains("left Wi-Fi on"), "{}", left_on.summary);
+        let silent = say(json!({}), json!({"op": "bluetooth", "on": true}));
+        assert!(silent.summary.contains("did not report"), "{}", silent.summary);
+        assert_eq!(say(json!({"on": true}), json!({"op": "bluetooth", "on": true})).summary, "Bluetooth on.");
+        let dim = say(json!({}), json!({"op": "brightness", "percent": 40}));
+        assert!(dim.summary.contains("did not report"), "{}", dim.summary);
+        assert!(!say(json!({}), json!({"op": "mic", "mute": true})).ok);
     }
 }

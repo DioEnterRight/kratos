@@ -3,7 +3,7 @@
 
 use super::wide;
 use crate::platform::logic::from_wide;
-use crate::platform::HUD_WINDOW_CLASS;
+use crate::platform::{HUD_WINDOW_CLASS, QUIT_MESSAGE, SHOW_MESSAGE};
 use kratos_core::{KratosError, Result};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,13 +17,15 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventExW, CreateMutexExW, ResetEvent, SetEvent, WaitForSingleObject, CREATE_EVENT_MANUAL_RESET, EVENT_MODIFY_STATE,
-    SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventExW, CreateMutexExW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForSingleObject, CREATE_EVENT_MANUAL_RESET,
+    EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+    AllowSetForegroundWindow, BringWindowToTop, ChangeWindowMessageFilterEx, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    ShowWindow, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSGFLT_ALLOW, SW_RESTORE, SW_SHOW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -146,8 +148,46 @@ pub fn activate_existing_hud() -> bool {
         ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        // Windows lets nobody move the window of an administrator's process: ask it instead.
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || GetForegroundWindow() != hwnd {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(hwnd, RegisterWindowMessageW(wide(SHOW_MESSAGE).as_ptr()), 0, 0);
+        }
     }
     true
+}
+
+/// Let normal processes ask this window to show or to quit, also while KRATOS runs as
+/// administrator (Windows drops their messages otherwise).
+pub fn accept_requests(hwnd: isize) {
+    for name in [SHOW_MESSAGE, QUIT_MESSAGE] {
+        // SAFETY: a NUL-terminated name and a window of this process.
+        let ok = unsafe {
+            ChangeWindowMessageFilterEx(hwnd as HWND, RegisterWindowMessageW(wide(name).as_ptr()), MSGFLT_ALLOW, std::ptr::null_mut())
+        };
+        if ok == 0 {
+            tracing::debug!("{name} stays blocked for normal processes: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// Post `KRATOS.Quit` to the HUD window of this very process: the same way out
+/// the installer uses. False when this process has no HUD.
+pub fn ask_own_hud_to_quit() -> bool {
+    let class = wide(HUD_WINDOW_CLASS);
+    let quit = wide(QUIT_MESSAGE);
+    let mut pid = 0;
+    // SAFETY: NUL-terminated names, an out-parameter that outlives the call, and a
+    // parameterless message to our own window.
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        if hwnd.is_null() || GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid != GetCurrentProcessId() {
+            return false;
+        }
+        PostMessageW(hwnd, RegisterWindowMessageW(quit.as_ptr()), 0, 0) != 0
+    }
 }
 
 /// Keep a window out of screenshots, recordings and screen sharing

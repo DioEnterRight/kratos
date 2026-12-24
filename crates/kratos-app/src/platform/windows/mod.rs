@@ -16,12 +16,14 @@
 //!
 //! [`system_control`] is the JSON dispatcher behind `NativeHooks`.
 
+pub mod access;
 mod appsfolder;
 mod audio;
 mod camera;
 mod capture;
 mod clipboard;
 pub mod console;
+pub mod crashdump;
 mod deskwin;
 pub mod hotkeys;
 mod input;
@@ -47,7 +49,7 @@ pub mod zorder;
 
 pub(crate) use crate::platform::logic::wide;
 pub use shell::shell_open;
-pub use system::{activate_existing_hud, claim_hud_instance, exclude_from_capture, message_box, set_startup};
+pub use system::{accept_requests, activate_existing_hud, claim_hud_instance, exclude_from_capture, message_box, set_startup};
 // test builds keep the stop latch per thread (platform::TEST_STOP)
 #[cfg(not(test))]
 pub use system::{global_stop_active, set_global_stop, stop_is_shared};
@@ -118,10 +120,12 @@ fn wait(ms: u64) -> Result<()> {
     }
 }
 
-/// Execute one `kratos_core::Action`. The capability engine has already
-/// applied the destructive-action confirmation rules before calling this.
+/// Execute one `kratos_core::Action`. The capability engine has asked the
+/// safety gate and approved this thread; without that approval only what
+/// needs no hold runs ([`input::permit`]).
 fn act(base: &PortableHooks, raw: &Value) -> Result<Value> {
     let action: Action = serde_json::from_value(raw.clone()).map_err(|e| KratosError::Denied(format!("invalid action: {e}")))?;
+    input::permit(&action)?;
     let summary = match action {
         Action::Move { x, y } => {
             let ms = input::move_to(x, y, true)?;
@@ -250,6 +254,8 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
         "now_playing" => media::now_playing(),
         "volume" => volume(arg),
         "power_plan" => Ok(json!({ "summary": power::set_plan(arg.get("performance").and_then(Value::as_bool).unwrap_or(false))? })),
+        "power_plan_state" => power::plan_state(),
+        "power_plan_restore" => Ok(json!({ "summary": power::restore_plan(arg)? })),
         "trim_working_set" => Ok(json!({ "summary": power::trim_working_set()? })),
         "lock" => Ok(json!({ "summary": power::lock()? })),
         "power_state" => power::power_state(require_str(arg, "state")?),
@@ -260,9 +266,20 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             let title = arg.get("title").and_then(Value::as_str).unwrap_or("active");
             let operation = require_str(arg, "operation")?;
             let zone = arg.get("zone").and_then(Value::as_str);
-            Ok(json!({ "summary": windows_mgmt::control(title, operation, zone)? }))
+            let summary = match arg.get("hwnd").and_then(Value::as_i64).filter(|h| *h != 0) {
+                Some(hwnd) => windows_mgmt::control_hwnd(hwnd, title, operation, zone)?,
+                None => windows_mgmt::control(title, operation, zone)?,
+            };
+            Ok(json!({ "summary": summary }))
         }
-        "close_app_windows" => Ok(json!({ "asked": windows_mgmt::close_app(require_str(arg, "image")?) })),
+        "close_app_windows" => {
+            input::check()?;
+            Ok(json!({ "asked": windows_mgmt::close_app(require_str(arg, "image")?) }))
+        }
+        "input_target" => windows_mgmt::input_target(arg),
+        "focus_hwnd" => windows_mgmt::focus_hwnd(arg.get("hwnd").and_then(Value::as_i64).unwrap_or(0)),
+        "find_window" => windows_mgmt::find_window(arg.get("title").and_then(Value::as_str).unwrap_or("active")),
+        "front_monitor" => Ok(json!({ "index": windows_mgmt::front_monitor() })),
         "monitors" => Ok(json!(windows_mgmt::monitors())),
         "tile_all" => windows_mgmt::tile_all(arg.get("layout").and_then(Value::as_str).unwrap_or("grid")),
         "act" => act(base, arg),
@@ -289,9 +306,18 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             Ok(json!({ "rect": [area.x, area.y, area.w, area.h], "grid": grid }))
         }
         "ocr" => {
+            // the screen of the window the owner works in, unless one is named
+            let index = arg.get("monitor").and_then(Value::as_u64).map_or_else(windows_mgmt::front_monitor, |i| i as usize);
             // No cursor: it would hide the text under it.
-            let frame = capture::capture_primary(false)?;
-            ocr::recognize_bgra(&frame.bgra, frame.width, frame.height)
+            let frame = capture::capture_monitor(index, false)?;
+            let mut read = ocr::recognize_bgra(&frame.bgra, frame.width, frame.height)?;
+            if let Value::Object(map) = &mut read {
+                // boxes are inside this frame; add the origin for desktop pixels
+                let (x, y) = windows_mgmt::monitor_origin(index);
+                map.insert("monitor".into(), json!(index));
+                map.insert("origin".into(), json!([x, y]));
+            }
+            Ok(read)
         }
         "camera_devices" => Ok(json!({ "devices": camera::devices()? })),
         "wlan_scan" => wlan::scan(),
@@ -382,9 +408,19 @@ pub fn platform_checks() -> Vec<HealthCheck> {
     ));
 
     checks.push(match hotkeys::wake_status() {
+        Some(_) if !hotkeys::is_running() => HealthCheck::warn(
+            "hotkeys",
+            "Global hotkeys",
+            "the safety hooks are not installed: double Esc cannot stop KRATOS; use Stop in the HUD",
+        ),
         Some((label, true)) => {
-            HealthCheck::ok("hotkeys", "Global hotkeys", format!("{label} wake registered; double-Esc kill switch armed"))
+            let renewed = match hotkeys::times_renewed() {
+                0 => String::new(),
+                n => format!(" (Windows dropped the hooks {n} times; renewed)"),
+            };
+            HealthCheck::ok("hotkeys", "Global hotkeys", format!("{label} wake registered; double-Esc kill switch armed{renewed}"))
         }
+
         Some((label, false)) => HealthCheck::warn(
             "hotkeys",
             "Global hotkeys",

@@ -390,6 +390,26 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
     false
 }
 
+/// Settings is open and owns the keyboard, so text never goes to the command
+/// line hidden behind it.
+pub fn sheet_takes_text(state: &HudState) -> bool {
+    state.settings.open || state.settings.enroll.open
+}
+
+/// Text that arrives whole (the clipboard, an input method) goes to the field
+/// that has the keyboard.
+pub fn insert_text(state: &mut HudState, text: &str) {
+    if sheet_takes_text(state) {
+        // a key goes into its field, several lines keep their breaks in the
+        // instructions; never into the command line
+        state.settings.insert(text);
+        return;
+    }
+    let line = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    let now = state.now;
+    state.line.insert(&line, now);
+}
+
 /// Display name of a key for the hold-to-talk capture (`Space`, `K`, `F5`).
 fn key_name(key: &Key) -> Option<String> {
     match key {
@@ -653,7 +673,7 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
         Hit::Lock => state.lock(),
         Hit::Detail => {
             let full = state.density() == Density::Full;
-            state.presence.appearance.apply(Change::FullDetail(!full));
+            state.change_appearance(Change::FullDetail(!full));
         }
         Hit::ConfirmCancel => {
             state.cancel_confirm();
@@ -702,6 +722,29 @@ mod tests {
 
     fn ch(s: &str) -> Key {
         Key::Character(s.into())
+    }
+
+    #[test]
+    fn an_input_method_writes_into_the_field_on_screen() {
+        use crate::hud::settings::rows::{id, Target};
+        let mut s = state();
+        insert_text(&mut s, "नमस्ते");
+        assert_eq!(s.line.text, "नमस्ते");
+        s.line.clear();
+
+        s.open_settings();
+        let url = Target::Key("brain.ollama_url");
+        s.settings.start_edit(id("brain.ollama_url"), url.clone());
+        let before = s.settings.draft(&url).unwrap_or_default().to_string();
+        insert_text(&mut s, "日本");
+        assert_eq!(s.settings.draft(&url), Some(format!("{before}日本").as_str()));
+
+        s.settings.start_edit(id(kratos_core::settings::INSTRUCTIONS_KEY), Target::Instructions);
+        insert_text(&mut s, "மூன்று\nவரிகள்");
+        assert!(s.settings.draft(&Target::Instructions).unwrap().ends_with("மூன்று\nவரிகள்"), "several lines keep their breaks");
+
+        assert!(sheet_takes_text(&s));
+        assert_eq!(s.line.text, "", "nothing piles up in the hidden command line");
     }
 
     fn type_text(state: &mut HudState, s: &str) {

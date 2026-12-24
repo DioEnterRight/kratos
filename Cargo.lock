@@ -1413,6 +1413,7 @@ dependencies = [
  "url",
  "wasmi",
  "wat",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1449,6 +1450,7 @@ dependencies = [
  "uuid",
  "wgpu",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-sys 0.61.2",
  "winit",
 ]

@@ -107,6 +107,11 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Some(Command::Mcp(McpArgs { print_config: true })) => return mcp_print_config(),
         _ => {}
     }
+    if matches!(cli.command, None | Some(Command::Run(_))) {
+        if let Err(e) = crate::firsthour::settle_config(&config_path) {
+            tracing::warn!("kratos.toml left as it is: {e}");
+        }
+    }
     let cfg = load_config(&config_path)?;
     match cli.command {
         None => run_hud(cfg, config_path, RunArgs::default(), cli.startup, cli.elevated),
@@ -158,9 +163,11 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
         crate::fullaccess::retire();
         return Ok(ExitCode::SUCCESS);
     }
+    let halted = args.mode == AssistantMode::Halted;
     // Full access: a normal launch hands over to the elevated task (no prompt) and exits.
+    // The task takes no arguments, so a halted start stays here.
     let mut notice = None;
-    if !elevated && !crate::fullaccess::is_elevated() && !platform::activate_existing_hud() {
+    if !halted && !elevated && !crate::fullaccess::is_elevated() && !platform::activate_existing_hud() {
         match crate::fullaccess::start(startup_launch) {
             Start::HandedOver => {
                 tracing::info!("full access: handed over to the elevated launcher");
@@ -170,8 +177,14 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
         }
     }
     let startup_launch = if elevated { crate::fullaccess::take_handoff() } else { startup_launch };
-    // the instance that handed over (or switched full access on) may still be closing
-    let tries = if elevated { 40 } else { 1 };
+    let recovered = crate::crash::take_recovered_mark();
+    if recovered && halted {
+        // the stop was shared by every KRATOS process before the crash: share it again, now,
+        // so it also outlives a second crash on the way up
+        platform::set_global_stop(true);
+    }
+    // the instance that handed over (or switched full access on, or crashed) may still be closing
+    let tries = if elevated || recovered { 40 } else { 1 };
     let mut claimed = false;
     for i in 0..tries {
         if platform::claim_hud_instance() {
@@ -197,7 +210,10 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
     // a sign-in launch (`--startup`) starts quietly: orb only, no boot briefing
     // (the morning briefing follows once sign-in settles)
     let minimized = args.minimized || startup_launch;
-    let greet = runtime.config.general.greet_on_start && !startup_launch;
+    let greet = runtime.config.general.greet_on_start && !startup_launch && !recovered;
+    if startup_launch {
+        runtime.engine.proactive.note_sign_in();
+    }
     runtime.start(command_rx, StartOptions { minimized, initial_mode: args.mode, greet });
     if let Some(notice) = notice {
         tracing::warn!("{notice}");
@@ -225,6 +241,8 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
     }
     runtime.shutdown();
     runtime.join(Duration::from_millis(800));
+    // Windows may be waiting for this before it signs out
+    platform::session_end_handled();
     result.map_err(|e| {
         anyhow!("the HUD could not start: {e:#}. KRATOS needs a DirectX 12, Vulkan or OpenGL capable GPU and an interactive desktop session; run `kratos doctor` for details")
     })?;
@@ -294,10 +312,7 @@ fn config_init(path: &Path, force: bool) -> Result<ExitCode> {
     if path.exists() && !force {
         bail!("{} already exists (use --force to overwrite)", path.display());
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    std::fs::write(path, default_config_text()?).with_context(|| format!("writing {}", path.display()))?;
+    kratos_core::configstore::write_atomic(path, default_config_text()?.as_bytes()).map_err(|e| anyhow!(e))?;
     out!("wrote {}", path.display());
     Ok(ExitCode::SUCCESS)
 }
@@ -356,7 +371,7 @@ fn console_runtime(cfg: KratosConfig, config_path: PathBuf, bus: EventBus, with_
     let secrets = env_secrets(&config_path);
     let runtime = KratosRuntime::build(cfg, config_path, secrets, bus, with_voice)?;
     if runtime.sync_global_stop() {
-        eprintln!("kratos: a hard stop is latched (double-Esc or STOP); actions stay blocked until `kratos resume` or RESUME in the HUD.");
+        eprintln!("kratos: a hard stop is on (Esc twice or Stop); nothing runs until `kratos resume` or Resume in the HUD.");
     }
     Ok(runtime)
 }
@@ -657,7 +672,7 @@ fn resume_global() -> Result<ExitCode> {
     let was_active = platform::global_stop_active();
     platform::set_global_stop(false);
     if was_active {
-        out!("Hard stop released. A running HUD still shows HALTED until you press RESUME there.");
+        out!("Hard stop released. An open KRATOS window stays stopped until you press Resume there.");
     } else {
         out!("No hard stop is latched; all systems are live.");
     }

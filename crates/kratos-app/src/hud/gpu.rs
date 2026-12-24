@@ -140,6 +140,34 @@ fn watch(device: &wgpu::Device) {
     }));
 }
 
+/// Frames the window surface refused in a row. Without it a surface that
+/// keeps failing was drawn again at once: a spinning core and one log line
+/// per pass.
+#[derive(Debug, Default)]
+pub struct SurfaceFaults {
+    run: u32,
+}
+
+/// What to do about one refused frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    /// Worth a log line (the 1st, 2nd, 4th, 8th, … in a row).
+    pub log: bool,
+    /// Try again at once; only the first one, the rest wait for their frame.
+    pub retry_now: bool,
+}
+
+impl SurfaceFaults {
+    pub fn refused(&mut self) -> Refused {
+        self.run = self.run.saturating_add(1);
+        Refused { log: self.run.is_power_of_two(), retry_now: self.run == 1 }
+    }
+
+    pub fn drawn(&mut self) {
+        self.run = 0;
+    }
+}
+
 /// Decides when to rebuild the renderers after a lost device: at once, then
 /// backing off while rebuilding fails (the driver may still be restarting).
 #[derive(Debug)]
@@ -168,6 +196,12 @@ impl<W: Clone> Recovery<W> {
             self.window = open;
         }
         self.window.clone()
+    }
+
+    /// The renderers belong to a lost device: nothing may touch them until
+    /// they are rebuilt (creating a buffer on a dead device ends KRATOS).
+    pub fn broken(&self, lost: u64) -> bool {
+        self.pending || lost != self.seen
     }
 
     /// Call every tick with [`lost_devices`]; `true` means rebuild now, then
@@ -563,6 +597,29 @@ mod tests {
         assert_eq!(r.window(None), Some((7, true)), "kept after a failed attempt");
         r.done(true, now);
         assert_eq!(r.window(None), None, "released once rebuilt");
+    }
+
+    #[test]
+    fn a_failing_surface_neither_spins_nor_floods_the_log() {
+        let mut f = super::SurfaceFaults::default();
+        let seen: Vec<_> = (0..1000).map(|_| f.refused()).collect();
+        assert_eq!(seen.iter().filter(|r| r.retry_now).count(), 1, "one quick retry, then the frame clock");
+        assert_eq!(seen.iter().filter(|r| r.log).count(), 10);
+        f.drawn();
+        assert_eq!(f.refused(), super::Refused { log: true, retry_now: true }, "a drawn frame ends the run");
+    }
+
+    #[test]
+    fn nothing_draws_on_a_lost_device_until_it_is_rebuilt() {
+        let now = std::time::Instant::now();
+        let mut r = super::Recovery::<u32>::default();
+        assert!(!r.broken(0));
+        assert!(r.broken(1), "from the loss on, before the loop has seen it");
+        assert!(r.due(1, now));
+        r.done(false, now);
+        assert!(r.broken(1), "a failed rebuild leaves nothing to draw with");
+        r.done(true, now);
+        assert!(!r.broken(1));
     }
 
     #[test]

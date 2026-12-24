@@ -747,6 +747,9 @@ pub enum VoiceCommand {
     /// the current answer off). Without an open session the host answers it
     /// through [`VoiceHost::handle_typed`] and the reply is spoken.
     SendText(String),
+    /// Something the open Gemini Live session has to know (a card was
+    /// approved or declined). Not the owner's words; dropped without a session.
+    Note(String),
     /// Soft stop from another surface (typed "stop"): silence speech, drop
     /// the Live session and its pending function calls. The caller already
     /// cancelled the agent turn.
@@ -2735,6 +2738,7 @@ impl Worker {
             VoiceCommand::Speak(text) => self.enqueue_speech(text),
             VoiceCommand::Interrupt => self.interrupt_speech(),
             VoiceCommand::SendText(text) => self.live_text(text),
+            VoiceCommand::Note(text) => self.live_send(LinkIn::Note(text)),
             VoiceCommand::Stop => self.local_stop("", false, false),
             VoiceCommand::WakeHold(on) => self.wake_hold(on),
             VoiceCommand::Shutdown => {}
@@ -2920,14 +2924,16 @@ impl Worker {
 
     /// The stop reflex for a transcript that is still arriving. A bare "stop"
     /// silences KRATOS and holds new tool calls at once; the rest follows when
-    /// the words are settled ([`STOP_SETTLE`]).
+    /// the words are settled ([`STOP_SETTLE`]). While something runs there is
+    /// no waiting: it stops at the first word.
     fn stop_streaming(&mut self, text: &str) -> StopStep {
+        let busy = self.turn.tools_running > 0 || self.gate.mode() == SafetyMode::Running;
         match kratos_core::stop_partial(text) {
-            Some((word, true)) => {
+            Some((word, settled)) if settled || busy => {
                 self.local_stop(text.trim(), word == kratos_core::StopWord::Hard, true);
                 StopStep::Stopped
             }
-            Some((word, false)) => {
+            Some((word, _)) => {
                 if self.stop_hold.is_none() {
                     self.interrupt_speech();
                 }
@@ -3628,7 +3634,7 @@ impl Worker {
 
     fn listen_start(&mut self) {
         if self.gate.mode() == SafetyMode::Stopped {
-            self.report_error("Voice input blocked", "the hard stop is latched; press RESUME in the HUD first");
+            self.report_error("Voice input blocked", "the hard stop is on; press Resume, or type resume");
             return;
         }
         if let VoiceRoute::Unavailable { reason } = &self.route {
@@ -3977,7 +3983,7 @@ impl Worker {
     }
 
     fn system_failed(&mut self, detail: String) {
-        self.bus.toast(ToastLevel::Warning, format!("Windows speech is unavailable — {detail}"));
+        self.bus.toast(ToastLevel::Warning, detail.clone());
         self.report_error("Speech recognition unavailable", detail);
     }
 
@@ -6019,6 +6025,37 @@ mod tests {
         });
         w.on_live(LiveOut::Transcript { who: TranscriptSource::User, text: "halt".into() });
         assert_eq!(host.stops.lock().unwrap().as_slice(), [("Ruko".to_string(), false), ("halt".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_stop_that_goes_on_is_a_command_and_one_that_does_not_stops() {
+        let user = |t: &str| LiveOut::Transcript { who: TranscriptSource::User, text: t.into() };
+        let later = || Instant::now() + STOP_SETTLE;
+        let host = Arc::new(MockHost::default());
+        let (mut w, _msgs, mut link, _events) = worker_with_link(host.clone());
+        w.on_live(LiveOut::Transcript { who: TranscriptSource::Model, text: "Playing".into() });
+        w.on_live(user("Stop"));
+        assert!(w.turn.muted, "KRATOS is silent at the first word");
+        assert!(host.stops.lock().unwrap().is_empty());
+        w.check_stop_hold(Instant::now());
+        w.on_live(user(" the"));
+        w.on_live(user(" music"));
+        w.check_stop_hold(later());
+        assert!(host.stops.lock().unwrap().is_empty() && w.live.is_some(), "the request goes on");
+        assert!(link_messages(&mut link).is_empty());
+        assert_eq!(w.turn.captions.user_text().trim(), "Stop the music");
+        // nothing follows
+        let (mut w, _msgs, _link, _events) = worker_with_link(host.clone());
+        w.on_live(user("Stop"));
+        w.check_stop_hold(later());
+        assert!(w.live.is_none());
+        assert_eq!(host.stops.lock().unwrap().as_slice(), [("Stop".to_string(), false)]);
+        // while something runs there is no waiting
+        let (mut w, _msgs, _link, _events) = worker_with_link(host.clone());
+        w.on_live(LiveOut::ToolStarted { name: "capability".into() });
+        w.on_live(user("Stop"));
+        assert!(w.live.is_none());
+        assert_eq!(host.stops.lock().unwrap().len(), 2);
     }
 
     #[test]
