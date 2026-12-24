@@ -360,12 +360,7 @@ fn compact_briefing(
     reminders: Option<&[Reminder]>,
     now: chrono::DateTime<chrono::Local>,
 ) -> String {
-    let greeting = match now.hour() {
-        5..=11 => "Good morning",
-        12..=16 => "Good afternoon",
-        17..=21 => "Good evening",
-        _ => "Working late",
-    };
+    let greeting = kratos_core::firsthour::day_greeting(now.hour());
     let name = if cfg.general.user_name.trim().is_empty() { cfg.address() } else { cfg.general.user_name.trim().to_string() };
     let mut parts = vec![if name.is_empty() { format!("{greeting}.") } else { format!("{greeting}, {name}.") }];
     parts.push(format!("It's {} on {}.", now.format("%H:%M"), now.format("%A, %-d %B")));

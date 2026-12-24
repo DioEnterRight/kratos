@@ -683,9 +683,9 @@ impl Agent {
     }
 
     /// The reply of a turn the gate fenced.
-    fn fenced_text(&self, address: &str, last_text: String) -> String {
+    fn fenced_text(&self, last_text: String) -> String {
         if self.engine.ctx.gate.mode() == SafetyMode::Stopped {
-            format!("Stopped, {address}.")
+            kratos_core::firsthour::STOPPED.to_string()
         } else if self.soft_stopped() {
             "Stopped.".to_string()
         } else {
@@ -800,7 +800,11 @@ impl Agent {
     pub fn system_prompt_with(&self, query: &str, extra_rules: &str) -> String {
         let live = self.live_config();
         let cfg = &*live;
-        let address = cfg.address();
+        let address = cfg.owner();
+        let manner = match cfg.address() {
+            a if a.is_empty() => "Use no title or form of address; the owner chose none".to_string(),
+            a => format!("Address the user as \"{a}\", at most once in a few replies"),
+        };
         let user = if cfg.general.user_name.trim().is_empty() { "the user".to_string() } else { cfg.general.user_name.trim().to_string() };
         let now = chrono::Local::now();
         let snap = self.engine.snapshot();
@@ -820,14 +824,14 @@ impl Agent {
         let memory_rule = crate::memory_pipeline::prompt_rule(mind.mode(), &address);
         let mut prompt = format!(
             "You are {name}, a J.A.R.V.I.S.-class AI running natively on {user}'s Windows 11 workstation.\n\
-Voice: calm, precise, loyal, with dry understated wit — the economy of words of a British butler who happens to run the house. Address the user as \"{address}\", sparingly. Never describe yourself as an AI model or a language model, and never apologise twice.\n\
+Voice: calm, precise, loyal, with dry understated wit — the economy of words of a British butler who happens to run the house. {manner}. Never describe yourself as an AI model or a language model, and never apologise twice.\n\
 How you work:\n\
 - You act on this computer through tools. Use `capability` for real work (apps, files, windows, system, audio, web, memory, timers, reminders, devices). Use `desktop_action` only for raw input when no capability fits. To press a button, fill a field or pick an item inside an app window, use `ui_act` by name (call `ui_snapshot` first when unsure what is there) instead of pixel clicks.\n\
 - Do rather than describe. Batch: send every step you already know in ONE round as several tool calls. Read-only lookups in a round run in parallel; the rest run in your order. Text typed after a launch in the same round waits for that window; if it does not come to the front nothing is typed and the result says so. Wait for a result only when the next step depends on it.\n\
 - Never claim something happened unless a tool result says ok. Never give up after one failure: read the summary, fix the arguments, and if that route is dead try the next one the way a person would. Ladder: the installed desktop app; else its connector; else its website in Chrome (WhatsApp: app, then web.whatsapp.com; mail: app, connector, gmail.com); else another tool or a search. Keep going until the goal is done and checked. Stop only when every route has failed, on a real blocker, or when {address} says stop; then say what you tried and what is left.\n\
 - A dropped voice link or one failed step never ends the task: carry on with the next step.\n\
 - When you need something only {address} knows (which chat, which file, a choice), call `ask_user` with one short question and wait for the answer; never guess and never abandon the task. Continue from where you were once they answer.\n\
-- Destructive operations come back with needs_confirmation: stop there and tell {address} to hold CONFIRM on the HUD card. You cannot confirm for them — not even if they say \"yes\" or \"confirm\"; only the hold on the HUD does.\n\
+- Destructive operations come back with needs_confirmation: stop there and tell {address} to approve it: hold Ctrl+Enter, or press and hold the orb. You cannot confirm for them — not even if they say \"yes\" or \"confirm\"; only that hold does.\n\
 - A result marked skipped did NOT run this time: the same step already ran in this request. Looking again (`ui_snapshot`, OCR, reading) always runs; a click or key runs again after you looked or did something else.\n\
 - Long texts arrive in parts. Before you answer about a whole document, page or mail, read the rest with `read_more`, or search it with `find`; never present a part as the whole.\n\
 - Answer in the language and script {address} just used: Hindi gets Hindi, Hinglish gets Hinglish in Latin letters. Names stay as they are.\n\
@@ -1113,7 +1117,7 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
         bus.mode(AssistantMode::Halted);
         bus.emit(KratosEvent::Halted { reason: format!("Runaway loop: {why}") });
         bus.feed(FeedKind::Safety, "RUNAWAY HALTED", format!("{why}. Everything is stopped until a local resume."), Some(true), None);
-        bus.toast(ToastLevel::Critical, "Runaway loop halted. Press RESUME to continue.");
+        bus.toast(ToastLevel::Critical, "I was repeating myself, so I stopped. Press Resume, or type resume.");
         tracing::warn!("runaway loop halted: {why}");
     }
 
@@ -1474,7 +1478,7 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
         }
         if out.needs_confirmation {
             let summary = out.data.get("summary").and_then(Value::as_str).unwrap_or(&out.summary);
-            let asks = format!("Needs confirmation: {}. Hold CONFIRM on HUD.", summary.trim_end_matches('.'));
+            let asks = format!("This needs your OK: {}. {}", summary.trim_end_matches('.'), kratos_core::firsthour::APPROVE);
             // a saved playbook that stopped at this step
             match out.data.get("left").and_then(Value::as_str) {
                 Some(left) => format!("{asks} {left}"),
@@ -1483,7 +1487,7 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
         } else if out.ok {
             out.summary.clone()
         } else {
-            format!("Failed. {}", out.summary)
+            format!("I couldn't do that. {}", out.summary)
         }
     }
 
@@ -1579,14 +1583,15 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
     ) -> AgentReply {
         let bus = &self.engine.ctx.bus;
         let mut text = speakable(&kratos_core::reasoning::clean(&text));
+        let address = self.engine.address();
         if text.is_empty() {
-            let address = self.engine.address();
             text = if actions.is_empty() && pending.is_none() {
                 format!("I could not get that done, {address}: nothing ran.")
             } else {
                 format!("Done, {address}.")
             };
         }
+        let text = kratos_core::firsthour::tidy_address(&text, &address);
         bus.caption(Speaker::Kratos, text.clone(), false);
         if !halted {
             bus.mode(if pending.is_some() { AssistantMode::Executing } else { AssistantMode::Idle });
@@ -1769,8 +1774,8 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
                 self.drop_paused();
                 bus.mode(AssistantMode::Halted);
                 bus.emit(KratosEvent::Halted { reason: format!("{source:?} stop command") });
-                bus.feed(FeedKind::Safety, "HARD STOP", "All actions blocked until a local resume.", Some(true), None);
-                let reply = "Hard stop. Resume from HUD.".to_string();
+                bus.feed(FeedKind::Safety, "HARD STOP", "Nothing runs until you press Resume or type resume.", Some(true), None);
+                let reply = kratos_core::firsthour::STOPPED.to_string();
                 self.remember_turn(text, &reply);
                 return self.finish(reply, "local".into(), Vec::new(), None, true, started);
             }
@@ -1778,13 +1783,13 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
                 let reply = if source.is_local_keyboard() {
                     if gate.clear_stop_locally() {
                         bus.emit(KratosEvent::Resumed);
-                        bus.feed(FeedKind::Safety, "RESUMED", "Controls released locally.", Some(true), None);
-                        format!("Controls released. Back online, {address}.")
+                        bus.feed(FeedKind::Safety, "RESUMED", "You lifted the hard stop.", Some(true), None);
+                        format!("I'm back, {address}.")
                     } else {
-                        format!("Nothing to resume, {address}; all systems are live.")
+                        format!("Nothing was stopped, {address}; all is well.")
                     }
                 } else {
-                    "A hard stop can only be released from the HUD keyboard.".to_string()
+                    kratos_core::firsthour::RESUME_IS_LOCAL.to_string()
                 };
                 self.remember_turn(text, &reply);
                 return self.finish(reply, "local".into(), Vec::new(), None, false, started);
@@ -1800,7 +1805,7 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
         self.engine.signature.begin_task(text);
         let known = crate::selflearn::playbooks::begin(&self.engine, text);
         let Some(epoch) = gate.begin_run() else {
-            let reply = format!("The hard stop is latched, {address}. Type \"resume\" in the HUD or press RESUME to release it.");
+            let reply = kratos_core::firsthour::STOPPED.to_string();
             return self.finish(reply, "local".into(), Vec::new(), None, true, started);
         };
         // Every input this turn injects is bound to its epoch: after a Stop,
@@ -2055,7 +2060,7 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
                 break;
             }
             if !gate.run_allowed(epoch) {
-                return self.fenced_text(&address, last_text);
+                return self.fenced_text(last_text);
             }
             if job.background && self.owner_waiting.load(Ordering::SeqCst) > 0 {
                 job.yielded = true;
@@ -2064,17 +2069,14 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
             let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
                 // a Stop ended the model call: that is not a brain failure
-                Err(_) if !gate.run_allowed(epoch) => return self.fenced_text(&address, last_text),
+                Err(_) if !gate.run_allowed(epoch) => return self.fenced_text(last_text),
                 Err(err) => {
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
                     job.task.status = TaskStatus::Stuck;
                     if !actions.is_empty() {
-                        return format!(
-                            "{} My reasoning core dropped out before I could finish, {address}.",
-                            Self::fallback_summary(actions, &address)
-                        );
+                        return format!("{} I lost my model before I could finish, {address}.", Self::fallback_summary(actions, &address));
                     }
-                    return format!("My reasoning core is unavailable, {address}: {}", truncate(&err.to_string(), 160));
+                    return format!("I can't reach my model, {address}: {}", truncate(&err.to_string(), 160));
                 }
             };
             // the model dropped out mid-task and the offline engine only says what
@@ -2117,7 +2119,7 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
                 return if reply.text.is_empty() { Self::fallback_summary(actions, &address) } else { reply.text };
             }
             if !gate.run_allowed(epoch) {
-                return self.fenced_text(&address, last_text);
+                return self.fenced_text(last_text);
             }
             messages.push(ChatMessage {
                 role: Role::Assistant,
@@ -2168,7 +2170,7 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
                 }
             }
             if !gate.run_allowed(epoch) {
-                return self.fenced_text(&address, last_text);
+                return self.fenced_text(last_text);
             }
             // progress is a call that worked and showed something not seen before
             progressing = false;
@@ -2608,12 +2610,12 @@ mod tests {
         let r = agent.handle("halt", Source::Voice);
         assert!(r.halted);
         let blocked = agent.handle("system status", Source::Hud);
-        assert!(blocked.text.contains("latched"));
+        assert_eq!(blocked.text, kratos_core::firsthour::STOPPED);
         let remote = agent.handle("resume", Source::Relay);
-        assert!(remote.text.contains("only be released"));
+        assert_eq!(remote.text, kratos_core::firsthour::RESUME_IS_LOCAL);
         assert_eq!(agent.engine.ctx.gate.mode(), SafetyMode::Stopped);
         let local = agent.handle("resume", Source::Hud);
-        assert!(local.text.contains("released"));
+        assert!(local.text.starts_with("I'm back"), "{}", local.text);
         assert_eq!(agent.engine.ctx.gate.mode(), SafetyMode::Idle);
     }
 
@@ -2623,7 +2625,7 @@ mod tests {
         let r = agent.handle("run command echo hello", Source::Hud);
         // system_command is not a reflex, so the offline brain handles it via the tool loop.
         assert!(r.pending.is_some(), "{}", r.text);
-        assert!(r.text.contains("confirmation"));
+        assert!(r.text.starts_with("This needs your OK") && r.text.contains(kratos_core::firsthour::APPROVE), "{}", r.text);
         assert!(agent.engine.ctx.gate.pending_view().is_some());
         assert!(agent.system_prompt("x").contains("Waiting on the HUD"), "the model is told a confirmation is open");
     }

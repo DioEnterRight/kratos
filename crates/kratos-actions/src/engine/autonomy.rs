@@ -273,8 +273,8 @@ pub(crate) fn chronos_tick(e: &CapabilityEngine) -> Option<ActiveContext> {
             st.overdrive_active = raised.is_ok();
             st.overdrive_refused = raised.is_err();
             let msg = match raised {
-                Ok(_) => format!("{app} is in front — overdrive power plan engaged, {address}."),
-                Err(err) => format!("{app} detected; overdrive unavailable ({err})."),
+                Ok(_) => format!("{app} is in front, so I've switched to full power."),
+                Err(err) => format!("{app} is in front, but Windows wouldn't switch to full power ({err})."),
             };
             if cfg.trim_working_set {
                 let _ = e.ctx.hooks.trim_working_set();
@@ -288,8 +288,8 @@ pub(crate) fn chronos_tick(e: &CapabilityEngine) -> Option<ActiveContext> {
         st.overdrive_refused = false;
         if was_active {
             let (msg, ok) = match give_plan_back(e) {
-                Ok(msg) => (format!("Heavy workload ended: {msg}."), true),
-                Err(err) => (format!("Heavy workload ended, but the power plan could not be restored ({err})."), false),
+                Ok(msg) => (format!("The heavy work is done: {msg}."), true),
+                Err(err) => (format!("The heavy work is done, but the power plan could not be restored ({err})."), false),
             };
             e.ctx.bus.feed(FeedKind::Proactive, "Chronos", msg, Some(ok), None);
         }
@@ -305,6 +305,7 @@ pub(crate) fn chronos_tick(e: &CapabilityEngine) -> Option<ActiveContext> {
                     "You've been in {} for {mark} minutes, {address}. A two-minute stretch keeps the edge sharp.",
                     capitalize(app.trim_end_matches(".exe"))
                 );
+                let text = kratos_core::firsthour::tidy_address(&text, &address);
                 e.ctx.bus.feed(FeedKind::Proactive, "Chronos", text.clone(), None, None);
                 e.ctx.bus.toast(kratos_core::ToastLevel::Info, text);
             }
@@ -430,17 +431,14 @@ fn reminders_part(open: kratos_memory::Result<Vec<kratos_memory::Reminder>>, now
 pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> String {
     let now = chrono::Local::now();
     let hour = chrono::Timelike::hour(&now);
-    let greeting = match hour {
-        5..=11 => "Good morning",
-        12..=16 => "Good afternoon",
-        17..=21 => "Good evening",
-        _ => "Working late",
-    };
+    let greeting = kratos_core::firsthour::day_greeting(hour);
     let cfg = &e.ctx.config;
     let address = if cfg.general.user_name.trim().is_empty() { e.address() } else { cfg.general.user_name.trim().to_string() };
-    let mut parts = vec![format!("{greeting}, {address}. It's {} on {}.", now.format("%H:%M"), now.format("%A, %-d %B"))];
+    let hello = kratos_core::firsthour::tidy_address(&format!("{greeting}, {address}."), &address);
+    let mut parts = vec![format!("{hello} It's {} on {}.", now.format("%H:%M"), now.format("%A, %-d %B"))];
 
-    if include_weather {
+    // no place set = nothing is looked up
+    if include_weather && crate::network::weather_place_known(&cfg.weather) {
         let w = &cfg.weather;
         if let Ok(v) = crate::network::weather(w.latitude, w.longitude, &w.place) {
             if let Some(s) = v["summary"].as_str() {
@@ -452,10 +450,10 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
     let snap = e.snapshot();
     let mem = snap.memory_fraction() * 100.0;
     let vitals = if snap.cpu_percent > 85.0 || mem > 90.0 {
-        format!("Heads up: CPU at {:.0}% and memory at {mem:.0}%.", snap.cpu_percent)
+        format!("The PC is working hard: processor {:.0}%, memory {mem:.0}%.", snap.cpu_percent)
     } else {
         format!(
-            "All systems nominal — CPU {:.0}%, memory {mem:.0}%{}.",
+            "All is well: processor {:.0}%, memory {mem:.0}%{}.",
             snap.cpu_percent,
             if snap.disk_total_gb > 0.0 { format!(", disks {:.0}% full", snap.disk_fraction() * 100.0) } else { String::new() }
         )
@@ -467,9 +465,11 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
     }
     let timers = e.timers();
     if !timers.is_empty() {
-        parts.push(format!("{} timer(s) running.", timers.len()));
+        parts.push(format!("{} timer{} running.", timers.len(), if timers.len() == 1 { "" } else { "s" }));
     }
-    if let Ok(out) = super::knowledge::git_cap(e, &Args(&json!({"op": "scan"}))) {
+    if !cfg.general.briefing_projects {
+        // walking the project folders is for owners who asked for it
+    } else if let Ok(out) = super::knowledge::git_cap(e, &Args(&json!({"op": "scan"}))) {
         let dirty: Vec<String> = out
             .data
             .as_array()
@@ -481,7 +481,7 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
             })
             .unwrap_or_default();
         if !dirty.is_empty() {
-            parts.push(format!("Uncommitted work in {}.", dirty.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+            parts.push(format!("Unsaved Git work in {}.", dirty.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
         }
     }
     if let Some(day) = chrono::Local::now().date_naive().pred_opt() {
@@ -494,7 +494,7 @@ pub(crate) fn compose_briefing(e: &CapabilityEngine, include_weather: bool) -> S
     }
     if let Ok(recent) = e.mind.recent_turns(1) {
         if let Some(t) = recent.first().filter(|t| t.role == "user") {
-            parts.push(format!("Last directive: \"{}\".", truncate(&t.content, 60)));
+            parts.push(format!("You last asked: “{}”.", truncate(&t.content, 60)));
         }
     }
     parts.push("Standing by.".into());
@@ -624,7 +624,10 @@ mod tests {
         let (_d, e) = engine();
         let text = e.briefing(false);
         assert!(text.contains("It's"));
-        assert!(text.contains("CPU"));
+        assert!(text.contains("processor"));
+        assert!(!text.contains(", ."), "no gap where a form of address would be: {text}");
+        assert!(!text.contains("Outside:"), "no weather lookup without a place: {text}");
+        assert!(!text.contains("Git"), "the project folders are not walked unasked: {text}");
         assert!(!text.contains("unavailable"), "a healthy store never says unavailable: {text}");
     }
 

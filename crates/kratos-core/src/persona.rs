@@ -1,7 +1,7 @@
 //! Reply style (`[persona].style`): how much KRATOS says.
 //!
-//! * `caveman` (default) — ≤12 words, facts first, no filler, no pleasantries, articles dropped.
-//! * `brief` — at most two short sentences.
+//! * `brief` (default) — one or two short, complete sentences, result first, polite and plain.
+//! * `caveman` — ≤12 words, facts first, no filler, no pleasantries, articles dropped.
 //! * `normal` — the classic J.A.R.V.I.S. register (still short: replies are spoken).
 //!
 //! [`instruction`] is appended to every brain's system prompt and to the
@@ -11,22 +11,25 @@
 /// Accepted styles.
 pub const STYLES: [&str; 3] = ["caveman", "brief", "normal"];
 /// Default style of this build.
-pub const DEFAULT_STYLE: &str = "caveman";
+pub const DEFAULT_STYLE: &str = "brief";
 /// Most sentences text-to-speech reads from one reply.
 pub const SPOKEN_SENTENCES: usize = 2;
 /// Most characters text-to-speech reads from one reply.
 pub const SPOKEN_CHARS: usize = 140;
 
-/// The system-prompt rule for a style (unknown styles read as `caveman`).
+/// The system-prompt rule for a style (unknown styles read as [`DEFAULT_STYLE`]).
 pub fn instruction(style: &str) -> &'static str {
-    match style.trim().to_ascii_lowercase().as_str() {
+    match normalize(style) {
         "normal" => {
             "Reply style NORMAL: one to three short spoken sentences, plain words, calm and precise. No Markdown, no lists, no filler."
         }
-        "brief" => "Reply style BRIEF: at most two short sentences. Answer first. No filler, no pleasantries, no offers of further help.",
-        _ => {
+        "caveman" => {
             "Reply style CAVEMAN: 12 words or fewer. Facts first. Drop articles and filler. No pleasantries, no apologies, \
 no questions back unless required. Example: \"Done. Notepad open.\" / \"CPU 14%. Memory fine.\""
+        }
+        _ => {
+            "Reply style BRIEF: one short, complete sentence, at most two short sentences. Result first, polite but plain. \
+No filler, no offers of further help."
         }
     }
 }
@@ -37,17 +40,80 @@ pub fn normalize(style: &str) -> &'static str {
     STYLES.iter().copied().find(|k| *k == s).unwrap_or(DEFAULT_STYLE)
 }
 
+/// The word before a full stop is a short form, not the end of a sentence.
+fn is_abbreviation(before: &str) -> bool {
+    let word = before.rsplit(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+    matches!(word.to_ascii_lowercase().as_str(), "mr" | "mrs" | "ms" | "dr" | "prof" | "rs" | "st" | "vs" | "e.g" | "i.e")
+}
+
+/// Screen text made fit for the ear: a file path becomes its file name,
+/// "1920x1080" "1920 by 1080", "1d 4h" "1 day 4 hours".
+fn plain(text: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut after_duration = false;
+    for word in path_to_name(text).split_whitespace() {
+        let core = word.trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
+        let tail = &word[core.len()..];
+        let unit = core.chars().last();
+        let number = core.get(..core.len().saturating_sub(1)).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let name = match unit {
+            Some('d') => Some("day"),
+            Some('h') => Some("hour"),
+            // "30m" alone may be a distance; after "1h" it is minutes
+            Some('m') if after_duration => Some("minute"),
+            Some('s') if after_duration => Some("second"),
+            _ => None,
+        };
+        after_duration = false;
+        if let (Some(n), Some(name)) = (number, name) {
+            words.push(format!("{n} {name}{}{tail}", if n == "1" { "" } else { "s" }));
+            after_duration = tail.is_empty();
+            continue;
+        }
+        let size = core
+            .split_once('x')
+            .filter(|(a, b)| [a, b].iter().all(|s| (2..=5).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_digit())));
+        words.push(match size {
+            Some((w, h)) => format!("{w} by {h}{tail}"),
+            None => word.to_string(),
+        });
+    }
+    words.join(" ")
+}
+
+/// Replace every `C:\folder\file.ext` with `file.ext`.
+fn path_to_name(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(":\\") {
+        let drive = rest[..at].chars().last().filter(char::is_ascii_alphabetic).map_or(at, |_| at - 1);
+        out.push_str(&rest[..drive]);
+        let path = &rest[at + 2..];
+        // folders may hold spaces: the path runs to the last backslash of the sentence, then to a space
+        let sentence = path.find(['\n', '"', '”']).unwrap_or(path.len());
+        let sentence = path[..sentence].find(". ").unwrap_or(sentence);
+        let sentence =
+            path[..sentence].find(":\\").map_or(sentence, |next| path[..next].trim_end_matches(|c: char| c.is_ascii_alphabetic()).len());
+        let name = path[..sentence].rfind('\\').map_or(0, |i| i + 1);
+        let end = path[name..].find([' ', '\n', '"', '”']).map_or(path.len(), |i| name + i);
+        out.push_str(&path[name..end]);
+        rest = &path[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What text-to-speech reads aloud: the first [`SPOKEN_SENTENCES`] sentences,
 /// at most about [`SPOKEN_CHARS`] characters, cut at a word boundary.
 pub fn spoken(text: &str) -> String {
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = plain(text);
     let mut out = String::new();
     let mut sentences = 0;
     let mut start = 0;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     for (i, &(at, c)) in chars.iter().enumerate() {
         let next_is_break = chars.get(i + 1).is_none_or(|(_, n)| n.is_whitespace());
-        if matches!(c, '.' | '!' | '?' | '…') && next_is_break {
+        if matches!(c, '.' | '!' | '?' | '…' | '।') && next_is_break && !(c == '.' && is_abbreviation(&text[..at])) {
             let end = at + c.len_utf8();
             out.push_str(&text[start..end]);
             start = end;
@@ -82,8 +148,8 @@ pub fn spoken(text: &str) -> String {
 pub fn voice_test_line(style: &str) -> &'static str {
     match normalize(style) {
         "normal" => "Voice check. All systems are online and standing by.",
-        "brief" => "Voice check. Systems online.",
-        _ => "Voice check. KRATOS online.",
+        "caveman" => "Voice check. KRATOS online.",
+        _ => "This is how I sound.",
     }
 }
 
@@ -96,9 +162,30 @@ mod tests {
         assert!(instruction("caveman").contains("12 words"));
         assert!(instruction("brief").contains("two short sentences"));
         assert!(instruction("normal").contains("NORMAL"));
-        assert_eq!(instruction("weird"), instruction("caveman"));
+        assert_eq!(instruction("weird"), instruction(DEFAULT_STYLE));
         assert_eq!(normalize(" Brief "), "brief");
-        assert_eq!(normalize("chatty"), "caveman");
+        assert_eq!(normalize("chatty"), "brief");
+    }
+
+    #[test]
+    fn speech_carries_no_paths_sizes_or_shorthand() {
+        for (screen, ear) in [
+            (r"Saved to C:\Users\A B\Pictures\shot.png.", "Saved to shot.png."),
+            (r"Copied D:\a\one.txt to E:\b\two.txt", "Copied one.txt to two.txt"),
+            ("Captured at 1920x1080, all of it.", "Captured at 1920 by 1080, all of it."),
+            ("Up for 1d 4h.", "Up for 1 day 4 hours."),
+            ("Ends in 1h 30m", "Ends in 1 hour 30 minutes"),
+            ("The rope is 30m long, the file 0x10.", "The rope is 30m long, the file 0x10."),
+        ] {
+            assert_eq!(spoken(screen), ear);
+        }
+    }
+
+    #[test]
+    fn short_forms_do_not_end_a_sentence() {
+        assert_eq!(spoken("You paid Rs. 500 to Mr. Rao on Friday."), "You paid Rs. 500 to Mr. Rao on Friday.");
+        assert_eq!(spoken("Dr. Mehta is at 4. Room 2. Bring notes."), "Dr. Mehta is at 4. Room 2.");
+        assert_eq!(spoken("ठीक है। हो गया। और बताओ।"), "ठीक है। हो गया।");
     }
 
     #[test]

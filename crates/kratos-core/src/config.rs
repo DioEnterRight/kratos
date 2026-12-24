@@ -83,9 +83,16 @@ pub struct GeneralConfig {
     /// sequence and speak a short morning briefing (time, weather, today, yesterday's work).
     pub startup_briefing: bool,
     /// "Remember my activity": sample the foreground app and window title once a
-    /// minute into Cerebro (kept 7 days, never uploaded; only summarized into the
-    /// briefing prompt when a briefing runs).
+    /// minute into Cerebro (kept 7 days, never uploaded: the morning briefing
+    /// adds yesterday's recap on this PC, no model sees it). Off until asked for.
     pub activity_log: bool,
+    /// Mention project folders with unsaved Git work in the spoken briefing.
+    pub briefing_projects: bool,
+    /// Look for a newer version once a day (one request to GitHub, nothing sent).
+    pub update_check: bool,
+    /// Which generation of defaults this file was written for (see
+    /// [`crate::firsthour::pin_old_defaults`]). Written by KRATOS.
+    pub setup: u32,
 }
 
 impl Default for GeneralConfig {
@@ -100,12 +107,15 @@ impl Default for GeneralConfig {
             animations: true,
             max_fps: 144,
             workspace_dir: None,
-            honorific: "sir".into(),
+            honorific: String::new(),
             user_name: String::new(),
             greet_on_start: true,
             speak_on_start: true,
             startup_briefing: true,
-            activity_log: true,
+            activity_log: false,
+            briefing_projects: false,
+            update_check: true,
+            setup: 0,
         }
     }
 }
@@ -211,7 +221,7 @@ pub struct VoiceConfig {
     /// Pitch for the OneCore voice (0.0..=2.0; 1.0 = normal, lower = deeper).
     #[serde(serialize_with = "tidy_f32")]
     pub tts_pitch: f32,
-    /// Hold-to-talk key combination while voice_mode = "push_to_talk" (e.g. "Ctrl+Space", "Alt+Shift+K").
+    /// Hold-to-talk key combination while voice_mode = "push_to_talk" (e.g. "Ctrl+Alt+Space", "Alt+Shift+K").
     pub ptt_hotkey: String,
     /// OpenAI-compatible speech endpoint used by `tts_provider = "openai_tts"`.
     pub tts_url: String,
@@ -274,7 +284,7 @@ impl Default for VoiceConfig {
             onecore_voice: String::new(),
             tts_rate: 1.05,
             tts_pitch: 0.9,
-            ptt_hotkey: "Ctrl+Space".into(),
+            ptt_hotkey: "Ctrl+Alt+Space".into(),
             tts_url: "https://api.openai.com/v1/audio/speech".into(),
             tts_voice: "onyx".into(),
             sapi_voice: String::new(),
@@ -491,18 +501,14 @@ impl Default for BrowserConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeatherConfig {
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    /// A city, or `auto` = find it from the internet address (one lookup at
+    /// ipwho.is). Empty = ask first.
     pub place: String,
-}
-
-impl Default for WeatherConfig {
-    fn default() -> Self {
-        Self { latitude: None, longitude: None, place: "auto".into() }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -566,7 +572,7 @@ impl Default for HudConfig {
             transparent: false,
             backdrop: "acrylic".into(),
             parallax: true,
-            lock_on_start: true,
+            lock_on_start: false,
             relock_after_secs: 0,
             agent_cursor: true,
             wake_animation: true,
@@ -617,7 +623,7 @@ impl Default for OrbConfig {
             size: 120,
             particles: 12_000,
             corner: "bottom-right".into(),
-            system_cursor: true,
+            system_cursor: false,
         }
     }
 }
@@ -626,7 +632,7 @@ impl Default for OrbConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersonaConfig {
-    /// caveman (≤12 words, default) | brief (≤2 short sentences) | normal.
+    /// caveman (≤12 words) | brief (one or two short sentences, default) | normal.
     pub style: String,
     /// Owner instructions: free text KRATOS always follows (after the safety
     /// rules, which they can never override). Capped at
@@ -1075,6 +1081,16 @@ impl KratosConfig {
         }
     }
 
+    /// [`Self::address`] as a noun for prompts, never empty.
+    pub fn owner(&self) -> String {
+        let address = self.address();
+        if address.is_empty() {
+            "the owner".into()
+        } else {
+            address
+        }
+    }
+
     pub fn resolved_workspace(&self, config_path: &Path) -> PathBuf {
         match &self.general.workspace_dir {
             Some(p) if Path::new(p).is_absolute() => PathBuf::from(p),
@@ -1146,7 +1162,8 @@ mod tests {
         assert_eq!(back.workspaces, cfg.workspaces);
         assert_eq!(back.hud.idle_fps, 30);
         assert_eq!(back.voice.gemini_voice, "Charon");
-        assert_eq!(back.address(), "sir");
+        assert_eq!(back.address(), "", "nobody is called sir unasked");
+        assert_eq!(back.owner(), "the owner");
     }
 
     #[test]

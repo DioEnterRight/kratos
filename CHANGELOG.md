@@ -4,7 +4,20 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 
 ## Unreleased
 
+### Added
+- The first start without a key greets you, says what works right away, and offers one free next step. Type `free key` to open the page and paste the key into the command line; `fix voice` opens the Windows page that is keeping speech from working.
+- A key is checked with Google (or OpenAI) before it is stored. A refused key changes nothing and is named as refused; without a connection it is saved and checked at the next start.
+- One look a day for a newer version (`[general] update_check`), and `check for updates`.
+
+### Changed
+- New installations start unlocked, keep the Windows pointer, do not record activity, address nobody as "sir", reply in one or two short sentences, and use `Ctrl+Alt+Space` to talk, so code completion and input-method switching keep `Ctrl+Space`. Existing installations keep their behaviour: the old defaults are written into `kratos.toml` once.
+- One wording for the hard stop, approvals, identity and help, in plain words. Speech no longer reads out file paths, pixel sizes and shorthand, and no longer stops after "Dr." or "Rs.".
+
 ### Fixed
+- The morning briefing sent yesterday's apps, window titles, recent file names and requests to the configured model although the activity log was described as never uploaded. A model now sees only the time, the weather and today's agenda; the recap is added on the PC. Recent file names are read only while *Remember my activity* is on.
+- The weather looked up your location from your internet address before you asked, with a fallback over plain HTTP. Nothing is looked up until you set a city or `auto`, and the fallback is gone.
+- After a hard stop KRATOS said "Say resume", which could not work. Every surface now says how to resume, and the talk key brings the HUD forward with it.
+- The first hint on screen told you to say "unlock" or "Kratos" while nothing was listening.
 - Stop also reaches a connector call that is refreshing its sign-in: KRATOS answers at once, no mail or event leaves afterwards, and it says when one had already left.
 - Memory: forgetting something KRATOS heard but had not stored yet removes those sentences too, the request to forget is not logged, and a wipe also drops the run that was about to become a playbook.
 - Connectors: the card finds recipients however a server names or nests them, and Autopilot never builds or turns on a connector on its own.

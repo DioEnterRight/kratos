@@ -20,6 +20,7 @@
 use crate::intent::{self, Intent, IntentContext};
 use base64::Engine as _;
 use kratos_core::config::{BrainConfig, KratosConfig};
+use kratos_core::firsthour::NO_KEY;
 use kratos_core::{KratosError, Result, Secrets};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1508,10 +1509,6 @@ fn is_note(m: &ChatMessage) -> bool {
     m.role == Role::User && (m.content == kratos_core::announce::NUDGE || m.content.starts_with(crate::agent::NOTE_PREFIX))
 }
 
-/// The offline engine did not understand and nothing else is set up. When a
-/// model is set up but cannot answer, the chain says that instead.
-const NO_BRAIN: &str = "No brain. Add key in Settings. Try \"open spotify\" or \"system status\".";
-
 impl Brain for OfflineBrain {
     fn label(&self) -> String {
         "offline · intent engine".into()
@@ -1549,11 +1546,11 @@ impl Brain for OfflineBrain {
                 vec![ToolCall { id: synthetic_call_id(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) }],
             ),
             Intent::Reply(text) => (text, Vec::new()),
-            Intent::Halt => (format!("Hard stop engaged, {}.", self.ctx.address), Vec::new()),
+            Intent::Halt => (kratos_core::firsthour::STOPPED.to_string(), Vec::new()),
             Intent::Stop => ("Stopped.".to_string(), Vec::new()),
             Intent::Feedback => ("Noted.".to_string(), Vec::new()),
-            Intent::Resume => (format!("Controls released, {}.", self.ctx.address), Vec::new()),
-            Intent::None => (NO_BRAIN.to_string(), Vec::new()),
+            Intent::Resume => (format!("I'm back, {}.", self.ctx.address), Vec::new()),
+            Intent::None => (NO_KEY.to_string(), Vec::new()),
         };
         Ok(BrainReply { text, tool_calls, provider: self.label(), raw: None, latency_ms: started.elapsed().as_secs_f32() * 1000.0 })
     }
@@ -1714,7 +1711,7 @@ impl FallbackBrain {
     /// front of the first spoken answer, once.
     fn tell_quota_once(&self, reply: &mut BrainReply) {
         // A key is set: "add key" would send the owner looking for the wrong fault.
-        let unanswered = reply.text == NO_BRAIN && self.chain().len() > 1;
+        let unanswered = reply.text == NO_KEY && self.chain().len() > 1;
         if unanswered {
             reply.text.clear();
         }
@@ -2441,7 +2438,7 @@ mod tests {
         let down = FallbackBrain::new(vec![Arc::new(Failing("network unreachable")), offline()]);
         let text = ask(&down);
         assert!(text.contains("can't reach") && !text.contains("Add key"), "{text}");
-        assert_eq!(ask(&FallbackBrain::new(vec![offline()])), NO_BRAIN, "no model set up: the key is the fault");
+        assert_eq!(ask(&FallbackBrain::new(vec![offline()])), NO_KEY, "no model set up: the key is the fault");
     }
 
     #[test]

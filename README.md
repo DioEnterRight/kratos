@@ -1,6 +1,22 @@
 # KRATOS
 
-KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written entirely in Rust and shipped as a single `kratos.exe`. One process holds:
+KRATOS is an assistant for Windows 11 that looks after your PC: ask it out loud or type, and it opens apps, finds files, sets reminders and works the screen for you.
+
+**[Download for Windows 11](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe)** · free, no account, no administrator prompt
+
+- **Works at once, without a key:** open and arrange apps, find files, volume, timers, reminders, system checks. Speech uses the recognizer built into Windows.
+- **With a free Gemini key:** natural conversation, questions of any kind, and longer tasks done step by step.
+- **You stay in charge:** press Esc twice to stop everything. Deleting, sending, paying and installing wait until you hold to approve.
+
+**What leaves your PC.** Without a key: what you say, to Microsoft, if you turn on Windows' *Online speech recognition*; one request a day to GitHub to look for a new version (`[general] update_check`); and your city, to Open-Meteo, once you set one for the weather. With a Gemini key: what you say and type, the title of the window in front, what KRATOS remembers about you, and the screen when you ask it to look go to Google. On the free plan [Google may use it to improve its products](https://ai.google.dev/gemini-api/terms).
+
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
+> `preview/` is a browser design showcase only. It never touches your desktop, microphone, network or files. The product is the `kratos` binary built from `crates/`.
+
+## Under the hood
+
+Written entirely in Rust and shipped as a single `kratos.exe`. One process holds:
 
 - a native `wgpu` HUD (Stark-holographic reactor, Liquid Glass panels, command bar, live action feed, hold-to-confirm cards),
 - a tool-calling **brain** that chains local and cloud models and always ends with an offline intent engine,
@@ -12,10 +28,6 @@ KRATOS is a J.A.R.V.I.S.-class desktop assistant for Windows 11 (x64), written e
 - hardware-gated **safety brakes**: `Esc Esc` hard stop, physical-takeover pause, local press-and-hold confirmations.
 
 No Electron, no WebView, no Python or Node in the product.
-
-What changed in each version: [CHANGELOG.md](CHANGELOG.md).
-
-> `preview/` is a browser design showcase only. It never touches your desktop, microphone, network or files. The product is the `kratos` binary built from `crates/`.
 
 ## Contents
 
@@ -39,15 +51,15 @@ What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 
 ## 1. Download and install
 
-Windows 11 x64. Get the files from the latest release on the repository's **Releases** page.
-
-Run `kratos-setup.exe`. It installs for your user only, with no administrator prompt, and upgrades an existing installation in place. Uninstall it from Settings > Apps; your data in `%APPDATA%\Kratos` is kept unless you choose to delete it.
+Windows 11 x64. Download [`kratos-setup.exe`](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe) (all files: [latest release](https://github.com/DioEnterRight/kratos/releases/latest)) and run it. It installs for your user only, with no administrator prompt, and upgrades an existing installation in place. Uninstall it from Settings > Apps; your data in `%APPDATA%\Kratos` is kept unless you choose to delete it.
 
 Prefer no installer? Download `kratos.exe` and `kratos.com` into one folder.
 
-### Verify your download
+**Windows may show "Windows protected your PC".** KRATOS is not code-signed yet, so SmartScreen does not know it. Choose **More info**, then **Run anyway**.
 
-The Windows files are **not code-signed**, so SmartScreen may show "Windows protected your PC" the first time. Check the file before you run it:
+### Check the file first (optional)
+
+To be sure the file is the one this repository built:
 
 ```powershell
 # 1. The hash must match the line for this file in SHA256SUMS
@@ -57,7 +69,7 @@ The Windows files are **not code-signed**, so SmartScreen may show "Windows prot
 gh attestation verify .\kratos-setup.exe -R DioEnterRight/kratos
 ```
 
-If both checks pass, choose **More info > Run anyway**. If either fails, delete the file.
+If a check fails, delete the file and download it again from the link above.
 
 The phone packages each have their own checksum file (`kratos-android.apk.sha256`, `kratos-ios-unsigned.ipa.sha256`).
 
@@ -67,7 +79,7 @@ To build it yourself instead, see [Build from source](#13-build-from-source).
 
 1. Install with `kratos-setup.exe` (or keep `kratos.exe` and `kratos.com` together in one folder).
 2. **Open KRATOS** from the Start menu (or double-click `kratos.exe`). The HUD opens with no console window on every Windows version; there is no subcommand to remember. In a terminal, type `kratos <command>` (resolved to `kratos.com`) for the CLI.
-3. KRATOS greets you with a boot briefing (time, weather, open reminders, system vitals) in the HUD and speaks it aloud (`[general].greet_on_start`, `speak_on_start`).
+3. KRATOS introduces itself, says what it can do right away and offers the one free next step, a Gemini key. From the second start it greets you with a short briefing (time, open reminders, the state of the PC, and the weather once you set a city), on screen and aloud (`[general].greet_on_start`, `speak_on_start`).
 
 From PowerShell the same exe is a CLI. Subcommands attach to your terminal and print normally:
 
@@ -84,7 +96,8 @@ Running `.\kratos.exe` with no arguments from a terminal also opens the HUD, but
 
 A free Gemini key turns on Gemini Live (natural two-way voice) and the Gemini brain. Get one at **aistudio.google.com/apikey**, then either:
 
-- **In the HUD:** click the **gear** in the command bar (or type `settings`), paste the key into **GEMINI API KEY** with `Ctrl+V`, press **SAVE**. It takes effect immediately — no restart.
+- **In the command line of the HUD:** type `free key` to open the page, copy the key and paste it there. KRATOS checks it with Google at once, says plainly if Google refuses it, and never sends the line to a model.
+- **In Settings:** click the **gear** in the command bar (or type `settings`), paste the key into **GEMINI API KEY** with `Ctrl+V`, press **SAVE**. It is checked the same way and takes effect immediately.
 - **In PowerShell:** `kratos secret set GEMINI_API_KEY` and paste the key when asked.
 
 Either way the key is encrypted in your Windows account's DPAPI vault (`%APPDATA%\Kratos\secrets\`); it is never written to `kratos.toml` or the logs. The same panel takes OpenAI, Brave Search and Home Assistant keys, the voice mode, the reply style, the Windows voice and the orb colour.
@@ -252,9 +265,9 @@ consolidate_daily = true  # daily episode + dedupe + decay (long-term only)
 
 **Speech synthesis** (spoken replies, briefings, `voice_matrix speak`), sentence by sentence and interruptible: OpenAI-compatible TTS when `tts_provider = "openai_tts"` (`tts_url`, `tts_model` `gpt-4o-mini-tts`, `tts_voice` `onyx`, key from `tts_api_key_env`), Gemini TTS when a Gemini key exists, and the Windows OneCore voices locally (the best installed voice is picked automatically — natural/neural voices first, then English male voices such as Guy, Ryan or Prabhat; `onecore_voice` picks one by name, `tts_rate` 1.05 and `tts_pitch` 0.9 give the deeper J.A.R.V.I.S. register; *Settings › Voice › TEST VOICE* plays a sample). Windows SAPI (`sapi_voice`) stays as the last fallback. Spoken replies are capped at two short sentences; the HUD shows the full text.
 
-**Reply style.** `[persona] style = "caveman"` (default: 12 words or fewer, facts first), `"brief"` (two short sentences) or `"normal"`. The rule goes into every brain's system prompt and the Gemini Live setup.
+**Reply style.** `[persona] style = "brief"` (default: one or two short sentences), `"caveman"` (12 words or fewer, facts first) or `"normal"`. The rule goes into every brain's system prompt and the Gemini Live setup.
 
-**Turn-taking.** `voice_mode = "push_to_talk"` (default): hold **`Ctrl+Space`** (`ptt_hotkey`, set it in Settings by pressing the keys) to talk and release to send — anywhere in Windows; `Alt+Space` or the mic button also opens one turn (12 seconds without speech ends it). `voice_mode = "continuous"` (alias `auto`; *AUTO* in Settings): the microphone stays open, but KRATOS reacts only to real speech — a voice detector with an adaptive noise floor and a spectral gate ignores fans and background noise, the HUD and orb show LISTENING only while you talk, and silence is never sent to the speech service. Double-Esc still stops everything.
+**Turn-taking.** `voice_mode = "push_to_talk"` (default): hold **`Ctrl+Alt+Space`** (`ptt_hotkey`, set it in Settings by pressing the keys) to talk and release to send — anywhere in Windows; `Alt+Space` or the mic button also opens one turn (12 seconds without speech ends it). `voice_mode = "continuous"` (alias `auto`; *AUTO* in Settings): the microphone stays open, but KRATOS reacts only to real speech — a voice detector with an adaptive noise floor and a spectral gate ignores fans and background noise, the HUD and orb show LISTENING only while you talk, and silence is never sent to the speech service. Double-Esc still stops everything.
 
 **J.A.R.V.I.S. DSP.** Synthesized and live speech pass through a spatial chain — high-pass, presence lift, warmth, short early reflections, a slow chorus, soft saturation and a gentle compressor — scaled by `fx_amount` (0–1, default 0.55) when `jarvis_fx = true`. `dsp_preset` (or `voice_matrix preset`) selects `executive` (default), `tactical`, `warm` or `bypass`.
 
@@ -284,7 +297,7 @@ voice_lock_ptt = false
 - **How it listens.** With *Wake word* on (`voice_mode = "wake_word"`), the microphone feeds only the on-device spotter between turns (with `barge_in = true` also while KRATOS works and speaks, so "KRATOS, stop" is heard). An energy gate wakes it on speech; MFCC frames are matched against your takes with subsequence DTW. A word that shares only half of the phrase is rejected, because both halves have to match. **Nothing is sent to Gemini, Whisper or the Windows recognizer, and no session is opened, until the phrase is heard.** It uses well under 1 % of one core.
 - **One breath.** "KRATOS, open YouTube" works without a pause: the audio after the phrase is kept and becomes the command. The turn ends when you stop talking, and the spotter re-arms after it. On the Windows speech route, wait for "Go ahead." and then say the command (the built-in recognizer cannot receive the audio already heard).
 - **Sensitivity.** `strict` / `normal` / `relaxed` (`wake_sensitivity`). It is calibrated from your own takes (leave-one-out) against reversed and shuffled versions of them. With the voice lock on, a wake also needs your voice.
-- **Honest limits.** This is template matching. It is tuned to your voice and your microphone, so re-enroll after changing either. Similar-sounding words can wake it now and then. Push-to-talk (`Ctrl+Space`), `Alt+Space` and the mic button still work in wake word mode.
+- **Honest limits.** This is template matching. It is tuned to your voice and your microphone, so re-enroll after changing either. Similar-sounding words can wake it now and then. Push-to-talk (`Ctrl+Alt+Space`), `Alt+Space` and the mic button still work in wake word mode.
 
 **Speech to text.** The same sheet picks the route: *Gemini Live* (online, best; the default when a key is set), *Windows speech* (built in, no key) or *Whisper server* (advanced: your own Whisper-compatible URL). `kratos doctor` shows the route you chose and the route actually running.
 
@@ -292,18 +305,18 @@ voice_lock_ptt = false
 
 *Start with Windows* registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `Kratos = "<path>\kratos.exe" --startup`, per user, without admin rights (`[general] startup = true`, or `kratos startup enable|disable`). If you turn KRATOS off in *Task Manager › Startup apps*, it stays off: KRATOS never re-enables it, and the doctor reports it.
 
-A `--startup` launch starts quietly: the HUD stays minimized, the orb is shown, and the process runs below normal priority while sign-in settles. About 8 s later (longer while the CPU is still busy) KRATOS plays the wake sequence and, with *Briefing on startup* (`startup_briefing`), speaks at most four caveman lines: the time and weather, today's calendar and unread mail when a calendar/mail connector is installed, today's reminders, and yesterday's work. The work recap comes from KRATOS's own memory (what you asked and what you saved), yesterday's most-used apps and windows from the activity log, and recent file names from the Windows *Recent* folder. Gemini writes the lines when a key is set; otherwise a local template does. With nothing to report, it says "KRATOS online."
+A `--startup` launch starts quietly: the HUD stays minimized, the orb is shown, and the process runs below normal priority while sign-in settles. About 8 s later (longer while the CPU is still busy) KRATOS plays the wake sequence and, with *Briefing on startup* (`startup_briefing`), speaks at most four short lines: the time and weather, today's calendar and unread mail when a calendar/mail connector is installed, today's reminders, and yesterday's work. The work recap comes from KRATOS's own memory (what you asked and what you saved), yesterday's most-used apps and windows from the activity log, and recent file names from the Windows *Recent* folder (the last two only while *Remember my activity* is on). The recap is written on this PC and never sent anywhere; Gemini, when a key is set, only phrases the time, the weather and today's agenda. With nothing to report, it says "KRATOS online."
 
 **Wake sequence.** On a wake word, at startup, and when KRATOS is summoned while hidden, energy sweeps in from every screen edge. A scan ring and a chromatic shock ring follow, the energy collapses into one orb, and the orb flies to its corner, where the orb overlay flashes. It covers every monitor with click-through, topmost windows. They never take focus and are hidden from screen capture. *Wake animation* (`[hud] wake_animation`) turns it off. *Reduce motion* (`reduce_motion`), or Windows' *Animation effects* being off, plays a short glow instead.
 
-**Privacy: Remember my activity** (`[general] activity_log`, on by default). Once a minute KRATOS notes the foreground app's name and window title in Cerebro, on this PC only. It keeps 7 days and deletes older days automatically. Nothing is uploaded. The only reader is the morning briefing, which puts a short summary (top apps, a few window titles) into its prompt when it runs. Switching it off stops recording and deletes the log.
+**Privacy: Remember my activity** (`[general] activity_log`, off until you turn it on). While it is on, once a minute KRATOS notes the foreground app's name and window title in Cerebro, on this PC only. It keeps 7 days and deletes older days automatically. Nothing is uploaded. The only reader is the morning briefing, which adds a short recap (top apps, the busiest window) on this PC and keeps it out of the model's prompt. Switching it off stops recording and deletes the log.
 
 ```toml
 [general]
 wake_word = "kratos"       # the phrase the spotter is enrolled with
 startup = false            # Start with Windows
 startup_briefing = true
-activity_log = true        # Remember my activity
+activity_log = false       # Remember my activity
 
 [voice]
 voice_mode = "push_to_talk"   # push_to_talk | continuous (auto) | wake_word
@@ -757,4 +770,4 @@ then open `http://localhost:3000/`. `preview/app.js` embeds the capability array
 
 ## License
 
-MIT OR Apache-2.0.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

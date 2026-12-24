@@ -63,37 +63,29 @@ pub fn geocode(place: &str) -> Result<GeoPoint> {
     Ok(GeoPoint { latitude, longitude, label: if country.is_empty() { name.to_string() } else { format!("{name}, {country}") } })
 }
 
-/// Coarse location from the public IP: HTTPS first, then a plain-HTTP fallback.
+/// Coarse location from the public internet address (ipwho.is, HTTPS only).
+/// Called only when the owner set the place to `auto`.
 pub fn ip_location() -> Result<GeoPoint> {
     let http = client(Duration::from_secs(8))?;
-    if let Ok(v) = http.get(public("https://ipwho.is/")).send().and_then(|r| r.error_for_status()).and_then(|r| r.json::<Value>()) {
-        if v["success"].as_bool() == Some(true) {
-            if let (Some(latitude), Some(longitude)) = (v["latitude"].as_f64(), v["longitude"].as_f64()) {
-                return Ok(GeoPoint {
-                    latitude,
-                    longitude,
-                    label: format!("{}, {}", v["city"].as_str().unwrap_or("your area"), v["country"].as_str().unwrap_or(""))
-                        .trim_end_matches(", ")
-                        .to_string(),
-                });
-            }
-        }
-    }
-    let ip: Value = http
-        .get(public("http://ip-api.com/json/?fields=status,lat,lon,city,regionName,country"))
-        .send()
-        .and_then(|r| r.json())
-        .map_err(|e| KratosError::Denied(format!("weather location is not configured and IP lookup failed: {e}")))?;
-    if ip["status"].as_str() != Some("success") {
-        return Err(KratosError::Denied("weather location is not configured; set [weather] latitude and longitude".into()));
-    }
-    Ok(GeoPoint {
-        latitude: ip["lat"].as_f64().unwrap_or(0.0),
-        longitude: ip["lon"].as_f64().unwrap_or(0.0),
-        label: format!("{}, {}", ip["city"].as_str().unwrap_or("Unknown"), ip["country"].as_str().unwrap_or(""))
-            .trim_end_matches(", ")
-            .to_string(),
-    })
+    let unknown = || KratosError::Denied("I couldn't tell where you are from the internet address. Name a city instead".into());
+    let v: Value =
+        http.get(public("https://ipwho.is/")).send().and_then(|r| r.error_for_status()).and_then(|r| r.json()).map_err(|_| unknown())?;
+    let (Some(true), Some(latitude), Some(longitude)) = (v["success"].as_bool(), v["latitude"].as_f64(), v["longitude"].as_f64()) else {
+        return Err(unknown());
+    };
+    let label = format!("{}, {}", v["city"].as_str().unwrap_or("your area"), v["country"].as_str().unwrap_or(""));
+    Ok(GeoPoint { latitude, longitude, label: label.trim_end_matches(", ").to_string() })
+}
+
+/// Whether a weather lookup may run without asking: the owner gave
+/// coordinates, a city, or allowed `auto`.
+pub fn weather_place_known(w: &kratos_core::config::WeatherConfig) -> bool {
+    (w.latitude.is_some() && w.longitude.is_some()) || !w.place.trim().is_empty()
+}
+
+/// Said when the weather is asked for and no place is set. Nothing is looked up.
+pub fn no_place() -> KratosError {
+    KratosError::Denied("which city? Ask “weather in Pune”, or set your city in Settings".into())
 }
 
 pub fn encode_query(text: &str) -> String {
@@ -111,10 +103,12 @@ pub fn weather(lat: Option<f64>, lon: Option<f64>, place: &str) -> Result<Value>
             longitude,
             label: if place.trim().is_empty() || place.eq_ignore_ascii_case("auto") { "your location".into() } else { place.to_string() },
         }
-    } else if !place.trim().is_empty() && !place.eq_ignore_ascii_case("auto") {
-        geocode(place)?
-    } else {
+    } else if place.trim().is_empty() {
+        return Err(no_place());
+    } else if place.trim().eq_ignore_ascii_case("auto") {
         ip_location()?
+    } else {
+        geocode(place)?
     };
     forecast_at(&point)
 }
@@ -1002,6 +996,18 @@ fn write_all(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_looked_up_until_a_place_is_given() {
+        let mut w = kratos_core::config::WeatherConfig::default();
+        assert!(!weather_place_known(&w), "a new PC has no place");
+        let err = weather(w.latitude, w.longitude, &w.place).unwrap_err().to_string();
+        assert!(err.contains("which city"), "{err}");
+        w.place = "auto".into();
+        assert!(weather_place_known(&w));
+        let source = include_str!("network.rs");
+        assert!(!source.contains(&format!("{}//ip-api", "http:")), "no lookup over plain HTTP");
+    }
 
     #[test]
     fn parses_ddg_redirect_and_strips_markup() {

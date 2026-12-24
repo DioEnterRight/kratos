@@ -11,6 +11,7 @@ pub mod configstore;
 pub mod connectors;
 pub mod events;
 pub mod fence;
+pub mod firsthour;
 pub mod gate;
 pub mod history;
 pub mod ink;

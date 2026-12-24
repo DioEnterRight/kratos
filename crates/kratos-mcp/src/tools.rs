@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 use std::time::Instant;
 
 /// Why `session_resume` never succeeds from MCP.
-pub const RESUME_REFUSAL: &str = "A hard stop can only be cleared on this PC: press RESUME in the KRATOS HUD. MCP clients can stop KRATOS but can never resume it or confirm actions.";
+pub const RESUME_REFUSAL: &str = "A hard stop can only be cleared on this PC: press Resume in KRATOS, or type resume there. MCP clients can stop KRATOS but can never resume it or confirm actions.";
 
 /// Behaviour hints (`ToolAnnotations`). All four are always stated explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

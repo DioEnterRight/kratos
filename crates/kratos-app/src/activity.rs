@@ -5,7 +5,7 @@
 //! `activity/YYYY-MM-DD` (one bounded list per day). Days older than
 //! [`RETENTION_DAYS`] are deleted; switching the log off deletes all of it.
 //! Nothing is ever uploaded: the only reader is the morning briefing, which
-//! summarizes yesterday into a few app names and titles for its prompt.
+//! adds yesterday's recap here on the PC and keeps it out of the model's prompt.
 
 use crate::runtime::KratosRuntime;
 use chrono::{DateTime, Local, NaiveDate, TimeZone};

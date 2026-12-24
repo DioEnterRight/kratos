@@ -356,7 +356,7 @@ mod tests {
         s.click(WakeHit::ReduceMotion);
         match s.click(WakeHit::Save) {
             Some(PanelAction::Command(HudCommand::SaveWake(p))) => {
-                assert!(p.wake_word && p.start_with_windows && !p.activity_log && p.reduce_motion);
+                assert!(p.wake_word && p.start_with_windows && p.activity_log && p.reduce_motion);
                 assert_eq!(p.stt_provider, "windows_speech");
             }
             other => panic!("unexpected {other:?}"),

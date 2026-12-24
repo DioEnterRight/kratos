@@ -534,7 +534,7 @@ impl CapabilityEngine {
         let action = Action::Capability { id: id.to_string(), args: args.clone(), summary };
         let replaced = self.ctx.gate.pending_view();
         let Some(view) = self.ctx.gate.request_confirmation(action, reason) else {
-            return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+            return CapabilityOutcome::error(kratos_core::firsthour::STOPPED);
         };
         if let Some(old) = replaced {
             self.ctx.bus.feed(FeedKind::Safety, "Card replaced", format!("Nothing ran for: {}", old.summary), None, None);
@@ -565,7 +565,7 @@ impl CapabilityEngine {
         let args = normalize_args(args);
         // Calling off a shutdown is never an action to hold back: it works under a hard stop too.
         if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped && !desktop::cancels_power(id, &args) {
-            return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+            return CapabilityOutcome::error(kratos_core::firsthour::STOPPED);
         }
         // every call a phone's task makes, however it was phrased or whichever tool made it
         if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
@@ -815,6 +815,7 @@ impl CapabilityEngine {
             } else {
                 format!("{address}, your {} timer is complete.", t.label)
             };
+            let text = kratos_core::firsthour::tidy_address(&text, &address);
             self.ctx.bus.toast(ToastLevel::Success, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Timer complete", text.clone(), Some(true), None);
             self.ctx.bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });
@@ -835,6 +836,7 @@ impl CapabilityEngine {
             if now - r.due_at > crate::timeparse::LATE_SECS {
                 text.push_str(&format!(" It {}.", crate::timeparse::describe_due(r.due_at, now)));
             }
+            let text = kratos_core::firsthour::tidy_address(&text, &address);
             self.ctx.bus.toast(ToastLevel::Warning, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Reminder", text.clone(), None, None);
             self.ctx.bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });

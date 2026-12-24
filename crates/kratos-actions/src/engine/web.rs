@@ -126,6 +126,9 @@ pub(crate) fn weather_lookup(e: &CapabilityEngine, place: Option<&str>) -> Resul
     if let (Some(lat), Some(lon)) = (w.latitude, w.longitude) {
         return network::weather(Some(lat), Some(lon), &w.place);
     }
+    if w.place.trim().is_empty() {
+        return Err(network::no_place());
+    }
     let key = format!("weather:location:{}", w.place.trim().to_lowercase());
     if let Some(cached) = e.ctx.memory.kv_get(&key).ok().flatten() {
         let fresh = cached["at"].as_i64().is_some_and(|at| kratos_core::unix_secs() - at < LOCATION_TTL_SECS);
@@ -133,11 +136,7 @@ pub(crate) fn weather_lookup(e: &CapabilityEngine, place: Option<&str>) -> Resul
             return network::forecast_at(&point);
         }
     }
-    let point = if w.place.trim().is_empty() || w.place.eq_ignore_ascii_case("auto") {
-        network::ip_location()?
-    } else {
-        network::geocode(&w.place)?
-    };
+    let point = if w.place.trim().eq_ignore_ascii_case("auto") { network::ip_location()? } else { network::geocode(&w.place)? };
     let _ = e.ctx.memory.kv_set(&key, &json!({ "point": point, "at": kratos_core::unix_secs() }));
     network::forecast_at(&point)
 }

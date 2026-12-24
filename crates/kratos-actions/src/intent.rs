@@ -722,18 +722,13 @@ fn propose(text: &str, ctx: &IntentContext) -> Intent {
             | "tumhara naam kya hai"
             | "aapka naam kya hai"
     ) {
-        return Intent::Reply(format!(
-            "{}, {a}. I look after this PC: apps, files, mail, reminders, and anything on your screen. What do you need?",
-            ctx.assistant
-        ));
+        return Intent::Reply(kratos_core::firsthour::identity(&ctx.assistant));
     }
     if matches!(
         t.as_str(),
         "help" | "what can you do" | "what all can you do" | "capabilities" | "list your capabilities" | "tum kya kar sakte ho"
     ) {
-        return Intent::Reply(format!(
-            "Apps, files, mail, the web, reminders, and anything on your screen, {a}. Try: open Spotify, system status, remind me in ten minutes to stretch, or read my screen."
-        ));
+        return Intent::Reply(kratos_core::firsthour::HELP.to_string());
     }
     if matches!(
         t.as_str(),
@@ -1825,6 +1820,12 @@ mod tests {
     #[test]
     fn mail_and_calendar_phrases_go_to_connectors() {
         let ctx = IntentContext { assistant: "KRATOS".into(), address: "sir".into(), workspaces: vec![] };
+        // who KRATOS is, never mixed up with what it is doing, and in plain words
+        for ask in ["who are you", "what are you", "what's your name"] {
+            assert_eq!(parse(ask, &ctx), Intent::Reply(kratos_core::firsthour::identity("KRATOS")), "{ask}");
+        }
+        assert_ne!(parse("what are you doing", &ctx), Intent::Reply(kratos_core::firsthour::identity("KRATOS")));
+        assert_eq!(parse("help", &ctx), Intent::Reply(kratos_core::firsthour::HELP.into()));
         let args = |text: &str| match parse(text, &ctx) {
             Intent::Capability { id: "connectors", args } => Some(args),
             _ => None,
