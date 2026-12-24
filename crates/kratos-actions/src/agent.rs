@@ -1892,12 +1892,12 @@ mod tests {
         let r = agent.handle("halt", Source::Voice);
         assert!(r.halted);
         let blocked = agent.handle("system status", Source::Hud);
-        assert!(blocked.text.contains("latched"));
+        assert_eq!(blocked.text, kratos_core::firsthour::STOPPED);
         let remote = agent.handle("resume", Source::Relay);
-        assert!(remote.text.contains("only be released"));
+        assert_eq!(remote.text, kratos_core::firsthour::RESUME_IS_LOCAL);
         assert_eq!(agent.engine.ctx.gate.mode(), SafetyMode::Stopped);
         let local = agent.handle("resume", Source::Hud);
-        assert!(local.text.contains("released"));
+        assert!(local.text.starts_with("I'm back"), "{}", local.text);
         assert_eq!(agent.engine.ctx.gate.mode(), SafetyMode::Idle);
     }
 
@@ -1907,7 +1907,7 @@ mod tests {
         let r = agent.handle("run command echo hello", Source::Hud);
         // system_command is not a reflex, so the offline brain handles it via the tool loop.
         assert!(r.pending.is_some(), "{}", r.text);
-        assert!(r.text.contains("confirmation"));
+        assert!(r.text.starts_with("This needs your OK") && r.text.contains(kratos_core::firsthour::APPROVE), "{}", r.text);
         assert!(agent.engine.ctx.gate.pending_view().is_some());
         assert!(agent.system_prompt("x").contains("Waiting on the HUD"), "the model is told a confirmation is open");
     }

@@ -59,7 +59,8 @@ fn openai_turn_runs_the_tool_and_returns_a_speakable_reply() {
     let reqs = server.requests();
     assert_eq!(reqs.len(), 2);
     let system = reqs[0].body["messages"][0]["content"].as_str().unwrap();
-    assert!(system.contains("J.A.R.V.I.S.") && system.contains("Capability manual") && system.contains("\"sir\""));
+    assert!(system.contains("J.A.R.V.I.S.") && system.contains("Capability manual"));
+    assert!(system.contains("Use no title or form of address"), "nobody is \"sir\" until they choose it");
     let tool_msg = reqs[1].body["messages"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(tool_msg["role"], "tool");
     assert_eq!(tool_msg["tool_call_id"], "call_1");
@@ -130,7 +131,7 @@ fn a_hard_stop_during_reasoning_fences_the_rest_of_the_run() {
     let (_d, agent) = agent_over(Arc::new(Interrupting { gate: gate.clone(), physical: false }), gate.clone(), |_| {});
     let reply = agent.handle("store something for me eventually", Source::Hud);
     assert!(reply.halted);
-    assert!(reply.text.starts_with("Stopped"), "{}", reply.text);
+    assert_eq!(reply.text, kratos_core::firsthour::STOPPED);
     assert_eq!(memories(&agent), 0);
     assert_eq!(gate.mode(), SafetyMode::Stopped);
 }

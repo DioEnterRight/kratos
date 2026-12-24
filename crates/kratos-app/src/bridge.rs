@@ -461,7 +461,7 @@ mod tests {
         assert!(matches!(b.capability("system_monitor", json!({})), Err(KratosError::Denied(_))));
         assert!(!b.resume().unwrap());
         let reply = b.command("resume").unwrap();
-        assert!(reply["text"].as_str().unwrap().contains("only be released from the HUD"), "{reply}");
+        assert_eq!(reply["text"], kratos_core::firsthour::RESUME_IS_LOCAL, "{reply}");
         assert_eq!(rt.gate.mode(), SafetyMode::Stopped);
         assert!(rt.resume_local(), "the local HUD path releases it");
         assert!(b.act(Action::OpenApp { app: "calc".into(), args: vec![] }).unwrap().ok);

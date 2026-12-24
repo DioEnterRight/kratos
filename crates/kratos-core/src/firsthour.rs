@@ -215,7 +215,7 @@ pub fn welcome(greeting: &str, assistant: &str, address: &str, listening: &Liste
             "{hello} Without a key I can already open apps, find files, set the volume, timers and reminders. \
              To talk things over, paste a free Gemini key here; type “free key” and I'll open the page."
         ),
-        spoken: format!("{hello} I'm ready for the basics; a free key lets us talk."),
+        spoken: format!("{} I'm ready for the basics; a free key lets us talk.", hello.replacen(". I'm", ", I'm", 1)),
         detail: format!("{voice} {WHAT_LEAVES}"),
     }
 }

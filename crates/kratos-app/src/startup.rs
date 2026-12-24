@@ -255,6 +255,9 @@ mod tests {
         assert!(matches!(checks[0].level, kratos_core::HealthLevel::Ok));
         let fallback = doctor_checks(&cfg, "windows_speech");
         assert!(matches!(fallback[0].level, kratos_core::HealthLevel::Warn), "{}", fallback[0].detail);
-        assert!(checks[3].detail.contains("never uploaded"));
+        assert!(checks[3].detail.starts_with("off"), "nothing is recorded until the owner turns it on");
+        let mut on = cfg.clone();
+        on.general.activity_log = true;
+        assert!(doctor_checks(&on, "windows_speech")[3].detail.contains("never uploaded"));
     }
 }

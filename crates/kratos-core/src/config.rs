@@ -489,7 +489,7 @@ impl Default for BrowserConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeatherConfig {
     pub latitude: Option<f64>,
@@ -497,12 +497,6 @@ pub struct WeatherConfig {
     /// A city, or `auto` = find it from the internet address (one lookup at
     /// ipwho.is). Empty = ask first.
     pub place: String,
-}
-
-impl Default for WeatherConfig {
-    fn default() -> Self {
-        Self { latitude: None, longitude: None, place: String::new() }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
