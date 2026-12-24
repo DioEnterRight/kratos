@@ -1,0 +1,218 @@
+name: mobile-android
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+    paths: ["mobile/android/**", "mobile/protocol/**", ".github/workflows/mobile-android.yml"]
+  pull_request:
+    paths: ["mobile/android/**", "mobile/protocol/**", ".github/workflows/mobile-android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-android-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  GRADLE_VERSION: "9.6.0"
+
+jobs:
+  build:
+    name: Tests, lint, APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mobile/android
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: Version from tag
+        run: |
+          echo "KRATOS_VERSION_CODE=${{ github.run_number }}" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then echo "KRATOS_VERSION_NAME=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"; fi
+      - name: Optional release keystore
+        env:
+          KS_B64: ${{ secrets.KRATOS_KEYSTORE_B64 }}
+        run: |
+          # only the path goes into the job environment; the passwords reach the Gradle step alone
+          if [ -n "${KS_B64:-}" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/kratos.jks"
+            echo "KRATOS_KEYSTORE_FILE=$RUNNER_TEMP/kratos.jks" >> "$GITHUB_ENV"
+          fi
+      - name: Unit tests, lint, debug + release APK
+        env:
+          KRATOS_KEYSTORE_PASSWORD: ${{ secrets.KRATOS_KEYSTORE_PASSWORD }}
+          KRATOS_KEY_ALIAS: ${{ secrets.KRATOS_KEY_ALIAS }}
+          KRATOS_KEY_PASSWORD: ${{ secrets.KRATOS_KEY_PASSWORD }}
+        run: gradle --continue --stacktrace testDebugUnitTest lintDebug assembleDebug assembleRelease
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          # without the release key the name says so: such an APK cannot update a properly signed one
+          NAME=kratos-android.apk
+          [ -n "${KRATOS_KEYSTORE_FILE:-}" ] || NAME=kratos-android-debugsigned.apk
+          cp app/build/outputs/apk/release/app-release.apk "dist/$NAME"
+          cd dist && sha256sum "$NAME" > "$NAME.sha256" && cat "$NAME.sha256" && ls -l
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: kratos-android
+          path: |
+            mobile/android/dist/*.apk
+            mobile/android/dist/*.sha256
+      # kept apart from the release artifact: the showcase build is for screenshots only and is never published
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: showcase-build
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: android-reports
+          path: |
+            mobile/android/app/build/reports/**
+            mobile/android/app/build/test-results/**
+          if-no-files-found: ignore
+
+  smoke:
+    name: Emulator smoke (API 34)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: kratos-android
+          path: apk
+      - name: Build the loopback link server (when the PC side is in this checkout)
+        run: |
+          if [ -f crates/kratos-phone/examples/link_server.rs ]; then
+            cargo build --release -p kratos-phone --example link_server
+            echo "LINK_SERVER=$GITHUB_WORKSPACE/target/release/examples/link_server" >> "$GITHUB_ENV"
+          fi
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash mobile/android/ci/smoke.sh apk/*.apk shots "${LINK_SERVER:-}"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: android-screenshots
+          path: shots/
+          if-no-files-found: ignore
+
+  showcase:
+    name: Every screen, small and large (API 34)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: showcase-build
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash mobile/android/ci/showcase.sh apk/app-debug.apk showcase
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: android-showcase
+          path: showcase/
+          if-no-files-found: ignore
+
+  link-e2e:
+    name: Link e2e against the Rust example
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Is the Rust link server present?
+        id: chk
+        run: |
+          if [ -f crates/kratos-phone/examples/link_server.rs ]; then echo "have=true" >> "$GITHUB_OUTPUT"; elif [[ "$GITHUB_REF" == refs/tags/* ]]; then echo "a release must be tested against the PC side"; exit 1; else echo "have=false" >> "$GITHUB_OUTPUT"; echo "no link_server example yet, skipping"; fi
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        if: steps.chk.outputs.have == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
+        if: steps.chk.outputs.have == 'true'
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+      - name: Build the server and the tests
+        if: steps.chk.outputs.have == 'true'
+        run: |
+          cargo build --release -p kratos-phone --example link_server
+          cd mobile/android && gradle --stacktrace testDebugUnitTest --tests '*ProtocolTest'
+      - name: Run server and e2e test
+        if: steps.chk.outputs.have == 'true'
+        run: |
+          target/release/examples/link_server --seconds 900 > server.log 2>&1 &
+          for i in $(seq 1 30); do
+            LINK=$(grep -m1 -o 'kratos://pair?[^ ]*' server.log || true)
+            [ -n "$LINK" ] && break
+            sleep 1
+          done
+          [ -n "${LINK:-}" ] || { echo "server printed no pairing link"; cat server.log; exit 1; }
+          cd mobile/android
+          KRATOS_LINK_URL="$LINK" gradle --stacktrace testDebugUnitTest --tests '*LinkE2eTest' --rerun || { cat ../../server.log; exit 1; }
+          # a skipped test would pass silently: require that it really ran
+          RESULT=$(ls app/build/test-results/testDebugUnitTest/*LinkE2eTest.xml)
+          grep -q 'tests="1" skipped="0" failures="0" errors="0"' "$RESULT" || { echo "e2e did not run"; cat "$RESULT"; exit 1; }
+          cat ../../server.log
+
+  release:
+    name: Attach APK to the release (v* tags)
+    needs: [build, smoke, showcase, link-e2e]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: kratos-android
+          path: apk
+      - name: Say how it is signed
+        id: signed
+        run: |
+          if ls apk/*-debugsigned.apk >/dev/null 2>&1; then
+            echo "note=The Android APK is debug-signed: to install a newer one, uninstall the old app first (you will pair again)." >> "$GITHUB_OUTPUT"
+          fi
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        with:
+          append_body: true
+          body: ${{ steps.signed.outputs.note }}
+          files: |
+            apk/*.apk
+            apk/*.sha256
