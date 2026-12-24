@@ -57,11 +57,13 @@ impl Default for WakePrefs {
 }
 
 /// A wake phrase the spotter can be enrolled with: 1-3 words, 2-24 letters.
+/// Hindi vowel signs and joined letters are marks, not letters, but belong to a word.
 pub fn valid_phrase(phrase: &str) -> bool {
     let p = phrase.trim();
     let letters = p.chars().filter(|c| c.is_alphabetic()).count();
     let words = p.split_whitespace().count();
-    (2..=24).contains(&letters) && (1..=3).contains(&words) && p.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-' || c == '\'')
+    let fits = |c: char| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'' | '\u{0900}'..='\u{0963}');
+    (2..=24).contains(&letters) && (1..=3).contains(&words) && p.chars().all(fits)
 }
 
 impl WakePrefs {
@@ -127,9 +129,13 @@ pub fn apply_to_toml(existing: Option<&str>, prefs: &WakePrefs) -> Result<String
         Some(text) => KratosConfig::from_toml(text).map_err(|e| e.to_string())?,
         None => KratosConfig::default(),
     };
-    let mut set = |section: &str, key: &str, item: toml_edit::Item| -> Result<(), String> {
+    let mut set = |section: &str, key: &str, mut item: toml_edit::Item| -> Result<(), String> {
         let table = doc.entry(section).or_insert(toml_edit::table());
         let table = table.as_table_like_mut().ok_or_else(|| format!("[{section}] in kratos.toml is not a table"))?;
+        // the owner's comment behind the value stays
+        if let (Some(old), Some(new)) = (table.get(key).and_then(|o| o.as_value()), item.as_value_mut()) {
+            *new.decor_mut() = old.decor().clone();
+        }
         table.insert(key, item);
         Ok(())
     };
@@ -146,8 +152,9 @@ pub fn apply_to_toml(existing: Option<&str>, prefs: &WakePrefs) -> Result<String
     if !keep_openai {
         set("voice", "stt_provider", value(prefs.stt_provider.as_str()))?;
     }
-    if !prefs.whisper_url.trim().is_empty() {
-        set("voice", "whisper_url", value(prefs.whisper_url.as_str()))?;
+    // an emptied address is written too, or the old one would come back
+    if !prefs.whisper_url.trim().is_empty() || !current.voice.whisper_url.trim().is_empty() {
+        set("voice", "whisper_url", value(prefs.whisper_url.trim()))?;
     }
     set("general", "startup", value(prefs.start_with_windows))?;
     set("general", "startup_briefing", value(prefs.startup_briefing))?;
@@ -177,6 +184,10 @@ mod tests {
     #[test]
     fn phrases_and_routes_are_validated() {
         assert!(valid_phrase("KRATOS") && valid_phrase("hey kratos") && valid_phrase("Jarvis"));
+        for hindi in ["क्रेटोस", "कृष्णा", "ज़ारा", "हे कृष्णा"] {
+            assert!(valid_phrase(hindi), "{hindi}");
+        }
+        assert!(!valid_phrase("कृष्णा।") && !valid_phrase("कृष्णा १"));
         assert!(
             !valid_phrase("")
                 && !valid_phrase("k")
@@ -227,6 +238,22 @@ mod tests {
         let kept = KratosConfig::from_toml(&apply_to_toml(Some(hosted), &p).unwrap()).unwrap();
         assert_eq!(kept.voice.stt_provider, "openai_stt");
         assert!(apply_to_toml(None, &WakePrefs::default()).is_ok());
+    }
+
+    #[test]
+    fn comments_behind_values_stay_and_an_emptied_address_is_gone() {
+        let existing =
+            "[voice]\nvoice_mode = \"push_to_talk\" # my note\nwhisper_url = \"http://127.0.0.1:9000/v1/audio/transcriptions\" # old box\n";
+        let mut prefs = WakePrefs::from_config(&KratosConfig::from_toml(existing).unwrap());
+        prefs.wake_word = true;
+        prefs.whisper_url = String::new();
+        let text = apply_to_toml(Some(existing), &prefs).unwrap();
+        assert!(text.contains("voice_mode = \"wake_word\" # my note"), "{text}");
+        assert!(text.contains("whisper_url = \"\" # old box"), "{text}");
+        assert!(KratosConfig::from_toml(&text).unwrap().voice.whisper_url.is_empty());
+        // the built-in address can be cleared as well
+        let none = apply_to_toml(None, &WakePrefs { whisper_url: String::new(), ..WakePrefs::default() }).unwrap();
+        assert!(KratosConfig::from_toml(&none).unwrap().voice.whisper_url.is_empty());
     }
 
     #[test]
