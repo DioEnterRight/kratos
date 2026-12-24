@@ -178,7 +178,7 @@ jobs:
         if: steps.chk.outputs.have == 'true'
         run: |
           target/release/examples/link_server --seconds 900 > server.log 2>&1 &
-          for i in $(seq 1 30); do
+          for _ in $(seq 1 30); do
             LINK=$(grep -m1 -o 'kratos://pair?[^ ]*' server.log || true)
             [ -n "$LINK" ] && break
             sleep 1
