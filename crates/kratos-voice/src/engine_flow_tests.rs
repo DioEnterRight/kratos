@@ -202,6 +202,20 @@ fn a_normal_voice_interrupts_when_nothing_leaks_back() {
         let echo = if i % 7 == 0 { 0.58 } else { 0.5 };
         assert_eq!(laptop.admit(true, echo, 0.7), EchoDecision::Mute, "frame {i}");
     }
+    // a quiet passage followed by a loud one: the echo grows with the output
+    for (quiet, loud) in [((0.25, 0.3), (0.6, 0.7)), ((0.45, 0.5), (0.75, 0.8)), ((0.35, 0.55), (0.58, 0.8))] {
+        let mut speaker = EchoGuard::new(true);
+        for _ in 0..2 * EchoGuard::MEASURE_FRAMES {
+            assert_eq!(speaker.admit(true, quiet.0, quiet.1), EchoDecision::Mute);
+        }
+        for i in 0..100 {
+            assert_eq!(speaker.admit(true, loud.0, loud.1), EchoDecision::Mute, "KRATOS interrupted itself: {quiet:?} {loud:?} {i}");
+        }
+        // the echo of a word outlives it
+        for _ in 0..5 {
+            assert_eq!(speaker.admit(true, loud.0.min(0.55), 0.1), EchoDecision::Mute);
+        }
+    }
     // measured anew for every speech: the volume may have changed
     assert_eq!(headset.admit(false, 0.1, 0.0), EchoDecision::Pass);
     for _ in 0..10 {

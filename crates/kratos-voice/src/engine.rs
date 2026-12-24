@@ -1133,8 +1133,11 @@ pub struct EchoGuard {
     barge_in: bool,
     loud_run: u32,
     open: bool,
-    /// Loudest microphone frames of this speech that were not a barge-in (slowly forgotten).
+    /// Microphone level relative to what plays, at its highest in this speech
+    /// (frames that were not a barge-in; slowly forgotten).
     leak: f32,
+    /// The output level with its pauses bridged: the room echoes a little longer.
+    playing: f32,
     /// Audible frames measured in this speech.
     measured: u32,
 }
@@ -1148,13 +1151,16 @@ impl EchoGuard {
     pub const MEASURE_FRAMES: u32 = 25;
     /// Lowest meter a barge-in can have however little leaks (−36 dBFS).
     pub const QUIET_FLOOR: f32 = 0.4;
-    /// How far above the measured leak the user must be (9 dB).
+    /// Only frames with at least this much output (−30 dBFS) say what leaks;
+    /// in quieter ones the room's own noise would be measured.
+    pub const MEASURE_LEVEL: f32 = 0.5;
+    /// How far above the expected leak the user must be (9 dB).
     pub const LEAK_MARGIN: f32 = 0.15;
     /// Loud frames required when only the measured bar was passed (100 ms).
     pub const MEASURED_ONSET: u32 = 5;
 
     pub fn new(barge_in: bool) -> Self {
-        Self { barge_in, loud_run: 0, open: false, leak: 0.0, measured: 0 }
+        Self { barge_in, loud_run: 0, open: false, leak: -1.0, playing: 0.0, measured: 0 }
     }
 
     /// The user took the floor and still has it.
@@ -1168,7 +1174,8 @@ impl EchoGuard {
         if !speaking {
             self.loud_run = 0;
             self.open = false;
-            self.leak = 0.0;
+            self.leak = -1.0;
+            self.playing = 0.0;
             self.measured = 0;
             return EchoDecision::Pass;
         }
@@ -1178,9 +1185,13 @@ impl EchoGuard {
         if !self.barge_in {
             return EchoDecision::Mute;
         }
+        self.playing = output.max(self.playing - 0.02);
         let strict = Self::BARGE_FLOOR.max(output * 0.9 + 0.08);
-        let bar =
-            if self.measured >= Self::MEASURE_FRAMES { strict.min(Self::QUIET_FLOOR.max(self.leak + Self::LEAK_MARGIN)) } else { strict };
+        let bar = if self.measured >= Self::MEASURE_FRAMES {
+            strict.min(Self::QUIET_FLOOR.max(self.playing + self.leak + Self::LEAK_MARGIN))
+        } else {
+            strict
+        };
         if mic >= bar {
             self.loud_run += 1;
             let needed = if mic >= strict { Self::ONSET_FRAMES } else { Self::MEASURED_ONSET };
@@ -1191,8 +1202,8 @@ impl EchoGuard {
             }
         } else {
             self.loud_run = 0;
-            self.leak = mic.max(self.leak - 0.001);
-            if output > 0.05 {
+            if output >= Self::MEASURE_LEVEL {
+                self.leak = (mic - self.playing).max(self.leak - 0.001);
                 self.measured = self.measured.saturating_add(1);
             }
         }
