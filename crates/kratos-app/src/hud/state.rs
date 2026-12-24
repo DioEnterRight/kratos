@@ -508,6 +508,9 @@ pub struct Toast {
     pub leaving: bool,
 }
 
+/// Notices kept for the owner's return.
+const NOTICE_CAP: usize = 8;
+
 pub fn toast_life(level: ToastLevel) -> f64 {
     match level {
         ToastLevel::Info => 5.0,
@@ -750,6 +753,9 @@ pub struct HudState {
     pub battery: Option<Battery>,
     pub context: Option<(ActiveContext, f64)>,
     pub toasts: Vec<Toast>,
+    /// What KRATOS said by itself while the HUD was not in front, oldest first. The orb keeps
+    /// showing it until the owner has seen it: a toast in a hidden window helps nobody.
+    pub notices: Vec<String>,
     pub confirm: Option<ConfirmCard>,
     pub voice_active: bool,
     pub voice_route: String,
@@ -872,6 +878,7 @@ impl HudState {
             battery: None,
             context: None,
             toasts: Vec::new(),
+            notices: Vec::new(),
             confirm: None,
             voice_active: false,
             voice_route,
@@ -1252,6 +1259,12 @@ impl HudState {
             }
             KratosEvent::Attention { text } => {
                 // the words show beside the orb (and in the HUD), wherever the owner works
+                if !self.focused && !self.notices.contains(&text) {
+                    self.notices.push(text.clone());
+                    if self.notices.len() > NOTICE_CAP {
+                        self.notices.remove(0);
+                    }
+                }
                 self.apply(KratosEvent::Caption { who: Speaker::Kratos, text, partial: false });
                 self.push_effect(Effect::Attention);
             }
@@ -2239,6 +2252,10 @@ mod tests {
         assert_eq!(s.take_effects(), vec![Effect::Attention], "no Summon: that one takes the focus");
         assert!(!s.focused);
         assert_eq!(s.captions.kratos.text, "Reminder: call the bank.");
+        assert_eq!(s.notices, ["Reminder: call the bank."], "the orb keeps it until it was seen");
+        s.focused = true;
+        s.apply(KratosEvent::Attention { text: "Your tea timer is complete.".into() });
+        assert_eq!(s.notices.len(), 1, "the HUD in front shows it already");
     }
 
     #[test]

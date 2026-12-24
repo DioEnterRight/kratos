@@ -7,7 +7,7 @@
 //! the HUD thread. Until a program asks for the tree nothing is built, kept
 //! up to date or announced ([`Surface::wanted`]).
 
-use crate::hud::access::{changes, Act, Change, Live, Node, Request, Role, Tree, ROOT};
+use crate::hud::access::{changes, Change, Live, Node, Request, Role, Tree, ROOT};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows::core::{implement, Error, IUnknown, Interface, Result, BOOL, BSTR, HRESULT, PCWSTR};
@@ -509,6 +509,7 @@ impl IValueProvider_Impl for Element_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hud::access::Act;
     use crate::hud::orb::{OrbPanelInfo, OrbPending};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -520,6 +521,7 @@ mod tests {
             caption: Some("Shall I delete them?".into()),
             status: Some("Waiting for you".into()),
             user: None,
+            notice: None,
             pending: Some(OrbPending { id: "p1".into(), summary: "Delete 3 files in Downloads".into(), armed: true }),
         };
         crate::hud::access::orb_tree(&info, "Alt+Space", 176.0, false)

@@ -334,6 +334,7 @@ pub fn sentry(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                                     path.display()
                                 );
                                 bus.toast(ToastLevel::Critical, text.clone());
+                                bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });
                                 bus.feed(FeedKind::Safety, "Sentry alert", text.clone(), Some(false), None);
                                 let _ = memory.remember(&text, "security", "sentry", 0.6);
                                 if let Some((token, chat)) = &telegram {

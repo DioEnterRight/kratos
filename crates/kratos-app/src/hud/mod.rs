@@ -81,6 +81,8 @@ enum UserEvent {
     Wake,
     /// Another process (the installer) asked KRATOS to quit.
     Quit,
+    /// Another launch of KRATOS asked this one to show itself.
+    Show,
 }
 
 /// Frame interval for the given pacing inputs (pure, unit-tested): full rate
@@ -495,6 +497,10 @@ impl App {
             exclude_from_capture(&window);
         }
         window.set_ime_allowed(true);
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = window_handle(&window) {
+            crate::platform::accept_requests(hwnd);
+        }
         // before the window shows: a screen reader asks the moment it appears
         self.hud_access =
             window_handle(&window).and_then(|h| crate::platform::AccessSurface::attach(h, access::hud_tree(&self.state, &[])));
@@ -1042,10 +1048,14 @@ impl App {
         let info = self.orb_info();
         let (Some(orb), Some(gfx)) = (self.orb.as_mut(), self.gfx.as_ref()) else { return };
         orb.set_panel_info(info);
+        let read = orb.take_notice_read();
         if let Err(err) = orb.frame(&gfx.device, &gfx.queue, &input) {
             tracing::warn!("orb frame failed: {err:#}");
         }
         self.last_orb_frame = Some(Instant::now());
+        if read && !self.state.notices.is_empty() {
+            self.state.notices.remove(0);
+        }
     }
 
     /// What the orb says: state, last words, the approval waiting for the owner.
@@ -1057,6 +1067,7 @@ impl App {
             caption: (!caption.is_empty()).then(|| caption.to_string()),
             status: (!status.trim().is_empty()).then_some(status),
             user: (!user.is_empty()).then(|| user.to_string()),
+            notice: self.state.notices.first().cloned(),
             pending: self.state.confirm.as_ref().filter(|c| c.actionable()).map(|c| orb::OrbPending {
                 id: c.view.id.clone(),
                 summary: c.view.summary.clone(),
@@ -1267,6 +1278,10 @@ impl App {
             }
             WindowEvent::Focused(focused) => {
                 self.state.focused = focused;
+                if focused {
+                    // the HUD shows them all
+                    self.state.notices.clear();
+                }
                 self.adopt_outside_show();
                 if !focused {
                     self.release_holds();
@@ -1419,6 +1434,7 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             // the same way out as the orb's Quit, so the cursor comes back
             UserEvent::Quit => self.quit(event_loop),
+            UserEvent::Show => self.summon(),
             UserEvent::Wake => {
                 if self.drain_events() {
                     self.request_redraw();
@@ -1551,25 +1567,34 @@ fn motion_allowed(config: &KratosConfig, state: &HudState, windows_animations: O
     !wakefx::reduced_motion(state.settings.snapshot.wake.reduce_motion, windows_animations, config.general.animations)
 }
 
-/// Quit when the registered message `KRATOS.Quit` is posted to our window
-/// (class "KratosHud"): the installer uses it to close KRATOS gracefully.
+/// Listen for the registered messages other processes post to our window (class
+/// "KratosHud"): the installer closes KRATOS gracefully with `KRATOS.Quit`, a second
+/// launch brings it back with `KRATOS.Show`.
 #[cfg(target_os = "windows")]
-fn listen_for_quit(
+fn listen_for_requests(
     builder: &mut winit::event_loop::EventLoopBuilder<UserEvent>,
     proxy: Arc<std::sync::OnceLock<winit::event_loop::EventLoopProxy<UserEvent>>>,
 ) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, MSG};
     use winit::platform::windows::EventLoopBuilderExtWindows as _;
-    let name: Vec<u16> = "KRATOS.Quit\0".encode_utf16().collect();
-    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
-    let quit = unsafe { RegisterWindowMessageW(name.as_ptr()) };
+    let register = |name: &str| {
+        let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    };
+    let (quit, show) = (register(crate::platform::QUIT_MESSAGE), register(crate::platform::SHOW_MESSAGE));
     builder.with_msg_hook(move |msg| {
         // SAFETY: winit passes a pointer to the MSG it has just retrieved.
-        let asked = quit != 0 && unsafe { (*msg.cast::<MSG>()).message } == quit;
-        if asked {
-            if let Some(proxy) = proxy.get() {
-                let _ = proxy.send_event(UserEvent::Quit);
-            }
+        let message = unsafe { (*msg.cast::<MSG>()).message };
+        let request = match message {
+            0 => None,
+            m if m == quit => Some(UserEvent::Quit),
+            m if m == show => Some(UserEvent::Show),
+            _ => None,
+        };
+        let asked = request.is_some();
+        if let (Some(request), Some(proxy)) = (request, proxy.get()) {
+            let _ = proxy.send_event(request);
         }
         asked
     });
@@ -1580,7 +1605,7 @@ pub fn run(link: HudLink) -> anyhow::Result<()> {
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     let quit_proxy = Arc::new(std::sync::OnceLock::new());
     #[cfg(target_os = "windows")]
-    listen_for_quit(&mut builder, quit_proxy.clone());
+    listen_for_requests(&mut builder, quit_proxy.clone());
     let event_loop = builder.build().context("cannot start the window event loop")?;
     let _ = quit_proxy.set(event_loop.create_proxy());
     // raw device events are not used here; the safety hooks read them to notice when Windows

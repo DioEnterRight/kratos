@@ -3,21 +3,30 @@
 
 use super::wide;
 use crate::platform::logic::from_wide;
-use crate::platform::HUD_WINDOW_CLASS;
+use crate::platform::{HUD_WINDOW_CLASS, QUIT_MESSAGE, SHOW_MESSAGE};
 use kratos_core::{KratosError, Result};
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, ResetEvent, SetEvent, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, FindWindowW, GetWindowThreadProcessId, IsIconic, MessageBoxW, PostMessageW, RegisterWindowMessageW,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    SW_RESTORE, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+    AllowSetForegroundWindow, BringWindowToTop, ChangeWindowMessageFilterEx, FindWindowW, GetForegroundWindow, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, MessageBoxW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    ShowWindow, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSGFLT_ALLOW, SW_RESTORE, SW_SHOW,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -39,6 +48,82 @@ pub fn message_box(title: &str, text: &str, error: bool) {
 /// integer so the static is `Send + Sync`; it is never closed).
 static INSTANCE: OnceLock<isize> = OnceLock::new();
 
+/// A security descriptor for what the KRATOS processes of this user share, whether they run
+/// as administrator or not. By default Windows gives an object made by an administrator's
+/// process to administrators only, so a normal KRATOS could neither see that one is running
+/// nor hear its hard stop.
+struct Shared {
+    descriptor: *mut core::ffi::c_void,
+}
+
+impl Shared {
+    fn new() -> Option<Self> {
+        let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{})S:(ML;;NW;;;ME)", user_sid()?));
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: a NUL-terminated string and an out-parameter; freed in `drop`.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut())
+        };
+        (ok != 0).then_some(Self { descriptor })
+    }
+
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.descriptor,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // SAFETY: allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+        unsafe { LocalFree(self.descriptor) };
+    }
+}
+
+/// The SID of the user this process runs as, e.g. `S-1-5-21-…-1001`.
+fn user_sid() -> Option<String> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // u64: TOKEN_USER starts with a pointer; the SID (at most 68 bytes) follows it
+    let mut buf = [0u64; 16];
+    let mut len = 0;
+    // SAFETY: the buffer is aligned and its size is passed; the token and the string Windows
+    // allocates are released before returning.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let mut text = std::ptr::null_mut();
+        if ConvertSidToStringSidW((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut text) == 0 {
+            return None;
+        }
+        let chars = (0..).take_while(|i| *text.add(*i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, chars));
+        LocalFree(text.cast());
+        Some(sid)
+    }
+}
+
+/// `make` with the security attributes every KRATOS process of this user may use.
+fn with_shared<T>(make: impl FnOnce(*const SECURITY_ATTRIBUTES) -> T) -> T {
+    let shared = Shared::new();
+    let attributes = shared.as_ref().map(Shared::attributes);
+    let made = make(attributes.as_ref().map_or(std::ptr::null(), std::ptr::from_ref));
+    // SAFETY: plain thread-local value; the caller reads what `make` left there.
+    let error = unsafe { GetLastError() };
+    drop(shared);
+    // SAFETY: as above.
+    unsafe { SetLastError(error) };
+    made
+}
+
 /// Claim the single HUD instance (`Local\KratosHudSingleton`). Returns false
 /// when another HUD in this session already owns it.
 pub fn claim_hud_instance() -> bool {
@@ -49,8 +134,12 @@ pub fn claim_hud_instance() -> bool {
     // SAFETY: plain named-mutex creation; the handle is either leaked into
     // INSTANCE for the process lifetime or closed right here.
     unsafe {
-        let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+        let handle = with_shared(|attributes| CreateMutexW(attributes, 1, name.as_ptr()));
         if handle.is_null() {
+            // It exists and is closed to us: an administrator's KRATOS of an older version.
+            if GetLastError() == ERROR_ACCESS_DENIED {
+                return false;
+            }
             // Cannot tell: do not block the user from opening the HUD.
             tracing::warn!("CreateMutexW failed for the HUD singleton: {}", std::io::Error::last_os_error());
             return true;
@@ -79,15 +168,36 @@ pub fn activate_existing_hud() -> bool {
         ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
         BringWindowToTop(hwnd);
         SetForegroundWindow(hwnd);
+        // Windows lets nobody move the window of an administrator's process: ask it instead.
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || GetForegroundWindow() != hwnd {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(hwnd, RegisterWindowMessageW(wide(SHOW_MESSAGE).as_ptr()), 0, 0);
+        }
     }
     true
+}
+
+/// Let normal processes ask this window to show or to quit, also while KRATOS runs as
+/// administrator (Windows drops their messages otherwise).
+pub fn accept_requests(hwnd: isize) {
+    for name in [SHOW_MESSAGE, QUIT_MESSAGE] {
+        // SAFETY: a NUL-terminated name and a window of this process.
+        let ok = unsafe {
+            ChangeWindowMessageFilterEx(hwnd as HWND, RegisterWindowMessageW(wide(name).as_ptr()), MSGFLT_ALLOW, std::ptr::null_mut())
+        };
+        if ok == 0 {
+            tracing::debug!("{name} stays blocked for normal processes: {}", std::io::Error::last_os_error());
+        }
+    }
 }
 
 /// Post `KRATOS.Quit` to the HUD window of this very process: the same way out
 /// the installer uses. False when this process has no HUD.
 pub fn ask_own_hud_to_quit() -> bool {
     let class = wide(HUD_WINDOW_CLASS);
-    let quit = wide("KRATOS.Quit");
+    let quit = wide(QUIT_MESSAGE);
     let mut pid = 0;
     // SAFETY: NUL-terminated names, an out-parameter that outlives the call, and a
     // parameterless message to our own window.
@@ -190,7 +300,10 @@ fn hard_stop_event() -> Option<usize> {
         let name = wide(HARD_STOP_EVENT);
         // SAFETY: creates (or opens) a named manual-reset event, initially
         // non-signalled; the handle lives for the rest of the process.
-        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        let handle = with_shared(|attributes| unsafe { CreateEventW(attributes, 1, 0, name.as_ptr()) });
+        if handle.is_null() {
+            tracing::error!("the hard stop is not shared with other KRATOS processes: {}", std::io::Error::last_os_error());
+        }
         (!handle.is_null()).then_some(handle as usize)
     })
 }
@@ -221,4 +334,63 @@ pub fn global_stop_active() -> bool {
     };
     // SAFETY: zero-timeout wait on our own event handle.
     unsafe { WaitForSingleObject(handle as _, 0) == WAIT_OBJECT_0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, RevertToSelf, LUA_TOKEN, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+    };
+
+    /// Whether a KRATOS without administrator rights gets hold of the mutex `name`.
+    fn opens_without_admin_rights(name: &[u16]) -> bool {
+        let (mut own, mut normal): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_IMPERSONATE;
+        // SAFETY: handles of this test only, closed below; the impersonation ends before anything
+        // that could panic.
+        unsafe {
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), access, &mut own), 0);
+            let made = CreateRestrictedToken(own, LUA_TOKEN, 0, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), &mut normal);
+            assert_ne!(made, 0, "{}", std::io::Error::last_os_error());
+            let became = ImpersonateLoggedOnUser(normal);
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            let error = GetLastError();
+            RevertToSelf();
+            assert_ne!(became, 0);
+            if !handle.is_null() {
+                assert_eq!(error, ERROR_ALREADY_EXISTS);
+                CloseHandle(handle);
+            }
+            CloseHandle(normal);
+            CloseHandle(own);
+            !handle.is_null()
+        }
+    }
+
+    #[test]
+    fn a_normal_kratos_sees_what_an_administrators_kratos_made() {
+        let name = wide(&format!("Local\\KratosTestShared{}", std::process::id()));
+        assert!(user_sid().is_some_and(|sid| sid.starts_with("S-1-5-")));
+        assert!(Shared::new().is_some(), "{}", std::io::Error::last_os_error());
+        // SAFETY: named mutexes of this test, closed at once.
+        unsafe {
+            let handle = with_shared(|attributes| CreateMutexW(attributes, 1, name.as_ptr()));
+            assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+            assert!(opens_without_admin_rights(&name));
+            CloseHandle(handle);
+        }
+        if crate::fullaccess::is_elevated() {
+            // the fault this guards against: Windows' default shuts the normal process out
+            let name = wide(&format!("Local\\KratosTestDefault{}", std::process::id()));
+            // SAFETY: as above.
+            unsafe {
+                let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
+                assert!(!handle.is_null());
+                let opened = opens_without_admin_rights(&name);
+                CloseHandle(handle);
+                assert!(!opened, "the descriptor is not what makes the difference");
+            }
+        }
+    }
 }

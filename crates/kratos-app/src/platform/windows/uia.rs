@@ -292,7 +292,9 @@ fn foreign_window(hwnd: i64) -> Result<u32> {
         return Err(KratosError::Denied("that window has closed; take a new ui_snapshot".into()));
     }
     let pid = pid_of(hwnd as isize);
-    if pid == own {
+    // `kratos mcp` and the command line are processes of their own, but the HUD is no less ours
+    let class = super::windows_mgmt::window_class(hwnd as isize as _);
+    if pid == own || class == crate::platform::HUD_WINDOW_CLASS || class == crate::hud::orb::ORB_WINDOW_CLASS {
         return Err(KratosError::Denied("KRATOS does not operate its own windows through UI Automation".into()));
     }
     Ok(pid)

@@ -93,6 +93,7 @@ const REFUSE: i32 = 8;
 const INPUT: i32 = 9;
 const SHEET: i32 = 10;
 const OPEN_HUD: i32 = 11;
+const NOTICE: i32 = 12;
 /// Everything that comes and goes, by what it is ([`lasting_id`]).
 const NAMED: i32 = 1 << 20;
 
@@ -285,6 +286,9 @@ pub fn orb_tree(info: &OrbPanelInfo, hotkey: &str, side: f32, spoken: bool) -> T
     }
     if let Some(heard) = &info.user {
         tree.add(0, HEARD, Role::Text, format!("You: {heard}"));
+    }
+    if let Some(words) = info.notice.as_ref().filter(|n| Some(*n) != info.caption.as_ref()) {
+        tree.add(0, NOTICE, Role::Text, words.clone()).live = if spoken { Live::Off } else { Live::Polite };
     }
     if let Some(words) = &info.caption {
         tree.add(0, REPLY, Role::Text, words.clone()).live = if spoken { Live::Off } else { Live::Polite };
@@ -599,6 +603,7 @@ mod tests {
             caption: Some("Shall I?".into()),
             status: Some("Waiting for you".into()),
             user: None,
+            notice: None,
             pending: Some(super::super::orb::OrbPending { id: "x".into(), summary: long.into(), armed: true }),
         };
         let t = orb_tree(&info, "Alt+Space", 176.0, false);

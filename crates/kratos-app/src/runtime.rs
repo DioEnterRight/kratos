@@ -2557,6 +2557,13 @@ mod tests {
         let seen: Vec<KratosEvent> = events.try_iter().collect();
         assert!(seen.iter().any(|e| matches!(e, KratosEvent::Attention { text } if text.contains("call the bank"))));
         assert!(!seen.iter().any(|e| matches!(e, KratosEvent::Summon)), "Summon focuses the HUD: the next keys would go to KRATOS");
+        assert!(rt.engine.invoke("quick_timer", &serde_json::json!({"op": "start", "seconds": 0, "label": "tea"})).ok);
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(rt.engine.tick_timers().len(), 1);
+        assert!(
+            events.try_iter().any(|e| matches!(e, KratosEvent::Attention { text } if text.contains("tea"))),
+            "readable, not only heard"
+        );
     }
 
     #[test]

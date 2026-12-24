@@ -628,6 +628,29 @@ pub fn caveman_summary(reply: &str) -> String {
     fit_words(&words, cut)
 }
 
+/// How long a question stays under the orb: KRATOS waits for the answer.
+pub const QUESTION_SECS: f32 = 60.0;
+
+/// What the pill under the orb says, and for how many seconds. The owner's own words come
+/// first, then a notice nobody has read yet (it stays), then the last reply. A notice and a
+/// question are shown whole: six words of either would mislead.
+pub fn caption_for(info: &super::OrbPanelInfo, listening: bool) -> Option<(String, f32)> {
+    let said = |text: &Option<String>| text.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    let heard = info.user.as_deref().filter(|_| listening).map(live_tail).filter(|t| !t.is_empty());
+    if let Some(heard) = heard {
+        return Some((heard, CAPTION_SECS));
+    }
+    if let Some(notice) = said(&info.notice) {
+        return Some((notice, f32::INFINITY));
+    }
+    let reply = said(&info.caption)?;
+    if reply.ends_with('?') {
+        return Some((reply, QUESTION_SECS));
+    }
+    let short = caveman_summary(&reply);
+    (!short.is_empty()).then_some((short, CAPTION_SECS))
+}
+
 /// The tail of what the user is saying (live partial): the last words,
 /// with a leading ellipsis when cut.
 pub fn live_tail(partial: &str) -> String {
@@ -985,5 +1008,20 @@ mod tests {
         assert_eq!(mode_word(&i), "THINKING");
         i.mode_weights = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         assert_eq!(mode_word(&i), "SPEAKING");
+    }
+
+    #[test]
+    fn notices_and_questions_are_shown_whole_and_long_enough() {
+        let swap = "The address you copied has been replaced. Do not paste it. Copy it again.";
+        let mut info = crate::hud::orb::OrbPanelInfo { caption: Some("Sure! I've opened Spotify.".into()), ..Default::default() };
+        let (short, secs) = caption_for(&info, false).unwrap();
+        assert!(short.chars().count() <= CAPTION_CHARS && secs == CAPTION_SECS);
+        info.caption = Some("Which of the two Rahul chats should I message?".into());
+        assert_eq!(caption_for(&info, false), Some(("Which of the two Rahul chats should I message?".into(), QUESTION_SECS)));
+        info.notice = Some(swap.into());
+        assert_eq!(caption_for(&info, false), Some((swap.into(), f32::INFINITY)), "until it was read");
+        info.user = Some("never mind".into());
+        assert_eq!(caption_for(&info, true), Some(("never mind".into(), CAPTION_SECS)));
+        assert_eq!(caption_for(&crate::hud::orb::OrbPanelInfo::default(), false), None);
     }
 }

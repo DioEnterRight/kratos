@@ -155,6 +155,7 @@ impl Sense {
         if idle.is_some_and(|ms| self.nobody_there(ms)) {
             // no talking to an empty room: show it, and keep it for the card
             self.noticed_while_away(&notice.text);
+            e.ctx.bus.emit(KratosEvent::Attention { text: notice.text.clone() });
             e.ctx.bus.toast(ToastLevel::Warning, notice.text);
             return;
         }
@@ -191,6 +192,8 @@ impl Sense {
     fn deliver(&self, e: &CapabilityEngine, notice: &Notice) {
         let level = if notice.urgency == Urgency::Critical { ToastLevel::Critical } else { ToastLevel::Warning };
         e.ctx.bus.toast(level, notice.text.clone());
+        // speech and a toast in a hidden HUD both miss an owner who cannot hear or look there
+        e.ctx.bus.emit(KratosEvent::Attention { text: notice.text.clone() });
         self.offer_delivered(&notice.text);
         if notice.speak && e.proactive.may_speak(e) {
             if let Err(err) = e.say(&notice.text) {

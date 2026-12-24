@@ -779,6 +779,7 @@ impl CapabilityEngine {
             };
             self.ctx.bus.toast(ToastLevel::Success, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Timer complete", text.clone(), Some(true), None);
+            self.ctx.bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });
             let _ = self.say(&text);
             said.push(text);
         }

@@ -102,6 +102,12 @@ use std::sync::Arc;
 /// Window class of the HUD, used to find and focus a running instance.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub const HUD_WINDOW_CLASS: &str = "KratosHud";
+/// Registered window message with which a second launch asks the running HUD to show itself.
+#[cfg(target_os = "windows")]
+pub const SHOW_MESSAGE: &str = "KRATOS.Show";
+/// Registered window message with which the installer asks KRATOS to quit.
+#[cfg(target_os = "windows")]
+pub const QUIT_MESSAGE: &str = "KRATOS.Quit";
 
 /// The compile target this binary was built for, as a friendly label.
 pub fn target_label() -> &'static str {
@@ -964,6 +970,12 @@ impl AccessSurface {
     pub fn take_requests(&self) -> Vec<crate::hud::access::Request> {
         Vec::new()
     }
+}
+
+/// Let other processes of this user ask the HUD window to show or quit ([`SHOW_MESSAGE`]).
+#[cfg(target_os = "windows")]
+pub fn accept_requests(hwnd: isize) {
+    windows::accept_requests(hwnd);
 }
 
 /// Report crashes outside Rust too (Windows' last-chance exception handler).

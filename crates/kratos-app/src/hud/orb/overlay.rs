@@ -166,6 +166,10 @@ pub struct OrbOverlay {
     caption: Option<(String, Instant)>,
     /// The last caption text produced (so an expired one does not come back).
     caption_seen: String,
+    /// Seconds the current caption stays.
+    caption_secs: f32,
+    /// The pointer rests on the orb while a notice shows: read once it leaves.
+    notice_hovered: bool,
     /// Window geometry while the caption shows.
     cap_geom: Option<CaptionGeom>,
     /// A size change reported by the window system, applied on the next frame.
@@ -664,6 +668,8 @@ impl OrbOverlay {
             pill_p: 0.0,
             caption: None,
             caption_seen: String::new(),
+            caption_secs: panel::CAPTION_SECS,
+            notice_hovered: false,
             cap_geom: None,
             resized: false,
             confirm: OrbConfirm::new(ConfirmConfig::for_scale(scale as f32)),
@@ -794,20 +800,29 @@ impl OrbOverlay {
     /// Live caption / status for the glass panel (repainted only on change).
     pub fn set_panel_info(&mut self, info: OrbPanelInfo) {
         let listening = super::render::mode_weights(&self.last_input)[OrbInput::LISTENING] > 0.5;
-        let text = info
-            .user
-            .as_deref()
-            .filter(|_| listening)
-            .map(panel::live_tail)
-            .filter(|t| !t.is_empty())
-            .or_else(|| info.caption.as_deref().map(panel::caveman_summary).filter(|t| !t.is_empty()));
+        let next = panel::caption_for(&info, listening);
+        if info.notice.is_none() && self.caption_secs.is_infinite() {
+            // read: it goes, and the reply it came with does not repeat it
+            self.caption = None;
+            self.caption_secs = panel::CAPTION_SECS;
+            if let Some((text, _)) = &next {
+                self.caption_seen = text.clone();
+            }
+        }
         self.confirm.sync(info.pending.clone());
-        let label = self.confirm.label();
-        if let Some(text) = text {
-            if text != self.caption_seen {
+        // an approval says as much of the action as the pill holds, not its first six words
+        let label = self.confirm.label().map(|short| match &info.pending {
+            Some(p) if p.summary.trim().chars().count() > panel::CAPTION_CHARS => format!("{}{}", pill_view::HOLD, p.summary.trim()),
+            _ => short,
+        });
+        if let Some((text, secs)) = next {
+            // an unread notice comes back after an approval or a transcript took its place
+            let unread = secs.is_infinite() && self.caption.is_none();
+            if text != self.caption_seen || unread {
                 self.caption_seen = text.clone();
                 if label.is_none() {
                     self.caption = Some((text, Instant::now()));
+                    self.caption_secs = secs;
                 }
             }
         }
@@ -831,6 +846,14 @@ impl OrbOverlay {
             None => {}
         }
         self.info = info;
+    }
+
+    /// The owner has just read the notice under the orb: the pointer was on it and left.
+    pub fn take_notice_read(&mut self) -> bool {
+        let on = self.hover_target > 0.0 && self.info.notice.is_some() && !self.confirm_caption;
+        let read = self.notice_hovered && self.hover_target <= 0.0;
+        self.notice_hovered = on;
+        read
     }
 
     /// A physical hold on the orb is filling (the host aborts it on injected input).
@@ -877,7 +900,8 @@ impl OrbOverlay {
             || self.drag_grab.is_some()
             || self.layout.is_some()
             || self.confirm.showing()
-            || self.caption.is_some()
+            // a caption that just stays costs nothing
+            || self.caption.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() <= panel::CAPTION_SECS)
             || (self.pill_p - f32::from(u8::from(self.pill_want))).abs() > EPS
             || self.orbit.settling
             || !self.queued.is_empty()
@@ -1565,8 +1589,7 @@ impl OrbOverlay {
     /// Composes the live pill, grows the collapsed window around it and
     /// shrinks it back once the pill has faded out.
     fn update_caption(&mut self, now: Instant) {
-        if !self.confirm_caption && self.caption.as_ref().is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > panel::CAPTION_SECS)
-        {
+        if !self.confirm_caption && self.caption.as_ref().is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > self.caption_secs) {
             self.caption = None;
         }
         let free = self.layout.is_none() && self.drag_grab.is_none() && self.snap.is_none();
