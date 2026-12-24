@@ -3,14 +3,16 @@
 //! area (compensating for invisible DWM borders), whole-desktop tiling and
 //! the monitor list.
 
+use crate::platform::logic::from_wide;
 use crate::platform::logic::layout::{self, Area, GridLayout};
-use crate::platform::logic::{contains_ci, from_wide};
+use crate::platform::logic::winpick::{self, Pick};
 use crate::platform::HUD_WINDOW_CLASS;
 use kratos_actions::truncate;
+use kratos_core::gate::{InputTarget, Surface};
 use kratos_core::{KratosError, MonitorInfo, Result, TileZone, WindowInfo};
 use serde_json::{json, Value};
 use std::path::Path;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -21,10 +23,11 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_OWNER, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 /// Shell surfaces that look like windows but are part of the desktop.
@@ -218,29 +221,145 @@ pub fn list_windows() -> Vec<WindowInfo> {
     entries().into_iter().map(|e| e.info).collect()
 }
 
-/// Find a window: `active`/`foreground`/`current` (or empty) is the
-/// foreground app window; otherwise exact title, title substring, then the
-/// executable name (`chrome`, `code.exe`).
-fn find(title: &str) -> Option<Entry> {
-    let needle = title.trim();
-    let list = entries();
-    let lower = needle.to_lowercase();
-    if lower.is_empty() || matches!(lower.as_str(), "active" | "foreground" | "current" | "focused" | "this" | "*") {
-        let pos = list.iter().position(|e| e.info.focused).unwrap_or(0);
-        return list.into_iter().nth(pos);
+/// The dialog (or other owned window) that has the keyboard, which the plain
+/// list leaves out: Save As, Print, "Save changes?".
+fn front_dialog() -> Option<Entry> {
+    // SAFETY: plain query.
+    let hwnd = unsafe { GetForegroundWindow() };
+    let s = surface(hwnd);
+    if hwnd.is_null() || s.kratos || s.title.trim().is_empty() || is_shell_window(hwnd) {
+        return None;
     }
-    if let Some(pos) = list.iter().position(|e| e.info.title.to_lowercase() == lower) {
-        return list.into_iter().nth(pos);
+    let info = WindowInfo { title: s.title, app: s.process, rect: frame_of(hwnd).to_rect(), focused: true };
+    Some(Entry { hwnd, info })
+}
+
+/// Find a window: `active`/`foreground`/`current` (or empty) is the window
+/// with the keyboard; anything else goes through [`winpick::pick`]. `strict`
+/// asks instead of taking the front one when several windows carry the name.
+fn find(title: &str, strict: bool) -> Result<Entry> {
+    let mut list = entries();
+    if !list.iter().any(|e| e.info.focused) {
+        if let Some(dialog) = front_dialog() {
+            list.insert(0, dialog);
+        }
     }
-    if let Some(pos) = list.iter().position(|e| contains_ci(&e.info.title, needle)) {
-        return list.into_iter().nth(pos);
+    let lower = title.trim().to_lowercase();
+    let pos = if lower.is_empty() || matches!(lower.as_str(), "active" | "foreground" | "current" | "focused" | "this" | "*") {
+        Some(list.iter().position(|e| e.info.focused).unwrap_or(0))
+    } else {
+        let names: Vec<(&str, &str)> = list.iter().map(|e| (e.info.title.as_str(), e.info.app.as_str())).collect();
+        match winpick::pick(&names, title) {
+            Pick::Nothing => None,
+            Pick::One(i) => Some(i),
+            Pick::Several(hits) if strict => {
+                let titles: Vec<String> = hits.iter().take(4).map(|i| format!("\"{}\"", truncate(names[*i].0, 60))).collect();
+                return Err(KratosError::Denied(format!("several windows match \"{}\": {}; which one?", title.trim(), titles.join(", "))));
+            }
+            Pick::Several(hits) => hits.first().copied(),
+        }
+    };
+    pos.and_then(|i| list.into_iter().nth(i)).ok_or_else(|| KratosError::Denied(format!("no open window matches \"{}\"", title.trim())))
+}
+
+/// `find_window {title}`: the one window a card would name, or a question.
+pub fn find_window(title: &str) -> Result<Value> {
+    let e = find(title, true)?;
+    Ok(json!({ "hwnd": e.hwnd as usize as i64, "title": e.info.title, "app": e.info.app }))
+}
+
+/// Who owns a window and whether it is one of ours, for the safety gate.
+fn surface(hwnd: HWND) -> Surface {
+    let mut pid = 0u32;
+    // SAFETY: a null or stale handle leaves pid at 0.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    let r = frame_of(hwnd);
+    Surface {
+        hwnd: hwnd as usize as i64,
+        process: process_exe_name(pid),
+        class: class_of(hwnd),
+        title: title_of(hwnd),
+        kratos: super::input::is_kratos(hwnd),
+        rect: [r.x, r.y, r.w, r.h],
     }
-    let exe = lower.trim_end_matches(".exe");
-    list.into_iter().find(|e| {
-        let app = e.info.app.to_lowercase();
-        let stem = app.trim_end_matches(".exe");
-        !stem.is_empty() && (stem == exe || stem.contains(exe))
-    })
+}
+
+/// The window that has the keyboard. Windows has none for a moment while it
+/// switches; the lock screen and elevation prompts never show one.
+pub(super) fn keyboard_hwnd() -> Result<HWND> {
+    for _ in 0..10 {
+        // SAFETY: plain query.
+        let hwnd = unsafe { GetForegroundWindow() };
+        if !hwnd.is_null() {
+            return Ok(hwnd);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(KratosError::Denied("no window has the keyboard right now (a locked screen or an elevation prompt?)".into()))
+}
+
+pub(super) fn keyboard_surface() -> Result<Surface> {
+    keyboard_hwnd().map(surface)
+}
+
+/// The window under a point.
+pub(super) fn surface_at(x: i32, y: i32) -> Option<Surface> {
+    // SAFETY: plain queries; GetAncestor accepts what WindowFromPoint returned.
+    let root = unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.is_null() {
+            return None;
+        }
+        GetAncestor(hit, GA_ROOT)
+    };
+    (!root.is_null()).then(|| surface(root))
+}
+
+/// `input_target {at? | pointer?, control?}`: the window (and control) that
+/// would get a key, or a click at that point.
+pub fn input_target(arg: &Value) -> Result<Value> {
+    let n = |i: usize| arg.pointer(&format!("/at/{i}")).and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
+    let point = match (n(0), n(1)) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ if arg.get("pointer").and_then(Value::as_bool) == Some(true) => Some(super::input::cursor_pos()),
+        _ => None,
+    };
+    let window = match point {
+        Some((x, y)) => surface_at(x, y).ok_or_else(|| KratosError::Denied(format!("there is no window at {x}, {y}")))?,
+        None => keyboard_surface()?,
+    };
+    let behind = if window.kratos { front_app_window().map(surface) } else { None };
+    let wanted = arg.get("control").and_then(Value::as_bool) == Some(true) && !window.kratos;
+    let control = if wanted { super::uia::control_at(point).ok().flatten() } else { None };
+    Ok(serde_json::to_value(InputTarget { window, behind, control })?)
+}
+
+/// Put one window in front, or the dialog it has open. The caller checks the result.
+pub fn focus_hwnd(hwnd: i64) -> Result<Value> {
+    let hwnd = hwnd as usize as HWND;
+    // SAFETY: IsWindow accepts any value; the popup query needs a valid window.
+    let popup = unsafe {
+        if IsWindow(hwnd) == 0 {
+            return Err(KratosError::Denied("that window has closed".into()));
+        }
+        GetLastActivePopup(hwnd)
+    };
+    let focused = force_foreground(if popup.is_null() { hwnd } else { popup });
+    Ok(json!({ "focused": focused }))
+}
+
+/// Index of the monitor showing the app window the owner is working in.
+pub fn front_monitor() -> usize {
+    let front = front_dialog().map(|e| e.hwnd).or_else(focused_app_window);
+    let Some(hwnd) = front else { return 0 };
+    // SAFETY: plain query on a live window.
+    let shown = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_list().iter().position(|m| m.handle == shown).unwrap_or(0)
+}
+
+/// Origin of monitor `index` in desktop pixels.
+pub fn monitor_origin(index: usize) -> (i32, i32) {
+    monitor_bounds(index).map_or((0, 0), |a| (a.x, a.y))
 }
 
 /// Ask every application window of `image` (`winword.exe`) to close, each by
@@ -316,9 +435,21 @@ pub(super) fn place(hwnd: HWND, target: Area) -> bool {
 /// Control the window matching `title`: focus, minimize, maximize, restore,
 /// close (WM_CLOSE: the app may still ask to save) or tile into `zone`.
 pub fn control(title: &str, operation: &str, zone: Option<&str>) -> Result<String> {
-    let entry = find(title).ok_or_else(|| KratosError::Denied(format!("no open window matches \"{}\"", title.trim())))?;
-    let hwnd = entry.hwnd;
-    let name = truncate(&entry.info.title, 60);
+    let entry = find(title, operation.trim().eq_ignore_ascii_case("close"))?;
+    operate(entry.hwnd, &entry.info.title, operation, zone)
+}
+
+/// [`control`] for the exact window a card named.
+pub fn control_hwnd(hwnd: i64, title: &str, operation: &str, zone: Option<&str>) -> Result<String> {
+    let hwnd = hwnd as usize as HWND;
+    if surface(hwnd).kratos {
+        return Err(KratosError::Denied("that is one of my own windows".into()));
+    }
+    operate(hwnd, title, operation, zone)
+}
+
+fn operate(hwnd: HWND, title: &str, operation: &str, zone: Option<&str>) -> Result<String> {
+    let name = truncate(title, 60);
     // SAFETY: the handle came from EnumWindows moments ago; IsWindow guards
     // against it having closed since.
     if unsafe { IsWindow(hwnd) } == 0 {
@@ -327,12 +458,17 @@ pub fn control(title: &str, operation: &str, zone: Option<&str>) -> Result<Strin
     let op = operation.trim().to_lowercase();
     let summary = match op.as_str() {
         "focus" | "activate" | "show" | "switch" => {
-            let ok = force_foreground(hwnd);
-            if ok {
-                format!("focused \"{name}\"")
-            } else {
-                format!("asked Windows to focus \"{name}\" (it may flash in the taskbar instead)")
+            // a window that is being restored takes a moment
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
+            while !force_foreground(hwnd) {
+                if std::time::Instant::now() >= deadline {
+                    return Err(KratosError::Denied(format!(
+                        "Windows kept another window in front of \"{name}\" (it may flash in the taskbar instead)"
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
             }
+            format!("focused \"{name}\"")
         }
         "minimize" | "minimise" | "hide" => {
             // SAFETY: asynchronous show command on a valid window.

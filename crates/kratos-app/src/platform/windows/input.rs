@@ -8,20 +8,22 @@
 //! takeover or a soft Stop the motor refuses to move, and the buttons and
 //! keys it holds are released.
 
-use super::hotkeys;
+use super::{hotkeys, windows_mgmt};
 use crate::platform::logic::{keys, motion};
 use kratos_core::autopilot::{self, Origin};
-use kratos_core::{Button, KratosError, MediaAction, Result};
+use kratos_core::gate::{self, Scene, Verdict};
+use kratos_core::{Action, Button, KratosError, MediaAction, Result};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, MapVirtualKeyW, SendInput, VkKeyScanW, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    GetAsyncKeyState, GetDoubleClickTime, GetKeyboardLayout, MapVirtualKeyExW, SendInput, VkKeyScanExW, HKL, INPUT, INPUT_0,
+    INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MOUSE_EVENT_FLAGS,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, SetCursorPos, WindowFromPoint,
@@ -67,6 +69,63 @@ fn check() -> Result<()> {
     Ok(())
 }
 
+/// The safety gate, asked once more with the window that is really there now.
+/// Callers that went through the engine carry its approval; anything else may
+/// only do what needs no hold. Keys meant for one window go nowhere else.
+pub(super) fn permit(action: &Action) -> Result<()> {
+    let keys = matches!(action, Action::Type { .. } | Action::Key { .. } | Action::Hotkey { .. });
+    if let Some(expected) = gate::expected_window().filter(|_| keys) {
+        if windows_mgmt::keyboard_hwnd()? as usize as i64 != expected {
+            return Err(KratosError::Denied("another window came to the front, so I sent nothing".into()));
+        }
+    }
+    if gate::approved() {
+        return Ok(());
+    }
+    let window = match action {
+        Action::Click { x, y, .. } | Action::DoubleClick { x, y, .. } => windows_mgmt::surface_at(*x, *y),
+        Action::Drag { from_x, from_y, .. } => windows_mgmt::surface_at(*from_x, *from_y),
+        Action::ButtonDown { .. } => {
+            let (x, y) = cursor_pos();
+            windows_mgmt::surface_at(x, y)
+        }
+        _ if keys => Some(windows_mgmt::keyboard_surface()?),
+        _ => None,
+    };
+    let scene = Scene { origin: autopilot::current(), window: window.as_ref(), control: None };
+    match gate::judge(action, &scene) {
+        Verdict::Free => Ok(()),
+        Verdict::Confirm(hold) => Err(KratosError::Denied(format!("this needs your hold on the card first: {}", hold.reason))),
+        Verdict::Refused(why) => Err(KratosError::Denied(why)),
+    }
+}
+
+/// How long the owner gets to let go of Ctrl, Alt, Shift or Win.
+const LET_GO: Duration = Duration::from_millis(1_200);
+
+/// A modifier the owner still holds would turn "Enter" into "Ctrl+Enter".
+fn wait_for_free_modifiers() -> Result<()> {
+    const MODIFIERS: &[(u16, &str)] =
+        &[(keys::VK_CONTROL, "Ctrl"), (keys::VK_MENU, "Alt"), (keys::VK_SHIFT, "Shift"), (keys::VK_LWIN, "Win"), (keys::VK_RWIN, "Win")];
+    let deadline = Instant::now() + LET_GO;
+    loop {
+        // SAFETY: plain query of the key's state.
+        let held = MODIFIERS.iter().find(|(vk, _)| unsafe { GetAsyncKeyState(i32::from(*vk)) } < 0);
+        let Some((_, name)) = held else { return Ok(()) };
+        check()?;
+        if Instant::now() >= deadline {
+            return Err(KratosError::Denied(format!("you are holding {name}; let go of it and ask me again")));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Keyboard layout of the window that receives the keys.
+fn target_layout() -> HKL {
+    // SAFETY: plain queries; thread 0 is our own, which is the fallback.
+    unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut())) }
+}
+
 /// Origin and size of the virtual desktop (all monitors).
 fn virtual_desktop() -> (i32, i32, i32, i32) {
     // SAFETY: plain system metric queries.
@@ -101,7 +160,7 @@ fn presses(inputs: &[INPUT]) -> (bool, bool) {
 }
 
 /// The window belongs to this process and takes input (click-through overlays do not).
-fn is_kratos(window: HWND) -> bool {
+pub(super) fn is_kratos(window: HWND) -> bool {
     let mut process = 0;
     // SAFETY: plain queries; a stale or null handle just answers nothing.
     unsafe {
@@ -170,7 +229,7 @@ fn key_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 
 fn scan_code(vk: u16) -> u16 {
     // SAFETY: pure keyboard-layout translation.
-    unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) as u16 }
+    unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, target_layout()) as u16 }
 }
 
 /// One key edge, remembered while the key is down.
@@ -388,9 +447,21 @@ pub fn type_text(text: &str) -> Result<usize> {
     if count > MAX_TYPE_CHARS {
         return Err(KratosError::Denied(format!("text is too long to type ({count} characters, limit {MAX_TYPE_CHARS})")));
     }
+    wait_for_free_modifiers()?;
+    // the whole text goes to the window that has the keyboard now
+    let window = windows_mgmt::keyboard_hwnd()?;
+    let mut typed = 0;
+    let send_there = |batch: &[INPUT], typed: usize| -> Result<()> {
+        if windows_mgmt::keyboard_hwnd()? != window {
+            return Err(KratosError::Denied(format!("typed {typed} of {count} characters, then another window came up")));
+        }
+        send(batch)
+    };
+    let mut in_batch = 0;
     let mut batch: Vec<INPUT> = Vec::with_capacity(64);
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        in_batch += 1;
         match c {
             '\r' => {
                 if chars.peek() != Some(&'\n') {
@@ -410,14 +481,15 @@ pub fn type_text(text: &str) -> Result<usize> {
         // Small batches keep slow apps from dropping characters while a long
         // text still types in well under a second.
         if batch.len() >= 48 {
-            send(&batch)?;
+            send_there(&batch, typed)?;
+            typed += std::mem::take(&mut in_batch);
             batch.clear();
             std::thread::sleep(Duration::from_millis(2));
             check()?;
         }
     }
     check()?;
-    send(&batch)?;
+    send_there(&batch, typed)?;
     Ok(count)
 }
 
@@ -428,7 +500,7 @@ fn resolve_key(name: &str) -> Result<Vec<u16>> {
     if let (Some(ch), None) = (chars.next(), chars.next()) {
         if !ch.is_ascii_alphanumeric() && !ch.is_whitespace() && (ch as u32) <= 0xFFFF {
             // SAFETY: pure keyboard-layout translation of one UTF-16 unit.
-            let scan = unsafe { VkKeyScanW(ch as u16) };
+            let scan = unsafe { VkKeyScanExW(ch as u16, target_layout()) };
             if scan != -1 {
                 let vk = (scan & 0xFF) as u16;
                 let shift_state = ((scan >> 8) & 0xFF) as u8;
@@ -465,6 +537,7 @@ pub fn hotkey(names: &[String]) -> Result<()> {
     if names.is_empty() {
         return Err(KratosError::Denied("a hotkey needs at least one key".into()));
     }
+    wait_for_free_modifiers()?;
     let mut vks = Vec::new();
     for name in &names {
         vks.extend(resolve_key(name)?);
@@ -544,6 +617,21 @@ mod own_window_tests {
         // F24: harmless even if the guard ever broke
         assert!(send(&[key_input(0x87, 0, 0)]).is_err());
         assert!(refuse_phone_typing(&[key_input(0x87, 0, KEYEVENTF_KEYUP)]).is_ok(), "releases go through");
+    }
+
+    #[test]
+    fn the_motor_itself_sends_nothing_that_needs_a_hold() {
+        // unapproved, whoever calls it: the gate is asked again right here
+        let run = Action::Hotkey { keys: vec!["win+r".into()] };
+        if windows_mgmt::keyboard_surface().is_ok() {
+            assert!(permit(&run).is_err());
+            assert!(permit(&Action::Key { key: "shift+delete".into() }).is_err());
+        }
+        let _approved = gate::approve();
+        assert!(permit(&run).is_ok());
+        let _elsewhere = gate::expect_window(1);
+        assert!(permit(&run).is_err(), "keys for another window");
+        assert!(permit(&Action::Scroll { x: 0, y: 0, dx: 0, dy: 1 }).is_ok());
     }
 
     #[test]

@@ -4,10 +4,11 @@
 //! [`SafetyGate::on_physical_activity`] and [`SafetyGate::on_escape`], while the
 //! HUD is the only caller allowed to approve a pending confirmation.
 
+use crate::gate::{self, Hold, Risk, Verdict};
 use crate::types::{Action, ConfirmView};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -70,7 +71,18 @@ pub struct SafetyGate {
     last_kill_ms: AtomicU64,
     /// Autopilot ([`crate::autopilot`]): off at every start, memory only.
     autopilot: AtomicBool,
+    /// Until when (ms) the hand that just approved a card may still be moving.
+    grace_until_ms: AtomicU64,
+    /// Until when (ms) text from outside (a page, a mail) may steer the task.
+    untrusted_until_ms: AtomicU64,
+    /// Told about every hard stop, whoever pulled it.
+    stop_hook: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
+
+/// How long the approving key or button may take to come up again.
+const APPROVAL_GRACE_MS: u64 = 1_500;
+/// How long outside text keeps Autopilot from skipping a hold.
+const UNTRUSTED_MS: u64 = 90_000;
 
 impl Default for SafetyGate {
     fn default() -> Self {
@@ -89,7 +101,36 @@ impl SafetyGate {
             kill_armed: AtomicBool::new(false),
             last_kill_ms: AtomicU64::new(0),
             autopilot: AtomicBool::new(false),
+            grace_until_ms: AtomicU64::new(0),
+            untrusted_until_ms: AtomicU64::new(0),
+            stop_hook: OnceLock::new(),
         }
+    }
+
+    /// Run `hook` on every hard stop (the app latches the other KRATOS
+    /// processes with it). It must not block. The first hook stays.
+    pub fn on_hard_stop(&self, hook: impl Fn() + Send + Sync + 'static) {
+        let _ = self.stop_hook.set(Box::new(hook));
+    }
+
+    /// The task just read a web page, a mail or another text somebody else
+    /// wrote: for a while no hold is skipped, whatever that text asks for.
+    pub fn note_untrusted(&self) {
+        self.untrusted_until_ms.store(now_ms() + UNTRUSTED_MS, Ordering::SeqCst);
+    }
+
+    pub fn read_untrusted(&self) -> bool {
+        now_ms() < self.untrusted_until_ms.load(Ordering::SeqCst)
+    }
+
+    /// The approving hand is still on the key or button: its movement is no takeover.
+    pub fn in_approval_grace(&self) -> bool {
+        now_ms() < self.grace_until_ms.load(Ordering::SeqCst)
+    }
+
+    /// The approving key or button came up.
+    pub fn end_approval_grace(&self) {
+        self.grace_until_ms.store(0, Ordering::SeqCst);
     }
 
     /// Autopilot is on (see [`crate::autopilot`]).
@@ -127,12 +168,13 @@ impl SafetyGate {
 
     /// Start or resume an autonomous run. A pending destructive confirmation is
     /// never cleared by resume; only an explicit local confirmation or cancel.
+    /// Neither is the hard stop ([`SafetyGate::clear_stop_locally`]).
     pub fn resume(&self) -> bool {
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return false,
         };
-        if g.pending.is_some() {
+        if g.pending.is_some() || g.mode == SafetyMode::Stopped {
             return false;
         }
         g.mode = SafetyMode::Running;
@@ -219,9 +261,17 @@ impl SafetyGate {
             self.epoch.fetch_add(1, Ordering::SeqCst);
             self.kill_armed.store(true, Ordering::SeqCst);
             self.last_kill_ms.store(now_ms(), Ordering::SeqCst);
+            drop(g);
+            self.tell_stopped();
             return true;
         }
         false
+    }
+
+    fn tell_stopped(&self) {
+        if let Some(hook) = self.stop_hook.get() {
+            hook();
+        }
     }
 
     /// Hard stop. All held inputs must be released by the caller/backend.
@@ -236,6 +286,7 @@ impl SafetyGate {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.kill_armed.store(true, Ordering::SeqCst);
         self.last_kill_ms.store(now_ms(), Ordering::SeqCst);
+        self.tell_stopped();
     }
 
     /// Record that held input is now clear after a kill.
@@ -252,7 +303,9 @@ impl SafetyGate {
     }
 
     /// Request a local confirmation. This replaces any earlier pending prompt.
-    pub fn request_confirmation(&self, action: Action, reason: impl Into<String>) -> ConfirmView {
+    /// `None` while the hard stop is latched: a card filed by a tool that was
+    /// still running must not lift it.
+    pub fn request_confirmation(&self, action: Action, reason: impl Into<String>) -> Option<ConfirmView> {
         let pending = PendingConfirmation {
             id: Uuid::new_v4().to_string(),
             // The card never truncates silently and never renders bidi or
@@ -263,12 +316,15 @@ impl SafetyGate {
             created: Some(Instant::now()),
         };
         let view = pending.view();
-        if let Ok(mut g) = self.inner.lock() {
-            g.pending = Some(pending);
-            g.mode = SafetyMode::AwaitingConfirmation;
+        let mut g = self.inner.lock().ok()?;
+        if g.mode == SafetyMode::Stopped {
+            return None;
         }
+        g.pending = Some(pending);
+        g.mode = SafetyMode::AwaitingConfirmation;
+        drop(g);
         self.epoch.fetch_add(1, Ordering::SeqCst);
-        view
+        Some(view)
     }
 
     /// Local-only approval. MCP intentionally has no tool that reaches this.
@@ -280,6 +336,7 @@ impl SafetyGate {
         }
         let pending = g.pending.take()?;
         g.mode = SafetyMode::Running;
+        self.grace_until_ms.store(now_ms() + APPROVAL_GRACE_MS, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         Some(ConfirmTicket { id: pending.id, action: pending.action })
     }
@@ -349,14 +406,32 @@ pub enum StopWord {
 fn stop_words_of(text: &str) -> Vec<String> {
     let lowered = text.to_lowercase().replace(['’', '‘'], "'");
     let mut words: Vec<String> = lowered
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | '"' | '…' | '-' | '—'))
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | '!' | '?' | ';' | ':' | '"' | '…' | '-' | '—' | '।' | '॥'))
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect();
-    while words
-        .first()
-        .is_some_and(|w| matches!(w.as_str(), "hey" | "ok" | "okay" | "kratos" | "cratos" | "jarvis" | "please" | "no" | "arre" | "arey"))
-    {
+    while words.first().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "hey"
+                | "ok"
+                | "okay"
+                | "kratos"
+                | "cratos"
+                | "jarvis"
+                | "please"
+                | "no"
+                | "arre"
+                | "arey"
+                | "क्रेटोस"
+                | "क्रैटोस"
+                | "जार्विस"
+                | "अरे"
+                | "नहीं"
+                | "प्लीज"
+                | "प्लीज़"
+        )
+    }) {
         words.remove(0);
     }
     words
@@ -427,8 +502,36 @@ const BARE_TAIL: &[&str] = &[
 
 /// Small words people put in front of a stop word ("oh no, wait, just stop").
 const STOP_LEAD: &[&str] = &[
-    "wait", "just", "oh", "uh", "um", "ah", "now", "actually", "hold", "on", "and", "so", "no", "ok", "okay", "hey", "please", "kratos",
-    "jarvis", "arre", "arey",
+    "wait",
+    "just",
+    "oh",
+    "uh",
+    "um",
+    "ah",
+    "now",
+    "actually",
+    "hold",
+    "on",
+    "and",
+    "so",
+    "no",
+    "ok",
+    "okay",
+    "hey",
+    "please",
+    "kratos",
+    "jarvis",
+    "arre",
+    "arey",
+    "whoa",
+    "nahi",
+    "nahin",
+    "yaar",
+    "ab",
+    "अब",
+    "नहीं",
+    "अरे",
+    "यार",
 ];
 
 /// Longer lead-ins; only a bare stop word counts after one ("can you stop").
@@ -446,8 +549,22 @@ const STOP_ASKS: &[&str] = &[
 ];
 
 /// Fixed phrases that latch the hard stop.
-const HARD_PHRASES: &[&str] =
-    &["halt", "abort", "freeze", "kill switch", "emergency stop", "stop everything", "stand down", "cancel everything", "abort mission"];
+const HARD_PHRASES: &[&str] = &[
+    "halt",
+    "abort",
+    "freeze",
+    "kill switch",
+    "emergency stop",
+    "stop everything",
+    "stand down",
+    "cancel everything",
+    "abort mission",
+    "सब बंद करो",
+    "सब कुछ बंद करो",
+    "सब रोको",
+    "सब कुछ रोको",
+    "इमरजेंसी स्टॉप",
+];
 
 /// Classify a safety word (English and Hindi/Hinglish), case-insensitive and
 /// whole-word: the utterance starts with one, or a few small words lead up to
@@ -458,6 +575,14 @@ pub fn stop_command(text: &str) -> Option<StopWord> {
     let words = stop_words_of(text);
     if let Some(word) = classify_stop(&words) {
         return Some(word);
+    }
+    // "are ruko": also the English "are", so nothing but the stop word may follow
+    if let Some((last, before)) = words.split_last().filter(|(_, before)| (1..=5).contains(&before.len())) {
+        let breath = |w: &String| STOP_LEAD.contains(&w.as_str()) || matches!(w.as_str(), "are" | "stop");
+        if matches!(last.as_str(), "stop" | "ruko" | "ruk" | "रुको" | "रुकिए" | "स्टॉप") && before.iter().all(breath)
+        {
+            return Some(StopWord::Soft);
+        }
     }
     let lead = words.iter().take_while(|w| STOP_LEAD.contains(&w.as_str())).count();
     let mut rest = words[lead..].to_vec();
@@ -482,7 +607,7 @@ pub fn stop_command(text: &str) -> Option<StopWord> {
 /// ordinary command ("stop" … "the music"), so wait a moment first.
 pub fn stop_partial(text: &str) -> Option<(StopWord, bool)> {
     let word = stop_command(text)?;
-    if text.trim_end().ends_with(['.', '!', '?']) {
+    if text.trim_end().ends_with(['.', '!', '?', '।']) {
         return Some((word, true));
     }
     let words = stop_words_of(text);
@@ -510,12 +635,22 @@ fn classify_stop(words: &[String]) -> Option<StopWord> {
         .skip(1)
         .find(|w| !matches!(w.as_str(), "the" | "my" | "this" | "that" | "a" | "all"))
         .is_some_and(|w| STOP_OBJECTS.contains(&w.as_str()));
-    // The latch needs the word alone: "freeze the top row" is an ordinary request.
+    // The latch needs the word alone, repeated, or said about whatever is going on
+    // ("abort it now"): "abort the upload" stops the work without latching and
+    // "freeze the top row" is an ordinary request.
     if matches!(first, "halt" | "abort" | "freeze") {
-        if words[1..].iter().all(|w| w == "all" || BARE_TAIL.contains(&w.as_str())) {
+        let about_this = |w: &String| matches!(w.as_str(), "all" | "this" | "that" | "abort" | "freeze") || BARE_TAIL.contains(&w.as_str());
+        if words[1..].iter().all(about_this) {
             return Some(StopWord::Hard);
         }
         return (first != "freeze" && !object).then_some(StopWord::Soft);
+    }
+    // Hindi as the recogniser writes it. "बस" is also a bus, so it counts only alone or as "बस करो".
+    const DEVANAGARI_FIRST: &[&str] = &["रुको", "रुक", "रुकिए", "रुकिये", "रूको", "रोको", "रोकिए", "ठहरो", "स्टॉप", "कैंसल", "कैंसिल"];
+    const DEVANAGARI_WHOLE: &[&str] =
+        &["बस", "बस बस", "बस करो", "बस कर", "बस कीजिए", "बंद करो", "बन्द करो", "बंद कर", "बंद कीजिए", "चुप", "चुप रहो", "रहने दो"];
+    if DEVANAGARI_FIRST.contains(&first) || DEVANAGARI_WHOLE.contains(&joined.as_str()) {
+        return Some(StopWord::Soft);
     }
     let soft_first = matches!(first, "stop" | "cancel" | "enough" | "ruko" | "ruk" | "rukho" | "rukiye" | "bas" | "bass" | "stopp");
     if !soft_first {
@@ -532,41 +667,38 @@ fn classify_stop(words: &[String]) -> Option<StopWord> {
     Some(StopWord::Soft)
 }
 
-/// Classifies an operation that must not run without out-of-band approval.
-/// Returning `Some(reason)` means "show the local confirmation pill".
+/// Why an action must wait for the local confirmation, judged without knowing
+/// which window it lands in. [`crate::gate::judge`] is the full decision.
 pub fn destructive_reason(action: &Action) -> Option<String> {
+    match gate::judge(action, &gate::Scene::unknown(crate::autopilot::current())) {
+        gate::Verdict::Free => None,
+        gate::Verdict::Confirm(hold) => Some(hold.reason),
+        gate::Verdict::Refused(why) => Some(why),
+    }
+}
+
+/// Launches, shell commands, file changes and window closing: the actions
+/// whose verdict does not depend on what is on screen.
+pub(crate) fn judge_launch_and_files(action: &Action) -> Verdict {
+    let hold = |risk: Risk, reason: String| Verdict::Confirm(Hold { risk, reason });
     match action {
         // A denylist is not a boundary (`irm … | iex`, `rd /s`, `pwsh -e`,
         // `certutil -urlcache`, `mshta` all pass it): every shell command is
         // confirmed locally; the denylist only sharpens the reason text.
-        Action::Shell { command, .. } => {
-            Some(shell_destructive_reason(command).unwrap_or_else(|| "Shell commands always run behind a local confirmation.".into()))
+        Action::Shell { command, .. } => hold(
+            Risk::Command,
+            shell_destructive_reason(command).unwrap_or_else(|| "Shell commands always run behind a local confirmation.".into()),
+        ),
+        Action::FileDelete { path, permanent: true } => {
+            hold(Risk::PermanentDeletion, format!("Permanent deletion of {path} requires confirmation because deletion is irreversible."))
         }
-        Action::FileDelete { path, permanent } => Some(format!(
-            "{} {} requires confirmation because deletion is irreversible.",
-            if *permanent { "Permanent deletion of" } else { "Moving to trash" },
-            path
-        )),
-        Action::FileMove { from, to } => Some(format!("Moving {from} to {to} changes user files.")),
-        Action::CloseWindow { title } => Some(format!("Closing \"{title}\" may discard unsaved work.")),
-        Action::Hotkey { keys } => {
-            let joined = keys.join("+").to_ascii_lowercase();
-            let win = keys
-                .iter()
-                .any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "win" | "lwin" | "rwin" | "windows" | "meta" | "super" | "cmd"));
-            let launcher = keys.iter().any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "r" | "x"));
-            if joined.contains("alt+f4") || joined.contains("ctrl+shift+esc") {
-                Some(format!("{} can close programs or terminate processes.", keys.join("+")))
-            } else if win && launcher {
-                Some(format!("{} opens the Run dialog or the power-user menu, which can launch any program.", keys.join("+")))
-            } else {
-                None
-            }
-        }
+        Action::FileDelete { path, .. } => hold(Risk::Reversible, format!("Moving {path} to the trash takes it out of its folder.")),
+        Action::FileMove { from, to } => hold(Risk::Reversible, format!("Moving {from} to {to} changes user files.")),
+        Action::CloseWindow { title } => hold(Risk::Reversible, format!("Closing \"{title}\" may discard unsaved work.")),
         Action::OpenApp { app, args } if looks_like_executable_payload(app) || launches_interpreter(app, args) => {
-            Some("Launching an unrecognized executable, script or command interpreter requires local confirmation.".into())
+            hold(Risk::Command, "Launching an unrecognized executable, script or command interpreter requires local confirmation.".into())
         }
-        _ => None,
+        _ => Verdict::Free,
     }
 }
 
@@ -654,7 +786,7 @@ const EXECUTABLE_EXTS: &[&str] = &[
     ".chm",
 ];
 
-fn looks_like_executable_payload(app: &str) -> bool {
+pub(crate) fn looks_like_executable_payload(app: &str) -> bool {
     let a = app.trim().trim_matches('"').to_ascii_lowercase();
     if a.contains("powershell -enc") || a.contains("cmd /c") || a.contains("http://") || a.contains("https://") || a.starts_with("\\\\") {
         return true;
@@ -682,9 +814,11 @@ fn under_install_root(lower_path: &str) -> bool {
 /// Command interpreters and living-off-the-land binaries launched with
 /// arguments run arbitrary code (`powershell -c …`, `mshta http://…`).
 fn launches_interpreter(app: &str, args: &[String]) -> bool {
-    if args.iter().all(|a| a.trim().is_empty()) {
-        return false;
-    }
+    !args.iter().all(|a| a.trim().is_empty()) && is_interpreter(app)
+}
+
+/// `app` names a program that runs whatever its arguments say.
+pub(crate) fn is_interpreter(app: &str) -> bool {
     let lower = app.trim().trim_matches('"').replace('/', "\\").to_ascii_lowercase();
     let name = lower.rsplit('\\').next().unwrap_or(&lower).trim_end_matches(".exe");
     matches!(
@@ -771,12 +905,42 @@ pub fn display_for_confirmation(text: &str, max: usize) -> String {
 }
 
 /// Mask strings that look like credentials before text is logged, spoken,
-/// remembered or handed to a model: provider API keys, bot tokens,
-/// private-key blocks and `password: …` / `token=…` pairs.
+/// remembered or handed to a model: provider keys and tokens anywhere in the
+/// text, private-key blocks, `Bearer …`, passwords inside addresses and the
+/// value of anything named like a secret (`DB_PASSWORD=…`, `"token": "…"`).
 pub fn redact_secrets(text: &str) -> String {
+    let text = mask_private_keys(text);
+    let text = mask_tokens(&text);
+    let text = mask_userinfo(&text);
+    mask_named_values(&text)
+}
+
+const REDACTED: &str = "[redacted]";
+
+fn mask_private_keys(text: &str) -> String {
+    let mut text = text.to_string();
+    while let Some(start) = text.find("-----BEGIN") {
+        let Some(rel) = text[start..].find("PRIVATE KEY-----") else { break };
+        let after_header = start + rel + "PRIVATE KEY-----".len();
+        let end = text[after_header..]
+            .find("-----END")
+            .and_then(|e| text[after_header + e..].find("PRIVATE KEY-----").map(|x| after_header + e + x + "PRIVATE KEY-----".len()))
+            .unwrap_or(text.len());
+        text.replace_range(start..end, "[redacted private key]");
+    }
+    text
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Length of the credential `s` starts with, if it does.
+fn token_len(s: &str) -> Option<usize> {
     const PREFIXES: &[&str] = &[
         "sk-",
         "sk_live_",
+        "sk_test_",
         "rk_live_",
         "AIza",
         "ghp_",
@@ -790,61 +954,184 @@ pub fn redact_secrets(text: &str) -> String {
         "xoxa-",
         "xapp-",
         "hf_",
+        "gsk_",
+        "npm_",
         "AKIA",
         "ASIA",
         "ya29.",
     ];
-    const KEYS: &[&str] = &["password", "passwd", "pwd", "passcode", "secret", "token", "apikey", "api_key", "api-key"];
-    let mut text = text.to_string();
-    while let Some(start) = text.find("-----BEGIN") {
-        let Some(rel) = text[start..].find("PRIVATE KEY-----") else { break };
-        let after_header = start + rel + "PRIVATE KEY-----".len();
-        let end = text[after_header..]
-            .find("-----END")
-            .and_then(|e| text[after_header + e..].find("PRIVATE KEY-----").map(|x| after_header + e + x + "PRIVATE KEY-----".len()))
-            .unwrap_or(text.len());
-        text.replace_range(start..end, "[redacted private key]");
+    let run = |from: usize| s.as_bytes()[from..].iter().take_while(|b| is_token_byte(**b) || **b == b'.').count();
+    if let Some(p) = PREFIXES.iter().find(|p| s.starts_with(**p)) {
+        let end = s[..run(0)].trim_end_matches('.').len();
+        return (end >= p.len() + 12).then_some(end);
     }
+    // a JSON web token: three base64 parts, the first one starting with `{"`
+    if s.starts_with("eyJ") {
+        let end = s[..run(0)].trim_end_matches('.').len();
+        return (end >= 30 && s[..end].matches('.').count() >= 1).then_some(end);
+    }
+    // a bot token: `123456789:AA…`, with or without `bot` in front
+    let lead = if s.starts_with("bot") { 3 } else { 0 };
+    let digits = s.as_bytes()[lead..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let colon = lead + digits;
+    if digits >= 6 && s.as_bytes().get(colon) == Some(&b':') {
+        let secret = s.as_bytes()[colon + 1..].iter().take_while(|b| is_token_byte(**b)).count();
+        return (secret >= 30).then_some(colon + 1 + secret);
+    }
+    None
+}
+
+fn mask_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut mask_next = false;
-    for piece in text.split_inclusive(char::is_whitespace) {
-        let word = piece.trim_end();
-        let ws = &piece[word.len()..];
-        let bare = word.trim_matches(|c: char| "\"'`,;()[]{}<>".contains(c));
-        let lower = bare.to_ascii_lowercase();
-        let keyed_value = KEYS
-            .iter()
-            .find_map(|k| lower.strip_prefix(k).and_then(|r| r.strip_prefix(['=', ':'])).filter(|v| !v.is_empty()).map(str::len));
-        let token = PREFIXES.iter().any(|p| bare.starts_with(p) && bare.len() >= p.len() + 12) || is_bot_token(bare);
-        if (mask_next && !bare.is_empty() && !matches!(lower.as_str(), "is" | "=" | ":")) || token {
-            out.push_str("[redacted]");
-            mask_next = false;
-        } else if let Some(vlen) = keyed_value {
-            let offset = word.find(bare).unwrap_or(0);
-            out.push_str(&word[..offset + bare.len() - vlen]);
-            out.push_str("[redacted]");
-            mask_next = false;
-        } else {
-            out.push_str(word);
-            let key = lower.trim_end_matches([':', '=']);
-            mask_next = KEYS.contains(&key) || (mask_next && matches!(lower.as_str(), "is" | "=" | ":"));
+    let mut rest = text;
+    let mut before = ' ';
+    while let Some(c) = rest.chars().next() {
+        if !before.is_ascii_alphanumeric() && c.is_ascii_alphanumeric() {
+            if let Some(len) = token_len(rest) {
+                out.push_str(REDACTED);
+                rest = &rest[len..];
+                before = ']';
+                continue;
+            }
         }
-        out.push_str(ws);
+        out.push(c);
+        before = c;
+        rest = &rest[c.len_utf8()..];
     }
     out
 }
 
-fn is_bot_token(s: &str) -> bool {
-    let s = s.strip_prefix("bot").unwrap_or(s);
-    match s.split_once(':') {
-        Some((id, secret)) => {
-            id.len() >= 6
-                && id.chars().all(|c| c.is_ascii_digit())
-                && secret.len() >= 30
-                && secret.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        }
-        None => false,
+/// `scheme://user:password@host`.
+fn mask_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>')).unwrap_or(tail.len());
+        rest = match tail[..end].rfind('@').and_then(|host| tail[..host].find(':').map(|colon| (colon, host))) {
+            Some((colon, host)) => {
+                out.push_str(&tail[..=colon]);
+                out.push_str(REDACTED);
+                &tail[host..]
+            }
+            None => tail,
+        };
     }
+    out + rest
+}
+
+/// How a name marks what follows it.
+#[derive(PartialEq)]
+enum Named {
+    /// `password`, `token`: also without a separator ("password hunter2").
+    Plain,
+    /// `DB_PASSWORD`, `GEMINI_API_KEY`: before `=`, `:` or "is".
+    Compound,
+    /// `key`, `auth`: only a long value counts.
+    Weak,
+    /// `Bearer …`.
+    Scheme,
+}
+
+fn secret_name(name: &str) -> Option<Named> {
+    const PLAIN: &[&str] = &["password", "passwd", "pwd", "passcode", "passphrase", "secret", "token", "apikey", "api_key", "api-key"];
+    const ENDS: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "_key",
+        "-key",
+        "secretkey",
+        "accesskey",
+        "privatekey",
+        "authkey",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if PLAIN.contains(&lower.as_str()) {
+        Some(Named::Plain)
+    } else if lower == "bearer" {
+        Some(Named::Scheme)
+    } else if matches!(lower.as_str(), "key" | "auth" | "sig" | "signature") {
+        Some(Named::Weak)
+    } else if ENDS.iter().any(|e| lower.ends_with(e)) {
+        Some(Named::Compound)
+    } else {
+        None
+    }
+}
+
+/// Where the value after a secret's name starts and ends in `s` (the text
+/// right behind the name). `query`: the name stands in a query string.
+fn value_span(s: &str, kind: &Named, query: bool) -> Option<(usize, usize)> {
+    let mut at = s.len() - s.trim_start_matches(['"', '\'', '`']).len();
+    let skip_blank = |at: usize| at + (s[at..].len() - s[at..].trim_start().len());
+    let after_blank = skip_blank(at);
+    let next = &s[after_blank..];
+    let joined = if next.starts_with(['=', ':']) {
+        at = after_blank + 1;
+        // `=>`, `:=`, `==`
+        at += s[at..].len() - s[at..].trim_start_matches(['=', '>']).len();
+        true
+    } else if next.len() > 2
+        && next.is_char_boundary(2)
+        && next[..2].eq_ignore_ascii_case("is")
+        && next[2..].starts_with(char::is_whitespace)
+    {
+        at = after_blank + 2;
+        true
+    } else {
+        false
+    };
+    if !joined && (after_blank == at || !matches!(kind, Named::Plain | Named::Scheme)) {
+        return None;
+    }
+    at = skip_blank(at);
+    let value = &s[at..];
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\'' | '`'));
+    if let Some(q) = quote {
+        let end = value[1..].find(q).map_or(value.len(), |e| e + 1);
+        return (end > 1).then_some((at + 1, at + end));
+    }
+    let end = value.find(|c: char| c.is_whitespace() || (query && c == '&')).unwrap_or(value.len());
+    let end = value[..end].trim_end_matches(['"', '\'', '`', ',', ';', ')', ']', '}', '>']).len();
+    (end > 0).then_some((at, at + end))
+}
+
+fn mask_named_values(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut before = ' ';
+    while let Some(c) = rest.chars().next() {
+        if !c.is_ascii_alphanumeric() {
+            out.push(c);
+            before = c;
+            rest = &rest[c.len_utf8()..];
+            continue;
+        }
+        let len = rest.bytes().take_while(|b| is_token_byte(*b)).count();
+        let (name, tail) = rest.split_at(len);
+        out.push_str(name);
+        rest = tail;
+        let query = matches!(before, '?' | '&');
+        before = 'a';
+        let Some(kind) = secret_name(name) else { continue };
+        let Some((from, to)) = value_span(tail, &kind, query) else { continue };
+        let value = &tail[from..to];
+        let long = value.len() >= 16 && value.bytes().any(|b| b.is_ascii_digit());
+        let scheme_word = matches!(value.to_ascii_lowercase().as_str(), "bearer" | "basic");
+        if value.starts_with("[redacted") || scheme_word || (matches!(kind, Named::Weak | Named::Scheme) && !long) {
+            continue;
+        }
+        out.push_str(&tail[..from]);
+        out.push_str(REDACTED);
+        rest = &tail[to..];
+    }
+    out
 }
 
 #[cfg(test)]
@@ -874,7 +1161,7 @@ mod tests {
         gate.resume();
         assert!(gate.on_physical_activity());
         assert_eq!(gate.mode(), SafetyMode::PausedPhysical);
-        let view = gate.request_confirmation(Action::Shell { command: "rm -rf /tmp/x".into(), cwd: None }, "danger");
+        let view = gate.request_confirmation(Action::Shell { command: "rm -rf /tmp/x".into(), cwd: None }, "danger").unwrap();
         assert!(view.reason.contains("danger"));
         assert_eq!(gate.mode(), SafetyMode::AwaitingConfirmation);
     }
@@ -906,7 +1193,7 @@ mod tests {
     fn confirmation_requires_matching_local_ticket() {
         let gate = SafetyGate::default();
         gate.resume();
-        let view = gate.request_confirmation(Action::FileDelete { path: "C:/x".into(), permanent: true }, "test");
+        let view = gate.request_confirmation(Action::FileDelete { path: "C:/x".into(), permanent: true }, "test").unwrap();
         assert!(!gate.resume(), "resume must not bypass a pending confirmation");
         assert!(gate.confirm_local("wrong-id").is_none());
         let ticket = gate.confirm_local(&view.id).expect("matching local ticket");
@@ -919,7 +1206,7 @@ mod tests {
     #[test]
     fn pending_confirmation_survives_new_runs_and_expiry_returns_to_idle() {
         let gate = SafetyGate::new(24.0, Duration::from_millis(420), Duration::from_millis(30));
-        let view = gate.request_confirmation(Action::FileDelete { path: "C:/x".into(), permanent: false }, "test");
+        let view = gate.request_confirmation(Action::FileDelete { path: "C:/x".into(), permanent: false }, "test").unwrap();
         let epoch = gate.begin_run().expect("new directives may run while a prompt is open");
         assert!(gate.run_allowed(epoch));
         gate.end_run();
@@ -1049,7 +1336,7 @@ mod tests {
         assert!(shown.ends_with("& format c:") && shown.contains("characters not shown"), "{shown}");
         assert_eq!(display_for_confirmation("rm\u{202E}fdp.exe", 50), "rmfdp.exe");
         let gate = SafetyGate::default();
-        let view = gate.request_confirmation(Action::Shell { command: padded, cwd: None }, "test");
+        let view = gate.request_confirmation(Action::Shell { command: padded, cwd: None }, "test").unwrap();
         assert!(view.summary.contains("del /s /q"), "{}", view.summary);
     }
 
@@ -1083,5 +1370,119 @@ mod tests {
         assert!(destructive_reason(&Action::OpenApp { app: "notepad".into(), args: vec![] }).is_none());
         assert!(destructive_reason(&Action::Hotkey { keys: vec!["win".into(), "r".into()] }).is_some());
         assert!(destructive_reason(&Action::Click { x: 1, y: 2, button: crate::Button::Left }).is_none());
+    }
+
+    #[test]
+    fn a_card_filed_after_a_hard_stop_does_not_lift_it() {
+        let gate = SafetyGate::default();
+        gate.begin_run();
+        gate.hard_stop();
+        assert!(gate.request_confirmation(Action::FileDelete { path: "C:/x".into(), permanent: false }, "late").is_none());
+        assert!(gate.pending().is_none());
+        assert!(!gate.resume(), "only a local resume clears the latch");
+        gate.cancel_local(None);
+        gate.reap_expired();
+        assert_eq!(gate.mode(), SafetyMode::Stopped);
+    }
+
+    #[test]
+    fn every_hard_stop_reaches_the_hook() {
+        let gate = SafetyGate::default();
+        let count = std::sync::Arc::new(AtomicU64::new(0));
+        let seen = count.clone();
+        gate.on_hard_stop(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        gate.hard_stop();
+        gate.clear_stop_locally();
+        gate.begin_run();
+        let t = Instant::now();
+        gate.on_escape(t);
+        gate.on_escape(t + Duration::from_millis(50));
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_approving_hand_gets_a_moment_to_let_go() {
+        let gate = SafetyGate::default();
+        assert!(!gate.in_approval_grace());
+        let view = gate.request_confirmation(Action::FileDelete { path: "C:/x".into(), permanent: false }, "t").unwrap();
+        gate.confirm_local(&view.id).unwrap();
+        assert!(gate.in_approval_grace());
+        gate.end_approval_grace();
+        assert!(!gate.in_approval_grace());
+        assert!(gate.on_physical_activity(), "a real takeover still pauses");
+    }
+
+    #[test]
+    fn outside_text_is_remembered_for_a_while() {
+        let gate = SafetyGate::default();
+        assert!(!gate.read_untrusted());
+        gate.note_untrusted();
+        assert!(gate.read_untrusted());
+    }
+
+    #[test]
+    fn a_hard_word_latches_alone_and_a_stop_at_the_end_counts() {
+        for hard in ["freeze", "Freeze!", "abort it now", "halt halt", "halt everything"] {
+            assert_eq!(stop_command(hard), Some(StopWord::Hard), "{hard}");
+        }
+        for soft in ["Oh no, wait, stop!", "wait stop", "abort the upload", "nahi nahi ruko"] {
+            assert_eq!(stop_command(soft), Some(StopWord::Soft), "{soft}");
+        }
+        for not in ["Freeze the top row in Excel", "where is the bus stop", "don't stop"] {
+            assert_eq!(stop_command(not), None, "{not}");
+        }
+        for open in ["Stop", " stop the", "Cancel my", "Kratos, freeze"] {
+            assert!(matches!(stop_partial(open), Some((_, false))), "{open}");
+        }
+        for done in ["Stop!", "stop the music", "ruko", "रुको", "halt", "stop it", ""] {
+            assert!(!matches!(stop_partial(done), Some((_, false))), "{done}");
+        }
+    }
+
+    #[test]
+    fn hindi_stop_words_work_in_devanagari() {
+        for soft in ["रुको", "रुको!", "रुकिए।", "क्रेटोस, रुको", "बस", "बस करो।", "बंद करो", "कैंसल", "स्टॉप", "रोको इसे"]
+        {
+            assert_eq!(stop_command(soft), Some(StopWord::Soft), "{soft}");
+        }
+        for hard in ["सब बंद करो", "सब कुछ रोको।"] {
+            assert_eq!(stop_command(hard), Some(StopWord::Hard), "{hard}");
+        }
+        for not in ["बस अड्डा कहाँ है", "लाइट बंद करो", "मौसम कैसा है"] {
+            assert_eq!(stop_command(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn secrets_are_redacted_in_the_forms_people_paste() {
+        // built at runtime: no token-shaped literal in the source
+        let google = format!("AI{}{}", "za", "SyA1234567890abcdefghijk");
+        let openai = format!("s{}{}", "k-", "proj-abcdefghijklmnop1234");
+        let jwt = format!("ey{}.{}.{}", "JhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0In0", "abcDEF123456");
+        let opaque = "a1b2c3d4e5f6a7b8c9d0";
+        for (text, secret) in [
+            (format!("GEMINI_API_KEY={google}"), google.as_str()),
+            (format!("OPENAI_API_KEY={openai}"), openai.as_str()),
+            (format!("https://host.test/x?key={google}&y=1"), google.as_str()),
+            (format!("https://host.test/x?a=1&key={opaque}&y=1"), opaque),
+            (format!("Authorization: Bearer {jwt}"), jwt.as_str()),
+            (format!("Authorization: Bearer {opaque}"), opaque),
+            ("DB_PASSWORD=hunter2".into(), "hunter2"),
+            ("{\"password\": \"hun ter2\"}".into(), "hun ter2"),
+            ("{'client_secret':'hunter2'}".into(), "hunter2"),
+            ("postgres://user:hunter2@host/db".into(), "hunter2"),
+            ("MY_TOKEN is hunter2".into(), "hunter2"),
+        ] {
+            let masked = redact_secrets(&text);
+            assert!(!masked.contains(secret) && masked.contains("[redacted]"), "{text} -> {masked}");
+        }
+        assert_eq!(redact_secrets("postgres://user:hunter2@host/db ok"), "postgres://user:[redacted]@host/db ok");
+        assert_eq!(redact_secrets("{\"password\": \"x1\", \"a\": 1}"), "{\"password\": \"[redacted]\", \"a\": 1}");
+        for plain in ["the hotkey: ctrl+space", "key: value", "http://localhost:3000/a@b", "10:30 meeting", "मेरा नाम", "press the key now"]
+        {
+            assert_eq!(redact_secrets(plain), plain);
+        }
     }
 }

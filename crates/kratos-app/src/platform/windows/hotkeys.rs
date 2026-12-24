@@ -72,6 +72,7 @@ struct Listener {
 static LISTENER: OnceLock<Listener> = OnceLock::new();
 
 // Esc tracking (hook thread) and the pointer anchor (hook thread + input motor).
+static HELD: Mutex<HeldKeys> = Mutex::new(HeldKeys(Vec::new()));
 static LAST_ESC_TIME: AtomicU32 = AtomicU32::new(0);
 static ESC_PRIMED: AtomicBool = AtomicBool::new(false);
 static ESC_DOWN: AtomicBool = AtomicBool::new(false);
@@ -100,6 +101,34 @@ pub fn set_push_to_talk(hotkey: Option<GlobalHotkey>) -> Option<String> {
             PTT_VK.store(0, Ordering::Release);
             None
         }
+    }
+}
+
+/// Physical keys that are down, with the time of their last event. Holding a
+/// key repeats it; only the first press says "the user took over".
+struct HeldKeys(Vec<(u16, u32)>);
+
+/// A held key repeats at least this often; a longer gap means its release was missed.
+const REPEAT_GAP_MS: u32 = 1_200;
+
+impl HeldKeys {
+    /// True when this key-down is a new press.
+    fn press(&mut self, vk: u16, time: u32) -> bool {
+        match self.0.iter_mut().find(|(k, _)| *k == vk) {
+            Some((_, last)) => {
+                let repeat = time.wrapping_sub(*last) <= REPEAT_GAP_MS;
+                *last = time;
+                !repeat
+            }
+            None => {
+                self.0.push((vk, time));
+                true
+            }
+        }
+    }
+
+    fn release(&mut self, vk: u16) {
+        self.0.retain(|(k, _)| *k != vk);
     }
 }
 
@@ -211,6 +240,17 @@ fn on_key(l: &Listener, kb: &KBDLLHOOKSTRUCT, message: u32) -> bool {
     let vk = kb.vkCode as u16;
     let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     let up = message == WM_KEYUP || message == WM_SYSKEYUP;
+    let fresh = match HELD.lock() {
+        Ok(mut held) if up => {
+            held.release(vk);
+            false
+        }
+        Ok(mut held) => held.press(vk, kb.time),
+        Err(_) => true,
+    };
+    if up {
+        l.gate.end_approval_grace();
+    }
     if vk == keys::VK_ESCAPE {
         if up {
             ESC_DOWN.store(false, Ordering::Relaxed);
@@ -247,7 +287,7 @@ fn on_key(l: &Listener, kb: &KBDLLHOOKSTRUCT, message: u32) -> bool {
     {
         post(l, MSG_WAKE);
     }
-    if l.takeover && !keys::is_passive(vk) && l.gate.mode() == SafetyMode::Running && l.gate.on_physical_activity() {
+    if l.takeover && fresh && !keys::is_passive(vk) && l.gate.mode() == SafetyMode::Running && l.gate.on_physical_activity() {
         post(l, MSG_TAKEOVER);
     }
     false
@@ -268,12 +308,16 @@ fn on_mouse(l: &Listener, ms: &MSLLHOOKSTRUCT, message: u32) {
         }
         return;
     }
+    if matches!(message, WM_LBUTTONUP | WM_RBUTTONUP) {
+        l.gate.end_approval_grace();
+    }
     if !l.takeover {
         return;
     }
     match message {
         WM_MOUSEMOVE => {
-            if l.gate.mode() != SafetyMode::Running || !ANCHOR_VALID.load(Ordering::Acquire) {
+            // the hand that just approved a card is still on the button
+            if l.gate.mode() != SafetyMode::Running || l.gate.in_approval_grace() || !ANCHOR_VALID.load(Ordering::Acquire) {
                 set_anchor(ms.pt.x, ms.pt.y);
                 return;
             }
@@ -452,5 +496,22 @@ pub fn spawn_listener(gate: Arc<SafetyGate>, hotkey: GlobalHotkey, double_esc_ms
         }
         Ok(Err(err)) => Err(KratosError::Backend(err)),
         Err(_) => Err(KratosError::Backend("the hotkey thread did not start in time".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holding_a_key_is_one_press() {
+        let mut held = HeldKeys(Vec::new());
+        assert!(held.press(keys::VK_RETURN, 100), "the first press counts");
+        assert!(!held.press(keys::VK_RETURN, 600), "first repeat after the start delay");
+        assert!(!held.press(keys::VK_RETURN, 633));
+        assert!(held.press(keys::VK_ESCAPE, 640), "another key is a real one");
+        held.release(keys::VK_RETURN);
+        assert!(held.press(keys::VK_RETURN, 700));
+        assert!(held.press(keys::VK_RETURN, 9_000), "a missed release does not swallow the next press");
     }
 }

@@ -186,6 +186,10 @@ impl KratosRuntime {
             config.double_esc_window(),
             Duration::from_secs(config.safety.confirm_ttl_secs),
         ));
+        // whoever pulls it (a spoken "halt", a runaway loop), every KRATOS process of this session stops
+        gate.on_hard_stop(|| {
+            platform::set_global_stop(true);
+        });
         let memory = open_memory(&config, &config_path)?;
         let phone = crate::phone::PhoneLink::new(hooks.clone());
         let pruned = match memory.prune(config.memory.max_entries) {
@@ -728,7 +732,11 @@ impl KratosRuntime {
         self.bus.mode(AssistantMode::Executing);
         self.bus.feed(FeedKind::Safety, "CONFIRMED", action.summary(), Some(true), None);
         let started = Instant::now();
-        let outcome = execute_action(&self.engine, &action);
+        let outcome = {
+            // the owner's hold covers exactly this action
+            let _approved = kratos_core::gate::approve();
+            execute_action(&self.engine, &action)
+        };
         self.gate.end_run();
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let kind = if outcome.ok { FeedKind::Result } else { FeedKind::Error };

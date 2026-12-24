@@ -1,8 +1,9 @@
 use crate::host::{truncate, PlatformHooks};
+use kratos_core::gate::WebElement;
 use kratos_core::{KratosError, Result};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 pub fn client(timeout: Duration) -> Result<reqwest::blocking::Client> {
@@ -697,49 +698,111 @@ pub fn cdp_targets(cdp_url: &str) -> Result<Vec<Value>> {
     Ok(v.as_array().cloned().unwrap_or_default())
 }
 
+/// The whole call gets this long; a page may keep a script waiting for ever.
+const CDP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How often a silent browser is left to look at the stop fence and the clock.
+const CDP_POLL: Duration = Duration::from_millis(200);
+
+fn cdp_connect(ws_url: &str) -> Result<tungstenite::WebSocket<TcpStream>> {
+    let failed = |e: String| KratosError::Backend(format!("CDP WebSocket connect failed: {e}"));
+    let url = url::Url::parse(ws_url).map_err(|e| failed(e.to_string()))?;
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']).to_string();
+    if url.scheme() != "ws" || !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err(KratosError::Denied("only local ws:// DevTools targets are accepted".into()));
+    }
+    let mut last = "the address did not resolve".to_string();
+    for addr in (host.as_str(), url.port().unwrap_or(80)).to_socket_addrs().map_err(|e| failed(e.to_string()))? {
+        match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
+            Ok(stream) => {
+                let ready = stream.set_read_timeout(Some(Duration::from_secs(4))).and_then(|()| stream.set_nodelay(true));
+                ready.map_err(|e| failed(e.to_string()))?;
+                let (socket, _) = tungstenite::client::client(ws_url, stream).map_err(|e| failed(e.to_string()))?;
+                socket.get_ref().set_read_timeout(Some(CDP_POLL)).map_err(|e| failed(e.to_string()))?;
+                return Ok(socket);
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(failed(last))
+}
+
+/// One DevTools command to the open page. "Stop" ends the wait at once. A box
+/// the page opens meanwhile would hold it for ever: a plain message is closed, a
+/// question is answered No for the owner and reported as an error.
 pub fn cdp_call(cdp_url: &str, method: &str, params: Value) -> Result<Value> {
+    use tungstenite::{Error, Message};
+    kratos_core::fence::check()?;
     let targets = cdp_targets(cdp_url)?;
     let target = targets
         .iter()
         .find(|t| t["type"].as_str() == Some("page") && t["webSocketDebuggerUrl"].is_string())
         .or_else(|| targets.iter().find(|t| t["webSocketDebuggerUrl"].is_string()))
         .ok_or_else(|| KratosError::Denied("no debuggable Chromium page target found".into()))?;
-    let ws_url = target["webSocketDebuggerUrl"].as_str().unwrap_or("");
-    if !ws_url.starts_with("ws://") {
-        return Err(KratosError::Denied("only local ws:// DevTools targets are accepted".into()));
-    }
-    let (mut socket, _) = tungstenite::connect(ws_url).map_err(|e| KratosError::Backend(format!("CDP WebSocket connect failed: {e}")))?;
-    let request = json!({"id": 1, "method": method, "params": params});
-    socket
-        .send(tungstenite::Message::Text(request.to_string().into()))
-        .map_err(|e| KratosError::Backend(format!("CDP send failed: {e}")))?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        match socket.read() {
-            Ok(tungstenite::Message::Text(text)) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&text) {
-                    if v["id"].as_i64() == Some(1) {
-                        if let Some(err) = v.get("error") {
-                            return Err(KratosError::Backend(format!("CDP error: {err}")));
-                        }
-                        return Ok(v["result"].clone());
-                    }
-                }
-            }
-            Ok(tungstenite::Message::Ping(p)) => {
-                let _ = socket.send(tungstenite::Message::Pong(p));
-            }
-            Ok(tungstenite::Message::Close(_)) => break,
+    let mut socket = cdp_connect(target["webSocketDebuggerUrl"].as_str().unwrap_or(""))?;
+    let send = |socket: &mut tungstenite::WebSocket<TcpStream>, request: Value| {
+        socket.send(Message::Text(request.to_string().into())).map_err(|e| KratosError::Backend(format!("CDP send failed: {e}")))
+    };
+    send(&mut socket, json!({"id": 1, "method": "Page.enable", "params": {}}))?;
+    send(&mut socket, json!({"id": 2, "method": method, "params": params}))?;
+    let deadline = Instant::now() + CDP_TIMEOUT;
+    let mut asked: Option<String> = None;
+    loop {
+        kratos_core::fence::check()?;
+        if Instant::now() >= deadline {
+            return Err(KratosError::Backend("the page did not answer within 15 seconds; it may be busy or showing a box".into()));
+        }
+        let text = match socket.read() {
+            Ok(Message::Text(text)) => text,
+            Ok(Message::Close(_)) => return Err(KratosError::Backend("the browser closed the page's DevTools link".into())),
+            Ok(_) => continue,
+            Err(Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
             Err(e) => return Err(KratosError::Backend(format!("CDP read failed: {e}"))),
-            _ => {}
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+        if v["method"].as_str() == Some("Page.javascriptDialogOpening") {
+            let kind = v["params"]["type"].as_str().unwrap_or("");
+            if kind != "alert" {
+                let message = v["params"]["message"].as_str().filter(|m| !m.trim().is_empty()).unwrap_or("Leave this page?");
+                asked.get_or_insert_with(|| kratos_core::safety::display_for_confirmation(message, 160));
+            }
+            send(&mut socket, json!({"id": 3, "method": "Page.handleJavaScriptDialog", "params": {"accept": kind == "alert"}}))?;
+        } else if v["id"].as_i64() == Some(2) {
+            if let Some(question) = asked {
+                return Err(KratosError::Denied(format!(
+                    "the page asked \"{question}\" and I answered No, so nothing was confirmed; that answer is yours to give in the browser"
+                )));
+            }
+            if let Some(err) = v.get("error") {
+                return Err(KratosError::Backend(format!("CDP error: {err}")));
+            }
+            return Ok(v["result"].clone());
         }
     }
-    Err(KratosError::Backend("CDP call timed out".into()))
 }
 
+/// Open `url` in the autopilot tab and wait until the page is there, so the
+/// next step meets it. `loaded` is false when it still loads after the wait.
 pub fn browser_navigate(cdp_url: &str, url: &str) -> Result<Value> {
     crate::host::validate_url(url)?;
-    cdp_call(cdp_url, "Page.navigate", json!({"url": url}))
+    let mut v = cdp_call(cdp_url, "Page.navigate", json!({"url": url}))?;
+    if let Some(why) = v["errorText"].as_str().filter(|e| !e.is_empty()) {
+        return Err(KratosError::Backend(format!("{url} did not open: {why}")));
+    }
+    let deadline = Instant::now() + CDP_TIMEOUT;
+    let mut loaded = false;
+    while !loaded && Instant::now() < deadline {
+        kratos_core::fence::check()?;
+        // while pages change places a script may find none to run in
+        if let Ok(page) = browser_eval(cdp_url, "({ state: document.readyState, url: location.href })") {
+            loaded = page["value"]["state"].as_str() == Some("complete");
+            v["url"] = page["value"]["url"].clone();
+        }
+        if !loaded {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    v["loaded"] = json!(loaded);
+    Ok(v)
 }
 
 pub fn browser_eval(cdp_url: &str, expression: &str) -> Result<Value> {
@@ -753,17 +816,90 @@ pub fn browser_eval(cdp_url: &str, expression: &str) -> Result<Value> {
     Ok(json!({"value": result.pointer("/result/value").cloned().unwrap_or(Value::Null), "type": result.pointer("/result/type")}))
 }
 
-pub fn browser_click(cdp_url: &str, selector: &str) -> Result<Value> {
-    let sel = serde_json::to_string(selector).map_err(|e| KratosError::Other(e.to_string()))?;
-    let expr = format!("(() => {{ const el = document.querySelector({sel}); if (!el) return 'not-found'; el.scrollIntoView({{block:'center'}}); el.click(); return 'clicked'; }})()");
+/// What an element says about itself, as [`WebElement`]: every name it has, the
+/// control a click on it really presses, and where that leads.
+const DESCRIBE_JS: &str = r#"const describe = (el) => {
+const press = el.closest('button,a[href],input,summary,label,[role=button],[role=link],[role=menuitem]') || el;
+const real = (press.tagName === 'LABEL' && press.control) || press;
+const parts = [...new Set([el, press, real])];
+const names = new Set();
+const add = (t) => { const s = String(t || '').replace(/\s+/g, ' ').trim().slice(0, 400); if (s && names.size < 12) names.add(s); };
+const form = real.form || null;
+const submits = !!form && (real.type === 'submit' || real.type === 'image');
+for (const e of parts) {
+  add(e.innerText);
+  if (e.tagName === 'INPUT' && /^(submit|button|reset|image)$/.test(e.type)) add(e.value || e.type);
+  for (const a of ['aria-label', 'title', 'alt']) add(e.getAttribute(a));
+  for (const id of (e.getAttribute('aria-labelledby') || '').split(/\s+/)) if (id) add((document.getElementById(id) || {}).innerText);
+  for (const i of e.querySelectorAll('img[alt], svg title')) add(i.getAttribute('alt') || i.textContent);
+}
+if (!names.size) for (const e of parts) for (const a of ['id', 'name', 'class']) add(e.getAttribute(a));
+const to = submits ? (real.getAttribute('formaction') || form.getAttribute('action')) : real.getAttribute('href');
+let target = '';
+try { target = to ? new URL(to, document.baseURI).href : ''; } catch (e) { target = String(to); }
+return { url: location.href.slice(0, 2000), labels: [...names], submits, target: target.slice(0, 2000) };
+};"#;
+
+/// Read the element a click on `selector` would press. `None`: nothing matches.
+pub fn browser_describe(cdp_url: &str, selector: &str) -> Result<Option<WebElement>> {
+    let sel = js(selector)?;
+    let v = browser_eval(
+        cdp_url,
+        &format!("(() => {{ {DESCRIBE_JS} const el = document.querySelector({sel}); return el ? describe(el) : null; }})()"),
+    )?;
+    if v["value"].is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(v["value"].clone()).map(Some).map_err(|e| KratosError::Backend(format!("the page gave no readable answer: {e}")))
+}
+
+/// Click the element, but only while it still is the one that was judged.
+/// Answers `clicked`, `changed` or `not-found`.
+pub fn browser_click(cdp_url: &str, selector: &str, judged: &WebElement) -> Result<Value> {
+    let (sel, want) = (js(selector)?, js(judged)?);
+    let expr = format!(
+        "(() => {{ {DESCRIBE_JS} const el = document.querySelector({sel}); if (!el) return 'not-found'; \
+const now = describe(el), want = {want}; \
+if (now.url !== want.url || now.submits !== want.submits || now.target !== want.target || JSON.stringify(now.labels) !== JSON.stringify(want.labels)) return 'changed'; \
+el.scrollIntoView({{block:'center'}}); el.click(); return 'clicked'; }})()"
+    );
     browser_eval(cdp_url, &expr)
 }
 
+/// Fill a field the way its page notices, then read it back. `value.status` is
+/// `typed`, `not-kept` (with `reads`), `not-editable` or `not-found`.
 pub fn browser_type(cdp_url: &str, selector: &str, text: &str) -> Result<Value> {
-    let sel = serde_json::to_string(selector).map_err(|e| KratosError::Other(e.to_string()))?;
-    let text = serde_json::to_string(text).map_err(|e| KratosError::Other(e.to_string()))?;
-    let expr = format!("(() => {{ const el = document.querySelector({sel}); if (!el) return 'not-found'; el.focus(); el.value = {text}; el.dispatchEvent(new Event('input', {{bubbles:true}})); el.dispatchEvent(new Event('change', {{bubbles:true}})); return 'typed'; }})()");
+    let expr = format!("(async () => {{ const sel = {}, text = {}; {TYPE_JS} }})()", js(selector)?, js(text)?);
     browser_eval(cdp_url, &expr)
+}
+
+/// Pages that track their inputs only see the prototype's own setter; rich
+/// editors have no value and take an editing command.
+const TYPE_JS: &str = r#"const el = document.querySelector(sel);
+if (!el) return { status: 'not-found' };
+const proto = { INPUT: HTMLInputElement, TEXTAREA: HTMLTextAreaElement, SELECT: HTMLSelectElement }[el.tagName];
+const button = el.tagName === 'INPUT' && /^(button|submit|reset|image|checkbox|radio|file|hidden)$/.test(el.type);
+if (button || el.disabled || el.readOnly || (!proto && !el.isContentEditable)) return { status: 'not-editable' };
+el.scrollIntoView({ block: 'center' });
+el.focus();
+if (proto) {
+  Object.getOwnPropertyDescriptor(proto.prototype, 'value').set.call(el, text);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true }));
+} else {
+  getSelection().selectAllChildren(el);
+  document.execCommand(text ? 'insertText' : 'delete', false, text);
+}
+await new Promise((done) => setTimeout(done, 80));
+const plain = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+const letters = (s) => plain(s).replace(/[^\p{L}\p{N}]/gu, '');
+const got = proto ? el.value : el.innerText;
+const kept = plain(got) === plain(text) || (letters(text) !== '' && letters(got) === letters(text));
+return { status: kept ? 'typed' : 'not-kept', reads: el.type === 'password' ? null : plain(got).slice(0, 200) };"#;
+
+/// `value` as a JavaScript literal.
+fn js<T: serde::Serialize + ?Sized>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|e| KratosError::Other(e.to_string()))
 }
 
 /// Best-effort form payload sender for a local mock HTTP server in tests.

@@ -53,6 +53,8 @@ pub fn route_system(op: &str, arg: &Value) -> SystemRoute {
         }
         "startup" => SystemRoute::Deny("the sign-in entry can only be changed locally (`kratos startup enable|disable`)".into()),
         "act" => SystemRoute::Deny("use the `act` tool so destructive input gets a local confirmation".into()),
+        // the raw backend call presses without asking; the capability asks first
+        "ui_act" => SystemRoute::Deny("use the `desktop_control` capability with op `ui_act`, which asks the safety gate first".into()),
         "power_state" => {
             let state = arg.get("state").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
             match state.as_str() {
@@ -195,7 +197,16 @@ impl RuntimeBridge {
                 pending_confirmation: None,
             };
         }
-        let view = self.gate().request_confirmation(action, reason);
+        let summary = action.summary();
+        let Some(view) = self.gate().request_confirmation(action, reason) else {
+            return ActOutcome {
+                ok: false,
+                summary: format!("the hard stop is latched; nothing was queued for: {summary}"),
+                elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+                revision: self.revision(),
+                pending_confirmation: None,
+            };
+        };
         self.bus().confirm(Some(view.clone()));
         self.bus().feed(FeedKind::Safety, "Confirmation required", format!("MCP · {} — {}", view.summary, view.reason), None, None);
         ActOutcome {
@@ -205,6 +216,39 @@ impl RuntimeBridge {
             revision: self.bump(),
             pending_confirmation: Some(view),
         }
+    }
+}
+
+/// Input and window closing: what they do depends on what is on screen, so
+/// the engine's gate looks there first and pins what its card names.
+fn is_input(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Type { .. }
+            | Action::Key { .. }
+            | Action::Hotkey { .. }
+            | Action::Click { .. }
+            | Action::DoubleClick { .. }
+            | Action::ButtonDown { .. }
+            | Action::ButtonUp { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::CloseWindow { .. }
+    )
+}
+
+impl RuntimeBridge {
+    /// One raw input step of an MCP client, through the same gate as every other route.
+    fn input(&self, action: &Action) -> CapabilityOutcome {
+        let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Mcp);
+        self.bus().feed(FeedKind::Tool, format!("MCP · {}", action.summary()), "", None, None);
+        let out = self.engine.invoke("desktop_control", &json!({ "op": "act", "action": action }));
+        if !self.shared_gate && out.needs_confirmation {
+            if let Ok(view) = serde_json::from_value::<ConfirmView>(out.data.clone()) {
+                return self.refuse_headless(&view);
+            }
+        }
+        out
     }
 }
 
@@ -246,6 +290,11 @@ impl DesktopBridge for RuntimeBridge {
                 revision: self.revision(),
                 pending_confirmation: Some(existing),
             });
+        }
+        if is_input(&action) {
+            let out = self.input(&action);
+            let revision = self.bump();
+            return Ok(self.act_outcome(&out, started, revision));
         }
         if let Some(reason) = local_confirmation_reason(&action) {
             return Ok(self.request_confirmation(action, reason, started));
@@ -386,6 +435,22 @@ mod tests {
     }
 
     #[test]
+    fn an_mcp_client_cannot_spell_its_way_to_the_run_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, b, hooks) = bridge(dir.path());
+        for action in [
+            Action::Key { key: "win+r".into() },
+            Action::Hotkey { keys: vec!["R".into(), "Windows".into()] },
+            Action::Hotkey { keys: vec!["f4".into(), "alt".into()] },
+        ] {
+            let out = b.act(action.clone()).unwrap();
+            assert!(!out.ok && out.pending_confirmation.is_some(), "{action:?} {}", out.summary);
+            rt.gate.cancel_local(None);
+        }
+        assert_eq!(hooks.count("sys:act"), 0);
+    }
+
+    #[test]
     fn every_shell_command_waits_for_local_confirmation_then_runs_exactly_once() {
         let dir = tempfile::tempdir().unwrap();
         let (rt, b, hooks) = bridge(dir.path());
@@ -507,6 +572,7 @@ mod tests {
         assert!(matches!(route_system("secret_store", &json!({})), SystemRoute::Deny(_)));
         assert!(matches!(route_system("startup", &json!({"enabled": true})), SystemRoute::Deny(_)));
         assert!(matches!(route_system("act", &json!({"type": "click"})), SystemRoute::Deny(_)));
+        assert!(matches!(route_system("ui_act", &json!({"action": "invoke"})), SystemRoute::Deny(_)));
         assert_eq!(
             route_system("power_state", &json!({"state": "shutdown"})),
             SystemRoute::Capability("power_controls", json!({"op": "shutdown"}))

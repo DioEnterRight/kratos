@@ -33,6 +33,10 @@ fn is_own(w: &WindowInfo) -> bool {
     exe_stem(&w.app) == "kratos"
 }
 
+fn same_app(a: &WindowInfo, b: &WindowInfo) -> bool {
+    !is_browser(a) && !a.app.is_empty() && exe_stem(&a.app) == exe_stem(&b.app)
+}
+
 fn is_browser(w: &WindowInfo) -> bool {
     let stem = exe_stem(&w.app);
     BROWSER_EXES.iter().any(|b| exe_stem(b) == stem)
@@ -144,6 +148,18 @@ fn active(e: &CapabilityEngine) -> Option<WindowInfo> {
     e.ctx.hooks.active_window().ok().flatten()
 }
 
+/// The windows, front to back, with the one that has the keyboard first when
+/// the plain list leaves it out: KRATOS itself, or a dialog of an app.
+fn windows_now(e: &CapabilityEngine) -> Result<Vec<WindowInfo>> {
+    let mut windows = e.ctx.hooks.list_windows()?;
+    if !windows.iter().any(|w| w.focused) {
+        if let Some(front) = active(e) {
+            windows.insert(0, front);
+        }
+    }
+    Ok(windows)
+}
+
 /// Bring `window` to the front and wait until it really is.
 fn bring_to_front(e: &CapabilityEngine, window: &WindowInfo, still_ok: impl Fn(&WindowInfo) -> bool) -> Result<()> {
     if window.focused {
@@ -152,7 +168,11 @@ fn bring_to_front(e: &CapabilityEngine, window: &WindowInfo, still_ok: impl Fn(&
     e.ctx.hooks.window_control(&window.title, "focus", None)?;
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     loop {
-        if active(e).is_some_and(|w| w.title == window.title && still_ok(&w)) {
+        // asking for a window with an open dialog brings up that dialog, which the list leaves out
+        let dialog = |w: &WindowInfo| {
+            same_app(w, window) && !e.ctx.hooks.list_windows().is_ok_and(|all| all.iter().any(|x| x.focused || x.title == w.title))
+        };
+        if active(e).is_some_and(|w| still_ok(&w) && (w.title == window.title || dialog(&w))) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -165,8 +185,11 @@ fn bring_to_front(e: &CapabilityEngine, window: &WindowInfo, still_ok: impl Fn(&
     }
 }
 
+/// Where the input went, or the card that has to be answered first.
+type Sent = std::result::Result<String, CapabilityOutcome>;
+
 /// Send input to the chosen target with a foreground check before each action.
-fn send(e: &CapabilityEngine, target: &Target<'_>, actions: Vec<Action>, confirmed: bool, label: &str) -> Result<String> {
+fn send(e: &CapabilityEngine, target: &Target<'_>, actions: Vec<Action>, confirmed: bool, label: &str) -> Result<Sent> {
     let app = target.app();
     match target {
         Target::Window { window, .. } => bring_to_front(e, window, |w| window_matches(app, w))?,
@@ -187,14 +210,17 @@ fn send(e: &CapabilityEngine, target: &Target<'_>, actions: Vec<Action>, confirm
             }
         }
         let out = run_action_for(e, action, confirmed, Some(label))?;
+        if out.needs_confirmation {
+            return Ok(Err(out));
+        }
         if !out.ok {
             return Err(KratosError::Denied(out.summary));
         }
     }
-    Ok(match target {
+    Ok(Ok(match target {
         Target::Window { window, .. } => crate::host::truncate(&window.title, 60),
         Target::Global { .. } => "the front window".to_string(),
-    })
+    }))
 }
 
 /// Wait until `app` has a window (skills' `wait_window`, launch-then-type).
@@ -356,7 +382,7 @@ pub fn app_action(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
     // input step: find the window (launching a named app if it has none)
     let input_apps: Vec<&AppProfile> = resolved.iter().filter(|(_, x)| x.step.is_input()).map(|(a, _)| *a).collect();
     let pinned = if confirmed { a.str("_window") } else { None };
-    let mut windows = e.ctx.hooks.list_windows()?;
+    let mut windows = windows_now(e)?;
     let mut target = pick_target(&input_apps, &windows, explicit, pinned.as_deref());
     if target.is_err()
         && explicit
@@ -399,7 +425,10 @@ pub fn app_action(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Cap
         }
     }
     let label = act.label.clone();
-    let place = send(e, &target, actions, confirmed, &label)?;
+    let place = match send(e, &target, actions, confirmed, &label)? {
+        Ok(place) => place,
+        Err(card) => return Ok(card),
+    };
     outcome(
         format!("{}: {}.", app.name, act.label),
         json!({
@@ -418,9 +447,12 @@ pub fn app_type(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capab
     let name = a.req("app")?;
     let text = a.raw_str("text").ok_or_else(|| KratosError::Denied("`text` is required".into()))?;
     let app = pack().app(&name).ok_or_else(|| KratosError::Denied(format!("no app called \"{name}\" in the app pack")))?;
-    let windows = e.ctx.hooks.list_windows()?;
+    let windows = windows_now(e)?;
     let target = pick_target(&[app], &windows, true, None).map_err(KratosError::Denied)?;
-    let place = send(e, &target, vec![Action::Type { text: text.clone() }], confirmed, "typing")?;
+    let place = match send(e, &target, vec![Action::Type { text: text.clone() }], confirmed, "typing")? {
+        Ok(place) => place,
+        Err(card) => return Ok(card),
+    };
     outcome(format!("Typed {} characters into {}.", text.chars().count(), app.name), json!({ "app": app.id, "window": place }))
 }
 
