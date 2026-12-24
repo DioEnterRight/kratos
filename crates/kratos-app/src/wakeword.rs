@@ -26,9 +26,9 @@ pub fn wakeword_path() -> PathBuf {
     kratos_core::config::user_data_dir().join(FILE_NAME)
 }
 
-/// A wake word is enrolled.
+/// A wake word is enrolled and opens on this PC.
 pub fn exists() -> bool {
-    wakeword_path().is_file()
+    matches!(load_from(&wakeword_path()), Ok(Some(_)))
 }
 
 /// Write `model` to `path` (DPAPI-sealed where available) through a temporary file.
@@ -106,11 +106,19 @@ pub fn wake_settings(cfg: &KratosConfig) -> Option<WakeConfig> {
     }
 }
 
+const VOICE_OFF: &str = "voice is off in kratos.toml ([voice] enabled = false), so nothing listens";
+
 /// The doctor line.
 pub fn doctor_check(cfg: &KratosConfig, path: &Path) -> HealthCheck {
     let on = cfg.voice.voice_mode == "wake_word";
-    let lock = if cfg.voice.voice_lock { " · owner voice required" } else { "" };
+    // the lock needs a voiceprint that opens; without one every speaker is accepted
+    let locked =
+        cfg.voice.voice_lock && matches!(crate::voicelock::load_from(&path.with_file_name(crate::voicelock::FILE_NAME)), Ok(Some(_)));
+    let lock = if locked { " · owner voice required" } else { "" };
     match (on, load_from(path)) {
+        (true, Ok(Some(m))) if !cfg.voice.enabled => {
+            HealthCheck::warn("wake_word", "Wake word", format!("\"{}\" enrolled, but {VOICE_OFF}", m.phrase))
+        }
         (true, Ok(Some(m))) => HealthCheck::ok(
             "wake_word",
             "Wake word",
@@ -148,6 +156,15 @@ fn emit(bus: &EventBus, view: VoiceLockView) {
     bus.emit(KratosEvent::VoiceLock { view });
 }
 
+/// Enrollment ended and nothing new was trained: the spotter resumes with the
+/// templates it had, and the level meter goes back to zero.
+fn let_go(bus: &EventBus, rt: Option<&KratosRuntime>) {
+    bus.levels.set_input(0.0);
+    if let Some(voice) = rt.and_then(|rt| rt.voice()) {
+        voice.send(kratos_voice::VoiceCommand::WakeHold(false));
+    }
+}
+
 /// A step from the enrollment sheet (wake word kind); `phrase` is what Begin records.
 pub fn enroll(rt: &Arc<KratosRuntime>, step: EnrollStep, phrase: &str) {
     let finished = {
@@ -177,7 +194,10 @@ pub fn enroll(rt: &Arc<KratosRuntime>, step: EnrollStep, phrase: &str) {
                         *slot = Some(session);
                     }
                 }
-                Err(e) => emit(&bus, VoiceLockView::wake_at(EnrollPhase::Failed, 0, &phrase, e, false)),
+                Err(e) => {
+                    let_go(&bus, Some(rt));
+                    emit(&bus, VoiceLockView::wake_at(EnrollPhase::Failed, 0, &phrase, e, false));
+                }
             }
         }
         EnrollStep::Cancel => emit(&rt.bus, VoiceLockView::wake_at(EnrollPhase::Cancelled, 0, &phrase, "Wake word not set up.", false)),
@@ -189,10 +209,7 @@ fn on_update(bus: &EventBus, rt: &Weak<KratosRuntime>, update: WakeEnrollUpdate)
     match update {
         WakeEnrollUpdate::View(view) => {
             if matches!(view.phase, EnrollPhase::Failed | EnrollPhase::Cancelled) {
-                // nothing new was trained: the spotter resumes with the templates it had
-                if let Some(voice) = rt.upgrade().and_then(|rt| rt.voice()) {
-                    voice.send(kratos_voice::VoiceCommand::WakeHold(false));
-                }
+                let_go(bus, rt.upgrade().as_deref());
             }
             emit(bus, view)
         }
@@ -211,13 +228,19 @@ fn on_update(bus: &EventBus, rt: &Weak<KratosRuntime>, update: WakeEnrollUpdate)
             match outcome {
                 Ok(()) => {
                     tracing::info!(takes = model.takes(), "wake word enrolled");
-                    emit(
-                        bus,
-                        VoiceLockView::wake_at(EnrollPhase::Done, WAKE_TAKES, &phrase, format!("Say \"{phrase}\" to wake me ✓"), true),
-                    );
-                    bus.toast(ToastLevel::Info, format!("Wake word on. Say \"{phrase}\". Nothing is sent until then."));
+                    let listens = rt.upgrade().is_none_or(|rt| rt.live_config().voice.enabled);
+                    let (view, toast) = if listens {
+                        (format!("Say \"{phrase}\" to wake me ✓"), format!("Wake word on. Say \"{phrase}\". Nothing is sent until then."))
+                    } else {
+                        (format!("\"{phrase}\" saved ✓"), format!("Wake word saved, but {VOICE_OFF}."))
+                    };
+                    emit(bus, VoiceLockView::wake_at(EnrollPhase::Done, WAKE_TAKES, &phrase, view, true));
+                    bus.toast(if listens { ToastLevel::Info } else { ToastLevel::Warning }, toast);
                 }
-                Err(e) => emit(bus, VoiceLockView::wake_at(EnrollPhase::Failed, WAKE_TAKES, &phrase, format!("Not saved: {e}"), false)),
+                Err(e) => {
+                    let_go(bus, rt.upgrade().as_deref());
+                    emit(bus, VoiceLockView::wake_at(EnrollPhase::Failed, WAKE_TAKES, &phrase, format!("Not saved: {e}"), false));
+                }
             }
         }
     }
@@ -286,5 +309,10 @@ mod tests {
         save_to(&path, &model()).unwrap();
         let on = doctor_check(&cfg, &path);
         assert!(matches!(on.level, kratos_core::HealthLevel::Ok) && on.detail.contains("\"KRATOS\""), "{}", on.detail);
+        cfg.voice.voice_lock = true;
+        assert!(!doctor_check(&cfg, &path).detail.contains("owner voice required"), "no voiceprint, no lock");
+        cfg.voice.enabled = false;
+        let silent = doctor_check(&cfg, &path);
+        assert!(matches!(silent.level, kratos_core::HealthLevel::Warn) && silent.detail.contains("nothing listens"), "{}", silent.detail);
     }
 }

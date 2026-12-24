@@ -29,9 +29,10 @@ pub fn voiceprint_path() -> PathBuf {
     kratos_core::config::user_data_dir().join(FILE_NAME)
 }
 
-/// A voiceprint is enrolled.
+/// A voiceprint is enrolled and opens on this PC. A file that cannot be read
+/// gates nothing, so SETTINGS must not show the lock as on.
 pub fn exists() -> bool {
-    voiceprint_path().is_file()
+    matches!(load_from(&voiceprint_path()), Ok(Some(_)))
 }
 
 /// Write `model` to `path` (sealed with DPAPI where available) through a temporary file.
@@ -109,17 +110,17 @@ pub fn lock_settings(cfg: &KratosConfig) -> Option<VoiceLockConfig> {
 /// The doctor line: on/off and whether a voiceprint exists (and opens).
 pub fn doctor_check(cfg: &KratosConfig, path: &Path) -> HealthCheck {
     let v = &cfg.voice;
-    let ptt = if v.voice_lock_ptt { " · also push-to-talk" } else { "" };
+    let scope = if v.voice_lock_ptt {
+        "owner verified on this PC before any audio is sent, push-to-talk included"
+    } else {
+        "hands-free: owner verified on this PC before any audio is sent; push-to-talk is not checked"
+    };
     match (v.voice_lock, load_from(path)) {
-        (true, Ok(Some(_))) => HealthCheck::ok(
-            "voice_lock",
-            "Voice lock",
-            format!("on · {}{ptt} · owner verified on this PC before any audio is sent", v.voice_lock_sensitivity),
-        ),
+        (true, Ok(Some(_))) => HealthCheck::ok("voice_lock", "Voice lock", format!("on · {} · {scope}", v.voice_lock_sensitivity)),
         (true, Ok(None)) => HealthCheck::warn(
             "voice_lock",
             "Voice lock",
-            "on, but no voiceprint is enrolled: voice is not gated (Settings › Voice › Re-enroll)",
+            "on, but no voiceprint is enrolled: voice is not gated (Settings › Voice › Enroll)",
         ),
         (true, Err(e)) => HealthCheck::warn("voice_lock", "Voice lock", format!("on, but {e}: voice is not gated")),
         (false, Ok(Some(_))) => HealthCheck::ok("voice_lock", "Voice lock", "off · voiceprint enrolled"),
@@ -143,6 +144,32 @@ fn emit(bus: &EventBus, view: VoiceLockView) {
     bus.emit(KratosEvent::VoiceLock { view });
 }
 
+/// While enrollment owns the microphone the wake word spotter rests: the
+/// sentences to read start with KRATOS and must not open a turn.
+fn hold_wake(rt: &KratosRuntime, on: bool) {
+    if let Some(voice) = rt.voice() {
+        voice.send(kratos_voice::VoiceCommand::WakeHold(on));
+    }
+}
+
+/// Enrollment ended without a new voiceprint: the spotter and the level meter
+/// go back to what they were.
+fn let_go(bus: &EventBus, rt: Option<&KratosRuntime>) {
+    bus.levels.set_input(0.0);
+    if let Some(rt) = rt {
+        hold_wake(rt, false);
+    }
+}
+
+/// What to say once the lock is on.
+fn enrolled_line(push_to_talk: bool) -> &'static str {
+    if push_to_talk {
+        "Voice lock on. Only your voice is sent on."
+    } else {
+        "Voice lock on for hands-free listening. Push-to-talk is not checked."
+    }
+}
+
 /// A step from the enrollment sheet.
 pub fn enroll(rt: &Arc<KratosRuntime>, step: EnrollStep) {
     let finished = {
@@ -161,23 +188,35 @@ pub fn enroll(rt: &Arc<KratosRuntime>, step: EnrollStep) {
             let weak = Arc::downgrade(rt);
             let sink_bus = bus.clone();
             let sink: EnrollSink = Arc::new(move |update| on_update(&sink_bus, &weak, update));
+            hold_wake(rt, true);
             match EnrollmentSession::start(rt.live_config().voice.input_device.clone(), sink) {
                 Ok(session) => {
                     if let Ok(mut slot) = SESSION.lock() {
                         *slot = Some(session);
                     }
                 }
-                Err(e) => emit(&bus, VoiceLockView::at(EnrollPhase::Failed, 0, e, false)),
+                Err(e) => {
+                    let_go(&bus, Some(rt));
+                    emit(&bus, VoiceLockView::at(EnrollPhase::Failed, 0, e, false));
+                }
             }
         }
-        EnrollStep::Cancel => emit(&rt.bus, VoiceLockView::at(EnrollPhase::Cancelled, 0, "Voice lock not set up.", false)),
+        EnrollStep::Cancel => {
+            let_go(&rt.bus, Some(rt));
+            emit(&rt.bus, VoiceLockView::at(EnrollPhase::Cancelled, 0, "Voice lock not set up.", false));
+        }
         EnrollStep::Record | EnrollStep::Stop => {}
     }
 }
 
 fn on_update(bus: &EventBus, rt: &Weak<KratosRuntime>, update: EnrollUpdate) {
     match update {
-        EnrollUpdate::View(view) => emit(bus, view),
+        EnrollUpdate::View(view) => {
+            if matches!(view.phase, EnrollPhase::Failed | EnrollPhase::Cancelled) {
+                let_go(bus, rt.upgrade().as_deref());
+            }
+            emit(bus, view)
+        }
         EnrollUpdate::Level(level) => bus.levels.set_input(level),
         EnrollUpdate::Trained(model) => {
             bus.levels.set_input(0.0);
@@ -194,9 +233,13 @@ fn on_update(bus: &EventBus, rt: &Weak<KratosRuntime>, update: EnrollUpdate) {
                 Ok(()) => {
                     tracing::info!(frames = model.trained_frames, "voice lock enrolled");
                     emit(bus, VoiceLockView::at(EnrollPhase::Done, done, "Voice lock on ✓", true));
-                    bus.toast(ToastLevel::Info, "Voice lock on. Only your voice is sent on.");
+                    let ptt = rt.upgrade().is_some_and(|rt| rt.live_config().voice.voice_lock_ptt);
+                    bus.toast(ToastLevel::Info, enrolled_line(ptt));
                 }
-                Err(e) => emit(bus, VoiceLockView::at(EnrollPhase::Failed, done, format!("Not saved: {e}"), false)),
+                Err(e) => {
+                    let_go(bus, rt.upgrade().as_deref());
+                    emit(bus, VoiceLockView::at(EnrollPhase::Failed, done, format!("Not saved: {e}"), false));
+                }
             }
         }
     }
@@ -208,6 +251,7 @@ pub fn reset(rt: &Arc<KratosRuntime>) {
     drop(running);
     let deleted = delete_at(&voiceprint_path());
     let saved = rt.set_voice_lock(false);
+    let_go(&rt.bus, Some(rt));
     match (deleted, saved) {
         (Ok(existed), Ok(())) => rt.bus.toast(
             ToastLevel::Info,
@@ -264,9 +308,15 @@ mod tests {
         cfg.voice.voice_lock = true;
         let missing = doctor_check(&cfg, &path);
         assert!(matches!(missing.level, kratos_core::HealthLevel::Warn));
+        assert!(missing.detail.ends_with("Voice › Enroll)"), "the button as it reads without a voiceprint: {}", missing.detail);
         save_to(&path, &tiny_model()).unwrap();
         let on = doctor_check(&cfg, &path);
         assert!(matches!(on.level, kratos_core::HealthLevel::Ok));
         assert!(on.detail.starts_with("on · normal"));
+        assert!(!cfg.voice.voice_lock_ptt && on.detail.contains("push-to-talk is not checked"), "{}", on.detail);
+        assert!(enrolled_line(false).contains("not checked"));
+        cfg.voice.voice_lock_ptt = true;
+        assert!(doctor_check(&cfg, &path).detail.contains("push-to-talk included"));
+        assert!(!enrolled_line(true).contains("not checked"));
     }
 }
