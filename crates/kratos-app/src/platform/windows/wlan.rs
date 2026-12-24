@@ -291,7 +291,7 @@ pub(crate) mod portable {
 }
 
 #[cfg(windows)]
-pub use imp::{current_ssid, scan};
+pub use imp::{current_ssid, scan, watch_connections};
 
 #[cfg(windows)]
 mod imp {
@@ -305,14 +305,17 @@ mod imp {
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_NDIS_DOT11_POWER_STATE_INVALID, ERROR_SERVICE_DISABLED, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, HANDLE,
+        HWND,
     };
     use windows_sys::Win32::NetworkManagement::WiFi::{
-        dot11_BSS_type_any, wlan_notification_acm_scan_complete, wlan_notification_acm_scan_fail, WlanCloseHandle, WlanEnumInterfaces,
-        WlanFreeMemory, WlanGetAvailableNetworkList, WlanGetNetworkBssList, WlanOpenHandle, WlanRegisterNotification, WlanScan,
-        L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
-        WLAN_AVAILABLE_NETWORK_LIST, WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
-        WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
+        dot11_BSS_type_any, wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected,
+        wlan_notification_acm_scan_complete, wlan_notification_acm_scan_fail, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
+        WlanGetAvailableNetworkList, WlanGetNetworkBssList, WlanOpenHandle, WlanRegisterNotification, WlanScan, L2_NOTIFICATION_DATA,
+        WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST,
+        WLAN_BSS_ENTRY, WLAN_BSS_LIST, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
+        WLAN_NOTIFICATION_SOURCE_NONE,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
     /// WLAN API client version for Windows Vista and later.
     const CLIENT_VERSION: u32 = 2;
@@ -321,7 +324,6 @@ mod imp {
     /// Fixed wait when scan notifications cannot be registered.
     const SCAN_FALLBACK_WAIT: Duration = Duration::from_millis(3_000);
 
-    /// Scan the air on every wireless interface and report the networks.
     /// SSID of the connected Wi-Fi network, if any. Windows 11 24H2+ asks for
     /// location permission first; without it this is `None`.
     pub fn current_ssid() -> Option<String> {
@@ -353,6 +355,47 @@ mod imp {
         None
     }
 
+    /// Post `message` to `window` whenever a Wi-Fi network was joined or left,
+    /// for as long as this process runs. Without a WLAN service nothing happens.
+    pub fn watch_connections(window: HWND, message: u32) {
+        if CONNECTION_MESSAGE.set(message).is_err() {
+            return;
+        }
+        let Ok(client) = Client::open() else { return };
+        // SAFETY: valid handle; the callback gets the window as its context and only posts to it.
+        let status = unsafe {
+            WlanRegisterNotification(
+                client.0,
+                WLAN_NOTIFICATION_SOURCE_ACM,
+                1,
+                Some(on_connection),
+                window.cast_const(),
+                null(),
+                null_mut(),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            // closing the handle would end the notifications
+            std::mem::forget(client);
+        } else {
+            tracing::warn!("Wi-Fi change notifications unavailable (error {status})");
+        }
+    }
+
+    static CONNECTION_MESSAGE: OnceLock<u32> = OnceLock::new();
+
+    unsafe extern "system" fn on_connection(data: *mut L2_NOTIFICATION_DATA, window: *mut c_void) {
+        let Some(message) = CONNECTION_MESSAGE.get().filter(|_| !data.is_null()) else { return };
+        // SAFETY: the service passes a record that is valid during the call.
+        let (source, code) = unsafe { (addr_of!((*data).NotificationSource).read(), addr_of!((*data).NotificationCode).read()) };
+        let change = [wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected].contains(&(code as i32));
+        if source == WLAN_NOTIFICATION_SOURCE_ACM && change {
+            // SAFETY: PostMessageW may be called from any thread; the window lives as long as the process.
+            unsafe { PostMessageW(window, *message, 0, 0) };
+        }
+    }
+
+    /// Scan the air on every wireless interface and report the networks.
     pub fn scan() -> Result<Value> {
         let client = Client::open()?;
         let interfaces = client.interfaces()?;
@@ -369,6 +412,7 @@ mod imp {
         let mut bss: Vec<RawBss> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         let mut scanned = false;
+        let mut radios_off = 0;
         for interface in &interfaces {
             let key = guid_key(&interface.guid);
             let before = current_seq();
@@ -393,6 +437,7 @@ mod imp {
                 ERROR_ACCESS_DENIED => return Err(location_denied()),
                 ERROR_NDIS_DOT11_POWER_STATE_INVALID => {
                     notes.push(format!("{}: the Wi-Fi radio is off", interface.description));
+                    radios_off += 1;
                     continue;
                 }
                 other => notes.push(format!("{}: the scan request failed (error {other}); showing cached results", interface.description)),
@@ -412,6 +457,9 @@ mod imp {
             unsafe { WlanRegisterNotification(client.0, WLAN_NOTIFICATION_SOURCE_NONE, 1, None, null(), null(), null_mut()) };
         }
         drop(client);
+        if radios_off == interfaces.len() {
+            return Err(KratosError::NotConfigured("Wi-Fi is turned off; turn it on in Settings › Network & internet".into()));
+        }
 
         let networks = portable::merge(&available, &bss);
         let names: Vec<String> = interfaces.iter().map(|i| format!("{} ({})", i.description, i.state)).collect();

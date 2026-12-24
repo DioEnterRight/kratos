@@ -11,8 +11,8 @@
 //!   classes), debounced, then diffed into new drive letters and audio
 //!   endpoints (headphones arriving);
 //! - foreground app changes (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`);
-//! - network connectivity (`NotifyNetworkConnectivityHintChange`) with the
-//!   connected Wi-Fi SSID;
+//! - network connectivity (`NotifyNetworkConnectivityHintChange`, WLAN
+//!   notifications) with the connected Wi-Fi SSID;
 //! - idle and return (`GetLastInputInfo` on a 2 s timer).
 //!
 //! Watched folders each get a `ReadDirectoryChangesW` thread (overlapped,
@@ -95,6 +95,7 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const WM_APP_NET: u32 = WM_APP + 41;
+    const WM_APP_WIFI: u32 = WM_APP + 42;
     const TIMER_TICK: usize = 1;
     const DEVICE_SETTLE: Duration = Duration::from_millis(1200);
 
@@ -104,7 +105,10 @@ mod imp {
         last_exe: String,
         device_dirty: Option<Instant>,
         drives: u32,
-        audio: Vec<(String, bool)>,
+        /// Name of each known drive, for the moment it is gone and cannot be asked.
+        labels: HashMap<char, String>,
+        /// `None` until the endpoints could be read once: then nothing has "arrived".
+        audio: Option<Vec<(String, bool)>>,
         audio_polled: Instant,
         network: Option<(bool, Option<String>)>,
         battery: Option<(u8, bool)>,
@@ -178,6 +182,31 @@ mod imp {
         }
     }
 
+    /// Names of the drives present at start. Network drives are left out: asking
+    /// one that is away can take many seconds.
+    fn local_labels(drives: u32) -> HashMap<char, String> {
+        const DRIVE_REMOTE: u32 = 4;
+        portable::new_drives(0, drives)
+            .into_iter()
+            .filter(|letter| {
+                let root = wide(&format!("{letter}:\\"));
+                // SAFETY: NUL-terminated root.
+                unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) != DRIVE_REMOTE }
+            })
+            .map(|letter| (letter, drive_label(letter)))
+            .collect()
+    }
+
+    /// Tell a change of the connection or of the Wi-Fi network it goes through.
+    fn note_network(s: &mut State, connected: bool) {
+        let ssid = if connected { crate::platform::windows::wlan::current_ssid() } else { None };
+        let now = (connected, ssid);
+        if s.network.as_ref() != Some(&now) {
+            s.network = Some(now.clone());
+            emit(s, SystemEvent::Network { connected: now.0, ssid: now.1 });
+        }
+    }
+
     fn foreground_exe(hwnd: HWND) -> Option<String> {
         use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
         let mut pid = 0u32;
@@ -233,10 +262,13 @@ mod imp {
     fn settle_devices(s: &mut State) {
         let drives = logical_drives();
         for letter in portable::new_drives(s.drives, drives) {
-            emit(s, SystemEvent::DeviceArrived { name: drive_label(letter) });
+            let name = drive_label(letter);
+            s.labels.insert(letter, name.clone());
+            emit(s, SystemEvent::DeviceArrived { name });
         }
         for letter in portable::new_drives(drives, s.drives) {
-            emit(s, SystemEvent::DeviceRemoved { name: format!("Drive {letter}:") });
+            let name = s.labels.remove(&letter).unwrap_or_else(|| format!("Drive {letter}:"));
+            emit(s, SystemEvent::DeviceRemoved { name });
         }
         s.drives = drives;
         poll_audio(s);
@@ -245,13 +277,15 @@ mod imp {
     fn poll_audio(s: &mut State) {
         s.audio_polled = Instant::now();
         let Ok(now) = crate::platform::windows::audio::endpoints() else { return };
-        for (name, output) in portable::added(&s.audio, &now) {
-            emit(s, SystemEvent::AudioArrived { name, output });
+        if let Some(before) = &s.audio {
+            for (name, output) in portable::added(before, &now) {
+                emit(s, SystemEvent::AudioArrived { name, output });
+            }
+            for (name, output) in portable::added(&now, before) {
+                emit(s, SystemEvent::AudioRemoved { name, output });
+            }
         }
-        for (name, output) in portable::added(&now, &s.audio) {
-            emit(s, SystemEvent::AudioRemoved { name, output });
-        }
-        s.audio = now;
+        s.audio = Some(now);
     }
 
     fn tick(s: &mut State) {
@@ -318,12 +352,14 @@ mod imp {
             }
             WM_APP_NET => {
                 let connected = portable::has_internet(wparam as i32);
+                with_state(|s| note_network(s, connected));
+                0
+            }
+            WM_APP_WIFI => {
+                // joined or left a Wi-Fi network; a PC that is online by cable too gets no connectivity hint for it
                 with_state(|s| {
-                    let ssid = if connected { crate::platform::windows::wlan::current_ssid() } else { None };
-                    let now = (connected, ssid);
-                    if s.network.as_ref() != Some(&now) {
-                        s.network = Some(now.clone());
-                        emit(s, SystemEvent::Network { connected: now.0, ssid: now.1 });
+                    if let Some((connected, _)) = s.network {
+                        note_network(s, connected);
                     }
                 });
                 0
@@ -388,14 +424,17 @@ mod imp {
                 ready.send(Err(KratosError::Backend(format!("could not create the trigger window: {}", std::io::Error::last_os_error()))));
             return;
         }
-        let audio = crate::platform::windows::audio::endpoints().unwrap_or_default();
+        let audio =
+            crate::platform::windows::audio::endpoints().map_err(|e| tracing::warn!("audio devices could not be listed yet: {e}")).ok();
+        let drives = logical_drives();
         STATE.with(|s| {
             *s.borrow_mut() = Some(State {
                 tx,
                 idle: portable::IdleTracker::new(),
                 last_exe: String::new(),
                 device_dirty: None,
-                drives: logical_drives(),
+                drives,
+                labels: local_labels(drives),
                 audio,
                 audio_polled: Instant::now(),
                 network: None,
@@ -432,6 +471,7 @@ mod imp {
             }
             SetTimer(hwnd, TIMER_TICK, 2000, None);
         }
+        crate::platform::windows::wlan::watch_connections(hwnd, WM_APP_WIFI);
         let _ = ready.send(Ok(()));
         let mut msg: MSG = MSG {
             hwnd: std::ptr::null_mut(),
@@ -495,7 +535,29 @@ mod imp {
         }
     }
 
+    /// Pause before a folder that is away (an unplugged or network drive) is tried again.
+    const RETRY: Duration = Duration::from_secs(10);
+
+    /// Watch `folder` until told to stop. When it is not there, or goes away, wait for it.
     fn watch(folder: &str, stop: &AtomicBool, tx: &Sender<SystemEvent>) {
+        let mut said = false;
+        while !stop.load(Ordering::SeqCst) {
+            let started = Instant::now();
+            let Some(problem) = watch_once(folder, stop, tx) else { return };
+            // one line for each time it goes away, not one for every try
+            if !said || started.elapsed() >= RETRY {
+                tracing::warn!("watching {folder} is paused until it is back: {problem}");
+                said = true;
+            }
+            let waiting = Instant::now();
+            while waiting.elapsed() < RETRY && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    /// One watch: `None` = told to stop or nobody listens, else why it ended.
+    fn watch_once(folder: &str, stop: &AtomicBool, tx: &Sender<SystemEvent>) -> Option<std::io::Error> {
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
             FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
@@ -517,9 +579,9 @@ mod imp {
             )
         };
         if dir == INVALID_HANDLE_VALUE || dir.is_null() {
-            tracing::warn!("cannot watch {folder}: {}", std::io::Error::last_os_error());
-            return;
+            return Some(std::io::Error::last_os_error());
         }
+        let mut problem = None;
         // SAFETY: manual-reset event, unnamed.
         let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         let mut buf = vec![0u32; 16 * 1024];
@@ -542,7 +604,7 @@ mod imp {
                 )
             };
             if ok == 0 {
-                tracing::warn!("watch on {folder} ended: {}", std::io::Error::last_os_error());
+                problem = Some(std::io::Error::last_os_error());
                 break;
             }
             let mut bytes = 0u32;
@@ -559,7 +621,12 @@ mod imp {
             }
             // SAFETY: waits for the (completed or cancelled) I/O so `buf` is no longer in use.
             let done = unsafe { GetOverlappedResult(dir, &ov, &mut bytes, 1) };
-            if stop.load(Ordering::SeqCst) || done == 0 {
+            let failed = (done == 0).then(std::io::Error::last_os_error);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if failed.is_some() {
+                problem = failed;
                 break;
             }
             if bytes == 0 {
@@ -603,6 +670,7 @@ mod imp {
             CloseHandle(event);
             CloseHandle(dir);
         }
+        problem
     }
 }
 
