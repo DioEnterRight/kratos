@@ -7,6 +7,7 @@ Proves what a unit test cannot: the link survives another app in front, a dark s
 app opens others from the background once control is on; taps, typing, scrolling and stale numbers work
 in Android's own Settings; a locked phone and a switched-off control refuse in plain words.
 """
+import atexit
 import json
 import os
 import re
@@ -61,15 +62,17 @@ def press(text, scroll=True):
             nodes = list(ET.fromstring(sh("cat /sdcard/ui.xml")).iter("node"))
         except ET.ParseError:
             nodes = []
-        for n in nodes:
-            if (n.get("text") or n.get("content-desc") or "").startswith(text):
-                x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
-                sh(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
-                return True
+        said = [(n.get("text") or n.get("content-desc") or "", n) for n in nodes]
+        # the whole name first: "Pair" is the button, "Pair with ..." the title above it
+        found = [n for t, n in said if t == text] or [n for t, n in said if t.startswith(text)]
+        if found:
+            x1, y1, x2, y2 = map(int, re.findall(r"\d+", found[0].get("bounds")))
+            sh(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
+            return True
         if scroll:
             sh("input swipe 500 1500 500 900 300")
         time.sleep(1)
-    said = [n.get("text") or n.get("content-desc") for n in nodes if n.get("text") or n.get("content-desc")]
+    said = [t for t in (n.get("text") or n.get("content-desc") for n in nodes) if t]
     return check(f"found on screen: {text}", False, str(said)[:600])
 
 
@@ -81,6 +84,8 @@ class Pc:
             [SERVER, "--port", "47815", "--seconds", "1500", "--host", "10.0.2.2", "--stdin"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
         )
+        # a server that outlives this script would keep the CI step open until its time is up
+        atexit.register(self.p.kill)
         self.lines = []
         threading.Thread(target=self.read, daemon=True).start()
 
