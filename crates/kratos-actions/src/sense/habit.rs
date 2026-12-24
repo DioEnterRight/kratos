@@ -214,7 +214,7 @@ impl super::Sense {
                 p.moved_on = true;
             }
         }
-        if !self.config().habit_offers || e.mind.mode() == kratos_memory::MemoryMode::Off {
+        if !self.config().habit_offers || e.mind.mode() == kratos_memory::MemoryMode::Off || e.mind.private_turn() {
             return;
         }
         // never count anything that looks like it carries a secret, or a stop word

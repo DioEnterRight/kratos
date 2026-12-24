@@ -240,6 +240,7 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                     return Ok(p);
                 }
                 let removed = m.forget_ids(&preview.ids).map_err(mem_err)?;
+                m.forget_turns_about(&q).map_err(mem_err)?;
                 return outcome(format!("Forgot {removed} memories about \"{q}\"."), json!({ "removed": removed }));
             }
             if let Some(p) = e.confirm(
@@ -252,6 +253,7 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                 return Ok(p);
             }
             let removed = m.forget_ids(&ids).map_err(mem_err)?;
+            m.forget_turns_about(&q).map_err(mem_err)?;
             outcome(
                 format!("Forgot {removed} memories{}.", if q.is_empty() { String::new() } else { format!(" about \"{q}\"") }),
                 json!({ "removed": removed }),

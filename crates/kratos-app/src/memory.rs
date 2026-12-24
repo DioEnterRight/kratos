@@ -214,6 +214,11 @@ pub fn live_tool_route(name: &str, args: &Value) -> Option<(String, Value)> {
 pub fn on_live_turn(agent: &Agent, user: &str, reply: &str) {
     let (user, reply) = (kratos_core::safety::redact_secrets(user.trim()), kratos_core::safety::redact_secrets(reply.trim()));
     let mind = &agent.engine.mind;
+    // off the record: nothing of this exchange is written anywhere
+    if (!user.is_empty() && mind.take_skip_capture()) || (user.is_empty() && mind.off_record()) {
+        agent.discard_learning(&user);
+        return;
+    }
     for (role, text) in [("user", &user), ("assistant", &reply)] {
         if text.is_empty() {
             continue;

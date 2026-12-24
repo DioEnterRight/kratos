@@ -101,6 +101,9 @@ impl Job {
 const TOOL_DATA_BUDGET: usize = 3000;
 /// Byte budget for a `ui_snapshot` result (numbered element lines).
 const UI_SNAPSHOT_BUDGET: usize = 9000;
+/// Byte budget for a connector result. The hub already pages the content by
+/// characters; this only has to hold one page in any script.
+const CONNECTOR_BUDGET: usize = 48_000;
 
 /// Names the phone whose turn is running, until it ends.
 struct Owner<'a>(&'a Mutex<Option<String>>);
@@ -124,6 +127,8 @@ pub struct Agent {
     history: Mutex<Vec<ChatMessage>>,
     /// Short-term history is seeded from Cerebro's turn log once per process.
     seeded: AtomicBool,
+    /// Forgets already followed: the chat history goes with each one.
+    seen_forgets: AtomicU64,
     recent_actions: Mutex<VecDeque<String>>,
     /// A Cerebro `remember` ran during the current directive.
     remembered: AtomicBool,
@@ -298,7 +303,6 @@ fn looks_like_personal_fact(text: &str) -> bool {
     let t = text.to_lowercase();
     [
         "my name is",
-        "call me ",
         "i prefer",
         "i like ",
         "i love ",
@@ -476,7 +480,9 @@ fn call_key(call: &ToolCall) -> String {
 /// goes back into the prompt.
 fn compact(value: &Value, depth: usize) -> Value {
     match value {
-        Value::String(s) if s.len() > 512 && !s.contains(' ') => json!(format!("<{} bytes of binary data omitted>", s.len())),
+        Value::String(s) if s.len() > 512 && !s.contains(char::is_whitespace) => {
+            json!(format!("<{} bytes of binary data omitted>", s.len()))
+        }
         Value::String(s) if s.len() > 1200 => json!(truncate(s, 1200)),
         Value::Array(items) if depth < 6 => {
             let mut out: Vec<Value> = items.iter().take(40).map(|v| compact(v, depth + 1)).collect();
@@ -531,6 +537,7 @@ impl Agent {
             brain,
             history: Mutex::new(Vec::new()),
             seeded: AtomicBool::new(false),
+            seen_forgets: AtomicU64::new(0),
             recent_actions: Mutex::new(VecDeque::with_capacity(RECENT_ACTIONS)),
             remembered: AtomicBool::new(false),
             turn: Mutex::new(()),
@@ -927,8 +934,14 @@ How you work:\n\
         }
         // A UI snapshot is already compact (≤ ~150 short lines); it gets a larger budget.
         let ui_snapshot = id == "desktop_control" && op == "ui_snapshot";
-        let (compacted, budget) =
-            if ui_snapshot { (out.data.clone(), UI_SNAPSHOT_BUDGET) } else { (compact(&out.data, 0), TOOL_DATA_BUDGET) };
+        let connector = id == "connectors" && out.data.pointer("/result/trust").is_some();
+        let (compacted, budget) = if ui_snapshot {
+            (out.data.clone(), UI_SNAPSHOT_BUDGET)
+        } else if connector {
+            (out.data.clone(), CONNECTOR_BUDGET)
+        } else {
+            (compact(&out.data, 0), TOOL_DATA_BUDGET)
+        };
         let serialized = compacted.to_string();
         let data = if serialized.len() <= budget { compacted } else { json!(truncate(&serialized, budget)) };
         let mut result = json!({ "ok": out.ok, "summary": out.summary, "needs_confirmation": out.needs_confirmation, "data": data });
@@ -1025,6 +1038,11 @@ How you work:\n\
         }
     }
 
+    /// An off-the-record turn ended: its steps teach nothing.
+    pub fn discard_learning(&self, user: &str) {
+        let _ = self.trail.take_lesson(user);
+    }
+
     fn phrase(&self, out: &CapabilityOutcome) -> String {
         if crate::engine::is_captcha_pause(out) {
             return out.summary.clone();
@@ -1042,6 +1060,13 @@ How you work:\n\
     /// Fill short-term history from Cerebro's turn log so a restart does not
     /// wipe the conversation.
     fn ensure_seeded(&self) {
+        // whichever route forgot something, the chat history must not bring it back
+        let forgets = self.engine.mind.forgets();
+        if self.seen_forgets.swap(forgets, Ordering::SeqCst) != forgets {
+            if let Ok(mut h) = self.history.lock() {
+                h.clear();
+            }
+        }
         if self.seeded.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1078,13 +1103,17 @@ How you work:\n\
         }
         // Typed or spoken credentials never reach the turn log or memory.
         let (user, reply) = (kratos_core::safety::redact_secrets(user), kratos_core::safety::redact_secrets(reply));
-        self.finish_learning(&user, &reply);
         let mind = &self.engine.mind;
+        if mind.take_skip_capture() {
+            // off the record: it lives in this conversation only
+            self.discard_learning(&user);
+            return;
+        }
+        self.finish_learning(&user, &reply);
         let _ = mind.log_turn("user", &user);
         let _ = mind.log_turn("assistant", &reply);
         if self.remembered.load(Ordering::Relaxed) {
             // an explicit remember already ran this turn; do not capture twice
-            let _ = mind.take_skip_capture();
             return;
         }
         let legacy = cfg.memory.auto_capture && should_auto_capture(&user);
@@ -2019,6 +2048,32 @@ mod tests {
         assert_eq!(seen[n - 2].role, Role::Assistant, "the failed reflex call is in context");
         assert_eq!(seen[n - 1].role, Role::Tool);
         assert!(seen[n - 1].content.contains("\"ok\":false"));
+    }
+
+    #[test]
+    fn off_the_record_writes_nothing() {
+        let (_d, agent) = agent_with(Arc::new(OfflineBrain::new(IntentContext::default())));
+        let mem = agent.engine.ctx.memory.clone();
+        let keys = mem.kv_keys("").unwrap();
+        agent.engine.mind.skip_next_capture();
+        agent.remember_turn("off the record", "Understood.");
+        agent.remember_turn("my name is Dexter and my salary is 50 lakh", "I see.");
+        let s = mem.stats().unwrap();
+        assert_eq!((s.turns, s.memories), (0, 0));
+        assert_eq!(mem.kv_keys("").unwrap(), keys);
+        agent.remember_turn("I work at Acme Robotics", "Noted.");
+        assert_eq!(mem.stats().unwrap().turns, 2, "the exchange after that is on the record again");
+    }
+
+    #[test]
+    fn a_forget_by_any_route_clears_the_chat_history() {
+        let (_d, agent) = agent_with(Arc::new(OfflineBrain::new(IntentContext::default())));
+        agent.ensure_seeded();
+        agent.remember_turn("my salary is 50 lakh", "Noted.");
+        assert!(!agent.history.lock().unwrap().is_empty());
+        agent.engine.mind.forget_everything().unwrap();
+        agent.ensure_seeded();
+        assert!(agent.history.lock().unwrap().is_empty());
     }
 
     #[test]
