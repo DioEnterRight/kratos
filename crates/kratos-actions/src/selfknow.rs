@@ -271,7 +271,7 @@ mod tests {
         c.persona.style = "brief".into();
         let text = about(&c, MemoryMode::ShortTerm);
         assert!(text.chars().count() <= ABOUT_BUDGET_CHARS, "{} chars", text.chars().count());
-        assert!(text.contains("52 capabilities"), "count comes from the registry");
+        assert!(text.contains("53 capabilities"), "count comes from the registry");
         for cap in registry::all() {
             assert!(text.contains(cap.id), "{} missing", cap.id);
         }

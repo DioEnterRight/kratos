@@ -63,7 +63,7 @@ pub struct Capability {
     pub usage: &'static str,
 }
 
-/// The canonical 52-capability suite. `preview/app.js` mirrors this list
+/// The canonical 53-capability suite. `preview/app.js` mirrors this list
 /// exactly (enforced by `preview_registry_is_in_sync`).
 pub const CAPABILITIES: &[Capability] = &[
     Capability { id: "self_evolution", name: "Self-evolution", group: CapabilityGroup::Autonomy, summary: "Run and author fuel-limited WebAssembly tool plugins in the Prometheus sandbox.", setup: SetupState::Local, triggers: &["evolve", "new tool", "prometheus"], usage: "list | run {plugin, input} | call {plugin, function, args:[numbers]} | create {name, wat} | delete {name}" },
@@ -73,11 +73,11 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability { id: "iot_overlord", name: "Smart home", group: CapabilityGroup::Autonomy, summary: "Home Assistant scenes and services: coding cyan, crimson alert, amber focus, stealth.", setup: SetupState::NeedsSetup, triggers: &["lights", "genesis", "blackout"], usage: "scene {name} | service {domain, service, entity_id} | list" },
     Capability { id: "voice_matrix", name: "Voice matrix", group: CapabilityGroup::Interface, summary: "Executive DSP voice presets and native speech synthesis routing.", setup: SetupState::Local, triggers: &["voice", "speak", "voice preset"], usage: "speak {text} | preset {name: executive|tactical|warm|bypass} | presets | voices" },
     Capability { id: "screen_processor", name: "Screen understanding", group: CapabilityGroup::Interface, summary: "Capture the display without the HUD, read it with local Windows OCR or a vision model.", setup: SetupState::Local, triggers: &["screen", "screenshot", "what is on screen"], usage: "capture {monitor?} | ocr | describe {prompt?, monitor?} | active" },
-    Capability { id: "desktop_control", name: "Desktop control", group: CapabilityGroup::Desktop, summary: "Bézier pointer motor, paced typing, shortcuts and window management.", setup: SetupState::Local, triggers: &["click", "type", "move mouse"], usage: "act {action} | move {x, y, motion?: human|instant} | click {x, y, button?} | type {text} | hotkey {keys:[..]} | windows | focus|minimize|maximize|restore|close {title} | tile {title, zone} | cursor | ui_snapshot {max?} | ui_act {id|name, action?: click|invoke|type|set_value|toggle|select|expand|collapse|scroll|focus, text?} | ui_show {id|name, action?, text?, label?} | do_it | draw {shape: circle|box|arrow|underline|highlight|text|stroke, target? | x, y.., color?, label?, text?, hold?} or {shapes:[..]} | clear_drawing | app_action {app, action, params?} | app_actions {app?} | ui_connector_build {app, max_steps?} | ui_connector_list | ui_connector_enable|ui_connector_disable|ui_connector_remove {app}" },
+    Capability { id: "desktop_control", name: "Desktop control", group: CapabilityGroup::Desktop, summary: "Bézier pointer motor, paced typing, shortcuts and window management.", setup: SetupState::Local, triggers: &["click", "type", "move mouse"], usage: "act {action} | move {x, y, motion?: human|instant} | click {x, y, button?} | type {text} | hotkey {keys:[..]} | windows | focus|minimize|maximize|restore|close {title} | tile {title, zone} | cursor | ui_snapshot {max?} | ui_act {id|name, action?: click|invoke|type|set_value|toggle|select|expand|collapse|scroll|focus, text?} | ui_show {id|name, action?, text?, label?} | do_it | draw {shape: circle|box|arrow|underline|highlight|text|stroke, target? | x, y.., color?, label?, text?, hold?} or {shapes:[..]} | clear_drawing | app_action {app, action, params?} | app_actions {app?} | ui_connector_build {app, max_steps?} | ui_connector_list | ui_connector_enable|ui_connector_disable|ui_connector_remove {app} | throw {screen?} (move the front window to the next screen)" },
     Capability { id: "clipboard_control", name: "Smart clipboard", group: CapabilityGroup::Desktop, summary: "Clipboard read/write with persistent history and text transforms.", setup: SetupState::Local, triggers: &["clipboard", "copy", "paste"], usage: "read | write {text} | history {limit?} | transform {kind: uppercase|lowercase|title_case|trim|pretty_json|base64|unbase64|url_encode|url_decode|slug|sort_lines|dedupe|count}" },
     Capability { id: "file_controller", name: "File operations", group: CapabilityGroup::Knowledge, summary: "List, search, organise with undo and recycle files safely.", setup: SetupState::Local, triggers: &["files", "organize desktop", "find file"], usage: "list {path} | search {query, root?} | organize {path?, dry_run?} | undo | trash {path} | restore {name} | trash_list | open {path} | reveal {path} | mkdir {path} | copy {from, to} | move {from, to}" },
     Capability { id: "file_processor", name: "File processing", group: CapabilityGroup::Knowledge, summary: "Hash, inspect, de-duplicate and preview text and image metadata.", setup: SetupState::Local, triggers: &["file info", "hash", "duplicates"], usage: "hash {path} | info {path} | preview {path} | duplicates {root} | resize_image {path, max_edge, out?}" },
-    Capability { id: "open_app", name: "App launcher", group: CapabilityGroup::Desktop, summary: "Launch applications, Start Menu shortcuts and documents by spoken name.", setup: SetupState::Local, triggers: &["open", "launch", "start app"], usage: "open {app, args?} | list {query?} | close {app}" },
+    Capability { id: "open_app", name: "App launcher", group: CapabilityGroup::Desktop, summary: "Launch applications, Start Menu shortcuts and documents by spoken name.", setup: SetupState::Local, triggers: &["open", "launch", "start app"], usage: "open {app, args?} | list {query?} | close {app} (asks it; never loses work) | force_close {app}" },
     Capability { id: "process_manager", name: "Process manager", group: CapabilityGroup::Desktop, summary: "Inspect resource-heavy processes and end tasks behind a local confirmation.", setup: SetupState::Local, triggers: &["processes", "kill process", "top"], usage: "list {limit?, sort?: cpu|memory} | find {name} | kill {pid|name}" },
     Capability { id: "system_monitor", name: "System monitor", group: CapabilityGroup::Desktop, summary: "CPU, memory, network throughput, uptime and storage telemetry.", setup: SetupState::Local, triggers: &["system status", "cpu", "memory"], usage: "snapshot | disks" },
     Capability { id: "system_command", name: "System command", group: CapabilityGroup::Desktop, summary: "Run shell commands only after local hardware-gated confirmation.", setup: SetupState::Local, triggers: &["run command", "terminal", "shell"], usage: "run {command, cwd?}" },
@@ -113,14 +113,15 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability { id: "cloud_watchtower", name: "Cloud watchtower", group: CapabilityGroup::Integrations, summary: "Probe endpoints with timed HTTPS requests and report status/latency.", setup: SetupState::Local, triggers: &["watch sites", "uptime", "cloud"], usage: "probe {urls:[..]} | add {url} | remove {url} | list | check" },
     Capability { id: "flight_finder", name: "Travel scout", group: CapabilityGroup::Integrations, summary: "Build flight/hotel search links and remember travel constraints.", setup: SetupState::Local, triggers: &["flights", "travel", "hotel"], usage: "search {from, to, date?, return_date?, adults?} | hotels {city, checkin?, checkout?} | remember {note}" },
     Capability { id: "drone_swarm", name: "Drone swarm", group: CapabilityGroup::Integrations, summary: "Fan out read-only tasks to parallel worker threads and merge their reports.", setup: SetupState::Local, triggers: &["swarm", "parallel research", "drone"], usage: "run {tasks:[{id, args}]}" },
-    Capability { id: "android_bridge", name: "Android bridge", group: CapabilityGroup::Integrations, summary: "Use a connected ADB device for notifications, taps, text and screenshots.", setup: SetupState::Hardware, triggers: &["android", "phone", "adb"], usage: "devices | notifications | screenshot | tap {x, y} | text {text} | key {code} | open {url} | battery" },
+    Capability { id: "android_bridge", name: "Android bridge", group: CapabilityGroup::Integrations, summary: "Use a connected ADB device for notifications, taps, text and screenshots.", setup: SetupState::Hardware, triggers: &["android", "adb"], usage: "devices | notifications | screenshot | tap {x, y} | text {text} | key {code} | open {url} | battery" },
+    Capability { id: "phone_link", name: "Phone link", group: CapabilityGroup::Integrations, summary: "Your own paired Android phone or iPhone over your network: notify, speak, ring, open links and apps, torch, clipboard, battery, volume, timers, alarms and the dialer.", setup: SetupState::NeedsSetup, triggers: &["my phone"], usage: "devices | notify {title?, text} | say {text} | ring {on?} | open_url {url} | open_app {name} | torch {on?} | clip_set {text?: default the PC clipboard} | clip_get | battery | volume {level} | timer {seconds, label?} | alarm {hour, minute, label?} | dial {number} | pair | unpair {name}; phone: \"name\" picks one phone" },
     Capability { id: "game_updater", name: "Game updater", group: CapabilityGroup::Integrations, summary: "Find Steam/Epic clients and installed games and open their update queues.", setup: SetupState::Local, triggers: &["update games", "steam", "game updater"], usage: "scan | update {app?}" },
     Capability { id: "purge_protocol", name: "Purge protocol", group: CapabilityGroup::Autonomy, summary: "Dry-run and confirmed cleanup of stale files in user temp folders.", setup: SetupState::Local, triggers: &["purge", "clean temp", "free space"], usage: "scan {days?} | purge {days?}" },
     Capability { id: "system_utility", name: "System utility", group: CapabilityGroup::Desktop, summary: "Hostname, OS, CPU, disk usage, environment names, locale and PATH diagnostics.", setup: SetupState::Local, triggers: &["hostname", "disk space", "system info"], usage: "info | path_check" },
     Capability { id: "computer_settings", name: "Computer settings", group: CapabilityGroup::Desktop, summary: "Brightness, dark/light mode, Wi-Fi and Bluetooth radios, mic mute, do-not-disturb, and native Settings pages.", setup: SetupState::Local, triggers: &["settings", "brightness", "dark mode", "wifi off", "mute mic", "do not disturb"], usage: "open {page} | list | brightness {percent|direction} | theme {mode: dark|light|toggle} | wifi {on} | bluetooth {on} | mic {mute?} | dnd {on?} | audio_device {name?}" },
 ];
 
-const _: () = assert!(CAPABILITIES.len() == 52);
+const _: () = assert!(CAPABILITIES.len() == 53);
 
 pub fn find(id: &str) -> Option<&'static Capability> {
     CAPABILITIES.iter().find(|c| c.id == id)
@@ -176,10 +177,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn registry_has_exactly_52_unique_capabilities() {
-        assert_eq!(CAPABILITIES.len(), 52);
+    fn registry_has_exactly_53_unique_capabilities() {
+        assert_eq!(CAPABILITIES.len(), 53);
         let ids: BTreeSet<_> = CAPABILITIES.iter().map(|c| c.id).collect();
-        assert_eq!(ids.len(), 52);
+        assert_eq!(ids.len(), 53);
         for c in CAPABILITIES {
             assert!(!c.summary.is_empty(), "{} needs a summary", c.id);
             assert!(!c.triggers.is_empty(), "{} needs triggers", c.id);
@@ -198,7 +199,7 @@ mod tests {
         for c in CAPABILITIES {
             assert!(!c.usage.trim().is_empty(), "{} needs usage", c.id);
         }
-        assert_eq!(manual().lines().count(), 52);
+        assert_eq!(manual().lines().count(), 53);
     }
 
     /// `preview/app.js` must embed exactly the array `preview_js()` renders.

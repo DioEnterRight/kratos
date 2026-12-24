@@ -136,8 +136,8 @@ input_sample_rate = 16000
 output_sample_rate = 24000
 # Let you interrupt KRATOS mid-sentence by speaking.
 barge_in = true
-# Gemini Live model. If the session refuses it, KRATOS tries the other native-audio models.
-gemini_model = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+# Gemini Live model. If the session refuses it, KRATOS tries the other Live models.
+gemini_model = "models/gemini-live-1"
 # Gemini Live websocket endpoint.
 gemini_endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 # Name of the secret holding the Gemini API key (voice, Gemini brain, Gemini TTS, vision).
@@ -552,6 +552,30 @@ alert_heartbeat = true
 alert_routine = true
 
 # ---------------------------------------------------------------------------
+# Small courtesies. Every switch also works by voice or text ("sounds off").
+# ---------------------------------------------------------------------------
+[sense]
+# Alerts wait for a pause in your typing, an app switch or the end of a
+# full-screen app. Critical ones never wait.
+natural_pause = true
+# Short synthesised cues: listening, understood, working, done, needs you,
+# stopped. Silent in quiet hours, do-not-disturb and presentations.
+sounds = true
+sound_volume = 0.35
+# "About 40 s, usually" for tasks timed at least three times before.
+etas = true
+# After the same request on three occasions, offer to give it a short phrase.
+habit_offers = true
+# One summary when you come back after being away this long (or locked).
+away_card = true
+away_after_mins = 10
+# Warn when a copied wallet, IBAN, UPI or account number changes by itself.
+# Values are compared in memory only, never stored or logged.
+clipboard_guard = true
+# "Throw this to the other screen".
+throw_window = true
+
+# ---------------------------------------------------------------------------
 # Routines: "every morning at 9 open GitHub", "when I plug in my headphones
 # play lofi", "when battery below 20% tell me". Stored in cerebro.db in every
 # memory mode. Destructive steps still ask for the local hold-to-confirm.
@@ -563,3 +587,11 @@ max_runs_per_minute = 6
 max_chain_depth = 2
 missed_grace_minutes = 120
 idle_minutes = 5
+
+# Your Android phone or iPhone on the same network (KRATOS Link). Off until you turn it on.
+[phone]
+enabled = false
+port = 47815
+# what a paired phone may see or touch; both off by default
+allow_screen = false
+allow_clipboard = false

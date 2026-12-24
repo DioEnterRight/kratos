@@ -28,10 +28,33 @@ pub struct KratosConfig {
     pub proactive: crate::proactive::ProactiveConfig,
     /// Scheduled and event-triggered routines.
     pub routines: crate::proactive::RoutinesConfig,
+    /// Natural pause, sounds, estimates, habits, clipboard guard, throw.
+    pub sense: crate::sense::SenseConfig,
     /// Named "workspace matrix" presets: `[workspaces.coding]`, ...
     pub workspaces: BTreeMap<String, WorkspacePreset>,
     /// External MCP servers: `[[connectors]]` (see `crate::connectors`).
     pub connectors: Vec<crate::connectors::ConnectorConfig>,
+    /// The paired-phone link: `[phone]`.
+    pub phone: PhoneConfig,
+}
+
+/// KRATOS Link: the user's own phones over the local network. Off by default;
+/// nothing listens until it is switched on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhoneConfig {
+    pub enabled: bool,
+    pub port: u16,
+    /// Paired phones may ask for a picture of the screen.
+    pub allow_screen: bool,
+    /// Paired phones may read and write this PC's clipboard.
+    pub allow_clipboard: bool,
+}
+
+impl Default for PhoneConfig {
+    fn default() -> Self {
+        Self { enabled: false, port: 47815, allow_screen: false, allow_clipboard: false }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,7 +256,7 @@ impl Default for VoiceConfig {
             input_sample_rate: 16_000,
             output_sample_rate: 24_000,
             barge_in: true,
-            gemini_model: "models/gemini-2.5-flash-native-audio-preview-12-2025".into(),
+            gemini_model: DEFAULT_LIVE_MODEL.into(),
             gemini_endpoint:
                 "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
                     .into(),
@@ -632,6 +655,19 @@ pub fn clean_instructions(raw: &str) -> String {
 }
 
 /// Parses `#RRGGBB` (or `RRGGBB`) into linear-ish 0..1 sRGB components.
+/// The Gemini Live model used unless the config names another.
+pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-live-1";
+
+/// Defaults of earlier releases. The service closes these sessions (`1008
+/// Requested entity was not found`) as soon as they call one of KRATOS's tools,
+/// so a config that still names one gets the current default.
+pub fn is_retired_live_model(model: &str) -> bool {
+    matches!(
+        model.trim().trim_start_matches("models/"),
+        "gemini-2.5-flash-native-audio-preview-09-2025" | "gemini-2.5-flash-native-audio-preview-12-2025"
+    )
+}
+
 pub fn parse_hex_color(text: &str) -> Option<[f32; 3]> {
     let hex = text.trim().trim_start_matches('#');
     if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -743,8 +779,10 @@ impl Default for KratosConfig {
             persona: PersonaConfig::default(),
             proactive: crate::proactive::ProactiveConfig::default(),
             routines: crate::proactive::RoutinesConfig::default(),
+            sense: crate::sense::SenseConfig::default(),
             workspaces: default_workspaces(),
             connectors: Vec::new(),
+            phone: PhoneConfig::default(),
         }
     }
 }
@@ -840,7 +878,10 @@ impl KratosConfig {
     }
 
     pub fn from_toml(text: &str) -> crate::Result<Self> {
-        let cfg: Self = toml::from_str(text).map_err(|e| crate::KratosError::Config(e.to_string()))?;
+        let mut cfg: Self = toml::from_str(text).map_err(|e| crate::KratosError::Config(e.to_string()))?;
+        if is_retired_live_model(&cfg.voice.gemini_model) {
+            cfg.voice.gemini_model = DEFAULT_LIVE_MODEL.into();
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -859,6 +900,9 @@ impl KratosConfig {
 
     pub fn validate(&self) -> crate::Result<()> {
         crate::connectors::validate_all(&self.connectors)?;
+        if self.phone.port == 0 {
+            return Err(crate::KratosError::Config("phone.port must be between 1 and 65535".into()));
+        }
         if crate::memview::normalize_memory_mode(&self.memory.mode).is_none() {
             return Err(crate::KratosError::Config(format!(
                 "unknown memory.mode `{}` (expected one of {})",
@@ -877,6 +921,7 @@ impl KratosConfig {
         }
         self.proactive.validate().map_err(crate::KratosError::Config)?;
         self.routines.validate().map_err(crate::KratosError::Config)?;
+        self.sense.validate().map_err(crate::KratosError::Config)?;
         if self.safety.deadband_px < 0.0 || self.safety.double_esc_ms == 0 || self.safety.confirm_ttl_secs == 0 {
             return Err(crate::KratosError::Config("invalid [safety] values".into()));
         }

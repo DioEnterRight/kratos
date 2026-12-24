@@ -2,17 +2,52 @@
 
 use crate::crypto::{b64, random, CryptoError, Secret};
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 /// A pairing code dies after this long.
 pub const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// A pairing code to show.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Pairing {
     pub id: String,
     pub link: String,
     pub expires: Instant,
+}
+
+/// The link carries the secret, so it is never printed by accident.
+impl std::fmt::Debug for Pairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pairing").field("id", &self.id).field("expires", &self.expires).finish_non_exhaustive()
+    }
+}
+
+/// A link carries at most this many hosts.
+const MAX_HOSTS: usize = 8;
+
+/// Where a phone may be sent: this network only, never a public address.
+/// `loopback` is for tests.
+pub fn allowed_host(host: &str, loopback: bool) -> bool {
+    if let Some(name) = host.strip_suffix(".local") {
+        return !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_private() || ip.is_link_local() || (a == 100 && (64..128).contains(&b)) || (loopback && ip.is_loopback())
+        }
+        Ok(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 || (loopback && ip.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// The hosts that go into a link, best route first.
+pub(crate) fn link_hosts(hosts: &[String], loopback: bool) -> Vec<String> {
+    hosts.iter().filter(|h| allowed_host(h, loopback)).take(MAX_HOSTS).cloned().collect()
 }
 
 /// The offer the server checks against.
@@ -67,6 +102,23 @@ mod tests {
         let key = Secret(crate::crypto::unb64(v["key"].as_str().unwrap()).unwrap());
         let port = v["port"].as_u64().unwrap() as u16;
         assert_eq!(pairing_link(v["id"].as_str().unwrap(), &key, port, &hosts, v["name"].as_str().unwrap()), v["link"].as_str().unwrap());
+    }
+
+    #[test]
+    fn a_link_only_ever_points_into_this_network() {
+        for ok in
+            ["192.168.1.4", "10.0.0.2", "172.16.9.9", "169.254.3.3", "100.64.0.1", "100.127.255.254", "fd12::1", "fe80::1", "my-pc.local"]
+        {
+            assert!(allowed_host(ok, false), "{ok}");
+        }
+        for no in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "127.0.0.1", "::1", "2001:4860::1", "example.com", "a&k=b.local", ".local", ""] {
+            assert!(!allowed_host(no, false), "{no}");
+        }
+        assert!(allowed_host("127.0.0.1", true));
+        let many: Vec<String> = (1..20).map(|n| format!("10.0.0.{n}")).collect();
+        assert_eq!(link_hosts(&many, false), many[..8]);
+        let shown = format!("{:?}", Pairing { id: "p-1".into(), link: "kratos://pair?k=SEKRIT".into(), expires: Instant::now() });
+        assert!(!shown.contains("SEKRIT"), "{shown}");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use super::text::TextRenderer;
 use anyhow::{anyhow, Context};
 use bytemuck::{Pod, Zeroable};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const UI_WGSL: &str = include_str!("shaders/ui.wgsl");
@@ -130,76 +131,45 @@ fn watch(device: &wgpu::Device) {
     let reported = AtomicBool::new(false);
     device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
         // tests keep failing loudly on a validation error
-        assert!(!cfg!(test), "GPU error: {error}");
+        if cfg!(test) {
+            panic!("GPU error: {error}");
+        }
         if !reported.swap(true, Ordering::Relaxed) {
             tracing::error!("GPU error: {error}");
         }
     }));
 }
 
-/// Where the HUD window was before a lost device closed it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Placement {
-    /// False while it is closed to the orb or tray.
-    pub visible: bool,
-    pub minimized: bool,
-    /// Restored `[x, y, width, height]`, physical px.
-    pub rect: Option<[i32; 4]>,
-}
-
-/// How a newly built HUD window comes up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Show {
-    pub show: bool,
-    pub minimize: bool,
-    pub focus: bool,
-}
-
-/// The first window shows and takes focus (unless it starts minimized). A
-/// rebuilt one (`reopen`) stays as hidden or minimized as it was and never
-/// takes focus.
-pub fn show_plan(start_minimized: bool, reopen: Option<Placement>) -> Show {
-    match reopen {
-        None => Show { show: true, minimize: start_minimized, focus: !start_minimized },
-        Some(p) => Show { show: p.visible, minimize: p.visible && p.minimized, focus: false },
-    }
-}
-
-/// The window's `[x, y, width, height]` when not minimized.
-pub fn restored_rect(window: &winit::window::Window) -> Option<[i32; 4]> {
-    #[cfg(target_os = "windows")]
-    if window.is_minimized() == Some(true) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else { return None };
-        // SAFETY: a plain C struct the call fills; `length` is set as required.
-        let mut at: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
-        at.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
-        // SAFETY: the handle belongs to the live window borrowed above.
-        if unsafe { GetWindowPlacement(handle.hwnd.get() as _, &mut at) } == 0 {
-            return None;
-        }
-        let r = at.rcNormalPosition;
-        return Some([r.left, r.top, r.right - r.left, r.bottom - r.top]).filter(|v| v[2] > 0 && v[3] > 0);
-    }
-    let at = window.outer_position().ok()?;
-    let size = window.inner_size();
-    (size.width > 0 && size.height > 0).then_some([at.x, at.y, size.width as i32, size.height as i32])
-}
-
 /// Decides when to rebuild the renderers after a lost device: at once, then
 /// backing off while rebuilding fails (the driver may still be restarting).
-#[derive(Debug, Default)]
-pub struct Recovery {
-    /// Kept across failed attempts, when the old window is already gone.
-    pub placement: Option<Placement>,
+#[derive(Debug)]
+pub struct Recovery<W = Arc<winit::window::Window>> {
+    /// The window being rebuilt and whether it composes alpha; held across
+    /// failed attempts, when no renderer owns it.
+    window: Option<(W, bool)>,
     seen: u64,
     pending: bool,
     failures: u32,
     not_before: Option<Instant>,
 }
 
-impl Recovery {
+impl<W> Default for Recovery<W> {
+    fn default() -> Self {
+        Self { window: None, seen: 0, pending: false, failures: 0, not_before: None }
+    }
+}
+
+impl<W: Clone> Recovery<W> {
+    /// The window to rebuild on: the one `open` now, else the one held from a
+    /// failed attempt. It is never closed, shown, moved or focused, so it
+    /// stays as hidden, minimized, placed and stacked as it was.
+    pub fn window(&mut self, open: Option<(W, bool)>) -> Option<(W, bool)> {
+        if open.is_some() {
+            self.window = open;
+        }
+        self.window.clone()
+    }
+
     /// Call every tick with [`lost_devices`]; `true` means rebuild now, then
     /// report with [`Recovery::done`].
     pub fn due(&mut self, lost: u64, now: Instant) -> bool {
@@ -212,6 +182,9 @@ impl Recovery {
 
     pub fn done(&mut self, rebuilt: bool, now: Instant) {
         self.pending = !rebuilt;
+        if rebuilt {
+            self.window = None;
+        }
         self.failures = if rebuilt { 0 } else { self.failures.saturating_add(1) };
         // at least a second apart, so a device that dies at once cannot spin
         let wait = Duration::from_millis(1000u64 << self.failures.min(5)).min(Duration::from_secs(30));
@@ -563,16 +536,15 @@ fn begin<'e>(encoder: &'e mut wgpu::CommandEncoder, label: &str, view: &wgpu::Te
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_rebuilt_window_stays_as_it_was_and_never_takes_focus() {
-        use super::{show_plan, Placement, Show};
-        let plan = |show, minimize, focus| Show { show, minimize, focus };
-        assert_eq!(show_plan(false, None), plan(true, false, true));
-        assert_eq!(show_plan(true, None), plan(true, true, false));
-        let was = |visible, minimized| Some(Placement { visible, minimized, rect: None });
-        assert_eq!(show_plan(false, was(true, false)), plan(true, false, false));
-        assert_eq!(show_plan(false, was(true, true)), plan(true, true, false));
-        assert_eq!(show_plan(false, was(false, false)), plan(false, false, false));
-        assert_eq!(show_plan(true, was(false, true)), plan(false, false, false));
+    fn a_rebuild_reuses_the_same_window_until_it_succeeds() {
+        let now = std::time::Instant::now();
+        let mut r = super::Recovery::<u32>::default();
+        assert_eq!(r.window(None), None, "never opened");
+        assert_eq!(r.window(Some((7, true))), Some((7, true)));
+        r.done(false, now);
+        assert_eq!(r.window(None), Some((7, true)), "kept after a failed attempt");
+        r.done(true, now);
+        assert_eq!(r.window(None), None, "released once rebuilt");
     }
 
     #[test]
@@ -592,7 +564,7 @@ mod tests {
 
     #[test]
     fn a_lost_device_rebuilds_at_once_and_backs_off_while_that_fails() {
-        let mut r = super::Recovery::default();
+        let mut r = super::Recovery::<u32>::default();
         let t0 = std::time::Instant::now();
         let at = |ms| t0 + std::time::Duration::from_millis(ms);
         assert!(!r.due(0, t0), "nothing lost");

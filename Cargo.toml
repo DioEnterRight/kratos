@@ -64,5 +64,9 @@ panic = "abort"
 strip = "symbols"
 incremental = false
 
+# File and line in crash reports without huge debug files; links several times faster.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 1

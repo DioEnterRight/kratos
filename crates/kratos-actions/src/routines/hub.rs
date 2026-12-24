@@ -19,7 +19,8 @@ use crate::sentinel::{
     MeetingSentinel, Moment, NetworkSentinel, ThermalSentinel, WatchedProcess,
 };
 use kratos_core::proactive::AlertKind;
-use kratos_core::{CapabilityOutcome, FeedKind, KratosError, Result, ToastLevel};
+use kratos_core::sense::pause::{Notice, Urgency};
+use kratos_core::{CapabilityOutcome, FeedKind, KratosError, Result};
 use kratos_memory::RoutineStore;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -94,6 +95,16 @@ pub struct ProactiveHub {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// How long an alert may wait for a natural break.
+fn urgency(alert: &Alert) -> Urgency {
+    match alert.kind {
+        _ if alert.critical => Urgency::Critical,
+        AlertKind::Meeting | AlertKind::Routine | AlertKind::Process => Urgency::High,
+        AlertKind::Battery | AlertKind::Network | AlertKind::Thermal => Urgency::Normal,
+        AlertKind::Disk | AlertKind::Headset | AlertKind::Heartbeat => Urgency::Low,
+    }
 }
 
 fn mem_err(e: kratos_memory::MemoryError) -> KratosError {
@@ -181,6 +192,12 @@ impl ProactiveHub {
         let s = Arc::new(RoutineStore::open(&self.db).map_err(mem_err)?);
         *slot = Some(s.clone());
         Ok(s)
+    }
+
+    /// Routines that ran since `since` (unix seconds), and whether each worked.
+    pub(crate) fn runs_since(&self, since: i64) -> Vec<(String, bool)> {
+        let Ok(rows) = self.store().and_then(|s| s.list().map_err(mem_err)) else { return Vec::new() };
+        rows.into_iter().filter(|r| r.last_run.is_some_and(|t| t >= since)).map(|r| (r.name, r.last_status == "ok")).collect()
     }
 
     /// Use an explicit store (tests, alternative paths).
@@ -469,6 +486,18 @@ impl ProactiveHub {
         Moment { minute_of_day: now.hour() * 60 + now.minute(), dnd: self.dnd(), busy_screen }
     }
 
+    /// The silence rules alone: may KRATOS speak unprompted right now?
+    pub fn may_speak(&self, e: &CapabilityEngine) -> bool {
+        let moment = self.moment(e);
+        lock(&self.policy).may_speak(moment)
+    }
+
+    /// May KRATOS make a sound now, whatever the spoken-alerts switch says?
+    pub fn may_sound(&self, e: &CapabilityEngine) -> bool {
+        let moment = self.moment(e);
+        lock(&self.policy).may_sound(moment)
+    }
+
     /// Deliver one alert through the policy. Returns how it went out.
     pub fn alert(&self, e: &CapabilityEngine, alert: Alert, user_asked: bool) -> Delivery {
         let moment = self.moment(e);
@@ -478,14 +507,10 @@ impl ProactiveHub {
                 tracing::debug!(key = %alert.key, why, "alert suppressed");
             }
             Delivery::Toast | Delivery::Speak => {
-                let level = if alert.critical { ToastLevel::Critical } else { ToastLevel::Warning };
-                e.ctx.bus.toast(level, alert.text.clone());
+                // The history entry is immediate; the toast and the voice wait for a break.
                 e.ctx.bus.feed(FeedKind::Proactive, alert.kind.label(), alert.text.clone(), Some(!alert.critical), None);
-                if delivery == Delivery::Speak {
-                    if let Err(err) = e.say(&alert.text) {
-                        tracing::debug!("alert speech failed: {err}");
-                    }
-                }
+                let notice = Notice { urgency: urgency(&alert), speak: delivery == Delivery::Speak, text: alert.text };
+                e.sense.notify(e, notice);
             }
         }
         delivery
@@ -730,12 +755,13 @@ pub fn macro_routines(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
 
 /// `proactive` operations handled here.
 pub fn is_alert_op(a: &Args) -> bool {
-    matches!(a.op("briefing").as_str(), "alerts" | "alert" | "dnd" | "do_not_disturb" | "quiet" | "watch" | "heartbeat" | "status")
+    matches!(a.op("briefing").as_str(), "alerts" | "alert" | "dnd" | "do_not_disturb" | "quiet" | "watch" | "heartbeat" | "status" | "away")
 }
 
 pub fn proactive_op(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     let hub = &e.proactive;
     match a.op("alerts").as_str() {
+        "away" => outcome(e.sense.away_answer(), json!({})),
         "alerts" | "status" => {
             let cfg = hub.proactive_config();
             let on: Vec<&str> = AlertKind::ALL.iter().filter(|k| cfg.alert_enabled(**k)).map(|k| k.id()).collect();

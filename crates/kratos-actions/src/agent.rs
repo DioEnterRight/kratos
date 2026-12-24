@@ -22,6 +22,7 @@ use crate::engine::CapabilityEngine;
 use crate::host::truncate;
 use crate::intent::{self, Intent, IntentContext};
 use kratos_core::presence::{Outcome, StepState};
+use kratos_core::task::{ActiveTask, TaskStatus};
 use kratos_core::{AssistantMode, CapabilityOutcome, ConfirmView, EventBus, FeedKind, KratosEvent, SafetyMode, Speaker, ToastLevel};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -37,6 +38,8 @@ pub enum Source {
     Cli,
     Relay,
     Mcp,
+    /// A paired phone's request (remote: it can stop, never resume or approve).
+    Phone,
     /// A routine's directive step (never a local keyboard).
     Routine,
 }
@@ -55,6 +58,7 @@ impl Source {
             Source::Cli => Origin::Cli,
             Source::Relay => Origin::Relay,
             Source::Mcp => Origin::Mcp,
+            Source::Phone => Origin::Phone,
             Source::Routine => Origin::Routine,
         }
     }
@@ -81,10 +85,39 @@ const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing.
 another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
 other route, say plainly what is blocking you.)";
 
+/// The task a directive is working on, and whether it reached the store.
+struct Job {
+    task: ActiveTask,
+    stored: bool,
+}
+
+impl Job {
+    fn store(&mut self, engine: &CapabilityEngine) {
+        self.stored = true;
+        crate::taskstore::save(engine, Some(&self.task));
+    }
+}
+
 /// Byte budget for one tool result's `data` sent back to the model.
 const TOOL_DATA_BUDGET: usize = 3000;
 /// Byte budget for a `ui_snapshot` result (numbered element lines).
 const UI_SNAPSHOT_BUDGET: usize = 9000;
+
+/// Names the phone whose turn is running, until it ends.
+struct Owner<'a>(&'a Mutex<Option<String>>);
+
+impl<'a> Owner<'a> {
+    fn claim(slot: &'a Mutex<Option<String>>, id: &str) -> Self {
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.to_string());
+        Self(slot)
+    }
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
 
 pub struct Agent {
     pub engine: Arc<CapabilityEngine>,
@@ -96,6 +129,10 @@ pub struct Agent {
     /// A Cerebro `remember` ran during the current directive.
     remembered: AtomicBool,
     turn: Mutex<()>,
+    /// The paired phone whose turn holds the lock, so removing it can stop it.
+    turn_phone: Mutex<Option<String>>,
+    /// Stops made only to drop a phone's own turn: they spare queued requests.
+    phone_drops: AtomicU64,
     /// `[persona].style`, changeable at runtime from the SETTINGS panel.
     style: Mutex<String>,
     /// The engine's stop generation when the running turn began: a soft
@@ -425,8 +462,6 @@ pub fn speakable(text: &str) -> String {
     pieces.join(" ").trim().to_string()
 }
 
-/// Canonical identity of a tool call for duplicate detection (serde_json maps
-/// are ordered, so equal arguments serialise identically).
 /// Tell the task and the activity list how a call turned out, in words.
 /// "Checked" needs proof on screen (`data.verified`); an unproven check is
 /// "Unsure", never "Done".
@@ -455,6 +490,8 @@ fn is_success(result: &str) -> bool {
     serde_json::from_str::<Value>(result).is_ok_and(|v| v["ok"] == true && v["duplicate"] != true)
 }
 
+/// Canonical identity of a tool call for duplicate detection (serde_json maps
+/// are ordered, so equal arguments serialise identically).
 fn call_key(call: &ToolCall) -> String {
     format!("{}|{}", call.name, call.arguments)
 }
@@ -521,6 +558,8 @@ impl Agent {
             recent_actions: Mutex::new(VecDeque::with_capacity(RECENT_ACTIONS)),
             remembered: AtomicBool::new(false),
             turn: Mutex::new(()),
+            turn_phone: Mutex::new(None),
+            phone_drops: AtomicU64::new(0),
             style: Mutex::new(kratos_core::persona::normalize(&engine_style).to_string()),
             turn_stops: AtomicU64::new(0),
             live_cfg,
@@ -570,6 +609,8 @@ impl Agent {
         // A soft Stop lets go of anything KRATOS still holds down (an earlier
         // "button down", a modifier mid-chord).
         let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
+        let kept_on = self.engine.stop_pending_power();
+        let said = if kept_on { "Stopped. The PC stays on." } else { "Stopped." };
         bus.confirm(None);
         // Stop also takes down show-then-do marks and the step they wait for
         self.engine.uia.clear_shown();
@@ -578,12 +619,13 @@ impl Agent {
             bus.caption(Speaker::User, text.trim(), false);
         }
         bus.feed(FeedKind::Safety, "STOP", format!("{source:?}: turn and pending actions cancelled."), Some(true), None);
-        bus.toast(ToastLevel::Info, "Stopped.");
-        if let Ok(mut h) = self.history.lock() {
+        bus.toast(ToastLevel::Info, said);
+        // a removed phone stops without having said anything
+        if let Some(mut h) = self.history.lock().ok().filter(|_| !text.trim().is_empty()) {
             h.push(ChatMessage::user(text.trim()));
-            h.push(ChatMessage::assistant("Stopped."));
+            h.push(ChatMessage::assistant(said));
         }
-        self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started)
+        self.finish(said.to_string(), "local".into(), Vec::new(), None, false, started)
     }
 
     /// Feedback ("do it faster next time"): remembered as a preference and
@@ -1040,7 +1082,8 @@ How you work:\n\
             .into_iter()
             .filter_map(|t| match t.role.as_str() {
                 "user" => Some(ChatMessage::user(t.content)),
-                "assistant" => Some(ChatMessage::assistant(t.content)),
+                // turns stored by earlier releases can hold model reasoning: never replay it
+                "assistant" => Some(kratos_core::reasoning::clean(&t.content)).filter(|c| !c.is_empty()).map(ChatMessage::assistant),
                 _ => None,
             })
             .collect();
@@ -1055,6 +1098,7 @@ How you work:\n\
     }
 
     fn remember_turn(&self, user: &str, reply: &str) {
+        let reply = &kratos_core::reasoning::clean(reply);
         let cfg = self.engine.config();
         let max = (cfg.brain.history_turns.max(1) as usize) * 2;
         if let Ok(mut h) = self.history.lock() {
@@ -1096,7 +1140,7 @@ How you work:\n\
         started: Instant,
     ) -> AgentReply {
         let bus = &self.engine.ctx.bus;
-        let mut text = speakable(&text);
+        let mut text = speakable(&kratos_core::reasoning::clean(&text));
         if text.is_empty() {
             text = format!("Done, {}.", self.engine.address());
         }
@@ -1110,6 +1154,30 @@ How you work:\n\
 
     /// Handle one directive end to end.
     pub fn handle(&self, text: &str, source: Source) -> AgentReply {
+        self.run_turn(text, source, None)
+    }
+
+    /// [`Self::handle`] for paired phone `id`. A turn that waited behind
+    /// another one does nothing if the phone was removed meanwhile.
+    pub fn handle_phone(&self, text: &str, id: &str, still_paired: &dyn Fn() -> bool) -> AgentReply {
+        self.run_turn(text, Source::Phone, Some((id, still_paired)))
+    }
+
+    /// Stop the running turn only if phone `id` started it (it was removed).
+    pub fn stop_phone(&self, id: &str) {
+        let running = self.turn_phone.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_deref() == Some(id);
+        if running {
+            self.phone_drops.fetch_add(1, Ordering::SeqCst);
+            self.stop("", Source::Phone);
+        }
+    }
+
+    /// Stops somebody asked for, so far.
+    fn asked_stops(&self) -> u64 {
+        self.engine.guard.stop_generation().wrapping_sub(self.phone_drops.load(Ordering::SeqCst))
+    }
+
+    fn run_turn(&self, text: &str, source: Source, phone: Option<(&str, &dyn Fn() -> bool)>) -> AgentReply {
         let started = Instant::now();
         let text = text.trim();
         let ictx = self.intent_ctx();
@@ -1120,13 +1188,29 @@ How you work:\n\
         }
         // Every call this directive makes is judged by where it came from.
         let _origin = kratos_core::autopilot::enter(source.origin());
+        // A phone can stop me, never approve, resume or raise what I may do
+        // alone. Refused before it can reach a model or a pending question.
+        if source == Source::Phone && intent != Intent::Halt && (intent == Intent::Resume || intent::is_consent(text)) {
+            let reply = crate::engine::APPROVE_ON_PC.to_string();
+            return self.finish(reply, "local".into(), Vec::new(), None, false, started);
+        }
         kratos_core::latency::begin(text);
         kratos_core::latency::mark(kratos_core::latency::Stage::Intent);
+        // a request that waits behind another one dies with any Stop said meanwhile
+        let stops = self.asked_stops();
         let _turn = if matches!(intent, Intent::Halt | Intent::Resume) {
             None
         } else {
             Some(self.turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
         };
+        if _turn.is_some() && self.asked_stops() != stops {
+            return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
+        }
+        // named before the check, so a removal cannot slip between the two
+        let _owner = phone.map(|(id, _)| Owner::claim(&self.turn_phone, id));
+        if phone.is_some_and(|(_, still_paired)| !still_paired()) {
+            return self.finish("Stopped.".to_string(), "local".into(), Vec::new(), None, false, started);
+        }
         let bus = self.engine.ctx.bus.clone();
         let gate = self.engine.ctx.gate.clone();
         let address = self.engine.address();
@@ -1138,6 +1222,22 @@ How you work:\n\
         bus.caption(Speaker::User, text, false);
         bus.feed(FeedKind::Command, format!("{source:?}").to_uppercase(), truncate(text, 200), None, None);
         bus.task_begin(text);
+
+        // the unfinished task: "carry on" picks it up, "forget the task" drops it
+        let mut job = Job { task: ActiveTask::new(text), stored: false };
+        let mut carry_on = None;
+        if kratos_core::task::is_drop_request(text) && crate::taskstore::load(&self.engine).is_some() {
+            crate::taskstore::save(&self.engine, None);
+            return self.finish("Dropped it.".into(), "local".into(), Vec::new(), None, false, started);
+        }
+        if kratos_core::task::is_resume_request(text) {
+            if let Some(mut task) = crate::taskstore::load(&self.engine) {
+                carry_on =
+                    Some(format!("Carry on this unfinished task. Do what is left; do not repeat what is already done.\n{}", task.recap()));
+                task.status = TaskStatus::Running;
+                job = Job { task, stored: true };
+            }
+        }
 
         match &intent {
             Intent::Halt => {
@@ -1191,7 +1291,10 @@ How you work:\n\
             intent
         };
         // Reflex: unambiguous direct commands run without a model round-trip.
-        let reply = if intent::is_reflex(&intent) {
+        let reply = if carry_on.is_some() {
+            // the two words say nothing: the model gets the whole task
+            self.reason(carry_on.as_deref().unwrap_or(text), &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
+        } else if intent::is_reflex(&intent) {
             match intent {
                 Intent::Reply(t) => t,
                 Intent::Feedback => self.take_feedback(text),
@@ -1212,7 +1315,7 @@ How you work:\n\
                         // The direct attempt failed: let the model take over
                         // with the failure in context (it will not repeat it).
                         bus.mode(AssistantMode::Thinking);
-                        self.reason(text, epoch, &mut actions, &mut pending, &mut provider, Some((call, result)))
+                        self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, Some((call, result)))
                     } else {
                         self.phrase(&out)
                     }
@@ -1220,7 +1323,7 @@ How you work:\n\
                 _ => String::new(),
             }
         } else {
-            self.reason(text, epoch, &mut actions, &mut pending, &mut provider, None)
+            self.reason(text, &mut job, epoch, &mut actions, &mut pending, &mut provider, None)
         };
 
         let halted = gate.mode() == SafetyMode::Stopped;
@@ -1231,7 +1334,19 @@ How you work:\n\
             reply
         };
         gate.end_run();
-        let reply = speakable(&reply);
+        if job.stored {
+            if halted || self.soft_stopped() {
+                crate::taskstore::save(&self.engine, None);
+            } else {
+                if job.task.status == TaskStatus::Running && reply.starts_with("Paused") {
+                    job.task.status = TaskStatus::Stuck;
+                }
+                let unfinished = job.task.status != TaskStatus::Running;
+                crate::taskstore::save(&self.engine, unfinished.then_some(&job.task));
+            }
+        }
+        // before `speakable`: it strips the markdown the heading is recognised by
+        let reply = speakable(&kratos_core::reasoning::clean(&reply));
         let reply = if reply.is_empty() { Self::fallback_summary(&actions, &address) } else { reply };
         self.remember_turn(text, &reply);
         // a task waiting for the owner's OK stays open until the confirmed action runs
@@ -1260,6 +1375,7 @@ How you work:\n\
     fn reason(
         &self,
         text: &str,
+        job: &mut Job,
         epoch: u64,
         actions: &mut Vec<Value>,
         pending: &mut Option<ConfirmView>,
@@ -1308,10 +1424,11 @@ How you work:\n\
             if !gate.run_allowed(epoch) {
                 return self.fenced_text(&address, last_text);
             }
-            let reply = match self.brain.chat(&messages, &tools) {
+            let mut reply = match self.brain.chat(&messages, &tools) {
                 Ok(r) => r,
                 Err(err) => {
                     bus.feed(FeedKind::Error, "Brain", truncate(&err.to_string(), 200), Some(false), None);
+                    job.task.status = TaskStatus::Stuck;
                     if !actions.is_empty() {
                         return format!(
                             "{} My reasoning core dropped out before I could finish, {address}.",
@@ -1323,6 +1440,10 @@ How you work:\n\
             };
             *provider = reply.provider.clone();
             bus.emit(KratosEvent::Brain { label: reply.provider.clone() });
+            // reasoning is cut before anything else sees the text (the raw parts keep their signatures)
+            let had_text = !reply.text.trim().is_empty();
+            reply.text = kratos_core::reasoning::clean(&reply.text);
+            let only_thought = had_text && reply.text.is_empty();
             if !reply.text.is_empty() {
                 last_text = reply.text.clone();
             }
@@ -1340,7 +1461,8 @@ How you work:\n\
                     continue;
                 }
                 // never "done" when nothing ran and the model only announces or says nothing
-                let empty_handed = actions.is_empty() && nudges >= 2 && kratos_core::announce::promises_action(&reply.text);
+                let empty_handed =
+                    actions.is_empty() && (only_thought || nudges >= 2 && kratos_core::announce::promises_action(&reply.text));
                 if empty_handed {
                     return format!("I could not get that done, {address}: nothing ran.");
                 }
@@ -1357,9 +1479,20 @@ How you work:\n\
                 ..Default::default()
             });
             bus.mode(AssistantMode::Executing);
+            // on disk before anything runs: a crash mid-step is still known about
+            job.store(&self.engine);
             let mark = messages.len();
+            let done = actions.len();
             let needs_confirmation = self.run_round(&reply.tool_calls, epoch, &mut executed, &mut messages, actions);
+            for action in &actions[done..] {
+                // the capability says more than the word "capability"
+                let did = action["arguments"]["id"].as_str().or_else(|| action["tool"].as_str()).unwrap_or("");
+                let what = format!("{did}: {}", action["summary"].as_str().unwrap_or(""));
+                job.task.record(&what, action["ok"] == true);
+            }
+            job.store(&self.engine);
             if let Some(out) = needs_confirmation {
+                job.task.status = TaskStatus::Waiting;
                 *pending = serde_json::from_value(out.data.clone()).ok();
                 return self.phrase(&out);
             }
@@ -1369,6 +1502,7 @@ How you work:\n\
             {
                 let question = truncate(question.trim(), 160);
                 if !question.is_empty() {
+                    job.task.status = TaskStatus::Waiting;
                     return question;
                 }
             }
@@ -1398,6 +1532,7 @@ How you work:\n\
             }
             bus.mode(AssistantMode::Thinking);
         }
+        job.task.status = TaskStatus::Stuck;
         self.wrap_up(&mut messages, &tools, epoch, actions, provider, last_text, stuck)
     }
 
@@ -1494,9 +1629,10 @@ How you work:\n\
                 "(KRATOS system note: {why}. Do not call any more tools. In one or two spoken sentences, tell {address} plainly what was done and what is left.)"
             )));
             if let Ok(reply) = self.brain.chat(messages, tools) {
-                if !reply.text.trim().is_empty() {
+                let said = kratos_core::reasoning::clean(&reply.text);
+                if !said.is_empty() {
                     *provider = reply.provider;
-                    return reply.text;
+                    return said;
                 }
             }
         }

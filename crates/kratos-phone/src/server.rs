@@ -2,13 +2,14 @@
 //! nobody without a key gets past, and one task per connected phone.
 
 use crate::crypto::{b64, random, unb64, Ephemeral, FrameKey, Hellos, Secret};
-use crate::message::{EventKind, PcHandshake, PcMessage, PhoneHandshake, PhoneMessage, State};
-use crate::pairing::{new_id, pairing_link, Offer, Pairing};
+use crate::gate::{Gate, Rules, Wire};
+use crate::message::{EventKind, Key, PcHandshake, PcMessage, PhoneHandshake, PhoneMessage, State};
+use crate::pairing::{allowed_host, link_hosts, new_id, pairing_link, Offer, Pairing, PAIRING_TTL};
 use crate::store::{clean_name, Device, DeviceBook};
 use base64::Engine as _;
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,11 +17,11 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::time::{sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
@@ -28,10 +29,16 @@ const VERSION: u32 = 1;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 /// Text that still fits a frame after JSON escaping.
 const MAX_TEXT: usize = 512 * 1024;
-const MAX_ASK: usize = 8000;
-/// Handshake frames are small; anything longer is not a phone.
+/// Characters in one `ask`.
+const MAX_ASK: usize = 4000;
+/// Device and pairing ids.
+const MAX_ID: usize = 64;
+/// Every frame before authentication is at most this long.
 const MAX_HELLO: usize = 2048;
-/// Requests one phone may have running (cancel and hard stop are not counted).
+/// Said when the PC keeps its clipboard to itself.
+const CLIPBOARD_OFF: &str = "Phones may not use this clipboard. Allow it on the PC.";
+/// Requests one phone may have running, over all its connections (cancel,
+/// hard stop and safety words are not counted).
 const MAX_REQUESTS: usize = 4;
 
 /// Deadlines and limits. The defaults are the protocol's.
@@ -42,12 +49,17 @@ pub struct Limits {
     /// At most one state push per phone in this time.
     pub state_every: Duration,
     pub phones: usize,
-    /// Handshakes in flight, over all addresses and per address.
+    /// Handshakes in flight, over all addresses and per address. When all are
+    /// taken, the oldest one from an address with no paired phone is dropped.
     pub handshakes: usize,
     pub handshakes_per_ip: usize,
     /// Failed handshakes per address within `penalty` before it is ignored for `penalty`.
     pub failures: u32,
     pub penalty: Duration,
+    /// The longest a pairing code may live; only a test server raises it.
+    pub pairing_ttl: Duration,
+    /// Let a pairing link name this computer itself (tests).
+    pub loopback_hosts: bool,
 }
 
 impl Default for Limits {
@@ -61,6 +73,8 @@ impl Default for Limits {
             handshakes_per_ip: 3,
             failures: 8,
             penalty: Duration::from_secs(60),
+            pairing_ttl: PAIRING_TTL,
+            loopback_hosts: false,
         }
     }
 }
@@ -83,16 +97,26 @@ pub struct Shot {
 /// the network thread. There is deliberately no way to confirm an action,
 /// release a hard stop or change a setting.
 pub trait LinkHost: Send + Sync + 'static {
-    fn ask(&self, phone: &Device, text: &str) -> AskReply;
+    /// `connected` turns false once the phone has left or was removed: work
+    /// that has not started yet must then not start.
+    fn ask(&self, phone: &Device, text: &str, connected: &dyn Fn() -> bool) -> AskReply;
     fn cancel(&self, phone: &Device);
     fn hard_stop(&self, phone: &Device);
     fn state(&self) -> State;
     /// `None` when phones may not see the screen.
     fn screen(&self, phone: &Device) -> Option<Result<Shot, String>>;
-    fn clip_get(&self) -> Result<String, String>;
-    fn clip_set(&self, text: &str) -> Result<(), String>;
+    /// `None` when phones may not use the clipboard.
+    fn clip_get(&self, phone: &Device) -> Option<Result<String, String>>;
+    fn clip_set(&self, phone: &Device, text: &str) -> Option<Result<(), String>>;
     /// A phone paired, connected, left or was renamed. Must return quickly.
     fn phones_changed(&self) {}
+    /// This `ask` must never wait behind other work (a safety word).
+    fn urgent(&self, _text: &str) -> bool {
+        false
+    }
+    /// The PC removed this phone, or it disconnected (not merely reconnected),
+    /// or the link is closing: stop what it started.
+    fn gone(&self, _phone: &Device) {}
 }
 
 /// A phone's answer to a `do`.
@@ -164,11 +188,19 @@ struct Live {
     can: Option<Vec<String>>,
 }
 
-#[derive(Default)]
-struct Strikes {
-    count: u32,
-    since: Option<Instant>,
-    in_flight: usize,
+/// Work that must not queue behind a phone's requests.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Control jobs that may wait; more are dropped.
+const CONTROL_QUEUE: usize = 64;
+
+/// One job of each kind per phone may be waiting or running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Control {
+    Hi,
+    Cancel,
+    HardStop,
+    Urgent,
 }
 
 struct Shared {
@@ -178,7 +210,12 @@ struct Shared {
     limits: Limits,
     offer: Mutex<Option<Offer>>,
     live: Mutex<HashMap<String, Live>>,
-    strikes: Mutex<HashMap<IpAddr, Strikes>>,
+    gate: Mutex<Gate>,
+    /// Request slots by device id: reconnecting does not buy more.
+    slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Stop, hard stop and hello run here, on their own thread.
+    control: std_mpsc::SyncSender<Job>,
+    pending: Mutex<HashSet<(String, Control)>>,
     serial: AtomicU64,
     stop: watch::Sender<bool>,
 }
@@ -188,32 +225,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// Let an address start a handshake, or ignore it.
-    fn admit(&self, ip: IpAddr) -> bool {
+    fn admit(&self, ip: IpAddr) -> Option<(u64, oneshot::Receiver<()>)> {
         let l = &self.limits;
-        let mut all = lock(&self.strikes);
-        // an address is forgotten `penalty` after its last failure, so the map stays small
-        all.retain(|_, s| s.in_flight > 0 || s.since.is_some_and(|t| t.elapsed() < l.penalty));
-        if all.values().map(|s| s.in_flight).sum::<usize>() >= l.handshakes || (all.len() >= 512 && !all.contains_key(&ip)) {
-            return false;
-        }
-        let s = all.entry(ip).or_default();
-        if s.count >= l.failures || s.in_flight >= l.handshakes_per_ip {
-            return false;
-        }
-        s.in_flight += 1;
-        true
+        let rules = Rules { slots: l.handshakes, per_ip: l.handshakes_per_ip, failures: l.failures, penalty: l.penalty };
+        lock(&self.gate).admit(ip, rules)
     }
 
-    fn handshake_over(&self, ip: IpAddr, ok: bool) {
-        if let Some(s) = lock(&self.strikes).get_mut(&ip) {
-            s.in_flight = s.in_flight.saturating_sub(1);
-            if ok {
-                (s.count, s.since) = (0, None);
-            } else {
-                s.count += 1;
-                s.since = Some(Instant::now());
-            }
+    fn slots(&self, id: &str) -> Arc<Semaphore> {
+        lock(&self.slots).entry(id.to_string()).or_insert_with(|| Arc::new(Semaphore::new(MAX_REQUESTS))).clone()
+    }
+
+    /// Queue work that may not be dropped (stopping what a lost phone ran):
+    /// it comes from this PC or one per connection, so it cannot pile up.
+    fn must_run(&self, job: impl FnOnce() + Send + 'static) {
+        if let Err(std_mpsc::TrySendError::Full(job)) = self.control.try_send(Box::new(job)) {
+            std::thread::spawn(job);
         }
     }
 
@@ -254,7 +280,7 @@ impl Shared {
 pub struct LinkServer {
     shared: Arc<Shared>,
     addr: SocketAddr,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl LinkServer {
@@ -275,6 +301,9 @@ impl LinkServer {
             .thread_name("kratos-phone-work")
             .build()?;
         let (stop, stopped) = watch::channel(false);
+        let (control, jobs) = std_mpsc::sync_channel::<Job>(CONTROL_QUEUE);
+        // ends when the last connection has let go of the server
+        std::thread::Builder::new().name("kratos-phone-control".into()).spawn(move || jobs.into_iter().for_each(|job| job()))?;
         let shared = Arc::new(Shared {
             host,
             book,
@@ -282,7 +311,10 @@ impl LinkServer {
             limits,
             offer: Mutex::default(),
             live: Mutex::default(),
-            strikes: Mutex::default(),
+            gate: Mutex::default(),
+            slots: Mutex::default(),
+            control,
+            pending: Mutex::default(),
             serial: AtomicU64::new(1),
             stop,
         });
@@ -293,7 +325,19 @@ impl LinkServer {
             runtime.shutdown_background();
         })?;
         tracing::info!(%addr, "phone link listening");
-        Ok(Self { shared, addr, thread: Some(thread) })
+        Ok(Self { shared, addr, thread: Mutex::new(Some(thread)) })
+    }
+
+    /// Close every connection and the port, even while others still hold this
+    /// server (a `do` in flight).
+    pub fn stop(&self) {
+        let _ = self.shared.stop.send(true);
+        let thread = lock(&self.thread).take();
+        if let Some(thread) = thread {
+            // returns within a moment: the network thread never waits for a request
+            let _ = thread.join();
+            tracing::info!(addr = %self.addr, "phone link closed");
+        }
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -302,8 +346,9 @@ impl LinkServer {
 
     /// Offer a new pairing code (the previous one dies).
     pub fn begin_pairing(&self, hosts: &[String], ttl: Duration) -> Result<Pairing, String> {
-        let offer = Offer::new(ttl).map_err(|e| e.to_string())?;
-        let link = pairing_link(&offer.id, &offer.secret, self.addr.port(), hosts, &self.shared.pc_name);
+        let offer = Offer::new(ttl.min(self.shared.limits.pairing_ttl)).map_err(|e| e.to_string())?;
+        let hosts = link_hosts(hosts, self.shared.limits.loopback_hosts);
+        let link = pairing_link(&offer.id, &offer.secret, self.addr.port(), &hosts, &self.shared.pc_name);
         let shown = Pairing { id: offer.id.clone(), link, expires: offer.expires };
         *lock(&self.shared.offer) = Some(offer);
         Ok(shown)
@@ -330,9 +375,16 @@ impl LinkServer {
         Ok(self.shared.book.list()?.into_iter().map(info).collect())
     }
 
-    /// Forget a phone; a connected one is told and dropped.
+    /// Forget a phone; a connected one is told and dropped, and what it
+    /// started is stopped.
     pub fn unpair(&self, id: &str) -> Result<bool, String> {
+        let device = self.shared.book.get(id);
         let removed = self.shared.book.remove(id)?;
+        if let Some(device) = device.filter(|_| removed) {
+            lock(&self.shared.slots).remove(id);
+            let host = self.shared.host.clone();
+            self.shared.must_run(move || host.gone(&device));
+        }
         if let Some(live) = lock(&self.shared.live).remove(id) {
             // a full queue loses the notice, not the disconnect: `serve` checks its registration
             let _ = live.tx.try_send(Out::Unpaired);
@@ -388,12 +440,7 @@ impl LinkServer {
 
 impl Drop for LinkServer {
     fn drop(&mut self) {
-        let _ = self.shared.stop.send(true);
-        if let Some(thread) = self.thread.take() {
-            // returns within a moment: the network thread never waits for a request
-            let _ = thread.join();
-        }
-        tracing::info!(addr = %self.addr, "phone link closed");
+        self.stop();
     }
 }
 
@@ -406,10 +453,12 @@ async fn accept_loop(listener: std::net::TcpListener, shared: Arc<Shared>, mut s
         tokio::select! {
             _ = stop.changed() => break,
             accepted = listener.accept() => match accepted {
-                Ok((stream, peer)) if shared.admit(peer.ip()) => {
-                    tokio::spawn(connection(stream, peer.ip(), shared.clone()));
+                Ok((stream, peer)) => {
+                    // a stranger from outside this network, or no free slot: dropped here
+                    if let Some(slot) = local_peer(peer.ip()).then(|| shared.admit(peer.ip())).flatten() {
+                        tokio::spawn(connection(stream, peer.ip(), slot, shared.clone()));
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => {
                     tracing::debug!("phone link accept: {e}");
                     sleep(Duration::from_millis(250)).await;
@@ -427,7 +476,12 @@ async fn accept_loop(listener: std::net::TcpListener, shared: Arc<Shared>, mut s
     .await;
 }
 
-type Socket = WebSocketStream<TcpStream>;
+/// An address of this network (or this computer).
+fn local_peer(ip: IpAddr) -> bool {
+    allowed_host(&ip.to_canonical().to_string(), true)
+}
+
+type Socket = WebSocketStream<Wire>;
 
 /// The connection is over; the reason was sent or does not matter.
 struct Gone;
@@ -482,30 +536,32 @@ impl Session {
     }
 }
 
-async fn connection(stream: TcpStream, ip: IpAddr, shared: Arc<Shared>) {
-    match timeout(shared.limits.handshake, handshake(stream, &shared)).await {
-        Ok(Ok((session, mode, id))) => {
-            shared.handshake_over(ip, true);
-            if mode == "pair" {
-                pair(session, &id, &shared).await;
-            } else {
-                serve(session, &id, &shared).await;
-            }
-        }
-        _ => {
-            shared.handshake_over(ip, false);
-            tracing::debug!(%ip, "phone link handshake refused");
-        }
+async fn connection(stream: TcpStream, ip: IpAddr, (slot, evicted): (u64, oneshot::Receiver<()>), shared: Arc<Shared>) {
+    let done = tokio::select! {
+        done = timeout(shared.limits.handshake, handshake(stream, &shared)) => done,
+        _ = evicted => return,
+    };
+    let ok = matches!(done, Ok(Ok(_)));
+    lock(&shared.gate).done(slot, ok);
+    match done {
+        Ok(Ok((session, mode, id))) if mode == "pair" => pair(session, &id, &shared).await,
+        Ok(Ok((session, _, id))) => serve(session, &id, &shared).await,
+        _ => tracing::debug!(%ip, "phone link handshake refused"),
     }
 }
 
+/// Phones send no `Origin`; a web page always does, so no page can reach this.
 #[allow(clippy::result_large_err)] // the callback type is tungstenite's
 fn only_link(request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-    if request.uri().path() == "/link" {
+    let status = if request.headers().contains_key("origin") {
+        StatusCode::FORBIDDEN
+    } else if request.uri().path() != "/link" {
+        StatusCode::NOT_FOUND
+    } else {
         return Ok(response);
-    }
+    };
     let mut refused = ErrorResponse::new(None);
-    *refused.status_mut() = StatusCode::NOT_FOUND;
+    *refused.status_mut() = status;
     Err(refused)
 }
 
@@ -530,15 +586,21 @@ async fn refuse<T>(mut ws: Socket, code: &str) -> Result<T, Gone> {
 
 async fn handshake(stream: TcpStream, shared: &Shared) -> Result<(Session, String, String), Gone> {
     let _ = stream.set_nodelay(true);
-    let config = WebSocketConfig::default()
-        .read_buffer_size(16 * 1024)
-        .write_buffer_size(0)
-        .max_message_size(Some(MAX_FRAME))
-        .max_frame_size(Some(MAX_FRAME));
-    let mut ws = tokio_tungstenite::accept_hdr_async_with_config(stream, only_link, Some(config)).await.map_err(|_| Gone)?;
+    let config = |limit| {
+        WebSocketConfig::default()
+            .read_buffer_size(16 * 1024)
+            .write_buffer_size(0)
+            .max_message_size(Some(limit))
+            .max_frame_size(Some(limit))
+    };
+    let small = Some(config(MAX_HELLO));
+    let mut ws = tokio_tungstenite::accept_hdr_async_with_config(Wire::new(stream), only_link, small).await.map_err(|_| Gone)?;
     let PhoneHandshake::Hello { v, mode, id, epk, n } = next_text(&mut ws).await? else { return Err(Gone) };
     if v != VERSION {
         return refuse(ws, "version").await;
+    }
+    if id.len() > MAX_ID {
+        return refuse(ws, "unknown").await;
     }
     let psk = match shared.key_for(&mode, &id) {
         Ok(key) => key,
@@ -557,6 +619,10 @@ async fn handshake(stream: TcpStream, shared: &Shared) -> Result<(Session, Strin
     }
     let seal = FrameKey::new(&keys.pc_to_phone).map_err(|_| Gone)?;
     let open = FrameKey::new(&keys.phone_to_pc).map_err(|_| Gone)?;
+    // the key is proven: full-size frames from here on
+    let mut wire = ws.into_inner();
+    let early = wire.authenticated().ok_or(Gone)?;
+    let ws = WebSocketStream::from_partially_read(wire, early, Role::Server, Some(config(MAX_FRAME))).await;
     Ok((Session { ws, seal, open }, mode, id))
 }
 
@@ -588,7 +654,7 @@ async fn enroll(id: &str, name: &str, platform: &str, shared: &Arc<Shared>) -> P
     match tokio::task::spawn_blocking(move || book.add(stored)).await {
         Ok(Ok(())) => {
             tracing::info!(id = %device.id, "phone paired");
-            PcMessage::Paired { id: device.id, key: b64(&device.key.0), name: shared.pc_name.clone() }
+            PcMessage::Paired { id: device.id, key: Key(b64(&device.key.0)), name: shared.pc_name.clone() }
         }
         Ok(Err(e)) => PcMessage::error(None, "storage", e),
         Err(_) => PcMessage::error(None, "storage", "the PC could not store the phone"),
@@ -629,12 +695,13 @@ async fn serve(mut session: Session, id: &str, shared: &Arc<Shared>) {
         id: id.to_string(),
         serial,
         tx,
-        requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+        requests: shared.slots(id),
         calls: BTreeMap::new(),
         next_call: 1,
         sent: None,
         sent_at: None,
         waiting: None,
+        greeted: false,
         shared: shared.clone(),
     };
     let silence = shared.limits.silence;
@@ -678,10 +745,15 @@ async fn serve(mut session: Session, id: &str, shared: &Arc<Shared>) {
         live.get(id).is_some_and(|l| l.serial == serial) && live.remove(id).is_some()
     };
     drop(phone);
-    session.close().await;
+    // reported before the goodbye: a closing server does not wait for that
     if was_live {
+        if let Some(device) = shared.book.get(id) {
+            let host = shared.host.clone();
+            shared.must_run(move || host.gone(&device));
+        }
         shared.host.phones_changed();
     }
+    session.close().await;
 }
 
 struct Phone {
@@ -696,6 +768,8 @@ struct Phone {
     sent_at: Option<Instant>,
     /// A newer state held back by the push limit.
     waiting: Option<State>,
+    /// This connection has said hi.
+    greeted: bool,
     shared: Arc<Shared>,
 }
 
@@ -707,14 +781,37 @@ impl Phone {
 
     /// Run a host call on a worker thread; its answer goes out through the
     /// connection's own queue, so a long one never blocks a ping or a cancel.
+    /// Nothing runs for a phone that was removed meanwhile.
     fn work(&self, call: impl FnOnce(&dyn LinkHost, &Device) -> Out + Send + 'static) {
-        let Some(device) = self.shared.book.get(&self.id) else { return };
-        let (tx, host) = (self.tx.clone(), self.shared.host.clone());
+        let (tx, host, book, id) = (self.tx.clone(), self.shared.host.clone(), self.shared.book.clone(), self.id.clone());
         tokio::spawn(async move {
-            if let Ok(out) = tokio::task::spawn_blocking(move || call(host.as_ref(), &device)).await {
+            let run = tokio::task::spawn_blocking(move || book.get(&id).map(|device| call(host.as_ref(), &device)));
+            if let Ok(Some(out)) = run.await {
                 let _ = tx.send(out).await;
             }
         });
+    }
+
+    /// [`Self::work`] on the control thread, which no request can fill up.
+    /// `false` if one of this kind is already on its way.
+    fn control(&self, kind: Control, call: impl FnOnce(&dyn LinkHost, &Device) -> Out + Send + 'static) -> bool {
+        let Some(device) = self.shared.book.get(&self.id) else { return false };
+        let key = (self.id.clone(), kind);
+        if !lock(&self.shared.pending).insert(key.clone()) {
+            return false;
+        }
+        let (tx, shared, queued) = (self.tx.clone(), self.shared.clone(), key.clone());
+        let job: Job = Box::new(move || {
+            let out = call(shared.host.as_ref(), &device);
+            lock(&shared.pending).remove(&queued);
+            // never wait here: a phone that reads nothing must not delay the next stop
+            let _ = tx.try_send(out);
+        });
+        if self.shared.control.try_send(job).is_err() {
+            lock(&self.shared.pending).remove(&key);
+            return false;
+        }
+        true
     }
 
     /// [`Self::work`] for a numbered request, limited per phone.
@@ -735,8 +832,8 @@ impl Phone {
     }
 
     /// Do something, then send the state it left behind.
-    fn then_state(&self, call: impl FnOnce(&dyn LinkHost, &Device) + Send + 'static) {
-        self.work(|host, device| {
+    fn then_state(&self, kind: Control, call: impl FnOnce(&dyn LinkHost, &Device) + Send + 'static) {
+        self.control(kind, |host, device| {
             call(host, device);
             Out::State { state: host.state(), now: true }
         });
@@ -745,12 +842,15 @@ impl Phone {
     async fn take(&mut self, message: PhoneMessage, session: &mut Session) -> Result<(), Gone> {
         match message {
             PhoneMessage::Ping => session.send(&PcMessage::Pong).await,
+            // once per connection: it writes to the vault
+            PhoneMessage::Hi { .. } if self.greeted => Ok(()),
             PhoneMessage::Hi { name, platform, can, .. } => {
+                self.greeted = true;
                 if let Some(live) = lock(&self.shared.live).get_mut(&self.id).filter(|l| l.serial == self.serial) {
                     live.can = Some(can.into_iter().filter(|op| crate::PHONE_OPS.contains(&op.as_str())).collect());
                 }
                 let book = self.shared.book.clone();
-                self.then_state(move |host, device| {
+                self.then_state(Control::Hi, move |host, device| {
                     if let Err(e) = book.rename(&device.id, &clean_name(&name), &clean_platform(&platform)) {
                         tracing::warn!("phone name not stored: {e}");
                     }
@@ -759,22 +859,31 @@ impl Phone {
                 Ok(())
             }
             PhoneMessage::Cancel => {
-                self.then_state(|host, device| host.cancel(device));
+                self.then_state(Control::Cancel, |host, device| host.cancel(device));
                 Ok(())
             }
             PhoneMessage::HardStop => {
-                self.then_state(|host, device| host.hard_stop(device));
+                self.then_state(Control::HardStop, |host, device| host.hard_stop(device));
                 Ok(())
             }
             PhoneMessage::Ask { id, text } if text.chars().count() > MAX_ASK => {
                 session.send(&PcMessage::error(Some(id), "too_large", "that text is too long")).await
             }
             PhoneMessage::Ask { id, text } => {
-                self.request(id, session, move |host, device| {
-                    let AskReply { text, ok } = host.ask(device, &text);
+                let urgent = self.shared.host.urgent(&text);
+                let (shared, phone) = (self.shared.clone(), self.id.clone());
+                let answer = move |host: &dyn LinkHost, device: &Device| {
+                    let connected = || lock(&shared.live).contains_key(&phone);
+                    let AskReply { text, ok } = host.ask(device, &text, &connected);
                     PcMessage::Reply { id, text, ok }
-                })
-                .await
+                };
+                if urgent {
+                    if !self.control(Control::Urgent, move |host, device| Out::Message(answer(host, device))) {
+                        return session.send(&PcMessage::error(Some(id), "busy", "still stopping")).await;
+                    }
+                    return Ok(());
+                }
+                self.request(id, session, answer).await
             }
             PhoneMessage::Screen { id } => {
                 self.request(id, session, move |host, device| match host.screen(device) {
@@ -793,17 +902,19 @@ impl Phone {
                 session.send(&PcMessage::error(Some(id), "too_large", "that text is too long")).await
             }
             PhoneMessage::ClipSet { id, text } => {
-                self.request(id, session, move |host, _| match host.clip_set(&text) {
-                    Ok(()) => PcMessage::Ok { id },
-                    Err(e) => PcMessage::error(Some(id), "failed", e),
+                self.request(id, session, move |host, device| match host.clip_set(device, &text) {
+                    None => PcMessage::error(Some(id), "clipboard_off", CLIPBOARD_OFF),
+                    Some(Ok(())) => PcMessage::Ok { id },
+                    Some(Err(e)) => PcMessage::error(Some(id), "failed", e),
                 })
                 .await
             }
             PhoneMessage::ClipGet { id } => {
-                self.request(id, session, move |host, _| match host.clip_get() {
-                    Ok(text) if text.len() > MAX_TEXT => PcMessage::error(Some(id), "too_large", "the PC clipboard is too large"),
-                    Ok(text) => PcMessage::Clip { id, text },
-                    Err(e) => PcMessage::error(Some(id), "failed", e),
+                self.request(id, session, move |host, device| match host.clip_get(device) {
+                    None => PcMessage::error(Some(id), "clipboard_off", CLIPBOARD_OFF),
+                    Some(Ok(text)) if text.len() > MAX_TEXT => PcMessage::error(Some(id), "too_large", "the PC clipboard is too large"),
+                    Some(Ok(text)) => PcMessage::Clip { id, text },
+                    Some(Err(e)) => PcMessage::error(Some(id), "failed", e),
                 })
                 .await
             }
@@ -856,5 +967,22 @@ impl Phone {
         self.sent_at = Some(Instant::now());
         self.sent = Some(state.clone());
         session.send(&PcMessage::State(state)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_network_may_connect() {
+        for ok in
+            ["127.0.0.1", "192.168.1.7", "10.1.2.3", "172.20.0.1", "169.254.1.1", "100.100.1.1", "fd00::2", "fe80::2", "::ffff:192.168.1.7"]
+        {
+            assert!(local_peer(ok.parse().unwrap()), "{ok}");
+        }
+        for no in ["8.8.8.8", "100.200.0.1", "172.32.0.1", "2001:4860::8888", "::ffff:8.8.8.8"] {
+            assert!(!local_peer(no.parse().unwrap()), "{no}");
+        }
     }
 }

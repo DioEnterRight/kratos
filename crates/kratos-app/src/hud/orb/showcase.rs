@@ -158,31 +158,60 @@ fn texture(gpu: &Gpu, w: u32, h: u32) -> wgpu::Texture {
     })
 }
 
+/// The orb colours the core is reviewed in.
+const ACCENTS: [(&str, [f32; 3]); 3] = [("violet", [0.651, 0.42, 1.0]), ("cyan", [0.2, 0.83, 1.0]), ("red", RED)];
+
+/// Running, waiting and failed tasks, the newest running one `progress` done.
+fn fixture_tasks(progress: Option<f32>) -> OrbitTasks {
+    let mut tasks = OrbitTasks::EMPTY;
+    for (id, phase, progress) in [
+        (1, TaskPhase::Failed, Some(0.3)),
+        (2, TaskPhase::NeedsYou, Some(0.5)),
+        (3, TaskPhase::Running, None),
+        (4, TaskPhase::Running, progress),
+    ] {
+        tasks.push(OrbitTask { id, progress, activity: 0.5, phase });
+    }
+    tasks
+}
+
 fn core_shots(gpu: &Gpu, labels: &Labels, dir: &Path) {
-    let mut tiles = Vec::new();
-    for (mode, name) in sim::MODES.iter().enumerate() {
-        let mut hud = Hud::new(gpu, 1600, 900);
-        let mut s = Sim::new(mode);
-        hud.run(gpu, &mut s, 100);
-        let img = hud.grab(gpu);
-        img.save(&dir.join(format!("core/{name}.png")));
-        tiles.push(((*name).to_string(), hud.core_crop(&img)));
+    for (accent, color) in ACCENTS {
+        let shot = |mode: usize, reduced: bool, tasks: OrbitTasks, w: u32, h: u32| {
+            let mut hud = Hud::new(gpu, w, h);
+            let mut s = Sim::new(mode);
+            (s.color, s.reduced, s.tasks) = (color, reduced, tasks);
+            hud.run(gpu, &mut s, 110);
+            let img = hud.grab(gpu);
+            let crop = hud.core_crop(&img);
+            (img, crop)
+        };
+        let mut tiles = Vec::new();
+        for (mode, name) in sim::MODES.iter().enumerate() {
+            let tasks = if mode == OrbInput::EXECUTING { fixture_tasks(Some(0.65)) } else { OrbitTasks::EMPTY };
+            let (img, crop) = shot(mode, false, tasks, 1600, 900);
+            img.save(&dir.join(format!("core/{accent}-{name}.png")));
+            tiles.push(((*name).to_string(), crop));
+        }
+        let mut one = OrbitTasks::EMPTY;
+        one.push(OrbitTask { id: 9, progress: None, activity: 0.5, phase: TaskPhase::Running });
+        tiles.push(("working · length unknown".into(), shot(OrbInput::EXECUTING, false, one, 1600, 900).1));
+        tiles.push(("idle · tasks in orbit".into(), shot(OrbInput::IDLE, false, fixture_tasks(Some(0.3)), 1600, 900).1));
+        sheet(labels, &tiles, 4).save(&dir.join(format!("core/sheet-{accent}.png")));
     }
-    for (mode, name) in [(OrbInput::IDLE, "idle"), (OrbInput::SPEAKING, "speaking")] {
-        let mut hud = Hud::new(gpu, 1600, 900);
-        let mut s = Sim::new(mode);
-        s.reduced = true;
-        hud.run(gpu, &mut s, 40);
-        let img = hud.grab(gpu);
-        tiles.push((format!("{name} · reduced motion"), hud.core_crop(&img)));
-    }
-    sheet(labels, &tiles, 4).save(&dir.join("core/sheet.png"));
     for (w, h) in [(1280, 720), (2560, 1440)] {
         let mut hud = Hud::new(gpu, w, h);
         let mut s = Sim::new(OrbInput::IDLE);
+        s.color = ACCENTS[0].1;
         hud.run(gpu, &mut s, 60);
         hud.grab(gpu).save(&dir.join(format!("core/idle-{w}x{h}.png")));
     }
+    let mut hud = Hud::new(gpu, 1600, 900);
+    let mut s = Sim::new(OrbInput::SPEAKING);
+    s.reduced = true;
+    hud.run(gpu, &mut s, 40);
+    let img = hud.grab(gpu);
+    hud.core_crop(&img).save(&dir.join("core/reduced-speaking.png"));
 }
 
 /// 8 frames, 100 ms apart, across each mode change.
@@ -508,9 +537,10 @@ fn guide_shots(labels: &Labels, dir: &Path) {
     let monitors = [Monitor { rect: [0, 0, 420, 240], scale: 1.0 }];
     let ev = PointerEvent { seq: 1, at: [300, 80], kind: PointerKind::Click, label: "click Search".into() };
     ghost.push(&ev, Some([50, 190]));
+    ghost.set_aim(Aim { rect: Some([270, 68, 330, 92]), identified: true });
     let mut strip = Vec::new();
     let mut frame = 0;
-    for stop in [1u32, 4, 7, 10, 22, 27, 140, 205] {
+    for stop in [1u32, 5, 9, 14, 17, 21, 210, 228] {
         while frame < stop {
             ghost.step(DT);
             frame += 1;

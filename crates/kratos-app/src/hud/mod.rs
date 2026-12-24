@@ -419,40 +419,38 @@ impl App {
         attrs
     }
 
-    /// Drops everything built on a lost GPU device and opens it again.
+    /// Rebuilds the renderers after a lost GPU device on the window that is
+    /// already open, so it is never shown, moved or focused again.
     fn recover_gpu(&mut self, event_loop: &ActiveEventLoop) {
         if !self.recovery.due(gpu::lost_devices(), Instant::now()) {
             return;
         }
-        if let Some(gfx) = &self.gfx {
-            self.recovery.placement = Some(gpu::Placement {
-                visible: self.hud_visible,
-                minimized: self.minimized || gfx.window.is_minimized() == Some(true),
-                rect: gpu::restored_rect(&gfx.window),
-            });
-        }
-        (self.orb, self.gfx) = (None, None);
-        let opened = self.open_window(event_loop, self.recovery.placement);
-        if let Err(err) = &opened {
-            tracing::warn!("the GPU is not back yet: {err:#}");
-        }
-        self.recovery.done(opened.is_ok(), Instant::now());
+        let open = self.gfx.take().map(|gfx| (gfx.window.clone(), gfx.transparent));
+        // everything on the lost device is gone before a new surface is made
+        self.orb = None;
+        let rebuilt = match self.recovery.window(open) {
+            Some((window, transparent)) => match Gfx::new(window, transparent, self.config.orb.particles) {
+                // an adapter that lost alpha still draws: an opaque HUD beats a dead one
+                Ok(gfx) => {
+                    self.attach(event_loop, gfx);
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!("the GPU is not back yet: {err:#}");
+                    false
+                }
+            },
+            None => true,
+        };
+        self.recovery.done(rebuilt, Instant::now());
     }
 
-    /// `reopen`: rebuilding after a lost device, where the window was.
-    fn open_window(&mut self, event_loop: &ActiveEventLoop, reopen: Option<gpu::Placement>) -> anyhow::Result<()> {
+    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
         let particles = self.config.orb.particles;
         let want = self.config.hud.transparent;
         let create = |app: &App, transparent: bool| -> anyhow::Result<Gfx> {
-            let mut attrs = app.window_attributes(event_loop, transparent);
-            if let Some(p) = reopen {
-                attrs = attrs.with_active(false);
-                if let Some([x, y, w, h]) = p.rect {
-                    let size = winit::dpi::PhysicalSize::new(w.unsigned_abs(), h.unsigned_abs());
-                    attrs = attrs.with_position(PhysicalPosition::new(x, y)).with_inner_size(size);
-                }
-            }
-            let window = Arc::new(event_loop.create_window(attrs).context("cannot open the HUD window")?);
+            let window =
+                Arc::new(event_loop.create_window(app.window_attributes(event_loop, transparent)).context("cannot open the HUD window")?);
             Gfx::new(window, transparent, particles)
         };
         let gfx = if want {
@@ -479,15 +477,19 @@ impl App {
         window.set_ime_allowed(true);
         let size = window.inner_size();
         self.layout = Layout::compute(size.width.max(1) as f32, size.height.max(1) as f32, window.scale_factor() as f32);
-        let show = gpu::show_plan(self.start_minimized, reopen);
-        if show.show {
-            window.set_visible(true);
-            if show.minimize {
-                window.set_minimized(true);
-            } else if show.focus {
-                window.focus_window();
-            }
+        window.set_visible(true);
+        if self.start_minimized {
+            window.set_minimized(true);
+        } else {
+            window.focus_window();
         }
+        self.attach(event_loop, gfx);
+        Ok(())
+    }
+
+    /// Builds what draws beside the HUD window (orb, cursors) and adopts `gfx`.
+    fn attach(&mut self, event_loop: &ActiveEventLoop, gfx: Gfx) {
+        let window = gfx.window.clone();
         // the particle orb overlay shares the HUD's GPU device
         if self.config.orb.enabled && self.config.orb.show != "never" {
             let settings = OrbSettings::from_config(&self.config);
@@ -507,7 +509,6 @@ impl App {
         self.cursors_dirty = true;
         self.refresh_cursors(event_loop);
         window.request_redraw();
-        Ok(())
     }
 
     /// Opens or closes the ghost cursor to match the saved `[hud] agent_cursor`
@@ -1277,7 +1278,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.gfx.is_some() {
             return;
         }
-        if let Err(err) = self.open_window(event_loop, None) {
+        if let Err(err) = self.open_window(event_loop) {
             self.failure = Some(err);
             event_loop.exit();
         }

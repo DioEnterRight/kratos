@@ -1245,7 +1245,7 @@ impl HudState {
             }
             KratosEvent::VoiceLockDenied => self.settings.enroll.denied(self.now),
             // the window shell plays the wake sequence (hud/wakefx); nothing to mirror here
-            KratosEvent::Wake { .. } => {}
+            KratosEvent::Wake { .. } | KratosEvent::Sense { .. } => {}
             KratosEvent::Memory { view } => {
                 if self.settings.memory.apply(*view) {
                     self.unlock();
@@ -1253,6 +1253,8 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
+            // drawn once the PHONE sheet lands
+            KratosEvent::Phone { .. } => {}
             KratosEvent::Routines { view } => {
                 if self.settings.routines.apply(*view) {
                     if !self.settings.open {

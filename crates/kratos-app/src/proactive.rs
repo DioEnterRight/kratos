@@ -252,6 +252,8 @@ pub fn run(rt: Arc<KratosRuntime>) {
         Err(e) => tracing::info!("platform triggers unavailable: {e}"),
     }
     install_directive_runner(&rt);
+    // from here on this loop releases held notices at natural breaks
+    engine.sense.set_gating(true);
     if engine.snapshot().uptime_secs < LOGIN_WINDOW_SECS {
         let _ = tx.send(SystemEvent::Startup);
     }
@@ -270,6 +272,8 @@ pub fn run(rt: Arc<KratosRuntime>) {
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(event) => {
+                engine.sense.observe_event(&event);
+                engine.sense.observe_presence(&engine, &event);
                 engine.proactive.observe_event(&engine, &event);
                 for fire in engine.proactive.fires_for(&event) {
                     run_fire(&engine, fire);
@@ -281,6 +285,7 @@ pub fn run(rt: Arc<KratosRuntime>) {
         if rt.wait_stop(Duration::ZERO) {
             break;
         }
+        engine.sense.pump(&engine, rt.voice_busy());
         let now = Instant::now();
         if clock.due(now) {
             for fire in engine.proactive.due() {
@@ -331,4 +336,5 @@ pub fn run(rt: Arc<KratosRuntime>) {
             }
         }
     }
+    engine.sense.set_gating(false);
 }

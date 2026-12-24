@@ -49,6 +49,16 @@ pub const SETTABLE: &[&str] = &[
     "ptt_hotkey",
     "agent_cursor",
     "patience_ms",
+    // [sense]
+    "natural_pause",
+    "sounds",
+    "sound_volume",
+    "etas",
+    "habit_offers",
+    "away_card",
+    "away_after_mins",
+    "clipboard_guard",
+    "throw_window",
 ];
 
 /// Orb colour names → `#RRGGBB` (the panel's swatches plus everyday names).
@@ -94,6 +104,8 @@ fn canonical(key: &str) -> String {
         "hotkey" | "push_to_talk_hotkey" => "ptt_hotkey".into(),
         "onecore_voice" | "windows_voice" => "tts_voice".into(),
         "ghost_cursor" | "cursor" => "agent_cursor".into(),
+        "sound" | "cues" => "sounds".into(),
+        "volume_of_sounds" | "cue_volume" => "sound_volume".into(),
         _ => k,
     }
 }
@@ -199,7 +211,7 @@ impl CapabilityEngine {
     }
 
     /// Edit kratos.toml through the app (serialized, hot reload) or directly.
-    fn edit_config(&self, edit: &dyn Fn(Option<&str>) -> std::result::Result<String, String>) -> Result<bool> {
+    pub(crate) fn edit_config(&self, edit: &dyn Fn(Option<&str>) -> std::result::Result<String, String>) -> Result<bool> {
         if let Some(port) = self.settings_port() {
             port.edit_config(edit).map_err(KratosError::Denied)?;
             return Ok(true);
@@ -228,6 +240,9 @@ impl CapabilityEngine {
         };
         let result = match op.as_str() {
             "get" | "list" | "show" | "read" => self.settings_get(),
+            "set" | "change" | "update" | "toggle" if !confirmed && autopilot::current() == Origin::Phone => {
+                Err(KratosError::Denied("a phone cannot change my settings; change them on this PC".into()))
+            }
             "set" | "change" | "update" | "toggle" => self.settings_set(&a, confirmed),
             other => Err(KratosError::Denied(format!("kratos_settings has no operation `{other}`; operations: get | set {{key, value}}"))),
         };
@@ -264,6 +279,7 @@ impl CapabilityEngine {
             "agent_cursor": snap.agent_cursor,
             "patience_ms": snap.patience_ms,
             "voice_lock": snap.voice_lock,
+            "sense": self.sense.config(),
             "keys_set": keys,
             "settable": SETTABLE,
         });
@@ -318,6 +334,13 @@ impl CapabilityEngine {
                     }
                     data.insert(key.clone(), json!(self.mind.mode().as_str()));
                     said.push(out.summary);
+                }
+                k if kratos_core::sense::KEYS.contains(&k) => {
+                    if let Some(held) = self.sense_hold(k, value, confirmed)? {
+                        return Ok(held);
+                    }
+                    said.push(self.sense_setting(k, value)?);
+                    data.insert(key.clone(), value.clone());
                 }
                 _ if SETTABLE.contains(&key.as_str()) => panel.push((key, value.clone())),
                 _ => {
