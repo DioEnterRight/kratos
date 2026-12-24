@@ -9,7 +9,6 @@ use base64::Engine as _;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
@@ -78,13 +77,6 @@ pub fn setup_error_is_model_specific(error: &str) -> bool {
     true
 }
 
-/// A client turn that carries no content: the Live API treats any client
-/// content message as an interruption of the generation in progress, and
-/// `turnComplete: false` keeps the model from starting a new answer.
-pub fn interrupt_message() -> Value {
-    json!({ "clientContent": { "turns": [], "turnComplete": false } })
-}
-
 /// Settings for one live voice session.
 #[derive(Clone, PartialEq)]
 pub struct LiveConfig {
@@ -128,13 +120,9 @@ impl LiveConfig {
         format!("{base}?key={}", self.api_key)
     }
 
-    /// Normalise model names such as `gemini-2.5-flash` into `models/...`.
+    /// The model name as the service expects it (see [`normalize_model_name`]).
     pub fn model_path(&self) -> String {
-        if self.model.starts_with("models/") {
-            self.model.clone()
-        } else {
-            format!("models/{}", self.model)
-        }
+        normalize_model_name(&self.model)
     }
 }
 
@@ -174,7 +162,8 @@ pub fn setup_message(cfg: &LiveConfig) -> Value {
     if !cfg.tools.is_empty() {
         let mut tools = cfg.tools.clone();
         if async_tools_by_default(&cfg.model) {
-            for tool in &mut tools {
+            // a behavior the caller chose (`kratos voice probe --behavior`) stays
+            for tool in tools.iter_mut().filter(|t| t.get("behavior").is_none()) {
                 tool["behavior"] = json!("BLOCKING");
             }
         }
@@ -408,10 +397,6 @@ impl LiveSession {
         self.socket.send(Message::Text(value.to_string().into())).await.map_err(|e| format!("live voice send failed: {e}"))
     }
 
-    pub async fn send_audio(&mut self, pcm16le: &[u8], rate: u32) -> Result<(), String> {
-        self.send_json(audio_chunk_message(pcm16le, rate)).await
-    }
-
     pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send_json(text_turn_message(text)).await
     }
@@ -422,11 +407,6 @@ impl LiveSession {
 
     pub fn is_closed(&self) -> bool {
         self.closed
-    }
-
-    /// Cut the model off mid-answer (see [`interrupt_message`]).
-    pub async fn interrupt(&mut self) -> Result<(), String> {
-        self.send_json(interrupt_message()).await
     }
 
     /// Await the next server frame and decode its events. Returns an empty
@@ -508,11 +488,6 @@ impl LiveSink {
         self.send_json(tool_response_message(responses)).await
     }
 
-    /// Cut the model off mid-answer (see [`interrupt_message`]).
-    pub async fn interrupt(&mut self) -> Result<(), String> {
-        self.send_json(interrupt_message()).await
-    }
-
     pub fn is_closed(&self) -> bool {
         self.closed
     }
@@ -578,82 +553,6 @@ pub fn redact_key(message: &str, key: &str) -> String {
     }
 }
 
-/// Send one complete recorded utterance and collect the reply audio.
-///
-/// Returns `(reply_pcm16le, reply_rate, transcripts)`. Stops on turn complete,
-/// socket close, or when `max_wait` elapses.
-pub async fn run_live_turn(
-    cfg: &LiveConfig,
-    utterance_pcm16le: &[u8],
-    input_rate: u32,
-    max_wait: Duration,
-) -> Result<(Vec<u8>, u32, Vec<String>), String> {
-    let mut session = LiveSession::connect(cfg).await?;
-    let deadline = tokio::time::Instant::now() + max_wait;
-    // Wait for setupComplete before streaming, but do not fail if the server
-    // answers directly.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let events = session.next_events().await?;
-            if events.contains(&LiveEvent::Closed) {
-                return Err("live session closed before setup completed".to_string());
-            }
-            if events.contains(&LiveEvent::SetupComplete) {
-                return Ok(());
-            }
-        }
-    })
-    .await
-    .map_err(|_| "timed out waiting for live session setup".to_string())??;
-
-    let chunk_bytes = input_rate as usize / 1000 * 2 * 40; // 40 ms of PCM16
-    for chunk in utterance_pcm16le.chunks(chunk_bytes.max(320)) {
-        session.send_audio(chunk, input_rate).await?;
-    }
-    session.send_json(audio_stream_end_message()).await?;
-
-    let mut reply = Vec::new();
-    let mut reply_rate = cfg.output_rate;
-    let mut transcripts = Vec::new();
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let events = match tokio::time::timeout(remaining, session.next_events()).await {
-            Ok(Ok(events)) => events,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => break,
-        };
-        let mut done = false;
-        for event in events {
-            match event {
-                LiveEvent::Audio { pcm16le, mime } => {
-                    if let Some(m) = mime.as_deref().and_then(mime_rate) {
-                        reply_rate = m;
-                    }
-                    reply.extend_from_slice(&pcm16le);
-                }
-                LiveEvent::Transcript { who: TranscriptSource::Model, text } => transcripts.push(text),
-                LiveEvent::TurnComplete | LiveEvent::Closed => done = true,
-                LiveEvent::Interrupted => transcript_marker(&mut transcripts),
-                _ => {}
-            }
-        }
-        if done || session.is_closed() {
-            break;
-        }
-    }
-    session.close().await;
-    Ok((reply, reply_rate, transcripts))
-}
-
-fn transcript_marker(transcripts: &mut Vec<String>) {
-    if transcripts.last().map(|t| t.as_str()) != Some("[interrupted]") {
-        transcripts.push("[interrupted]".into());
-    }
-}
-
 /// How a spoken turn should be handled on this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceRoute {
@@ -691,6 +590,25 @@ pub fn choose_route(
     VoiceRoute::Unavailable { reason: "no GEMINI_API_KEY and no [voice].stt_url configured".into() }
 }
 
+/// Drop the quote, heading and bullet marks a markdown line starts with. A mark
+/// that belongs to the text stays: "-5 °C", "#1", "CPU > 90%".
+fn strip_line_marks(line: &str) -> &str {
+    let mut rest = line.trim();
+    loop {
+        let heading = rest.trim_start_matches('#');
+        let next = if heading.len() < rest.len() && (heading.is_empty() || heading.starts_with(char::is_whitespace)) {
+            heading
+        } else if let Some(after) = rest.strip_prefix(['>', '•']) {
+            after
+        } else if let Some(after) = rest.strip_prefix('-').filter(|a| a.starts_with(char::is_whitespace)) {
+            after
+        } else {
+            return rest;
+        };
+        rest = next.trim_start();
+    }
+}
+
 /// Strip markdown and code fences so speech synthesis reads naturally.
 pub fn speakable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -705,14 +623,21 @@ pub fn speakable(text: &str) -> String {
             continue;
         }
         let mut clean = String::with_capacity(trimmed.len());
-        for ch in trimmed.chars() {
+        let mut chars = trimmed.chars().peekable();
+        let mut before = ' ';
+        while let Some(ch) = chars.next() {
+            // an underscore inside a word belongs to the word
+            let in_word = before.is_alphanumeric() && chars.peek().is_some_and(|n| n.is_alphanumeric());
             match ch {
-                '*' | '`' | '#' | '_' | '>' => {}
+                '*' | '`' => {}
+                '_' if !in_word => {}
                 _ => clean.push(ch),
             }
+            before = ch;
         }
-        let clean = clean.trim().trim_start_matches(['-', '•']).trim();
-        if clean.is_empty() {
+        let clean = strip_line_marks(&clean);
+        // a line of dashes is a rule, not words
+        if clean.chars().all(|c| c == '-') {
             continue;
         }
         if !out.is_empty() {
@@ -756,6 +681,8 @@ mod tests {
         assert!(setup_message(&c)["setup"].get("systemInstruction").is_none());
         c.model = "models/already-prefixed".into();
         assert_eq!(setup_message(&c)["setup"]["model"], "models/already-prefixed");
+        c.model = "tunedModels/mine".into();
+        assert_eq!(setup_message(&c)["setup"]["model"], "tunedModels/mine");
     }
 
     #[test]
@@ -894,6 +821,16 @@ mod tests {
     }
 
     #[test]
+    fn a_behavior_the_caller_chose_is_sent() {
+        let mut cfg = LiveConfig::new("k", "models/gemini-live-1", "Charon");
+        cfg.tools = vec![json!({ "name": "a", "behavior": "NON_BLOCKING" }), json!({ "name": "b" })];
+        let setup = setup_message(&cfg);
+        let tools = &setup["setup"]["tools"][0]["functionDeclarations"];
+        assert_eq!(tools[0]["behavior"], "NON_BLOCKING");
+        assert_eq!(tools[1]["behavior"], "BLOCKING");
+    }
+
+    #[test]
     fn model_candidates_dedupe_and_prefer_last_good() {
         let c = live_model_candidates(None, "gemini-2.5-flash-native-audio-preview-12-2025");
         assert_eq!(c[0], kratos_core::config::DEFAULT_LIVE_MODEL, "a retired default is replaced: it breaks on tool calls");
@@ -938,14 +875,6 @@ mod tests {
     }
 
     #[test]
-    fn interrupt_is_an_empty_incomplete_client_turn() {
-        let msg = interrupt_message();
-        assert_eq!(msg["clientContent"]["turnComplete"], false);
-        assert!(msg["clientContent"]["turns"].as_array().is_some_and(|t| t.is_empty()));
-        assert!(msg["clientContent"].get("interrupt").is_none(), "unknown fields make the server drop the session");
-    }
-
-    #[test]
     fn keys_are_redacted_from_errors() {
         assert_eq!(redact_key("wss://x?key=abc123 failed", "abc123"), "wss://x?key=<redacted> failed");
         assert_eq!(redact_key("plain", ""), "plain");
@@ -955,5 +884,13 @@ mod tests {
     fn speakable_strips_markdown_and_code() {
         let text = "## Status\n**All systems** nominal.\n```rust\nlet x = 1;\n```\n- `cargo` check running";
         assert_eq!(speakable(text), "Status All systems nominal. cargo check running");
+        assert_eq!(speakable("> - __Done__\n---\n• _next_"), "Done next");
+    }
+
+    #[test]
+    fn speakable_keeps_signs_that_carry_meaning() {
+        for text in ["-5 °C in Shimla", "CPU > 90%", "C# and F#", "#1 priority", "open my_notes.txt"] {
+            assert_eq!(speakable(text), text);
+        }
     }
 }

@@ -50,12 +50,21 @@ pub fn whisper_transcribe(wav: Vec<u8>, url: &str, model: &str, api_key: &str) -
     }
     let resp = req.send().map_err(|e| format!("transcription request failed: {e}"))?;
     let status = resp.status();
-    let text = resp.text().unwrap_or_default();
+    let text = resp.text();
     if !status.is_success() {
+        let text = text.unwrap_or_default();
         return Err(format!("transcription returned HTTP {}: {}", status.as_u16(), text.chars().take(200).collect::<String>()));
     }
-    let v: Value = serde_json::from_str(&text).unwrap_or(Value::String(text));
-    Ok(v.get("text").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| v.as_str().unwrap_or("").to_string()).trim().to_string())
+    transcript_of(&text.map_err(|e| format!("the transcription was cut off: {e}"))?)
+}
+
+/// The transcript in a Whisper answer (`{"text": "…"}`). Anything else came from
+/// a server that did not transcribe, and must not pass for what the user said.
+fn transcript_of(body: &str) -> Result<String, String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("text").and_then(Value::as_str).map(|t| t.trim().to_string()))
+        .ok_or_else(|| format!("the transcription server sent no transcript: {}", body.chars().take(200).collect::<String>()))
 }
 
 /// OpenAI-compatible `/audio/speech` with raw PCM output (24 kHz mono s16le).
@@ -156,6 +165,29 @@ mod tests {
     fn endpoints_without_configuration_fail_fast() {
         assert!(whisper_transcribe(vec![], "", "whisper-1", "").is_err());
         assert!(openai_tts("hi", "https://api.openai.com/v1/audio/speech", "gpt-4o-mini-tts", "onyx", "").is_err());
+    }
+
+    #[test]
+    fn only_a_real_transcript_counts_as_speech() {
+        assert_eq!(transcript_of(r#"{"text":" open the door "}"#).as_deref(), Ok("open the door"));
+        assert_eq!(transcript_of(r#"{"text":""}"#).as_deref(), Ok(""), "silence is a valid answer");
+        for body in ["", r#"{"error":"model not loaded"}"#, r#"{"text":null}"#, "<html><body>Welcome</body></html>", r#""hello""#] {
+            assert!(transcript_of(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_transcription_that_breaks_off_is_a_failure() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/audio/transcriptions", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 4096]);
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{\"te");
+        });
+        assert!(whisper_transcribe(vec![0; 64], &url, "whisper-1", "").is_err());
+        server.join().unwrap();
     }
 
     #[test]

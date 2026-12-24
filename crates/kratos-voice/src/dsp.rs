@@ -1,7 +1,7 @@
 //! Pure-Rust speech DSP for the Kratos voice matrix.
 //!
 //! Everything here is deterministic and platform-neutral: biquad filters,
-//! voice presets, noise gate, automatic gain control, voice activity
+//! voice presets, the J.A.R.V.I.S. voice treatment, voice activity
 //! detection, a linear resampler and 16-bit PCM WAV encoding. The native
 //! microphone / speaker plumbing lives in [`crate::audio`]; nothing in this
 //! module touches a device.
@@ -130,55 +130,6 @@ impl VoicePreset {
     }
 }
 
-/// Chain of filters implementing one preset.
-#[derive(Debug, Clone)]
-pub struct VoiceEnhancer {
-    preset: VoicePreset,
-    high_pass: Biquad,
-    low_pass: Biquad,
-    presence: Biquad,
-    agc_gain: f32,
-    agc_target_rms: f32,
-}
-
-impl VoiceEnhancer {
-    pub fn new(sample_rate: u32, preset: VoicePreset) -> Self {
-        let sr = sample_rate.max(8_000) as f32;
-        let (hp, lp, presence) = match preset {
-            VoicePreset::Executive => (Biquad::high_pass(sr, 85.0), Biquad::low_pass(sr, 7_600.0), Biquad::peaking(sr, 3_000.0, 2.5, 0.9)),
-            VoicePreset::Tactical => (Biquad::high_pass(sr, 110.0), Biquad::low_pass(sr, 8_000.0), Biquad::peaking(sr, 2_400.0, 4.0, 1.1)),
-            VoicePreset::Warm => (Biquad::high_pass(sr, 75.0), Biquad::low_pass(sr, 5_200.0), Biquad::peaking(sr, 180.0, 1.5, 0.8)),
-            VoicePreset::Bypass => (Biquad::high_pass(sr, 10.0), Biquad::low_pass(sr, sr * 0.49), Biquad::peaking(sr, 1_000.0, 0.0, 1.0)),
-        };
-        Self { preset, high_pass: hp, low_pass: lp, presence, agc_gain: 1.0, agc_target_rms: 0.09 }
-    }
-
-    pub fn preset(&self) -> VoicePreset {
-        self.preset
-    }
-
-    /// Process one buffer in place, applying filters followed by slow AGC.
-    pub fn process(&mut self, samples: &mut [f32]) {
-        if self.preset == VoicePreset::Bypass {
-            return;
-        }
-        for s in samples.iter_mut() {
-            let y = self.low_pass.process(self.presence.process(self.high_pass.process(*s)));
-            *s = y;
-        }
-        // AGC: measure RMS, move gain toward the target, clamp to +-18 dB.
-        let rms = rms(samples) * self.agc_gain;
-        if rms > 1e-4 {
-            let desired = (self.agc_target_rms / rms).clamp(0.125, 8.0);
-            // Smooth the gain so individual syllables do not pump.
-            self.agc_gain += (desired - self.agc_gain) * 0.05;
-        }
-        for s in samples.iter_mut() {
-            *s = soft_clip(*s * self.agc_gain);
-        }
-    }
-}
-
 /// The spatial J.A.R.V.I.S. treatment for synthesized speech: tonal shaping,
 /// a short early-reflection "room", a slow chorus shimmer, a touch of
 /// harmonic sheen and a soft compressor. `amount` (0..1) scales the wet paths.
@@ -297,12 +248,20 @@ impl JarvisFx {
             let threshold = 0.125;
             if self.env > threshold {
                 let over = self.env / threshold;
-                y *= over.powf(-0.66) * 1.15;
+                // the make-up gain never lifts the signal, so there is no step at the threshold
+                y *= (over.powf(-0.66) * 1.15).min(1.0);
             }
             *s = soft_clip(y);
             self.write = (self.write + 1) % len;
         }
     }
+}
+
+/// Whether `text` ends in a title or short form whose dot does not end a sentence ("Good evening, Mr.").
+fn ends_in_abbreviation(text: &str) -> bool {
+    let word = text.split_whitespace().last().unwrap_or_default();
+    let word = word.trim_start_matches(|c: char| !c.is_alphanumeric()).trim_end_matches('.').to_lowercase();
+    matches!(word.as_str(), "mr" | "mrs" | "ms" | "mx" | "dr" | "prof" | "sr" | "jr" | "st" | "rs" | "vs" | "e.g" | "i.e")
 }
 
 /// Split text into sentences for low-latency incremental synthesis.
@@ -312,7 +271,9 @@ pub fn sentences(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     for (i, &ch) in chars.iter().enumerate() {
         cur.push(ch);
-        let end = matches!(ch, '.' | '!' | '?' | ';' | '\n') && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
+        let end = matches!(ch, '.' | '!' | '?' | ';' | '\n' | '…' | '।' | '॥')
+            && chars.get(i + 1).is_none_or(|n| n.is_whitespace())
+            && !(ch == '.' && ends_in_abbreviation(&cur));
         if end && cur.trim().len() > 1 {
             out.push(cur.trim().to_string());
             cur.clear();
@@ -444,15 +405,15 @@ impl Downsampler {
     }
 }
 
-/// Soft limiter that keeps output inside [-1, 1] without hard clipping edges.
+/// Gentle limiter: transparent below 0.8, smoothly saturating above, so DSP
+/// peaks stay inside [-1, 1] without a step that would be heard as a click.
 #[inline]
 pub fn soft_clip(x: f32) -> f32 {
-    if x > 1.0 {
-        1.0 - 0.5 / x
-    } else if x < -1.0 {
-        -1.0 - 0.5 / x
-    } else {
+    let a = x.abs();
+    if a <= 0.8 {
         x
+    } else {
+        (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh()).copysign(x)
     }
 }
 
@@ -579,7 +540,8 @@ impl VoiceActivityDetector {
         let level = to_db(rms(samples));
         // Track the floor quickly when quiet, slowly when speech is present.
         if !self.initialized {
-            self.noise_floor_db = level;
+            // the first frame may already be speech: a normal voice must still open the gate
+            self.noise_floor_db = level.min(self.start_db - self.floor_margin_db);
             self.initialized = true;
         } else if level < self.noise_floor_db {
             self.noise_floor_db += (level - self.noise_floor_db) * 0.25;
@@ -763,45 +725,6 @@ pub fn decode_wav(bytes: &[u8]) -> Result<(Vec<f32>, u32), String> {
     Ok((out, rate))
 }
 
-/// Lower-case, strip punctuation and collapse whitespace for wake-word checks.
-pub fn normalize_transcript(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut last_space = true;
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            out.extend(ch.to_lowercase());
-            last_space = false;
-        } else if !last_space {
-            out.push(' ');
-            last_space = true;
-        }
-    }
-    out.trim().to_string()
-}
-
-/// Detect the wake word and return the command that follows it, if any.
-///
-/// Accepts "kratos ...", "hey kratos ...", "ok kratos ..." and common
-/// speech-to-text spellings such as "cratos".
-pub fn extract_wake_command(transcript: &str, wake_words: &[String]) -> Option<String> {
-    let norm = normalize_transcript(transcript);
-    let mut words: Vec<String> = wake_words.iter().map(|w| normalize_transcript(w)).filter(|w| !w.is_empty()).collect();
-    // Common speech-to-text spellings of the assistant name.
-    for alias in ["kratos", "cratos"] {
-        if !words.iter().any(|w| w == alias) {
-            words.push(alias.to_string());
-        }
-    }
-    let tokens: Vec<&str> = norm.split(' ').collect();
-    for (i, tok) in tokens.iter().enumerate() {
-        if words.iter().any(|w| w == tok) {
-            let rest = tokens[i + 1..].join(" ");
-            return Some(rest);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,24 +764,6 @@ mod tests {
         let ratio = rms(&out[4_000..]) / rms(&input[4_000..]);
         let gain_db = 20.0 * ratio.log10();
         assert!((gain_db - 6.0).abs() < 1.2, "gain was {gain_db} dB");
-    }
-
-    #[test]
-    fn enhancer_preserves_signal_and_stays_bounded() {
-        let mut enh = VoiceEnhancer::new(16_000, VoicePreset::Executive);
-        let mut buf = sine(440.0, 16_000, 0.25, 0.3);
-        enh.process(&mut buf);
-        assert!(peak(&buf) <= 1.0 + 1e-4);
-        assert!(rms(&buf[2_000..]) > 0.02);
-    }
-
-    #[test]
-    fn bypass_preset_is_untouched() {
-        let mut enh = VoiceEnhancer::new(16_000, VoicePreset::Bypass);
-        let orig = vec![0.1, -0.2, 0.3, 0.0];
-        let mut buf = orig.clone();
-        enh.process(&mut buf);
-        assert_eq!(buf, orig);
     }
 
     #[test]
@@ -957,6 +862,24 @@ mod tests {
     }
 
     #[test]
+    fn vad_opens_when_the_first_frame_is_already_speech() {
+        let mut vad = VoiceActivityDetector::new();
+        let mut phase = 0.0;
+        let events: Vec<VadEvent> = (0..4).map(|_| vad.push(&voiced(320, 0.2, &mut phase))).collect();
+        assert_eq!(events[1], VadEvent::SpeechStart, "{events:?}");
+    }
+
+    #[test]
+    fn soft_clip_is_transparent_then_saturates_without_a_step() {
+        assert_eq!(soft_clip(0.5), 0.5);
+        assert!(soft_clip(3.0) <= 1.0 && soft_clip(3.0) > 0.95);
+        assert!(soft_clip(0.9) < 0.9 && soft_clip(0.9) > 0.85);
+        assert!(soft_clip(-3.0) >= -1.0);
+        let curve: Vec<f32> = (-300..=300).map(|i| soft_clip(i as f32 / 100.0)).collect();
+        assert!(curve.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 0.011), "monotonic and continuous");
+    }
+
+    #[test]
     fn vad_adapts_floor_to_constant_noise() {
         let mut vad = VoiceActivityDetector::new();
         let noise: Vec<f32> = (0..320).map(|i| if i % 2 == 0 { 0.02 } else { -0.02 }).collect();
@@ -1000,14 +923,6 @@ mod tests {
     }
 
     #[test]
-    fn wake_word_extracts_command() {
-        let wake = vec!["kratos".to_string(), "hey kratos".to_string()];
-        assert_eq!(extract_wake_command("Kratos, open the terminal.", &wake).as_deref(), Some("open the terminal"));
-        assert_eq!(extract_wake_command("hey cratos what's the weather", &wake).as_deref(), Some("what s the weather"));
-        assert_eq!(extract_wake_command("nothing here", &wake), None);
-    }
-
-    #[test]
     fn jarvis_fx_is_bounded_and_adds_a_tail() {
         let mut fx = JarvisFx::new(24_000, 0.8);
         let mut buf = vec![0.0f32; 4_800];
@@ -1029,6 +944,13 @@ mod tests {
         assert_eq!(sentences("Systems online. All green! Ready?"), vec!["Systems online.", "All green!", "Ready?"]);
         assert_eq!(sentences("Version 1.5 is live"), vec!["Version 1.5 is live"]);
         assert!(sentences("   ").is_empty());
+        assert_eq!(sentences("नमस्ते। आप कैसे हैं? सब ठीक है॥"), vec!["नमस्ते।", "आप कैसे हैं?", "सब ठीक है॥"]);
+        assert_eq!(sentences("Let me see… Done."), vec!["Let me see…", "Done."]);
+        assert_eq!(sentences("Ask Dr. Rao. Then call (Mrs. Shah)."), vec!["Ask Dr. Rao.", "Then call (Mrs. Shah)."]);
+        assert_eq!(
+            speech_chunks("Good evening, Mr. Sharma. Your schedule is clear.", 120, 240),
+            vec!["Good evening, Mr. Sharma.", "Your schedule is clear."]
+        );
     }
 
     #[test]
