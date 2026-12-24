@@ -1,6 +1,5 @@
 package app.kratos.mobile.brain
 
-import android.Manifest
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,7 +11,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioAttributes
@@ -31,13 +29,14 @@ import android.os.VibratorManager
 import android.provider.AlarmClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
+import androidx.core.app.NotificationManagerCompat
 import app.kratos.mobile.KratosApp
 import app.kratos.mobile.R
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,8 +52,8 @@ fun sensitiveClip(text: String): ClipData = ClipData.newPlainText("KRATOS", text
 }
 
 /** Everything the phone can do to itself. Used by local intents, Gemini function calls and PC `do` ops. */
-/** `speaker` answers false when it may not speak now. */
-class Device(private val ctx: Context, private val speaker: (String) -> Boolean) {
+/** `speaker` says the words and answers null, or says why it cannot. */
+class Device(private val ctx: Context, private val speaker: (String) -> String?) {
     private val main = Handler(Looper.getMainLooper())
     private var player: MediaPlayer? = null
     private var alarmVolumeBefore: Int? = null
@@ -66,7 +65,10 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
     companion object {
         const val CH_ALERTS = "kratos_alerts"
         const val CH_LINK = "kratos_link"
-        private var nid = 1000
+        private const val RING_MS = 120_000L
+        private const val DAY_S = 86_400
+        /** Alerts outlive the app, so the numbers go on where an earlier run cannot have been. */
+        private val ids = AtomicInteger((System.currentTimeMillis() / 1000).toInt())
         private const val RING_ID = 78
         private const val HELP = "Try: open WhatsApp, 5 minute timer, alarm 7 am, torch on, volume 40, battery, 12 x 7, " +
             "navigate to the station, play lofi, wifi settings, what time is it. Hinglish works too."
@@ -78,11 +80,13 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
         nm.createNotificationChannel(NotificationChannel(CH_LINK, ctx.getString(R.string.ch_link), NotificationManager.IMPORTANCE_LOW))
     }
 
-    private fun canNotify() =
-        Build.VERSION.SDK_INT < 33 || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    /** Whether an alert would show: the app may post, and its channel is not switched off. */
+    fun canNotify(): Boolean = NotificationManagerCompat.from(ctx).areNotificationsEnabled() &&
+        ctx.getSystemService(NotificationManager::class.java).getNotificationChannel(CH_ALERTS)?.importance != NotificationManager.IMPORTANCE_NONE
 
     fun notify(title: String, text: String, tap: Intent? = null): Outcome {
         if (!canNotify()) return Outcome(false, "Turn on notifications for KRATOS first.")
+        val id = ids.getAndIncrement()
         // on a locked screen only "new alert" shows: the words may be private
         val cover = NotificationCompat.Builder(ctx, CH_ALERTS)
             .setSmallIcon(R.drawable.ic_stat).setContentTitle("KRATOS").setContentText("New alert").build()
@@ -91,12 +95,15 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
             .setSmallIcon(R.drawable.ic_stat).setContentTitle(title.take(80)).setContentText(text.take(300))
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(600))).setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-        if (tap != null) b.setContentIntent(PendingIntent.getActivity(ctx, nid, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
-        ctx.getSystemService(NotificationManager::class.java).notify(nid++, b.build())
+        if (tap != null) b.setContentIntent(PendingIntent.getActivity(ctx, id, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        ctx.getSystemService(NotificationManager::class.java).notify(id, b.build())
         return Outcome(true, "Notified.")
     }
 
-    /** Starts an activity when the app is visible; otherwise offers a tap-to-open notification (Android blocks background launches). */
+    /**
+     * Starts an activity when the app is visible; otherwise offers a tap-to-open notification (Android
+     * blocks background launches). Nothing has happened then, so it is not reported as done.
+     */
     private fun launch(i: Intent, done: String, title: String, tapText: String = "Tap to continue."): Outcome {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
@@ -104,7 +111,7 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
                 ctx.startActivity(i); Outcome(true, done)
             } else {
                 val n = notify(title, tapText, i)
-                if (n.ok) Outcome(true, "$done (tap the notification)") else Outcome(false, "Open KRATOS first, or turn on its notifications.")
+                if (n.ok) Outcome(false, "Not done yet. Tap the notification on the phone to finish.", JSONObject().put("waiting", true)) else Outcome(false, "Open KRATOS first, or turn on its notifications.")
             }
         } catch (e: ActivityNotFoundException) {
             Outcome(false, "No app can do that on this phone.")
@@ -142,16 +149,14 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
 
     fun openApp(name: String): Outcome {
         val pm = ctx.packageManager
-        val q = name.trim().lowercase()
-        if (q.isEmpty()) return Outcome(false, "Which app?")
-        val flat = q.replace(" ", "")
-        val list = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
-        val match = list.map { it to it.loadLabel(pm).toString().lowercase() }
-            .filter { it.second.replace(" ", "").contains(flat) }
-            .minByOrNull { val l = it.second.replace(" ", ""); if (l == flat) 0 else if (l.startsWith(flat)) 1 else 2 }
-            ?: return Outcome(false, "I could not find an app called $name.")
-        val li = pm.getLaunchIntentForPackage(match.first.activityInfo.packageName) ?: return Outcome(false, "I could not open ${match.second}.")
-        return launch(li, "Opening ${match.second}.", "Open ${match.second}")
+        if (name.isBlank()) return Outcome(false, "Which app?")
+        val icons = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val list = pm.queryIntentActivities(icons, 0)
+        val labels = list.map { it.loadLabel(pm).toString() }
+        val i = Intents.bestApp(labels, name) ?: return Outcome(false, "I could not find an app called $name.")
+        // the icon that was matched: one package can have several
+        val icon = list[i].activityInfo
+        return launch(Intent(icons).setClassName(icon.packageName, icon.name), "Opening ${labels[i]}.", "Open ${labels[i]}")
     }
 
     fun openSettings(page: String): Outcome {
@@ -170,9 +175,10 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
 
     fun timer(seconds: Int, label: String): Outcome {
         if (seconds < 1) return Outcome(false, "Timer needs a length.")
-        val i = Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, seconds.coerceAtMost(86400))
+        val s = seconds.coerceAtMost(DAY_S)
+        val i = Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, s)
             .putExtra(AlarmClock.EXTRA_MESSAGE, label.ifBlank { "KRATOS" }).putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-        return launch(i, "Timer set: ${fmtDur(seconds)}.", "Timer")
+        return launch(i, "Timer set: ${fmtDur(s)}.", "Timer")
     }
 
     fun alarm(hour: Int, minute: Int, label: String): Outcome {
@@ -240,20 +246,20 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
         else Outcome(true, t.take(4000), JSONObject().put("text", t.take(4000)))
     }
 
-    fun say(text: String): Outcome = if (speaker(text)) Outcome(true, "Spoken.") else Outcome(false, "The phone is listening right now.")
+    fun say(text: String): Outcome = speaker(text)?.let { Outcome(false, it) } ?: Outcome(true, "Spoken.")
 
     fun ring(on: Boolean): Outcome {
         main.post {
             stopRing()
             if (on) startRing()
         }
-        return Outcome(true, if (on) "Ringing until it is stopped on the phone or from the PC." else "Ring stopped.")
+        return Outcome(true, if (on) "Ringing for two minutes, or until it is stopped." else "Ring stopped.")
     }
 
     /** Main thread only. Loud on the alarm stream, so it is heard even with the ringer on silent. */
     private fun startRing() {
         _ringing.value = true
-        main.postDelayed(autoStop, 120_000)
+        main.postDelayed(autoStop, RING_MS)
         try {
             val am = ctx.getSystemService(AudioManager::class.java)
             alarmVolumeBefore = am.getStreamVolume(AudioManager.STREAM_ALARM)
@@ -261,14 +267,8 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
             val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
             @Suppress("DEPRECATION")
             vibrator().vibrate(VibrationEffect.createWaveform(longArrayOf(0, 800, 600), 0), attrs)
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM) ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            val p = MediaPlayer()
-            player = p
-            p.setAudioAttributes(attrs)
-            p.setDataSource(ctx, uri)
-            p.isLooping = true
-            p.prepare()
-            p.start()
+            // any of the three can be set to "None": the first one that opens is played
+            player = listOf(RingtoneManager.TYPE_ALARM, RingtoneManager.TYPE_RINGTONE, RingtoneManager.TYPE_NOTIFICATION).firstNotNullOfOrNull { loop(it, attrs) }
         } catch (e: Exception) { /* best effort: the vibration may still be running */ }
         if (canNotify()) {
             val stop = PendingIntent.getBroadcast(
@@ -281,6 +281,22 @@ class Device(private val ctx: Context, private val speaker: (String) -> Boolean)
                 .setSilent(true)
                 .build()
             ctx.getSystemService(NotificationManager::class.java).notify(RING_ID, n)
+        }
+    }
+
+    /** One of the phone's own sounds, playing over and over, or null when there is none to play. */
+    private fun loop(type: Int, attrs: AudioAttributes): MediaPlayer? {
+        val p = MediaPlayer()
+        return try {
+            p.setAudioAttributes(attrs)
+            p.setDataSource(ctx, RingtoneManager.getDefaultUri(type))
+            p.isLooping = true
+            p.prepare()
+            p.start()
+            p
+        } catch (_: Exception) {
+            p.release()
+            null
         }
     }
 

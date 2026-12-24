@@ -17,7 +17,7 @@ fun String.clipTo(n: Int): String = when {
  * Text that came from another app, shared or pasted. It is something to talk about and never an
  * order, so it travels beside the person's own words and is never mixed into them.
  */
-data class Quote(val text: String) {
+data class Quote(val text: String, /** False: the source was longer than KRATOS keeps, and the rest is gone. */ val whole: Boolean = true) {
     /** The part a question is about; the rest can only be copied. */
     val used: String get() = text.clipTo(MAX_ASK)
     val cut: Boolean get() = text.length > used.length
@@ -26,7 +26,7 @@ data class Quote(val text: String) {
         /** What is asked when the person sends a quote without a question of their own. */
         const val QUESTION = "What does this say, in short?"
 
-        fun of(raw: String?): Quote? = raw?.trim()?.takeIf { it.isNotEmpty() }?.let { Quote(it.clipTo(MAX_CLIP)) }
+        fun of(raw: String?): Quote? = raw?.trim()?.takeIf { it.isNotEmpty() }?.let { Quote(it.clipTo(MAX_CLIP), it.length <= MAX_CLIP) }
 
         /**
          * One keyboard commit no person types or says in one go. The Paste command is caught where it

@@ -20,6 +20,21 @@ shot() { # name [seconds to settle]
   adb exec-out screencap -p > "$OUT/$1.png"
   if [ -z "$(adb shell pidof $PKG | tr -d '\r')" ]; then echo "process died at $1"; fail=1; fi
 }
+hidden() { # the window is secure, so Android gives no picture of it, or a black one
+  adb exec-out screencap > "$OUT/raw" 2>/dev/null
+  python3 -c '
+import struct, sys
+raw = open(sys.argv[1], "rb").read()
+if len(raw) < 16: sys.exit(0)
+w, h = struct.unpack("<II", raw[:8])
+px = raw[len(raw) - w * h * 4:]
+# the middle of the page, without the bars of the system
+page = px[h // 5 * w * 4 : h * 4 // 5 * w * 4]
+sys.exit(1 if any(page[0::4]) or any(page[1::4]) or any(page[2::4]) else 0)
+' "$OUT/raw"
+  local r=$?; rm -f "$OUT/raw"; return $r
+}
+secret() { hidden || { echo "the PC screen can be captured at $1"; fail=1; }; }
 screen() { # home|pc|settings
   adb shell am force-stop $PKG
   adb shell am start -W -n $PKG/.MainActivity --es kratos.screen "$1" >/dev/null
@@ -73,9 +88,10 @@ if [ -n "$LINK_SERVER" ] && [ -x "$LINK_SERVER" ]; then
     shot pair-confirm
     scroll_down; sleep 1
     tap "Pair"; shot pc-linked 8
-    # from here on the window is secure: these two shots must come out black
-    tap "Show the PC screen"; shot pc-screen-preview 5
-    tap "Open the PC screen full size"; shot pc-screen-full 3
+    if hidden; then echo "the check for a hidden page does not see an open one"; fail=1; fi
+    # from here on the window is secure: these two shots must come out empty or black
+    tap "Show the PC screen"; shot pc-screen-preview 5; secret pc-screen-preview
+    tap "Open the PC screen full size"; shot pc-screen-full 3; secret pc-screen-full
     adb shell input keyevent KEYCODE_BACK
     screen home; shot home-linked 6
     screen pc; sleep 4; tap "Ask your PC anything"; adb shell input text "open%schrome"; tap "Send to your PC"; shot pc-reply 6

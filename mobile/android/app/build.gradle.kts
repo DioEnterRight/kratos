@@ -3,7 +3,13 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val releaseKeystore: String? = System.getenv("KRATOS_KEYSTORE_FILE")?.takeIf { it.isNotBlank() && file(it).exists() }
+// a path that leads nowhere must not quietly become a debug signature: such an APK cannot update an installed one
+val releaseKeystore: String? = System.getenv("KRATOS_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    ?.also { require(file(it).exists()) { "KRATOS_KEYSTORE_FILE does not exist: ${file(it)}" } }
+
+/** The version of the whole workspace, so a build without a tag names the source it came from. */
+val workspaceVersion: String = rootProject.file("../../Cargo.toml").takeIf { it.exists() }?.readText()
+    ?.let { Regex("(?s)\\[workspace\\.package].*?\nversion\\s*=\\s*\"([^\"]+)\"").find(it)?.groupValues?.get(1) } ?: "0.0.0"
 
 android {
     namespace = "app.kratos.mobile"
@@ -16,7 +22,7 @@ android {
         minSdk = 26
         targetSdk = 36
         versionCode = (System.getenv("KRATOS_VERSION_CODE") ?: "1").toInt()
-        versionName = System.getenv("KRATOS_VERSION_NAME") ?: "0.1.0"
+        versionName = System.getenv("KRATOS_VERSION_NAME") ?: workspaceVersion
     }
 
     signingConfigs {

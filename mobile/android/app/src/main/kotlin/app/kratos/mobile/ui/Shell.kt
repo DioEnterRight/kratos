@@ -53,9 +53,10 @@ private val tabs = listOf(Triple("Home", Glyph.Home, TAB_HOME), Triple("PC", Gly
 /**
  * The frame around every screen: the page, Stop while something runs, and the three tabs. They stand
  * at the bottom, or at the side when the phone lies down and height is what is missing.
+ * [homeStops]: Home shows Stop itself, in place of its microphone.
  */
 @Composable
-fun Shell(tab: Int, onTab: (Int) -> Unit, stop: StopControl?, back: () -> Float = { 0f }, page: @Composable (Int) -> Unit) {
+fun Shell(tab: Int, onTab: (Int) -> Unit, stop: StopControl?, homeStops: Boolean = true, back: () -> Float = { 0f }, page: @Composable (Int) -> Unit) {
     val screens = rememberSaveableStateHolder()
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val window = LocalWindowInfo.current.containerSize
@@ -69,8 +70,7 @@ fun Shell(tab: Int, onTab: (Int) -> Unit, stop: StopControl?, back: () -> Float 
                     screens.SaveableStateProvider(t) { page(t) }
                 }
             }
-            // Home has Stop in place of its microphone
-            AnimatedVisibility(stop != null && tab != TAB_HOME, enter = fadeIn(tween(160)) + expandVertically(tween(200)), exit = fadeOut(tween(120)) + shrinkVertically(tween(180))) {
+            AnimatedVisibility(stop != null && !(tab == TAB_HOME && homeStops), enter = fadeIn(tween(160)) + expandVertically(tween(200)), exit = fadeOut(tween(120)) + shrinkVertically(tween(180))) {
                 StopButton(
                     { stop?.onStop?.invoke() }, stop?.onHold,
                     Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).heightIn(min = 56.dp),

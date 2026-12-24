@@ -62,6 +62,9 @@ val ALL_DO_OPS = listOf(
 /** What a PC may do before the person switches anything: the clipboard and links start off. */
 val DEFAULT_DO_OPS = ALL_DO_OPS.toSet() - setOf("clip_set", "clip_get", "open_url")
 
+/** What a different PC may do: nothing that was switched on for the one before, and nothing the person switched off. */
+fun opsForNewPc(ops: Set<String>): Set<String> = ops intersect DEFAULT_DO_OPS
+
 const val NOT_A_CODE = "That is not a KRATOS pairing code. Make a new one on the PC and try again."
 private const val MAX_HOSTS = 8
 private const val MAX_ID = 64
@@ -105,7 +108,9 @@ data class PairingLink(val id: String, val key: ByteArray, val port: Int, val ho
  * Whether this code can only lead to the PC the phone already knows: same port, and no address it has
  * not used before. One known address is not enough, or a stranger's code could add it and look familiar.
  */
-fun PairingLink.samePc(knownHosts: List<String>, knownPort: Int): Boolean =
+fun PairingLink.samePc(knownHosts: List<String>, knownPort: Int): Boolean = samePc(hosts, port, knownHosts, knownPort)
+
+fun samePc(hosts: List<String>, port: Int, knownHosts: List<String>, knownPort: Int): Boolean =
     port == knownPort && hosts.all { h -> knownHosts.any { it.equals(h, ignoreCase = true) } }
 
 object PairingLinks {
@@ -170,6 +175,15 @@ fun linkErrorText(code: String): String =
         "busy" -> "The PC is busy. Trying again shortly."
         else -> "The link to the PC failed. Try again."
     }
+
+/**
+ * Several addresses were tried: which failure to tell. A PC that answered says more than an address
+ * that did not, and the first such answer stands.
+ */
+internal fun moreTelling(last: LinkException, now: LinkException): LinkException {
+    fun weight(e: LinkException) = when (e.code) { "net" -> 0; "closed" -> 1; else -> 2 }
+    return if (weight(last) == 0 || weight(now) > weight(last)) now else last
+}
 
 class Channel(val send: FrameCipher, val recv: FrameCipher, val phoneMac: ByteArray)
 

@@ -1,6 +1,7 @@
 package app.kratos.mobile
 
 import app.kratos.mobile.brain.Gemini
+import app.kratos.mobile.brain.GeminiException
 import app.kratos.mobile.brain.Outcome
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,20 @@ class GeminiTest {
         val r = server.takeRequest(10, TimeUnit.SECONDS)
         assertNotNull(r)
         return JSONObject(r!!.body!!.utf8()).getJSONArray("contents").length()
+    }
+
+    /** A good key must not be blamed for a request Google refused for another reason. */
+    @Test fun onlyABadKeyIsCalledOne() = runBlocking {
+        suspend fun said(code: Int, body: String): String? {
+            server.enqueue(MockResponse.Builder().code(code).body(body).build())
+            return try { gemini.ask("hello", true) } catch (e: GeminiException) { e.message }
+        }
+        val badKey = "Gemini did not accept the key. Check it in Settings."
+        assertEquals(badKey, said(400, """{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"""))
+        assertEquals(badKey, said(403, "{}"))
+        assertEquals("Google does not offer Gemini for this key where you are.", said(400, """{"error":{"code":400,"status":"FAILED_PRECONDITION"}}"""))
+        assertEquals("Gemini refused the request. Try saying it another way.", said(400, """{"error":{"code":400,"status":"INVALID_ARGUMENT"}}"""))
+        assertEquals("Gemini refused the request. Try saying it another way.", said(400, "not json"))
     }
 
     @Test fun aNewChatStartsFromNothing() = runBlocking {

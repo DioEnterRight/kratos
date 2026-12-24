@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.kratos.mobile.brain.Quote
 import app.kratos.mobile.link.MAX_ASK
+import app.kratos.mobile.link.MAX_CLIP
 
 /** Turns a paste that the keyboard writes as typing into a quote as well. */
 @OptIn(ExperimentalFoundationApi::class)
@@ -156,7 +157,18 @@ private fun QuoteCard(quote: Quote, onDrop: () -> Unit, onCopyToPc: (() -> Unit)
     if (reading) QuoteSheet(quote, { reading = false }, onCopyToPc?.let { copy -> { reading = false; copy() } })
 }
 
-/** All of the shared text, and exactly how much of it KRATOS will read. */
+/** Where KRATOS stops reading, and how much of the text the PC would get. */
+internal fun quoteNote(quote: Quote, toPc: Boolean): String {
+    val kept = "%,d".format(MAX_CLIP)
+    return "KRATOS reads up to here, the first %,d characters.".format(MAX_ASK) + when {
+        toPc && quote.whole -> " Send to PC takes all of it."
+        toPc -> " Send to PC takes the first $kept; the text was longer than that."
+        quote.whole -> ""
+        else -> " The text was longer than the $kept shown here."
+    }
+}
+
+/** The shared text as far as it was kept, and exactly how much of it KRATOS will read. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QuoteSheet(quote: Quote, onClose: () -> Unit, onCopyToPc: (() -> Unit)?) {
@@ -170,7 +182,7 @@ fun QuoteSheet(quote: Quote, onClose: () -> Unit, onCopyToPc: (() -> Unit)?) {
                 Column(Modifier.verticalScroll(scroll).padding(bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(quote.used, color = K.text, style = T.body)
                     if (quote.cut) {
-                        Text("KRATOS reads up to here, the first %,d characters.".format(MAX_ASK) + if (onCopyToPc != null) " Send to PC takes all of it." else "", color = K.warn, style = T.small)
+                        Text(quoteNote(quote, onCopyToPc != null), color = K.warn, style = T.small)
                         Text(quote.text.substring(quote.used.length), color = K.sub, style = T.body)
                     }
                 }

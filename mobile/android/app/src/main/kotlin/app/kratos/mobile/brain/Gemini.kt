@@ -48,6 +48,19 @@ class Gemini(
             if (props.length() > 0) o.put("parameters", JSONObject().put("type", "object").put("properties", props).put("required", JSONArray(req)))
             return o
         }
+        /** A refusal in plain words. Google answers 400 for a bad key and also for things a new key does not cure. */
+        internal fun refusal(code: Int, body: String): String {
+            val e = try { JSONObject(body).optJSONObject("error") } catch (_: JSONException) { null }
+            val details = e?.optJSONArray("details") ?: JSONArray()
+            val badKey = (0 until details.length()).any { details.optJSONObject(it)?.optString("reason") == "API_KEY_INVALID" }
+            return when {
+                code == 401 || code == 403 || badKey -> "Gemini did not accept the key. Check it in Settings."
+                code == 400 && e?.optString("status") == "FAILED_PRECONDITION" -> "Google does not offer Gemini for this key where you are."
+                code == 400 -> "Gemini refused the request. Try saying it another way."
+                code == 429 -> "The Gemini limit is used up for now. Try again later."
+                else -> "Gemini is having trouble. Try again in a moment."
+            }
+        }
         private fun p(type: String, d: String) = JSONObject().put("type", type).put("description", d)
 
         val declarations: JSONArray = JSONArray()
@@ -144,11 +157,7 @@ class Gemini(
                 val txt = r.body.string()
                 if (r.code == 404) throw ModelGone()
                 if (!r.isSuccessful) {
-                    throw GeminiException(when (r.code) {
-                        400, 401, 403 -> "Gemini did not accept the key. Check it in Settings."
-                        429 -> "The Gemini limit is used up for now. Try again later."
-                        else -> "Gemini is having trouble. Try again in a moment."
-                    })
+                    throw GeminiException(refusal(r.code, txt))
                 }
                 val cand = JSONObject(txt).optJSONArray("candidates")?.optJSONObject(0)
                     ?: throw GeminiException("Gemini had no answer. Try saying it another way.")

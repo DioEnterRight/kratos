@@ -16,11 +16,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel as KChannel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -41,6 +44,8 @@ const val NO_PICTURE = "The picture from the PC did not open. Try again."
 
 /** The PC answers every stop with its state at once; no word within this time means it did not hear. */
 private const val STOP_HEARD_MS = 3_000L
+private const val NETWORK_LOST = "This phone lost its network connection."
+private const val WENT_QUIET = "The PC stopped answering."
 
 class LinkManager(
     private val ctx: Context,
@@ -59,8 +64,10 @@ class LinkManager(
     @Volatile private var session: LinkSession? = null
     /** How often the PC has said how it is. */
     private val states = AtomicInteger()
-    val hardStop = HardStop(scope, { session?.send(Msg.hardStop()) ?: false }, { session?.close() }, SystemClock::elapsedRealtime)
+    val hardStop = HardStop(scope, { session?.send(Msg.hardStop()) ?: false }, { session?.close(LinkException("net", WENT_QUIET)) }, SystemClock::elapsedRealtime)
     private var loop: Job? = null
+    /** Held for every change of the status and the session, so a loop that was just ended cannot write over its end. */
+    private val gate = Any()
     private var settingsJob: Job? = null
     private var idleStop: Job? = null
     private val wake = KChannel<Unit>(KChannel.CONFLATED)
@@ -99,11 +106,16 @@ class LinkManager(
     private fun restart() { stop(); start() }
 
     fun stop() {
-        loop?.cancel(); loop = null
-        session?.close(); session = null
-        _pc.value = null
-        _status.value = if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("Paused.")
+        synchronized(gate) {
+            loop?.cancel(); loop = null
+            session?.close(); session = null
+            _pc.value = null
+            _status.value = if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("Paused.")
+        }
     }
+
+    /** For the loop that runs as [job]; ends it when it has been cancelled. */
+    private fun asLoop(job: Job, change: () -> Unit) = synchronized(gate) { job.ensureActive(); change() }
 
     fun unpair() {
         stop()
@@ -122,7 +134,7 @@ class LinkManager(
 
                 override fun onAvailable(network: Network) {
                     // a socket opened on the old network is dead: drop it now, not after 60 s of silence
-                    if (current != null && current != network) session?.close()
+                    if (current != null && current != network) session?.close(LinkException("net", NETWORK_LOST))
                     current = network
                     wake.trySend(Unit)
                 }
@@ -130,7 +142,7 @@ class LinkManager(
                 override fun onLost(network: Network) {
                     if (network != current) return
                     current = null
-                    session?.close()
+                    session?.close(LinkException("net", NETWORK_LOST))
                 }
             })
         } catch (e: SecurityException) { /* reconnect still works on backoff */ }
@@ -138,39 +150,40 @@ class LinkManager(
 
     private suspend fun runLoop() {
         val backoff = Backoff()
+        val job = currentCoroutineContext().job
         while (true) {
             val p = store.paired.value ?: return
-            _status.value = LinkStatus.Connecting
+            asLoop(job) { _status.value = LinkStatus.Connecting }
             var connected = false
-            var lastReason = UNREACHABLE
+            var why = LinkException("net", UNREACHABLE)
             for (host in p.hosts) {
                 val s = LinkSession(http, linkUrl(host, p.port), PhoneHandshake("device", p.id, p.key)) { handle(p.id, it) }
                 s.start()
                 try {
                     withTimeout(10_000) { s.ready.await() }
-                    session = s
+                    asLoop(job) { session = s }
                     hardStop.online()
-                    _status.value = LinkStatus.Online(host)
+                    asLoop(job) { _status.value = LinkStatus.Online(host) }
                     sendHi()
                     watch(s)
-                    lastReason = s.closed.await()?.message ?: "The PC closed the link."
+                    why = s.closed.await() ?: LinkException("closed", "The PC closed the link.")
                     break
                 } catch (e: LinkException) {
-                    lastReason = e.message ?: e.code
+                    why = moreTelling(why, e)
                     s.close()
                 } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                    lastReason = UNREACHABLE
+                    why = moreTelling(why, LinkException("net", UNREACHABLE))
                     s.close()
                 } finally {
                     if (s.proven) connected = true
                     s.close() // also runs when the loop is cancelled: never leave a socket behind
-                    if (session === s) { session = null; _pc.value = null }
+                    synchronized(gate) { if (session === s) { session = null; _pc.value = null } }
                     asks.drop()
                 }
                 if (store.paired.value == null) return
             }
             if (store.paired.value == null) return
-            _status.value = LinkStatus.Offline(lastReason)
+            asLoop(job) { _status.value = LinkStatus.Offline(why.message ?: why.code) }
             withTimeoutOrNull(backoff.after(connected)) { wake.receive() }
         }
     }
@@ -181,7 +194,7 @@ class LinkManager(
             while (!s.closed.isCompleted) {
                 delay(20_000)
                 if (s.closed.isCompleted) break
-                if (s.silentForMs() > 60_000) { s.close(); break }
+                if (s.silentForMs() > 60_000) { s.close(LinkException("net", WENT_QUIET)); break }
                 s.send(Msg.ping())
             }
         }

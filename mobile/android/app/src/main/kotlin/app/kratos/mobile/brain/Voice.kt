@@ -31,6 +31,9 @@ class Speaker(ctx: Context, private val lang: () -> String) {
     private val _beat = MutableStateFlow(0f)
     /** Flicks up on every spoken word, so the core can move with the voice. */
     val beat: StateFlow<Float> = _beat
+    /** The sentence being said, or empty. The engine reports from its own thread and late, so older ones are ignored. */
+    private var current = ""
+    private var sentences = 0
     private var tts: TextToSpeech? = TextToSpeech(ctx.applicationContext) { st ->
         ready = st == TextToSpeech.SUCCESS
         failed = !ready
@@ -40,34 +43,45 @@ class Speaker(ctx: Context, private val lang: () -> String) {
 
     init {
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) { _speaking.value = true }
-            override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) { _beat.value = if (_beat.value > 0.5f) 0.25f else 0.8f }
-            override fun onDone(utteranceId: String?) {
+            override fun onStart(utteranceId: String?) = about(utteranceId) { _speaking.value = true }
+            override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) = about(utteranceId) { _beat.value = if (_beat.value > 0.5f) 0.25f else 0.8f }
+            override fun onDone(utteranceId: String?) = about(utteranceId) {
+                val next = after
                 finished()
-                main.post { after?.also { after = null }?.invoke() }
+                next?.invoke()
             }
+            override fun onStop(utteranceId: String?, interrupted: Boolean) = about(utteranceId) { finished() }
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) { finished() }
+            override fun onError(utteranceId: String?) = about(utteranceId) { finished() }
         })
     }
 
-    private fun finished() { _speaking.value = false; _beat.value = 0f }
+    /** Decided on the main thread, where sentences start and stop, so a report cannot overtake a stop. */
+    private fun about(utteranceId: String?, f: () -> Unit) { main.post { if (utteranceId == current) f() } }
 
-    /** `onDone` runs on the main thread once the words are out; a stop or a newer sentence drops it. */
-    fun speak(text: String, onDone: (() -> Unit)? = null) {
-        if (failed) return
+    private fun finished() { current = ""; after = null; _speaking.value = false; _beat.value = 0f }
+
+    /**
+     * False when this phone has no working voice. `onDone` runs once the words are out; a stop or a
+     * newer sentence drops it. Main thread only.
+     */
+    fun speak(text: String, onDone: (() -> Unit)? = null): Boolean {
+        if (failed) return false
         after = onDone
-        if (!ready) { queued = text; return }
-        say(text)
+        if (!ready) { queued = text; return true }
+        return say(text)
     }
 
-    private fun say(text: String) {
-        val t = tts ?: return
+    private fun say(text: String): Boolean {
+        val t = tts ?: return false
         t.language = localeFor(lang())
-        t.speak(text.take(900), TextToSpeech.QUEUE_FLUSH, null, "kratos")
+        current = "kratos-${++sentences}"
+        val taken = t.speak(text.take(900), TextToSpeech.QUEUE_FLUSH, null, current) == TextToSpeech.SUCCESS
+        if (!taken) finished()
+        return taken
     }
 
-    fun stop() { after = null; queued = null; tts?.stop(); finished() }
+    fun stop() { queued = null; finished(); tts?.stop() }
 }
 
 /** Wraps SpeechRecognizer. Call every method on the main thread. */

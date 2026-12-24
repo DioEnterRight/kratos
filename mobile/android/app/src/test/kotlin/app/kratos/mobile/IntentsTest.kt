@@ -39,6 +39,30 @@ class IntentsTest {
         "play lofi beats on youtube" to L.Play("lofi beats"),
         "open wifi settings" to L.Settings("wifi"),
         "open settings" to L.Settings("general"),
+        "open WhatsApp please" to L.OpenApp("whatsapp"),
+        "torch" to L.Torch(true),
+        "turn off my phone's flashlight" to L.Torch(false),
+        "increase the volume by 10" to L.Volume(null, 10),
+        "volume down by 20" to L.Volume(null, -20),
+        "turn the volume up to 80" to L.Volume(80, 0),
+        "reduce the volume" to L.Volume(null, -15),
+        "raise the volume a little" to L.Volume(null, 15),
+        "volume off" to L.Volume(0, 0),
+        "what is the volume" to L.Volume(null, 0),
+        "set a timer for an hour and a half" to L.Timer(5400),
+        "set a one and a half hour timer" to L.Timer(5400),
+        "timer for 2 and a half minutes" to L.Timer(150),
+        "timer for twenty five minutes" to L.Timer(1500),
+        "timer for 1 hour and half an hour" to L.Timer(5400),
+        "set a 10-minute timer" to L.Timer(600),
+        "set 10 minutes" to L.Timer(600),
+        "set alarm for half past 7" to L.Alarm(7, 30),
+        "alarm at quarter past seven" to L.Alarm(7, 15),
+        "alarm at quarter to 7" to L.Alarm(6, 45),
+        "alarm 7 30 pm" to L.Alarm(19, 30),
+        "alarm at 7 o'clock pm" to L.Alarm(19, 0),
+        "phone mom" to L.Dial(null, "mom"),
+        "phone 98765 43210" to L.Dial("9876543210", null),
         "what time is it" to L.Time,
         "what's the date today" to L.Date,
         "help" to L.Help,
@@ -69,6 +93,20 @@ class IntentsTest {
         "टॉर्च चालू करो" to L.Torch(true),
         "क्रोम खोलो" to L.OpenApp("chrome"),
         "कितने बजे" to L.Time,
+        "५ मिनट का टाइमर" to L.Timer(300),
+        "मेरे फ़ोन की टॉर्च जला दो" to L.Torch(true),
+        "टॉर्च ऑफ करो" to L.Torch(false),
+        "आवाज़ बंद करो" to L.Volume(0, 0),
+        "volume 10 badhao" to L.Volume(null, 10),
+        "volume 40 tak badhao" to L.Volume(40, 0),
+        "awaaz band karo" to L.Volume(0, 0),
+        "saade 3 ghante ka timer" to L.Timer(12_600),
+        "dedh ghante ka timer" to L.Timer(5400),
+        "saade saat baje alarm" to L.Alarm(7, 30),
+        "play store kholo" to L.OpenApp("play store"),
+        "google maps kholo" to L.OpenApp("google maps"),
+        "phone pe kholo" to L.OpenApp("phone pe"),
+        "lofi beats bajao" to L.Play("lofi beats"),
     )
 
     /** Sentences that mention a switch but are not asking for it. */
@@ -77,6 +115,11 @@ class IntentsTest {
             "tell me a joke", "", "what is a torch", "how do I save battery on my phone", "why is my phone volume so low",
             "how to set an alarm", "aaj ka mausam kaisa hai", "cancel the 7 am alarm", "7 baje ka alarm band karo",
             "open youtube and search cats", "flash sale kab hai", "explain what a timer does",
+            "what is the volume of a sphere with radius 10", "remind me to buy a torch", "buy a torch on the way",
+            "set a meeting in 30 minutes with Raj", "remind me when the timer has 5 minutes left", "volume karo", "torch band mat karo",
+            // only a part is understood: a wrong time is worse than none
+            "timer for two hundred and five minutes", "timer 1 hour 30", "alarm at 10 past 7", "alarm at ten past 7", "alarm at 0730",
+            "phone silent karo", "phone ko silent karo",
         )) assertNull(s, p(s))
     }
 
@@ -88,9 +131,23 @@ class IntentsTest {
         assertEquals("14.", calc("2 + 3 * 4"))
         assertEquals("20.", calc("(2+3)*4"))
         assertEquals("I cannot divide by zero.", calc("5 / 0"))
+        assertEquals("0.", calc("0.3 - 0.2 - 0.1"))
+        assertEquals("0.", calc("1/3 + 1/3 + 1/3 - 1"))
+        assertEquals("0.3333333333.", calc("1 / 3"))
+        assertEquals("0.00000001.", calc("0.0001 * 0.0001"))
+        assertEquals("1000000000000.", calc("1000000 * 1000000"))
+        assertEquals("84.", calc("१२ x ७"))
         assertNull(calc("call 98765 43210"))
         assertNull(calc("42"))
         assertNull(calc("2 +"))
+    }
+
+    @Test fun theAppThatIsMeant() {
+        val apps = listOf("Phone", "PhonePe", "Contacts", "Maps", "GPay", "Paytm", "Play Store", "WhatsApp Business", "WhatsApp")
+        for ((name, want) in listOf("phone pe" to "PhonePe", "phone" to "Phone", "whatsapp" to "WhatsApp", "google maps" to "Maps", "google pay" to "GPay", "play store" to "Play Store")) {
+            assertEquals(name, want, Intents.bestApp(apps, name)?.let { apps[it] })
+        }
+        for (none in listOf("", " ", "chess", "google", "google chess")) assertNull(none, Intents.bestApp(apps, none))
     }
 
     @Test fun dialerCodesCannotBeDialled() {

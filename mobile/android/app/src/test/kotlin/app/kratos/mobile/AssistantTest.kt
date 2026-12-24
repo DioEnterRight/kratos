@@ -6,11 +6,16 @@ import app.kratos.mobile.link.PcState
 import app.kratos.mobile.link.Reply
 import app.kratos.mobile.ui.Assistant
 import app.kratos.mobile.ui.Body
+import app.kratos.mobile.ui.HomeUi
+import app.kratos.mobile.ui.PcLight
 import app.kratos.mobile.ui.ChatMsg
 import app.kratos.mobile.ui.OrbState
 import app.kratos.mobile.ui.STOP_UNHEARD
 import app.kratos.mobile.ui.Target
+import app.kratos.mobile.ui.homeBusy
+import app.kratos.mobile.ui.homeHint
 import app.kratos.mobile.ui.homeIdeas
+import app.kratos.mobile.ui.homeWord
 import app.kratos.mobile.ui.homeOrb
 import app.kratos.mobile.ui.orbOf
 import app.kratos.mobile.ui.turns
@@ -23,15 +28,15 @@ import org.junit.Test
 
 class AssistantTest {
     private class FakeBody(override val readAloud: Boolean = true) : Body {
-        var cancels = 0; var hushed = 0; var listens = 0
+        var cancels = 0; var hushed = 0; var listens = 0; var unlistens = 0; var voice = true
         val spoken = mutableListOf<String>()
         var done: (() -> Unit)? = null
         var final: ((String) -> Unit)? = null
-        override fun speak(text: String, onDone: (() -> Unit)?) { spoken += text; done = onDone }
+        override fun speak(text: String, onDone: (() -> Unit)?) : Boolean { spoken += text; done = onDone; return voice }
         override fun hush() { hushed++ }
         override fun canListen() = true
         override fun listen(onPartial: (String) -> Unit, onLevel: (Float) -> Unit, onFinal: (String) -> Unit, onError: (String) -> Unit) { listens++; final = onFinal }
-        override fun unlisten() {}
+        override fun unlisten() { unlistens++ }
         var told = true
         override fun cancelPc(): Boolean { cancels++; return told }
     }
@@ -127,6 +132,39 @@ class AssistantTest {
         assertEquals(listOf("dinner is ready"), body.spoken)
     }
 
+    @Test fun wordsAreNotReportedAsSpokenWithoutAVoice() {
+        assertFalse(assistant(FakeBody().apply { voice = false }) { Reply("ok") }.say("dinner is ready"))
+    }
+
+    /** Whatever ends or replaces the spoken request also closes the microphone, or it would send what it still hears. */
+    @Test fun theMicrophoneClosesWithTheRequest() {
+        for (end in listOf<(Assistant) -> Unit>({ it.stop() }, { it.newChat() }, { it.submit("typed instead") })) {
+            val body = FakeBody()
+            val a = assistant(body) { Reply("ok") }
+            a.startVoice()
+            assertEquals(0, body.unlistens)
+            end(a)
+            assertEquals(1, body.unlistens)
+            assertFalse(a.listening.value)
+        }
+        // words that arrived by themselves have already closed it
+        val body = FakeBody()
+        val a = assistant(body) { Reply("ok") }
+        a.startVoice()
+        body.final!!("torch on")
+        assertEquals(0, body.unlistens)
+    }
+
+    @Test fun anotherPcDoesNotInheritTheLastAnswer() {
+        val gate = CompletableDeferred<Reply>()
+        val a = assistant(FakeBody()) { gate.await() }
+        a.askPcOnly("open chrome")
+        a.pcChanged()
+        assertFalse(a.pcBusy.value)
+        gate.complete(Reply("Chrome is open."))
+        assertNull(a.pcReply.value)
+    }
+
     @Test fun aNewChatIsForgottenByTheModelToo() {
         var forgotten = 0
         val a = Assistant(scope, FakeBody(), { forgotten++ }) { _, _, _ -> Reply("ok") }
@@ -206,9 +244,28 @@ class AssistantTest {
         assertEquals(OrbState.Thinking, home(thinking = true, pc = PcState(mode = "executing")))
         assertEquals(OrbState.Ready, home(pc = PcState(mode = "speaking")))
         assertEquals(OrbState.Stopped, home(stopped = true))
+        // the PC's microphone is not this phone's
+        assertEquals(OrbState.Listening, orbOf(PcState(mode = "listening")))
+        assertEquals(OrbState.Ready, home(toPc = true, pc = PcState(mode = "listening")))
         assertTrue(PcState(mode = "executing").busy)
         assertFalse(PcState(mode = "executing", halted = true).busy)
         assertFalse(PcState(mode = "listening").busy)
+    }
+
+    @Test fun homeShowsStopOnlyForWhatItStarted() {
+        val works = PcState(mode = "executing")
+        assertTrue(homeBusy(thinking = false, speaking = false, toPc = true, online = true, pc = works))
+        assertFalse(homeBusy(thinking = false, speaking = false, toPc = false, online = true, pc = works))
+        assertFalse(homeBusy(thinking = false, speaking = false, toPc = true, online = false, pc = works))
+        assertTrue(homeBusy(thinking = true, speaking = false, toPc = false, online = false, pc = null))
+    }
+
+    @Test fun homeSaysWhatToDoFirst() {
+        val linking = HomeUi(orb = OrbState.Offline, pc = PcLight.Linking, toPc = true)
+        assertEquals("Linking", homeWord(linking))
+        assertEquals("Looking for your PC", homeHint(linking))
+        assertEquals("Offline", homeWord(linking.copy(pc = PcLight.Away)))
+        assertTrue(homeHint(HomeUi(needsOk = "a very long command")).startsWith("Approve on your PC"))
     }
 
     @Test fun waitingStartsOverOnlyAfterALinkThatWorked() {
