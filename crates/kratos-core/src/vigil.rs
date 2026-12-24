@@ -100,13 +100,28 @@ const EVENT: &[&str] = &[
 /// Whether the owner asks KRATOS to keep watching something on the screen.
 pub fn asks(text: &str) -> bool {
     let t = plain(text);
-    if t.chars().count() > 600 || ends(&t) {
+    if t.chars().count() > 600 || ends(&t) || on_phone(&t) {
         return false;
     }
     let later = has(&t, WHENEVER) && has(&t, EVENT);
     let each = has(&t, &["whenever", "as soon as", "every time", "each time", "the moment", "जब भी", "जैसे ही", "jab bhi", "jaise hi"]);
     let react = has(&t, &["reply", "answer", "respond", "tell me", "let me know", "जवाब", "बता", "bata"]);
     (has(&t, KEEP) && (has(&t, PLACE) || later)) || (later && each && react)
+}
+
+/// Words about the phone: its screen is not the one on this PC.
+pub fn on_phone(text: &str) -> bool {
+    has(&plain(text), &["phone", "mobile", "फोन", "फ़ोन", "मोबाइल"])
+}
+
+/// Whether a turn begins a watch that nobody has started yet. A reply that only
+/// claims one counts when the owner spoke of something on the screen; else
+/// KRATOS would act later on a wish nobody had.
+pub fn begins(user: &str, reply: &str) -> bool {
+    const LOOKING: &[&str] =
+        &["look", "watch", "see ", "monitor", "read", "repl", "respond", "answer", "talk to", "wait", "देख", "जवाब", "dekh", "jawab"];
+    let t = plain(user);
+    asks(&t) || (claims(reply) && !ends(&t) && !on_phone(&t) && (has(&t, PLACE) || has(&t, LOOKING)))
 }
 
 /// Whether what the owner asked goes on until they end it (a chat), and is not
@@ -232,6 +247,17 @@ mod tests {
         assert!(ongoing("Keep an eye on the chat and answer whenever Sam writes."));
         assert!(!ongoing("Monitor the download, please") && !ongoing("keep watching the screen and tell me when it is done"));
         assert!(!ongoing("open the chat"));
+    }
+
+    #[test]
+    fn a_claim_alone_begins_no_watch() {
+        let claim = "I will keep an eye on your desktop chat instead.";
+        assert!(claims(claim));
+        assert!(begins("look at the chat and answer her", claim) && begins("talk to him on the chat", claim));
+        assert!(!begins("In my mobile the chat is open, message him with good words", claim), "that is the phone");
+        assert!(!begins("What time is it?", claim) && !begins("", claim));
+        assert!(!asks("Monitor the messages on my phone and answer whenever Sam writes"));
+        assert!(!begins("look at the chat", "Here is what I see."));
     }
 
     #[test]

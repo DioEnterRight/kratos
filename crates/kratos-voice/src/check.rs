@@ -90,9 +90,12 @@ async fn converse(
         tokio::select! {
             _ = tick.tick() => {
                 let more = chunks.len() > 0;
-                // the microphone stays open: its silence ends the sentence
-                sink.send_audio(chunks.next().unwrap_or(&[0; 3_200]), cfg.input_rate).await?;
+                // as push-to-talk does: the key is let go, then nothing more comes
+                if let Some(chunk) = chunks.next() {
+                    sink.send_audio(chunk, cfg.input_rate).await?;
+                }
                 if more && chunks.len() == 0 {
+                    sink.end_audio_stream().await?;
                     say(format!("{at} the sentence was sent"));
                 }
             }

@@ -12,6 +12,7 @@ use kratos_core::vigil;
 /// Without anything worth a step for this long the watch ends.
 const LIMIT: Duration = Duration::from_secs(60 * 60);
 const LIMIT_LINE: &str = "I stopped watching the screen. Nothing happened there for an hour.";
+const WATCHING_LINE: &str = "Watching your screen. Say \"stop watching\" to end it.";
 /// The longest rest after changes that led to nothing (a counter, an advert).
 const MAX_REST: u64 = 30;
 
@@ -161,9 +162,10 @@ impl Worker {
             return;
         }
         (self.vigil.idle, self.vigil.rest_until, self.vigil.useful) = (0, None, Some(now));
-        if self.host.watching().is_none() && (vigil::asks(user) || (!cut && vigil::claims(reply))) {
-            let what = if user.is_empty() { self.request.clone() } else { user.to_string() };
+        let what = if user.is_empty() { self.request.clone() } else { user.to_string() };
+        if self.host.watching().is_none() && vigil::begins(&what, if cut { "" } else { reply }) {
             if self.host.watch(Some(&what)) {
+                self.bus.caption(Speaker::Kratos, WATCHING_LINE, false);
                 tracing::info!("screen watch: the model only spoke of it, KRATOS does it");
             }
         }

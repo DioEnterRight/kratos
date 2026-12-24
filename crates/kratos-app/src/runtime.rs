@@ -1954,7 +1954,7 @@ impl AppVoiceHost {
                 let mut said: Vec<String> = Vec::new();
                 let mut last = Value::Null;
                 for step in self.look.steps(name, args) {
-                    last = self.run(name, &step);
+                    last = self.look.astray(name, &step, eyes).unwrap_or_else(|| self.run(name, &step));
                     said.extend(last["summary"].as_str().map(str::to_string));
                     if last["ok"] != true || last["needs_confirmation"] == true {
                         break;

@@ -233,6 +233,9 @@ mod tests {
                     assert!(list.iter().all(|w| w.rect.w > 0 && w.rect.h > 0));
                 }
                 println!("{}x{} with {} windows in {:?}", shot.width, shot.height, shot.windows[1].len(), started.elapsed());
+                let started = std::time::Instant::now();
+                let lines = desktop.read(&shot.bgra, shot.width, shot.height);
+                println!("{:?} lines of text in {:?}", lines.map(|l| l.len()), started.elapsed());
             }
         }
     }
