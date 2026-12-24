@@ -18,7 +18,7 @@
   /* ───────────────────────── perimeter frame ───────────────────────── */
 
   const layer = $('chromeLayer');
-  layer.innerHTML = '<div class="cc cc-tl"><span class="cc-read" id="ccBuild">KRATOS · MK-II · 0.2.0</span></div>'
+  layer.innerHTML = '<div class="cc cc-tl"><span class="cc-read" id="ccBuild">KRATOS · MK-II</span></div>'
     + '<div class="cc cc-tr"><span class="cc-read" id="ccState">STATE STANDBY · EPOCH 0</span></div>'
     + '<div class="cc cc-bl"><span class="cc-read" id="ccFrame">FRAME 16.7 ms</span></div>'
     + '<div class="cc cc-br"><span class="cc-read" id="ccPointer">X 0000 · Y 0000</span></div>'
@@ -118,10 +118,10 @@
   const lines = $('bootLines');
   const progress = $('bootProgress');
   const LINES = [
-    ['KERNEL', 'kratos 0.2.0 · x86_64-pc-windows-msvc'],
+    ['KERNEL', 'kratos · native Rust · x86_64-pc-windows-msvc'],
     ['WGPU', 'DX12 adapter · liquid-glass compositor'],
     ['CEREBRO', `${state.memories.toLocaleString('en-US')} memories · FTS5 + 384-D vectors`],
-    ['BRAIN', 'ollama → gemini-flash-latest → offline intents'],
+    ['BRAIN', 'gemini-4-hydrogen → offline intents'],
     ['VOICE', 'gemini_live · Charon · J.A.R.V.I.S. DSP'],
     ['SAFETY', 'Esc Esc brake · 24 px takeover deadband'],
     ['REGISTRY', `${(K.capabilities || []).length} capabilities armed`],

@@ -4,8 +4,8 @@
    shared controls. Visual language: MCU Stark holographic instrumentation
    fused with Apple Liquid Glass optics (refraction, specular rim, chromatic
    dispersion, frosted depth). System fonts only; no network assets.
-   Mode palette matches the native reactor (core.wgsl): idle #5EE8FF,
-   halted #FF546B.
+   The preview has its own cyan palette; the native colours are in
+   crates/kratos-app/src/hud/theme.rs.
    ========================================================================== */
 
 @property --accent {
@@ -46,7 +46,7 @@
   --ink-14: rgb(150 205 240 / 0.14);
   --ink-08: rgb(150 205 240 / 0.08);
 
-  /* Mode accents (rgb triplets so JS and CSS share one source of truth). */
+  /* Mode accents. Keep in sync with PALETTE in wires.js. */
   --mode-idle: #5ee8ff;
   --mode-listening: #6dffd2;
   --mode-thinking: #9d94ff;

@@ -12,7 +12,7 @@
 
   const K = window.KRATOS;
   const reactor = document.getElementById('reactor');
-  const canvas = document.getElementById('reactorGL');
+  let canvas = document.getElementById('reactorGL');
   if (!K || !reactor || !canvas) return;
 
   const { bus, loop, Spring, levels, state, quality, motion, util } = K;
@@ -126,7 +126,7 @@
       const [cx3, cy3] = polar(422, q.to);
       const [cx4, cy4] = polar(439, q.to);
       body += `<path class="tq-cap" d="M${cx1.toFixed(1)} ${cy1.toFixed(1)}L${cx2.toFixed(1)} ${cy2.toFixed(1)}M${cx3.toFixed(1)} ${cy3.toFixed(1)}L${cx4.toFixed(1)} ${cy4.toFixed(1)}"/>`;
-      body += `<text class="tq-label"><textPath href="#rlp-${q.key}" startOffset="${q.upright ? '0%' : '0%'}">${q.label}</textPath></text>`;
+      body += `<text class="tq-label"><textPath href="#rlp-${q.key}" startOffset="0%">${q.label}</textPath></text>`;
       body += `<text class="tq-value" data-v="${q.key}"><textPath href="#rlp-${q.key}" startOffset="100%" text-anchor="end">--</textPath></text>`;
       if (i === 0) {
         const span = q.to - q.from;
@@ -244,7 +244,6 @@ uniform vec4 uW0;
 uniform vec2 uW1;
 uniform float uLevel;
 uniform float uPulse;
-uniform float uCpu;
 uniform float uOctaves;
 uniform float uBoot;
 uniform vec2 uTilt;
@@ -365,7 +364,9 @@ void main() {
   float rb = 0.355;
   float len = 0.01 + spec * 0.17;
   float radial = smoothstep(rb - gPx, rb + gPx, r) * (1.0 - smoothstep(rb + len - gPx, rb + len + gPx, r));
-  float tip = exp(-pow((r - (rb + len)) / 0.0055, 2.0)) * barCov;
+  // Squared by hand: pow() is undefined for a negative base.
+  float tipT = (r - (rb + len)) / 0.0055;
+  float tip = exp(-tipT * tipT) * barCov;
   col += mix(acc, hot, 0.3 * spec) * barCov * radial * (0.42 + spec * 1.25) * (0.5 + 0.5 * live);
   col += vec3(1.0) * tip * spec * 0.7;
 
@@ -412,7 +413,8 @@ void main() {
   col += vec3(1.0) * exp(-pow(da / 0.5, 2.0)) * hair(r - 0.985, 0.006) * 0.55;
   col += vec3(1.0) * exp(-pow(da / 0.28, 2.0)) * hair(r - 0.94, 0.0035) * 0.25;
   col += acc * smoothstep(0.9, 1.0, r) * (1.0 - smoothstep(1.0, 1.04, r)) * 0.08;
-  col += acc * 0.035 * exp(-pow((r - 1.0) / 0.12, 2.0));
+  float rimT = (r - 1.0) / 0.12;
+  col += acc * 0.035 * exp(-rimT * rimT);
 
   // Boot reveal from the centre outward.
   float reveal = 1.0 - smoothstep(uBoot * 1.35 - 0.06, uBoot * 1.35, r);
@@ -471,7 +473,7 @@ void main() {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
     const u = {};
-    for (const name of ['uRes', 'uTime', 'uPhase', 'uAccent', 'uW0', 'uW1', 'uLevel', 'uPulse', 'uCpu', 'uOctaves', 'uBoot', 'uTilt', 'uCores', 'uData']) {
+    for (const name of ['uRes', 'uTime', 'uPhase', 'uAccent', 'uW0', 'uW1', 'uLevel', 'uPulse', 'uOctaves', 'uBoot', 'uTilt', 'uCores', 'uData']) {
       u[name] = gl.getUniformLocation(prog, name);
     }
     gl.uniform1i(u.uData, 0);
@@ -480,19 +482,41 @@ void main() {
     return { gl, u };
   }
 
+  let sizeObserver = null;
+
+  // A canvas that ever had a WebGL context gives no 2D one, so the fallback draws on a fresh copy.
+  function fallback2d() {
+    const fresh = canvas.cloneNode(false);
+    canvas.replaceWith(fresh);
+    canvas = fresh;
+    if (sizeObserver) {
+      sizeObserver.disconnect();
+      sizeObserver.observe(canvas);
+    }
+    return canvas.getContext('2d');
+  }
+
   let ctx = createGL();
-  let ctx2d = ctx ? null : canvas.getContext('2d');
+  let ctx2d = null;
   let lost = false;
 
-  canvas.addEventListener('webglcontextlost', (e) => {
-    e.preventDefault();
-    lost = true;
-  });
-  canvas.addEventListener('webglcontextrestored', () => {
-    ctx = createGL();
-    lost = !ctx;
-    resize();
-  });
+  if (ctx) {
+    canvas.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      lost = true;
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      ctx = createGL();
+      lost = false;
+      if (!ctx) {
+        ctx2d = fallback2d();
+        width = 0; // the copy has its own size
+      }
+      resize();
+    });
+  } else {
+    ctx2d = fallback2d();
+  }
 
   /* ───────────────────────── sizing ───────────────────────── */
 
@@ -519,10 +543,13 @@ void main() {
     }
   }
 
-  if (typeof ResizeObserver === 'function') new ResizeObserver(() => {
-    resize();
-    refreshRect();
-  }).observe(canvas);
+  if (typeof ResizeObserver === 'function') {
+    sizeObserver = new ResizeObserver(() => {
+      resize();
+      refreshRect();
+    });
+    sizeObserver.observe(canvas);
+  }
   bus.on('quality', resize);
   resize();
 
@@ -585,7 +612,6 @@ void main() {
     gl.uniform2f(u.uW1, weights[4].value, weights[5].value);
     gl.uniform1f(u.uLevel, util.clamp(level.value, 0, 1.2));
     gl.uniform1f(u.uPulse, util.clamp(pulse.value, 0, 1.5));
-    gl.uniform1f(u.uCpu, state.telemetry ? state.telemetry.cpu_percent / 100 : 0.1);
     gl.uniform1f(u.uOctaves, quality.tier >= 2 ? 4 : quality.tier === 1 ? 3 : 2);
     gl.uniform1f(u.uBoot, util.clamp(boot.value, 0, 1.2));
     gl.uniform2f(u.uTilt, tiltX.value, tiltY.value);
@@ -654,12 +680,13 @@ void main() {
     phase += effective * speed.value;
     time = (time + effective * (1 - weights[5].value * 0.85)) % 3600;
 
-    // Compositor-only layer motion (rotation + level scale + tilt).
+    // Compositor-only layer motion (rotation + level scale + tilt). The angles advance on every
+    // frame; only the style writes are throttled, so the speed does not depend on the monitor.
+    dashAngle = (dashAngle + effective * speed.value * 9) % 360;
+    orbitAngle = (orbitAngle - effective * speed.value * 14) % 360;
     const t = performance.now();
     if (t - lastLayerUpdate > 15) {
       lastLayerUpdate = t;
-      dashAngle = (dashAngle + effective * speed.value * 9) % 360;
-      orbitAngle = (orbitAngle - effective * speed.value * 14) % 360;
       dashSvg.style.transform = `rotate(${dashAngle.toFixed(2)}deg)`;
       orbitSvg.style.transform = `rotate(${orbitAngle.toFixed(2)}deg)`;
       levelSvg.style.transform = `scale(${(1 + level.value * 0.075 + pulse.value * 0.02).toFixed(4)})`;
@@ -683,6 +710,6 @@ void main() {
     });
   }
 
-  if (!ctx && ctx2d) bus.emit({ event: 'feed', entry: { kind: 'info', title: 'Reactor fallback', detail: 'WebGL unavailable — Canvas 2D renderer', ok: null, at_unix_ms: Date.now() } });
+  if (!ctx && ctx2d) K.feed('info', 'Reactor fallback', 'WebGL unavailable — Canvas 2D renderer', { ok: true });
   applyMode(state.mode);
 })();

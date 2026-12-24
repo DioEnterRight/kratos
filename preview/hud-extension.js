@@ -176,7 +176,11 @@
         confirm.stopHold();
         confirm.stopHold = null;
         confirm.holding = null;
-        setTimeout(() => decide(true, 'confirmed locally · press-and-hold 1.0 s'), 240);
+        // The approval belongs to the ticket that was held, not to one that replaced it meanwhile.
+        const { id } = confirm.pending;
+        setTimeout(() => {
+          if (confirm.pending && confirm.pending.id === id) decide(true, 'confirmed locally · press-and-hold 1.0 s');
+        }, 240);
       }
     }, { name: 'hold' });
   }
@@ -190,6 +194,10 @@
 
   function openConfirm(pending) {
     clearTimeout(confirm.closeTimer);
+    endHold();
+    // The card must not take the focus from under an open sheet.
+    help.hide();
+    caps.hide();
     confirm.pending = pending;
     confirm.opened = performance.now();
     confirm.armed = false;
@@ -256,6 +264,8 @@
   holdBtn.addEventListener('keyup', (e) => {
     if (e.key === ' ' || e.key === 'Enter') endHold('key');
   });
+  // The keyup goes to whatever has the focus by then, so losing it ends the hold.
+  holdBtn.addEventListener('blur', () => endHold('key'));
   document.addEventListener('keydown', (e) => {
     if (confirm.pending && e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.repeat) {
       e.preventDefault();
@@ -297,13 +307,37 @@
     chipRow($('capGroupFilters'), GROUPS, 'group', (v) => (v === 'All' ? CAPS.length : CAPS.filter((c) => c.group === v).length));
   }
 
+  // Escapes piece by piece: a match in the escaped text could cut an entity apart.
   function highlight(text, re) {
-    const safe = esc(text);
-    return re ? safe.replace(re, '<mark>$&</mark>') : safe;
+    if (!re) return esc(text);
+    let html = '';
+    let end = 0;
+    for (const m of text.matchAll(re)) {
+      html += `${esc(text.slice(end, m.index))}<mark>${esc(m[0])}</mark>`;
+      end = m.index + m[0].length;
+    }
+    return html + esc(text.slice(end));
+  }
+
+  // Ops are separated by ' | '; inside braces the same sign separates the values of an argument.
+  function splitOps(usage) {
+    const ops = [];
+    let depth = 0;
+    let from = 0;
+    for (let i = 0; i < usage.length; i += 1) {
+      if (usage[i] === '{') depth += 1;
+      else if (usage[i] === '}') depth -= 1;
+      else if (depth === 0 && usage.startsWith(' | ', i)) {
+        ops.push(usage.slice(from, i));
+        from = i + 3;
+      }
+    }
+    ops.push(usage.slice(from));
+    return ops;
   }
 
   function opsHtml(usage, re) {
-    return usage.split(' | ').map((op) => {
+    return splitOps(usage).map((op) => {
       const trimmed = op.trim();
       const sp = trimmed.search(/[\s{]/);
       const name = sp > 0 ? trimmed.slice(0, sp) : trimmed;
@@ -320,7 +354,9 @@
       && (!q || `${c.id} ${c.name} ${c.summary} ${c.usage} ${c.group}`.toLowerCase().includes(q)));
     $('capResultCount').textContent = `${list.length} of ${CAPS.length}`;
     if (!list.length) {
-      capResults.innerHTML = `<p class="cap-empty">No capability matches “${esc(filters.query)}”. Try an op name such as <b>recall</b> or <b>scene</b>.</p>`;
+      capResults.innerHTML = q
+        ? `<p class="cap-empty">No capability matches “${esc(filters.query)}”. Try an op name such as <b>recall</b> or <b>scene</b>.</p>`
+        : '<p class="cap-empty">No capability matches these filters. Choose <b>All</b> to clear them.</p>';
       return;
     }
     const groups = new Map();
@@ -358,8 +394,12 @@
   capSheet.addEventListener('click', (e) => {
     const chip = e.target.closest('.filter-chip');
     if (chip) {
-      filters[chip.dataset.key] = chip.dataset.value;
-      renderFilters();
+      const { key, value } = chip.dataset;
+      filters[key] = value;
+      // Not rendered again: that would drop the focus out of the sheet.
+      capSheet.querySelectorAll('.filter-chip').forEach((c) => {
+        if (c.dataset.key === key) c.setAttribute('aria-pressed', String(c.dataset.value === value));
+      });
       renderCaps();
       return;
     }
@@ -423,6 +463,7 @@
               job.done = true;
               stop();
               current = null;
+              api.active = false; // the pointer is the user's again; only the glow stays a moment
               if (!cancelled && click) {
                 const ripple = document.createElement('span');
                 ripple.className = 'ghost-ripple';
@@ -431,10 +472,7 @@
                 document.body.appendChild(ripple);
                 setTimeout(() => ripple.remove(), 800);
               }
-              hideTimer = setTimeout(() => {
-                api.active = false;
-                cursor.classList.remove('is-active');
-              }, cancelled ? 0 : 900);
+              hideTimer = setTimeout(() => cursor.classList.remove('is-active'), cancelled ? 0 : 900);
               resolve(!cancelled);
             },
           };

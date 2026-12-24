@@ -18,6 +18,7 @@
   const g = canvas.getContext('2d');
   if (!g) return;
 
+  // The --mode-* colours of styles.css as rgb triplets. Keep both in sync.
   const PALETTE = {
     idle: [94, 232, 255],
     listening: [109, 255, 210],
@@ -300,9 +301,12 @@
   });
 
   layout();
-  let stop = loop.add(frame, { name: 'wires', fps: motion.reduced ? 10 : quality.tier === 3 ? 60 : 30 });
-  bus.on('quality', () => {
-    stop();
+  let stop = null;
+  function start() {
+    if (stop) stop();
     stop = loop.add(frame, { name: 'wires', fps: motion.reduced ? 10 : quality.tier === 3 ? 60 : 30 });
-  });
+  }
+  start();
+  bus.on('quality', start);
+  if (motion.query && typeof motion.query.addEventListener === 'function') motion.query.addEventListener('change', start);
 })();

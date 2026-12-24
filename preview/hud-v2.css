@@ -2,7 +2,7 @@
    KRATOS · hud-v2.css — instrument panels
    Top chrome, left rail (identity · memory · telemetry · context), right rail
    (live action feed · timers) and the command deck. Mirrors the native HUD
-   zones of crates/kratos-app/src/hud (Contract C).
+   zones of crates/kratos-app/src/hud.
    ========================================================================== */
 
 /* ───────────────────────── top chrome ───────────────────────── */
@@ -172,21 +172,11 @@
   min-width: 0;
 }
 
-@media (max-width: 1360px) {
-  #voiceChip {
-    display: none;
-  }
-}
-
 @media (max-width: 1120px) {
   .brand-sub,
   .status-pill .status-dim,
   .status-pill .status-sep {
     display: none;
-  }
-
-  #brainChip .chip-v {
-    max-width: 11ch;
   }
 }
 
@@ -449,8 +439,11 @@
   grid-area: meter;
 }
 
-.tele-v {
+.tele-row .tele-v {
   grid-area: v;
+}
+
+.tele-v {
   justify-self: end;
   font: 600 12px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -608,11 +601,6 @@
   color: var(--ink-55);
 }
 
-.ctx-audio[data-muted="true"] .meter-fill {
-  background: rgb(255 255 255 / 0.25);
-  box-shadow: none;
-}
-
 .ctx-playing {
   display: flex;
   gap: 8px;
@@ -622,10 +610,6 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.ctx-playing[data-paused="true"] #nowPlaying {
-  color: var(--ink-40);
 }
 
 /* ───────────────────────── action feed ───────────────────────── */
