@@ -48,7 +48,10 @@ pub struct PhoneAnswer {
 const USAGE: &str = "devices | notify {title?, text} | say {text} | ring {on?} | open_url {url} | open_app {name} | torch {on?} | \
                      clip_set {text?} | clip_get | battery | volume {level} | timer {seconds, label?} | \
                      alarm {hour, minute, label?} | dial {number} | pair | unpair {name}";
-const MAX_TEXT: usize = 100_000;
+/// What the phone apps take, in characters: they cut anything longer without
+/// a word, so it is refused here.
+const MAX_CLIP: usize = 20_000;
+const MAX_SPOKEN: usize = 600;
 const SCHEMES: [&str; 5] = ["http", "https", "tel", "mailto", "geo"];
 
 fn denied(msg: impl Into<String>) -> KratosError {
@@ -72,18 +75,53 @@ impl CapabilityEngine {
     }
 }
 
-/// The paired phone named by id or name (case-insensitive).
-fn named<'a>(phones: &'a [PhoneRow], wanted: &str) -> Result<&'a PhoneRow> {
-    phones
-        .iter()
-        .find(|p| p.id == wanted || p.name.eq_ignore_ascii_case(wanted))
-        .ok_or_else(|| denied(format!("no paired phone is called {wanted}")))
+/// The paired phones named by id or name (case-insensitive). A phone that was
+/// paired twice is in the list twice under one name.
+fn named<'a>(phones: &'a [PhoneRow], wanted: &str) -> Result<Vec<&'a PhoneRow>> {
+    if let Some(exact) = phones.iter().find(|p| p.id == wanted) {
+        return Ok(vec![exact]);
+    }
+    let found: Vec<&PhoneRow> = phones.iter().filter(|p| p.name.eq_ignore_ascii_case(wanted)).collect();
+    if found.is_empty() {
+        return Err(denied(format!("no paired phone is called {wanted}")));
+    }
+    Ok(found)
 }
 
-fn text_of(a: &Args, keys: &[&str], what: &str) -> Result<String> {
+/// The phone to talk to: of several with one name, the one that is connected.
+fn reachable<'a>(phones: &'a [PhoneRow], wanted: &str) -> Result<&'a PhoneRow> {
+    let found = named(phones, wanted)?;
+    let mut online = found.iter().copied().filter(|p| p.online);
+    match (online.next(), online.next()) {
+        (Some(_), Some(_)) => Err(denied(format!("two connected phones are called {wanted}; rename one, or give its id"))),
+        (Some(one), None) => Ok(one),
+        _ => Ok(found[0]),
+    }
+}
+
+/// The phone to forget: with several of one name the owner says which.
+fn only_one<'a>(phones: &'a [PhoneRow], wanted: &str) -> Result<&'a PhoneRow> {
+    match named(phones, wanted)?.as_slice() {
+        [one] => Ok(*one),
+        many => {
+            let list: Vec<String> = many.iter().map(|p| format!("{} ({}, id {})", p.kind(), p.status().to_lowercase(), p.id)).collect();
+            Err(denied(format!("{} paired phones are called {wanted}: {}. Say which id to remove", many.len(), list.join("; "))))
+        }
+    }
+}
+
+/// A whole number, also as text ("7"). "7 pm" and "7:30" are not one.
+fn whole(a: &Args, key: &str) -> Option<u64> {
+    match a.0.get(key)? {
+        Value::String(s) => s.trim().parse().ok(),
+        v => v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64)),
+    }
+}
+
+fn text_of(a: &Args, keys: &[&str], what: &str, max: usize) -> Result<String> {
     let text = keys.iter().find_map(|k| a.raw_str(k)).filter(|t| !t.trim().is_empty()).ok_or_else(|| denied(format!("say {what}")))?;
-    if text.len() > MAX_TEXT {
-        return Err(denied("that is too long to send to a phone"));
+    if text.chars().count() > max {
+        return Err(denied(format!("that is too long to send to a phone (at most {max} characters)")));
     }
     Ok(text)
 }
@@ -94,11 +132,13 @@ fn phone_url(raw: &str) -> Result<String> {
     if url.is_empty() || url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(denied("that is not a link a phone can open"));
     }
-    match url.split_once(':') {
+    // a colon behind the first slash belongs to the page: "en.wikipedia.org/wiki/Help:Contents"
+    let head = url.find(['/', '?', '#']).map_or(url, |end| &url[..end]);
+    match head.split_once(':') {
         Some((scheme, _)) if SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s)) => Ok(url.to_string()),
         // "example.com/page" or "example.com:8080"
         Some((host, port)) if host.contains('.') && port.starts_with(|c: char| c.is_ascii_digit()) => Ok(format!("https://{url}")),
-        None if url.contains('.') => Ok(format!("https://{url}")),
+        None if head.contains('.') => Ok(format!("https://{url}")),
         _ => Err(denied("phones only open web, call, mail and map links")),
     }
 }
@@ -109,22 +149,22 @@ fn do_args(e: &CapabilityEngine, op: &str, a: &Args) -> Result<Value> {
     Ok(match op {
         "notify" => json!({
             "title": a.str("title").unwrap_or_else(|| "KRATOS".into()),
-            "text": text_of(a, &["text", "message", "body"], "what the notification should read")?,
+            "text": text_of(a, &["text", "message", "body"], "what the notification should read", MAX_SPOKEN)?,
         }),
-        "say" => json!({ "text": text_of(a, &["text", "message"], "what the phone should say")? }),
+        "say" => json!({ "text": text_of(a, &["text", "message"], "what the phone should say", MAX_SPOKEN)? }),
         "ring" | "torch" => json!({ "on": a.bool("on").unwrap_or(true) }),
         "open_url" => json!({ "url": phone_url(&a.req_any(&["url", "link"])?)? }),
         "open_app" => json!({ "name": a.req_any(&["name", "app"])? }),
         "clip_set" => match a.raw_str("text") {
-            Some(_) => json!({ "text": text_of(a, &["text"], "what to send")? }),
+            Some(_) => json!({ "text": text_of(a, &["text"], "what to send", MAX_CLIP)? }),
             None => {
                 let pc = e.ctx.hooks.system_control("clipboard", &json!({ "op": "get" }))?;
                 let text = pc.get("text").and_then(Value::as_str).unwrap_or("");
                 if text.trim().is_empty() {
                     return Err(denied("there is no text on the clipboard to send"));
                 }
-                if text.len() > MAX_TEXT {
-                    return Err(denied("the clipboard is too large to send to a phone"));
+                if text.chars().count() > MAX_CLIP {
+                    return Err(denied(format!("the clipboard is too large to send to a phone (at most {MAX_CLIP} characters)")));
                 }
                 json!({ "text": text })
             }
@@ -141,12 +181,15 @@ fn do_args(e: &CapabilityEngine, op: &str, a: &Args) -> Result<Value> {
                 _ => return Err(denied("give a timer between one second and a day")),
             }
         }
-        "alarm" => match (a.u64("hour"), a.u64("minute").unwrap_or(0)) {
-            (Some(hour @ 0..=23), minute @ 0..=59) => {
-                json!({ "hour": hour, "minute": minute, "label": a.str("label").unwrap_or_default() })
+        "alarm" => {
+            let minute = if a.0.get("minute").is_none_or(Value::is_null) { Some(0) } else { whole(a, "minute") };
+            match (whole(a, "hour"), minute) {
+                (Some(hour @ 0..=23), Some(minute @ 0..=59)) => {
+                    json!({ "hour": hour, "minute": minute, "label": a.str("label").unwrap_or_default() })
+                }
+                _ => return Err(denied("give the alarm an hour from 0 to 23 and a minute from 0 to 59, as plain numbers")),
             }
-            _ => return Err(denied("give the alarm an hour from 0 to 23 and a minute from 0 to 59")),
-        },
+        }
         "dial" => {
             let number = a.req_any(&["number", "phone_number"])?;
             let dialable = |c: char| c.is_ascii_digit() || "+*# -()".contains(c);
@@ -159,8 +202,14 @@ fn do_args(e: &CapabilityEngine, op: &str, a: &Args) -> Result<Value> {
     })
 }
 
-/// What to say once the phone did it.
+/// What to say once the phone did it. Android may only have posted a
+/// notification to tap, and an iPhone sets a notification instead of a Clock
+/// alarm: for those the phone's own sentence is the answer.
 fn done(op: &str, args: &Value, answer: &PhoneAnswer) -> String {
+    let own = answer.text.trim();
+    if matches!(op, "open_url" | "open_app" | "timer" | "alarm" | "dial") && !own.is_empty() {
+        return format!("Your phone says: {}", crate::host::truncate(own, 300));
+    }
     let on = args.get("on").and_then(Value::as_bool).unwrap_or(true);
     match op {
         "battery" => match answer.data.get("level").and_then(Value::as_u64) {
@@ -184,7 +233,10 @@ fn done(op: &str, args: &Value, answer: &PhoneAnswer) -> String {
         "open_app" => "Opened it on your phone.".into(),
         "volume" => "Phone volume set.".into(),
         "timer" => "Timer set on your phone.".into(),
-        "alarm" => "Alarm set on your phone.".into(),
+        "alarm" => {
+            let part = |k: &str| args.get(k).and_then(Value::as_u64).unwrap_or(0);
+            format!("Alarm set for {:02}:{:02} on your phone.", part("hour"), part("minute"))
+        }
         "dial" => "The number is ready in your phone's dialer.".into(),
         _ => answer.text.clone(),
     }
@@ -214,14 +266,14 @@ pub(super) fn phone_link(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Res
             let phones = port.phones().map_err(denied)?;
             let wanted = a.any_str(&["id", "name", "phone", "device"]);
             let phone = match (&wanted, phones.as_slice()) {
-                (Some(wanted), all) => named(all, wanted)?,
+                (Some(wanted), all) => only_one(all, wanted)?,
                 (None, [only]) => only,
                 (None, []) => return Err(denied("no phone is paired")),
                 (None, _) => return Err(denied("say which phone to remove")),
             };
             // the card pins the phone that was reviewed, not a name that may move
             let pinned = json!({ "op": "unpair", "id": phone.id });
-            let summary = format!("Remove the paired phone {}", phone.name);
+            let summary = format!("Remove the paired phone {} ({}, {})", phone.name, phone.kind(), phone.status().to_lowercase());
             let reason = "That phone loses access until you pair it again.".to_string();
             let held = if autopilot::current().is_local_user() {
                 e.confirm(confirmed, "phone_link", &pinned, summary, reason)
@@ -248,7 +300,7 @@ pub(super) fn phone_link(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Res
                 return Err(unknown_op("phone_link", other, USAGE));
             }
             let id = match a.any_str(&["phone", "device"]) {
-                Some(wanted) => Some(named(&port.phones().map_err(denied)?, &wanted)?.id.clone()),
+                Some(wanted) => Some(reachable(&port.phones().map_err(denied)?, &wanted)?.id.clone()),
                 None => None,
             };
             let args = do_args(e, other, a)?;
@@ -330,6 +382,52 @@ mod tests {
             assert!(!run(bad.clone()).ok, "{bad}");
         }
         assert_eq!(port.sent.lock().unwrap().len(), 5, "only the good ones and the one the phone refused");
+    }
+
+    #[test]
+    fn a_link_with_a_colon_in_its_path_is_a_web_page() {
+        assert_eq!(phone_url("en.wikipedia.org/wiki/Help:Contents").unwrap(), "https://en.wikipedia.org/wiki/Help:Contents");
+        assert_eq!(phone_url("example.com:8080/a").unwrap(), "https://example.com:8080/a");
+        assert_eq!(phone_url("https://example.com/a:b").unwrap(), "https://example.com/a:b");
+        assert_eq!(phone_url("tel:123").unwrap(), "tel:123");
+        for bad in ["intent://x/y:z", "javascript:alert(1)", "file:///c:/x", "nothing"] {
+            assert!(phone_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_phone_paired_twice_is_found_by_its_live_entry_and_never_removed_by_guess() {
+        let row = |id: &str, online| PhoneRow { id: id.into(), name: "Pixel 9".into(), platform: "android".into(), online };
+        let phones = [row("old", false), row("new", true)];
+        assert_eq!(reachable(&phones, "pixel 9").unwrap().id, "new");
+        assert_eq!(reachable(&phones, "old").unwrap().id, "old", "an id is exact");
+        assert_eq!(only_one(&phones, "new").unwrap().id, "new");
+        let err = only_one(&phones, "Pixel 9").unwrap_err().to_string();
+        assert!(err.contains("id old") && err.contains("id new"), "{err}");
+        assert!(reachable(&[row("a", true), row("b", true)], "Pixel 9").is_err());
+    }
+
+    #[test]
+    fn an_alarm_needs_plain_numbers_and_long_text_is_refused_not_cut() {
+        let (_dir, e) = engine();
+        let ask = |op: &str, v: Value| do_args(&e, op, &Args(&v));
+        assert_eq!(ask("alarm", json!({ "hour": "19", "minute": 5 })).unwrap()["hour"], 19);
+        assert_eq!(ask("alarm", json!({ "hour": 7 })).unwrap()["minute"], 0);
+        for bad in [json!({ "hour": "7 pm" }), json!({ "hour": "7:30" }), json!({ "hour": 7, "minute": "half" }), json!({ "hour": 7.5 })] {
+            assert!(ask("alarm", bad.clone()).is_err(), "{bad}");
+        }
+        assert!(ask("clip_set", json!({ "text": "x".repeat(20_000) })).is_ok());
+        assert!(ask("clip_set", json!({ "text": "x".repeat(20_001) })).is_err());
+        assert!(ask("say", json!({ "text": "x".repeat(601) })).is_err());
+    }
+
+    #[test]
+    fn what_the_phone_really_did_is_what_is_said() {
+        let args = json!({ "hour": 7, "minute": 0 });
+        let waiting = PhoneAnswer { ok: true, text: "Alarm set: 07:00. (tap the notification)".into(), data: Value::Null };
+        assert!(done("alarm", &args, &waiting).contains("tap the notification"));
+        let silent = PhoneAnswer { text: String::new(), ..waiting };
+        assert_eq!(done("alarm", &args, &silent), "Alarm set for 07:00 on your phone.");
     }
 
     #[test]

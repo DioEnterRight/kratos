@@ -12,22 +12,39 @@ use serde_json::Value;
 use super::Args;
 
 pub(crate) const APPROVE_ON_PC: &str = "Approve this on the PC.";
-const SETTINGS: &str = "A phone cannot change my settings. Approve this on the PC.";
-const SENSORS: &str = "A phone cannot use this PC's camera or microphone. Approve this on the PC.";
-const TYPING: &str = "A phone cannot type on this PC. Approve this on the PC.";
-const LATER: &str = "A phone cannot set up work that runs later. Approve this on the PC.";
+const SETTINGS: &str = "A phone cannot change my settings. Do this on the PC.";
+const SENSORS: &str = "A phone cannot use this PC's camera or microphone. Do this on the PC.";
+const TYPING: &str = "A phone cannot type on this PC. Do this on the PC.";
+const LATER: &str = "A phone cannot set up work that runs later. Do this on the PC.";
 const NO_SCREEN: &str = "Phones may not see this screen. Allow it on the PC.";
 const NO_CLIPBOARD: &str = "Phones may not use this clipboard. Allow it on the PC.";
+
+/// A drawing request that looks for something on the screen by its name.
+fn finds_by_name(args: &Value) -> bool {
+    match args {
+        Value::Array(shapes) => shapes.iter().any(finds_by_name),
+        Value::String(json) => serde_json::from_str::<Value>(json).is_ok_and(|v| !v.is_string() && finds_by_name(&v)),
+        Value::Object(spec) => {
+            ["target", "element", "name"].iter().any(|k| spec.get(*k).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+                || spec.get("shapes").is_some_and(finds_by_name)
+        }
+        _ => false,
+    }
+}
 
 /// Why a phone may not make this call, `None` when it may.
 pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> Option<&'static str> {
     let a = Args(args);
-    let op = a.op("");
+    // read exactly as the engine will: ids are trimmed there, and `desktop_control` without an op acts
+    let id = id.trim();
+    let op = a.op(if id == "desktop_control" { "act" } else { "" });
     let op = op.as_str();
     let reads_screen = match id {
         "screen_processor" => true,
         "desktop_control" => {
-            // a miss by `ui_act` names what is on screen, so it reads the screen too
+            let pointed = || a.str("title").is_some_and(|t| matches!(t.trim().to_lowercase().as_str(), "this" | "that"));
+            // a miss by `ui_act` names what is on screen, so it reads the screen too; so do a
+            // drawing around a named element and "this", which says what the pointer is on
             matches!(
                 op,
                 "ui_snapshot"
@@ -43,8 +60,12 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
                     | "apps"
                     | "windows"
                     | "list"
-            )
+                    | "this"
+            ) || (matches!(op, "draw" | "annotate" | "sketch") && finds_by_name(args))
+                || (matches!(op, "focus" | "minimize" | "maximize" | "restore" | "close") && pointed())
         }
+        // names the window in front
+        "chronos_predictive" => matches!(op, "" | "status" | "context"),
         "web_autopilot" | "browser_control" | "omni_telepathy" => matches!(op, "screenshot" | "capture" | "screen"),
         _ => false,
     };
@@ -83,7 +104,7 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
     let uses_clipboard = id == "clipboard_control"
         || matches!(step.as_str(), "clipboard_read" | "clipboard_write")
         // with no text of its own it sends this PC's clipboard to the phone
-        || (id == "phone_link" && op == "clip_set" && a.raw_str("text").is_none());
+        || (id == "phone_link" && matches!(op, "clip_set" | "clipboard_set" | "send_clipboard") && a.raw_str("text").is_none());
     if uses_clipboard && !clipboard {
         return Some(NO_CLIPBOARD);
     }
@@ -111,6 +132,9 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
                     | "calendar"
                     | "schedule"
                     | "today"
+                    | "more"
+                    | "next"
+                    | "page"
             ) =>
         {
             Some(SETTINGS)
@@ -127,6 +151,7 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
                 "" | "list"
                     | "ls"
                     | "show"
+                    | "get"
                     | "run"
                     | "play"
                     | "replay"
@@ -136,7 +161,10 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
                     | "routine_ls"
                     | "plans"
                     | "plan_list"
+                    | "plan_ls"
                     | "plan_status"
+                    | "plan_show"
+                    | "plan_get"
                     | "plan_cancel"
                     | "plan_stop"
                     | "plan_delete"
@@ -145,6 +173,11 @@ pub(crate) fn refusal(id: &str, args: &Value, screen: bool, clipboard: bool) -> 
                     | "skills"
                     | "skill_list"
                     | "skill_show"
+                    // undoing asks with a card on the PC, the others only read
+                    | "rewind"
+                    | "changes"
+                    | "receipt"
+                    | "playbooks"
             ) =>
         {
             Some(LATER)
@@ -188,6 +221,8 @@ mod tests {
             ("desktop_control", json!({"op": "app_type", "text": "x"})),
             ("desktop_control", json!({"op": "act", "action": {"type": "type", "text": "x"}})),
             ("desktop_control", json!({"op": "act", "type": "hotkey"})),
+            ("desktop_control", json!({"type": "type", "text": "x"})),
+            ("desktop_control", json!({"action": {"type": "key", "key": "enter"}})),
             ("desktop_control", json!({"op": "ui_act", "name": "Address", "value": "x"})),
             ("desktop_control", json!({"op": "ui_act", "name": "Play", "action": "invoke"})),
             ("desktop_control", json!({"op": "windows"})),
@@ -203,6 +238,13 @@ mod tests {
             ("connectors", json!({"op": "call", "tool": "github__list"})),
             ("macro_protocol", json!({"op": "plan_cancel", "id": "1"})),
             ("macro_protocol", json!({"op": "run", "name": "x"})),
+            ("macro_protocol", json!({"op": "rewind"})),
+            ("macro_protocol", json!({"op": "receipt"})),
+            ("macro_protocol", json!({"op": "plan_show", "id": "1"})),
+            ("connectors", json!({"op": "more", "page": "p1"})),
+            ("chronos_predictive", json!({"op": "history"})),
+            ("desktop_control", json!({"op": "draw", "shape": "circle", "x": 1, "y": 1, "radius": 9})),
+            ("desktop_control", json!({"op": "minimize", "title": "Notepad"})),
             ("system_monitor", json!({"op": "snapshot"})),
             ("open_app", json!({"name": "notepad"})),
             ("phone_link", json!({"op": "clip_set", "text": "hello"})),
@@ -216,10 +258,25 @@ mod tests {
 
     #[test]
     fn screen_and_clipboard_follow_their_switches() {
-        let screen = [("screen_processor", json!({"op": "describe"})), ("desktop_control", json!({"op": "ui_snapshot"}))];
+        let screen = [
+            ("screen_processor", json!({"op": "describe"})),
+            (" screen_processor ", json!({"op": "describe"})),
+            ("desktop_control", json!({"op": "ui_snapshot"})),
+            ("desktop_control", json!({"op": "this", "verb": "what"})),
+            ("desktop_control", json!({"op": "minimize", "title": "This"})),
+            ("desktop_control", json!({"op": "draw", "shape": "circle", "target": "Inbox"})),
+            ("desktop_control", json!({"op": "draw", "shapes": [{"shape": "box", "x": 1, "y": 1}, {"shape": "arrow", "name": "Inbox"}]})),
+            ("desktop_control", json!({"op": "sketch", "shapes": "[{\"shape\": \"box\", \"element\": \"Inbox\"}]"})),
+            ("chronos_predictive", json!({})),
+        ];
         let clip = [
             ("clipboard_control", json!({"op": "read"})),
+            ("clipboard_control ", json!({"op": "read"})),
             ("phone_link", json!({"op": "clip_set"})),
+            ("phone_link", json!({"op": "clipboard_set"})),
+            ("phone_link", json!({"op": "send_clipboard"})),
+            ("desktop_control", json!({"type": "clipboard_read"})),
+            ("desktop_control", json!({"action": {"type": "clipboard_write", "text": "x"}})),
             ("desktop_control", json!({"op": "act", "action": {"type": "clipboard_read"}})),
         ];
         for (id, args) in &screen {
