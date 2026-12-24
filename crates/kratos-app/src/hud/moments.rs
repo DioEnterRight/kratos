@@ -5,7 +5,7 @@
 //! | listening  | mode Listening / voice capture             | edge nearest orb |
 //! | thinking   | mode Thinking                              | ring on the orb  |
 //! | executing  | [`KratosEvent::AgentPointer`]              | orb → target     |
-//! | done       | a run that executed ends cleanly, success toast | orb burst + chip |
+//! | done       | a run that executed ends cleanly (not stopped, not denied), success toast | orb burst + chip |
 //! | error      | error feed line, failed result, critical toast | orb monitor edges |
 //! | approval   | [`KratosEvent::Confirm`] pending           | orb ring + corner |
 //! | drawing    | first show-then-do mark ([`KratosEvent::Overlay`]) | orb → mark  |
@@ -71,6 +71,14 @@ pub const MEDIUM: f32 = 1.0 / 30.0;
 pub const SLOW: f32 = 1.0 / 20.0;
 /// Steady halt border intensity after the snap.
 const HALT_HOLD: f32 = 0.62;
+/// Show-then-do marks leave the screen after this long (`ghost::marks::HOLD_SECS`).
+const MARKS_HOLD_SECS: f32 = 45.0;
+/// The effect clock is an f32: past this it starts again near zero, so motion
+/// stays smooth after weeks of uptime. Whole periods of the shimmer (1.6 s), the
+/// approval pulse (1.2 s) and the breathing dot (3.2 s), so none of them jumps.
+const REBASE_SECS: u64 = 3600;
+/// How often the monitor layout is re-read while something is on screen.
+const LAYOUT_CHECK: Duration = Duration::from_secs(3);
 
 const RED: [f32; 3] = [1.0, 0.24, 0.2];
 const AMBER: [f32; 3] = [1.0, 0.7, 0.2];
@@ -170,7 +178,8 @@ pub struct Moments {
     burst_at: Option<f32>,
     error_at: Option<f32>,
     beam: Option<Beam>,
-    marks_on: bool,
+    /// Marks are on screen until then (they fade by themselves, without an event).
+    marks_until: Option<f32>,
     fades: [Fade; AMBIENT.len()],
     /// Smoothed microphone level.
     level: f32,
@@ -200,7 +209,7 @@ impl Moments {
             burst_at: None,
             error_at: None,
             beam: None,
-            marks_on: false,
+            marks_until: None,
             fades: [Fade::default(); AMBIENT.len()],
             level: 0.0,
             last_step: None,
@@ -292,6 +301,8 @@ impl Moments {
             self.error_at = None;
             self.beam = None;
             self.busy_since = None;
+            // a hard stop takes the marks down too
+            self.marks_until = None;
             for f in self.fades.iter_mut() {
                 f.kill();
             }
@@ -350,6 +361,34 @@ impl Moments {
         self.error_at = Some(t);
     }
 
+    /// Marks were put up at `t` for `hold` seconds: the first one gets the ink
+    /// sweep, later ones only while none is standing.
+    fn marks_shown(&mut self, first: &OverlayShape, t: f32, hold: f32) {
+        if self.marks_until.is_none_or(|until| t >= until) {
+            self.start_beam(BeamKind::Ink, mark_point(first), t);
+        }
+        self.marks_until = Some(self.marks_until.unwrap_or(t).max(t + hold));
+    }
+
+    /// Move every stored time back by `secs`: the clock restarts `secs` later.
+    fn rebase(&mut self, secs: f32) {
+        let times = [
+            &mut self.halt_at,
+            &mut self.resume_at,
+            &mut self.busy_since,
+            &mut self.burst_at,
+            &mut self.error_at,
+            &mut self.marks_until,
+            &mut self.last_step,
+        ];
+        for t in times.into_iter().flatten() {
+            *t -= secs;
+        }
+        if let Some(b) = self.beam.as_mut() {
+            b.start -= secs;
+        }
+    }
+
     fn start_beam(&mut self, kind: BeamKind, to: [f32; 2], t: f32) {
         if self.live.halted || self.reduced || !self.allows(Self::beam_kind(kind)) {
             return;
@@ -372,7 +411,13 @@ impl Moments {
                 if *mode == AssistantMode::Halted {
                     live.halted = true;
                 }
-                self.sync(live, t)
+                let changed = self.sync(live, t);
+                if *mode == AssistantMode::Executing && !self.live.halted {
+                    // also when the mode already was Executing: an approved action
+                    // starts from the Executing that its waiting card held
+                    self.run_executed = true;
+                }
+                changed
             }
             KratosEvent::Halted { .. } => {
                 self.set_halted(true, t);
@@ -383,6 +428,11 @@ impl Moments {
                 true
             }
             KratosEvent::Confirm { pending } => {
+                if pending.is_none() && self.approval {
+                    // answered, expired or withdrawn: only an action that really
+                    // starts after this counts as done
+                    self.run_executed = false;
+                }
                 self.approval = pending.is_some();
                 true
             }
@@ -390,6 +440,10 @@ impl Moments {
                 let failed = entry.kind == FeedKind::Error || (entry.kind == FeedKind::Result && entry.ok == Some(false));
                 if failed {
                     self.error(t);
+                }
+                if entry.kind == FeedKind::Safety && entry.title == "STOP" {
+                    // the owner stopped the run: nothing to celebrate
+                    self.run_executed = false;
                 }
                 failed
             }
@@ -407,28 +461,24 @@ impl Moments {
             }
             KratosEvent::Overlay { shapes } => {
                 let marks = kratos_core::types::visible_marks(shapes.clone());
-                if let Some(first) = marks.first() {
-                    if !self.marks_on {
-                        self.start_beam(BeamKind::Ink, mark_point(first), t);
-                    }
+                if marks.is_empty() || cleared(shapes) {
+                    self.marks_until = None;
                 }
-                self.marks_on = !marks.is_empty();
+                if let Some(first) = marks.first() {
+                    self.marks_shown(first, t, MARKS_HOLD_SECS);
+                }
                 true
             }
             // an explicit drawing (not KRATOS's own click marks, which the
             // energy line already covers) sweeps ink from the orb once
-            KratosEvent::Draw { shapes, auto, .. } => {
+            KratosEvent::Draw { shapes, auto, hold_secs } => {
                 let marks = kratos_core::types::visible_marks(shapes.clone());
-                let cleared = shapes.iter().any(|s| matches!(s, OverlayShape::Clear));
-                match marks.first() {
-                    Some(first) if !*auto => {
-                        if !self.marks_on {
-                            self.start_beam(BeamKind::Ink, mark_point(first), t);
-                        }
-                        self.marks_on = true;
-                    }
-                    None if cleared => self.marks_on = false,
-                    _ => {}
+                if cleared(shapes) {
+                    self.marks_until = None;
+                }
+                if let Some(first) = marks.first().filter(|_| !*auto) {
+                    let hold = if hold_secs.is_finite() && *hold_secs > 0.0 { *hold_secs } else { kratos_core::ink::DRAW_HOLD_SECS };
+                    self.marks_shown(first, t, hold);
                 }
                 true
             }
@@ -572,10 +622,15 @@ impl Moments {
         pace
     }
 
-    /// Nothing visible and nothing scheduled.
+    /// Nothing visible, nothing scheduled and no held effect waiting to fade in.
     pub fn idle(&self, t: f32) -> bool {
-        self.pace(t).is_none() && self.scene(t).is_empty()
+        self.pace(t).is_none() && self.scene(t).is_empty() && !AMBIENT.iter().any(|k| self.ambient_target(*k, t))
     }
+}
+
+/// The list wipes what was on screen before it.
+fn cleared(shapes: &[OverlayShape]) -> bool {
+    shapes.iter().any(|s| matches!(s, OverlayShape::Clear))
 }
 
 /// Where the ink goes for a mark: its centre, or an arrow's head.
@@ -1073,10 +1128,10 @@ pub struct EdgePlan {
 
 /// Strips to paint this frame (each painted by [`paint_edge`]).
 pub fn edge_plans(scene: &Scene, stage: &Stage) -> Vec<EdgePlan> {
-    let t = edge_thickness(stage.scale());
     let home = stage.monitors.iter().position(|m| m.rect == stage.home.rect).unwrap_or(0);
     let mut plans = Vec::new();
     for (i, m) in stage.monitors.iter().enumerate() {
+        let t = edge_thickness(m.scale);
         let border = scene.halt > 0.0 || (scene.error > 0.0 && i == home);
         for side in Side::ALL {
             let listen = scene.listening > 0.0 && i == home && side == nearest_side(m.rect, stage.center);
@@ -1329,6 +1384,7 @@ pub struct Layer {
     /// The window could not be created here (never retried).
     refused: bool,
     shown: bool,
+    /// The picture this layer already shows (or found to be blank).
     sig: Option<u64>,
 }
 
@@ -1337,15 +1393,17 @@ impl Layer {
         Self { window: None, refused: false, shown: false, sig: None }
     }
 
-    /// Present `frame` (unless `sig` says it is the picture already shown), or hide.
-    fn show(&mut self, frame: Option<Frame>, sig: u64) {
-        let Some(frame) = frame else {
-            self.hide();
-            return;
-        };
-        if self.shown && self.sig == Some(sig) {
+    /// Paint and present the picture `sig` stands for, or hide when it is blank.
+    /// The picture already on screen is not even painted again.
+    fn show(&mut self, sig: u64, paint: impl FnOnce() -> Option<Frame>) {
+        if self.refused || self.sig == Some(sig) {
             return;
         }
+        let Some(frame) = paint() else {
+            self.hide();
+            self.sig = Some(sig);
+            return;
+        };
         if self.window.is_none() && !self.refused {
             self.window = crate::platform::LayeredOverlay::create("KratosMoments");
             self.refused = self.window.is_none();
@@ -1357,10 +1415,9 @@ impl Layer {
     }
 
     fn hide(&mut self) {
-        if self.shown {
-            if let Some(w) = self.window.as_mut() {
-                w.hide();
-            }
+        // also after a failed present: the window may still show the old picture
+        if let Some(w) = self.window.as_mut() {
+            w.hide();
         }
         self.shown = false;
         self.sig = None;
@@ -1399,6 +1456,8 @@ pub struct MomentsOverlay {
     due: Option<Instant>,
     monitors: Vec<Monitor>,
     stale_monitors: bool,
+    /// When the layout was last marked for re-reading while something showed.
+    layout_checked: Option<Instant>,
     /// Last known orb centre (effects keep their anchor while the orb hides).
     anchor: Option<[f32; 2]>,
     /// Windows' animation effects, re-read at most every few seconds.
@@ -1428,6 +1487,7 @@ impl MomentsOverlay {
             due: None,
             monitors: Vec::new(),
             stale_monitors: true,
+            layout_checked: None,
             anchor: None,
             system_animations: None,
             system_checked: None,
@@ -1441,7 +1501,13 @@ impl MomentsOverlay {
         }
     }
 
-    fn t(&self, now: Instant) -> f32 {
+    /// Seconds on the effect clock, which restarts every [`REBASE_SECS`].
+    fn t(&mut self, now: Instant) -> f32 {
+        let whole = now.duration_since(self.started).as_secs() / REBASE_SECS * REBASE_SECS;
+        if whole > 0 {
+            self.started += Duration::from_secs(whole);
+            self.engine.rebase(whole as f32);
+        }
         now.duration_since(self.started).as_secs_f32()
     }
 
@@ -1464,6 +1530,7 @@ impl MomentsOverlay {
         }
         self.engine.set_autopilot(on);
         self.due = None;
+        self.stale_monitors = true;
     }
 
     /// Hook for an explicit "long task being watched" signal; the dot also
@@ -1480,8 +1547,10 @@ impl MomentsOverlay {
     }
 
     pub fn set_monitors(&mut self, monitors: Vec<Monitor>) {
-        if !monitors.is_empty() {
+        if !monitors.is_empty() && monitors != self.monitors {
             self.monitors = monitors;
+            // a held picture moves to the new layout at once
+            self.due = None;
         }
         self.stale_monitors = false;
     }
@@ -1500,6 +1569,11 @@ impl MomentsOverlay {
         }
         if let Some((c, _)) = inputs.orb {
             self.anchor = Some([c[0] as f32, c[1] as f32]);
+        }
+        // a held badge or border outlives docking and resolution changes
+        if !self.nothing_shown() && self.layout_checked.is_none_or(|c| now.duration_since(c) > LAYOUT_CHECK) {
+            self.layout_checked = Some(now);
+            self.stale_monitors = true;
         }
         if let Some(due) = self.due.filter(|d| now < *d) {
             return Some(due);
@@ -1539,7 +1613,24 @@ impl MomentsOverlay {
     }
 
     fn present(&mut self, scene: &Scene, stage: &Stage, acc: [f32; 3]) {
-        let geo = [stage.center[0].round() as i32, stage.center[1].round() as i32, stage.radius.round() as i32, stage.visible as i32];
+        // everything about the layout that a painter reads
+        let (home, desk) = (stage.home.rect, stage.desktop);
+        let scale_q = |s: f32| (s * 256.0).round() as i32;
+        let geo = [
+            stage.center[0].round() as i32,
+            stage.center[1].round() as i32,
+            stage.radius.round() as i32,
+            stage.visible as i32,
+            home[0],
+            home[1],
+            home[2],
+            home[3],
+            scale_q(stage.scale()),
+            desk[0],
+            desk[1],
+            desk[2],
+            desk[3],
+        ];
         let acc_q = [acc[0], acc[1], acc[2]];
         // orb box
         let sig = fingerprint(
@@ -1550,6 +1641,7 @@ impl MomentsOverlay {
                 scene.approval_pulse,
                 scene.watching,
                 scene.burst.unwrap_or(-1.0),
+                if scene.burst_motion { 1.0 } else { 0.0 },
                 scene.chip,
                 scene.chip_scale,
                 scene.dim,
@@ -1559,25 +1651,20 @@ impl MomentsOverlay {
             ],
             &geo,
         );
-        let frame = if scene.orb_empty() { None } else { paint_orb(scene, stage, acc) };
-        self.orb.show(frame, sig);
+        self.orb.show(sig, || paint_orb(scene, stage, acc));
         // beam
-        let frame = if scene.beam.is_some() { paint_beam(scene, stage, acc) } else { None };
         let b = scene.beam.map(|(k, to, p)| [k as i32 as f32, to[0], to[1], p]).unwrap_or([-1.0; 4]);
-        self.beam.show(frame, fingerprint(&b, &geo));
+        let sig = fingerprint(&[b[0], b[1], b[2], b[3], acc_q[0], acc_q[1], acc_q[2]], &geo);
+        self.beam.show(sig, || paint_beam(scene, stage, acc));
         // approval corner
-        let frame = paint_corner(scene, stage);
-        self.corner.show(frame, fingerprint(&[scene.approval], &[geo[0], geo[1], stage.home.rect[0], stage.home.rect[1]]));
+        self.corner.show(fingerprint(&[scene.approval], &geo), || paint_corner(scene, stage));
         // autopilot badge
-        let frame = if scene.autopilot > 0.0 {
-            let s = stage.scale();
-            self.ensure_label(acc, s);
-            let label = self.label.as_ref().map(|(_, _, px, w, h)| (px.as_slice(), *w, *h));
-            paint_badge(scene, stage, acc, label)
-        } else {
-            None
-        };
-        self.badge.show(frame, fingerprint(&[scene.autopilot, acc_q[0], acc_q[1], acc_q[2]], &[geo[0], geo[1]]));
+        if scene.autopilot > 0.0 {
+            self.ensure_label(acc, stage.scale());
+        }
+        let label = self.label.as_ref().map(|(_, _, px, w, h)| (px.as_slice(), *w, *h));
+        let sig = fingerprint(&[scene.autopilot, acc_q[0], acc_q[1], acc_q[2]], &geo);
+        self.badge.show(sig, || paint_badge(scene, stage, acc, label));
         // edges
         let plans = edge_plans(scene, stage);
         let mut used = vec![false; self.edges.len()];
@@ -1590,10 +1677,13 @@ impl MomentsOverlay {
             used[slot] = true;
             let sig = fingerprint(
                 &[scene.listening, scene.error, scene.halt, acc_q[0], acc_q[1], acc_q[2]],
-                &[plan.rect[0], plan.rect[1], plan.rect[2], plan.rect[3], geo[0], geo[1]],
+                &[
+                    [plan.rect[0], plan.rect[1], plan.rect[2], plan.rect[3]],
+                    [geo[0], geo[1], scale_q(stage.monitors[plan.monitor].scale), i32::from(stage.monitors[plan.monitor].rect == home)],
+                ]
+                .concat(),
             );
-            let frame = paint_edge(plan, scene, stage, acc);
-            self.edges[slot].show(frame, sig);
+            self.edges[slot].show(sig, || paint_edge(plan, scene, stage, acc));
         }
         for (slot, layer) in self.edges.iter_mut().enumerate() {
             if !used.get(slot).copied().unwrap_or(false) {
@@ -1715,6 +1805,159 @@ mod tests {
         m.observe(&KratosEvent::Mode { mode: AssistantMode::Thinking }, 0.0);
         m.observe(&KratosEvent::Mode { mode: AssistantMode::Speaking }, 1.0);
         assert!(m.scene(1.0).burst.is_none());
+    }
+
+    #[test]
+    fn a_denied_or_expired_request_is_not_celebrated() {
+        let mode = |mode| KratosEvent::Mode { mode };
+        let ask = |m: &mut Moments| {
+            m.observe(&mode(AssistantMode::Thinking), 0.0);
+            m.observe(&mode(AssistantMode::Executing), 0.5);
+            m.observe(&KratosEvent::Confirm { pending: Some(confirm()) }, 0.6);
+            m.observe(&mode(AssistantMode::Executing), 0.7);
+        };
+        // denied (or expired): the card goes, a Safety line, back to idle
+        let mut m = Moments::new();
+        ask(&mut m);
+        m.observe(&KratosEvent::Confirm { pending: None }, 2.0);
+        m.observe(&feed(FeedKind::Safety, Some(true)), 2.0);
+        m.observe(&mode(AssistantMode::Idle), 2.0);
+        assert!(m.scene(2.0).burst.is_none(), "nothing ran");
+        // approved: the action runs from the Executing the card held, and it is done
+        let mut m = Moments::new();
+        ask(&mut m);
+        m.observe(&KratosEvent::Confirm { pending: None }, 2.0);
+        m.observe(&mode(AssistantMode::Executing), 2.0);
+        m.observe(&feed(FeedKind::Safety, Some(true)), 2.0);
+        m.observe(&feed(FeedKind::Result, Some(true)), 2.5);
+        m.observe(&mode(AssistantMode::Idle), 2.6);
+        assert!(m.scene(2.6).burst.is_some(), "approved and finished");
+    }
+
+    #[test]
+    fn a_stopped_run_is_not_celebrated() {
+        let mut m = Moments::new();
+        m.observe(&KratosEvent::Mode { mode: AssistantMode::Executing }, 0.0);
+        let mut stop = feed(FeedKind::Safety, Some(true));
+        if let KratosEvent::Feed { entry } = &mut stop {
+            entry.title = "STOP".into();
+        }
+        m.observe(&stop, 1.0);
+        m.observe(&KratosEvent::Mode { mode: AssistantMode::Idle }, 1.0);
+        assert!(m.scene(1.0).burst.is_none());
+    }
+
+    #[test]
+    fn a_wanted_effect_is_never_idle() {
+        let mut m = Moments::new();
+        assert!(m.idle(0.0));
+        m.set_autopilot(true);
+        assert!(!m.idle(0.0), "the badge has to fade in");
+        m.set_autopilot(false);
+        assert!(m.idle(0.0));
+        m.sync(live(AssistantMode::Listening), 0.0);
+        assert!(!m.idle(0.0), "the listening glow has to fade in");
+        let mut m = Moments::new();
+        m.observe(&KratosEvent::Confirm { pending: Some(confirm()) }, 0.0);
+        assert!(!m.idle(0.0), "the approval ring has to fade in");
+        // switched off: nothing to wait for
+        m.set_toggles(MomentToggles { enabled: false, ..MomentToggles::default() });
+        assert!(m.idle(0.0));
+    }
+
+    #[test]
+    fn every_drawing_after_the_last_one_faded_sweeps_ink_again() {
+        let circle = OverlayShape::Circle { x: 300, y: 200, radius: 30, label: None, ry: None, color: None };
+        let draw = |shapes: Vec<OverlayShape>| KratosEvent::Draw { shapes, auto: false, hold_secs: 30.0 };
+        let sweeps = |m: &mut Moments, e: &KratosEvent, t: f32| {
+            m.step(t, 0.0);
+            m.observe(e, t);
+            m.scene(t).beam.is_some()
+        };
+        let mut m = Moments::new();
+        assert!(sweeps(&mut m, &draw(vec![circle.clone()]), 0.0));
+        assert!(!sweeps(&mut m, &draw(vec![circle.clone()]), 10.0), "the first one still stands");
+        assert!(sweeps(&mut m, &draw(vec![circle.clone()]), 41.0), "both faded by themselves");
+        assert!(sweeps(&mut m, &draw(vec![OverlayShape::Clear, circle.clone()]), 50.0), "wiped first");
+        let marks = KratosEvent::Overlay { shapes: vec![circle.clone()] };
+        assert!(sweeps(&mut m, &marks, 90.0));
+        assert!(!sweeps(&mut m, &marks, 100.0));
+        assert!(sweeps(&mut m, &marks, 100.0 + MARKS_HOLD_SECS));
+        // a hard stop takes the marks down
+        m.observe(&KratosEvent::Halted { reason: String::new() }, 150.0);
+        m.observe(&KratosEvent::Resumed, 151.0);
+        assert!(sweeps(&mut m, &marks, 152.0));
+    }
+
+    #[test]
+    fn restarting_the_clock_changes_no_picture() {
+        let mut m = Moments::new();
+        let t0 = REBASE_SECS as f32;
+        m.sync(live(AssistantMode::Thinking), t0);
+        m.observe(&KratosEvent::Confirm { pending: Some(confirm()) }, t0);
+        m.set_watching(true);
+        run(&mut m, t0, t0 + 1.0, 0.0);
+        m.observe(&KratosEvent::Toast { text: "ok".into(), level: ToastLevel::Success }, t0 + 1.0);
+        let (before, pace) = (m.scene(t0 + 1.25), m.pace(t0 + 1.25));
+        m.rebase(t0);
+        let after = m.scene(1.25);
+        assert_eq!(m.pace(1.25), pace);
+        for (a, b) in [
+            (before.thinking_phase, after.thinking_phase),
+            (before.approval_pulse, after.approval_pulse),
+            (before.watching, after.watching),
+            (before.burst.unwrap(), after.burst.unwrap()),
+            (before.chip_scale, after.chip_scale),
+        ] {
+            assert!((a - b).abs() < 5e-3, "{before:?} vs {after:?}");
+        }
+        // the overlay restarts its clock by itself, however long the PC slept
+        let mut o = MomentsOverlay::new();
+        let start = o.started;
+        assert!((o.t(start + Duration::from_secs(20 * 86_400 + 5)) - 5.0).abs() < 1e-3);
+        assert!((o.t(start + Duration::from_secs(20 * 86_400 + 6)) - 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_picture_already_shown_is_not_painted_again() {
+        let mut layer = Layer::new();
+        let mut painted = 0;
+        for sig in [1, 1, 1, 2, 2] {
+            layer.show(sig, || {
+                painted += 1;
+                None
+            });
+        }
+        assert_eq!(painted, 2);
+        layer.hide();
+        layer.show(2, || {
+            painted += 1;
+            None
+        });
+        assert_eq!(painted, 3, "after hiding it is painted anew");
+    }
+
+    #[test]
+    fn each_monitor_gets_a_strip_for_its_own_scale() {
+        let mons = [Monitor { rect: [0, 0, 1920, 1080], scale: 1.0 }, Monitor { rect: [1920, 0, 5760, 2160], scale: 2.0 }];
+        let stage = Stage::new(Some(([1840, 980], 45.0)), None, &mons);
+        for p in edge_plans(&Scene { halt: 0.6, ..Scene::default() }, &stage).iter().filter(|p| p.side == Side::Top) {
+            assert_eq!(p.rect[3] - p.rect[1], edge_thickness(mons[p.monitor].scale));
+        }
+    }
+
+    #[test]
+    fn a_new_monitor_layout_repaints_what_is_held() {
+        let mut o = MomentsOverlay::new();
+        o.set_monitors(mon());
+        assert!(!o.wants_monitors());
+        o.due = Some(Instant::now() + Duration::from_secs(20));
+        o.set_monitors(mon());
+        assert!(o.due.is_some(), "same layout: nothing to do");
+        o.set_monitors(mon()[..1].to_vec());
+        assert!(o.due.is_none());
+        o.set_autopilot_indicator(true);
+        assert!(o.wants_monitors(), "the badge is placed on the layout of now");
     }
 
     #[test]
