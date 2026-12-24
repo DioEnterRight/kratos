@@ -68,7 +68,8 @@ pub fn status_problem(status: i32) -> Option<String> {
 /// and a blocked microphone need the user; the rest (network, a device that
 /// dropped out, a quiet session that ended) passes.
 pub fn is_temporary(problem: &str) -> bool {
-    ![PRIVACY_HINT, LANGUAGE_HINT, MICROPHONE_HINT].iter().any(|hint| problem.contains(hint))
+    let needs_the_owner = [VoiceBlock::OnlineSpeech, VoiceBlock::Language, VoiceBlock::Microphone];
+    !needs_the_owner.iter().any(|block| problem.contains(block.problem()))
 }
 
 /// Reading of `HKCU\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy\HasAccepted`:

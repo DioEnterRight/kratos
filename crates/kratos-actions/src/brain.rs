@@ -399,7 +399,8 @@ fn until_pacific_midnight(now: chrono::DateTime<chrono::Utc>) -> Duration {
 fn rate_pause(delay: Option<Duration>, body: &str, now: chrono::DateTime<chrono::Utc>) -> Duration {
     let delay = delay.unwrap_or(Duration::from_secs(60));
     if body.contains("PerDay") {
-        delay.max(until_pacific_midnight(now))
+        // at least as long as a used-up quota is reported: clocks differ around the reset
+        delay.max(until_pacific_midnight(now)).max(QUOTA_WAIT)
     } else {
         delay
     }
@@ -2308,6 +2309,12 @@ mod tests {
         let daily = r#"{"quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}"#;
         assert_eq!(rate_pause(Some(Duration::from_secs(30)), daily, now), Duration::from_secs(12 * 3600));
         assert_eq!(rate_pause(Some(Duration::from_secs(30)), "{}", now), Duration::from_secs(30));
+        let almost = at("2026-12-23T07:58:00Z");
+        assert_eq!(
+            rate_pause(Some(Duration::from_secs(30)), daily, almost),
+            QUOTA_WAIT,
+            "still a used-up quota two minutes before the reset"
+        );
         assert_eq!(coarse_wait(Duration::from_secs(12 * 3600 - 5)), "12 h");
         assert_eq!(coarse_wait(Duration::from_secs(61)), "2 min");
     }

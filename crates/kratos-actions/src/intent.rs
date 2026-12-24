@@ -607,12 +607,17 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
 /// The best local reading of a sentence for the time no model can be reached.
 /// It may look something up on a loose match, but never change anything.
 pub fn guess(text: &str, ctx: &IntentContext) -> Intent {
+    let looks = |id: &str, args: &Value| kratos_core::tool_lane::capability_lane(id, args) == kratos_core::tool_lane::Lane::Read;
     match parse(text, ctx) {
+        // a trigger word only names a capability for the model, and there is none
+        Intent::Capability { id, ref args }
+            if id != "web_search" && args.get("op").is_none() && args.get("query").is_some() && !looks(id, args) =>
+        {
+            Intent::None
+        }
         Intent::None => match propose(text, ctx) {
             Intent::Capability { id, args }
-                if kratos_core::tool_lane::capability_lane(id, &args) == kratos_core::tool_lane::Lane::Read
-                    && !crate::whole::forbids(&clean(text))
-                    && !crate::whole::has_tail(&clean(text)) =>
+                if looks(id, &args) && !crate::whole::forbids(&clean(text)) && !crate::whole::has_tail(&clean(text)) =>
             {
                 Intent::Capability { id, args }
             }
@@ -2121,7 +2126,6 @@ mod tests {
             "update games list in my sheet",
             "disarm him with a joke",
             "open it",
-            "close that",
             "turn on the wifi hotspot for my phone",
             "make the orb red and bigger",
             "bluetooth speakers under 2000 rupees",
@@ -2143,6 +2147,8 @@ mod tests {
             }
         }
         assert!(ran.is_empty(), "{}", ran.join("\n"));
+        // whatever the pointer is on, never an app called "that"
+        assert_eq!(id_op(&p("close that")), ("desktop_control", "this".into()));
         // the one local answer to this is to call a shutdown off, never to start one
         assert_eq!(p("don't restart the computer"), Intent::Capability { id: "power_controls", args: json!({ "op": "cancel_shutdown" }) });
     }
