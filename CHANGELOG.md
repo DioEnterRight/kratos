@@ -15,6 +15,8 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 - One look a day for a newer version (`[general] update_check`), and `check for updates`.
 
 ### Changed
+- A calm HUD: one word and one line say what KRATOS is doing, the side panels show the running task step by step, what comes next, recent activity and what is wrong in plain words. One approval card with the whole text, one command bar with a menu, and Tab, Enter and Esc reach everything. "Show full detail" brings the instruments back; "make the text bigger" and similar change the captions.
+- Settings is one screen with sections and a search. Every switch saves at once and only its own key, keys and instructions keep a Save, and whatever deletes or removes waits for a one second hold. Phone pairing, connectors, memory and routines live there too.
 - One safety gate judges every key, click, web step and command by the window and control it lands in. The takeover brake acts while KRATOS works on the desktop, and typing into KRATOS itself no longer cancels its work.
 - A local command must be the whole sentence: "set the volume to 30 and play lofi" or "is the wifi on" is read as said, not by one word in it.
 - Routines and plans give way when you speak, go on afterwards, and stay out of your conversation.
