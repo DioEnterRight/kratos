@@ -260,11 +260,17 @@ pub(crate) fn undo_organize(e: &CapabilityEngine, legacy: &Path) -> Result<Capab
     }
     let v = crate::files::undo_organize(legacy)?;
     let restored = v["restored"].as_u64().unwrap_or(0);
-    let said = if restored == 0 {
-        "There was nothing to undo.".to_string()
-    } else {
-        format!("Restored {restored} file(s) to their original places.")
+    let name = |p: &str| Path::new(p).file_name().map_or_else(|| p.to_string(), |n| n.to_string_lossy().to_string());
+    let stuck: Vec<String> = v["skipped"].as_array().into_iter().flatten().filter_map(Value::as_str).map(name).collect();
+    let mut said = match (restored, stuck.is_empty()) {
+        (0, true) => "There was nothing to undo.".to_string(),
+        _ => format!("Restored {restored} file(s) to their original places."),
     };
+    if !stuck.is_empty() {
+        let shown = stuck.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        let more = if stuck.len() > 3 { format!(" and {} more", stuck.len() - 3) } else { String::new() };
+        said.push_str(&format!(" {} could not go back: {shown}{more}.", stuck.len()));
+    }
     outcome(said, v)
 }
 

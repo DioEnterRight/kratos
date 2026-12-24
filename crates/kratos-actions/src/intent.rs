@@ -955,9 +955,7 @@ fn propose(text: &str, ctx: &IntentContext) -> Intent {
         return cap("quick_timer", json!({"op": "cancel"}));
     }
     if t.contains("timer") {
-        if let Some(d) =
-            crate::timeparse::parse_duration(&t.replace("timer", " ").replace("set a", " ").replace("start a", " ").replace("for", " "))
-        {
+        if let Some(d) = crate::timeparse::parse_duration(&t.replace("timer", " ").replace("set a", " ").replace("start a", " ")) {
             return cap("quick_timer", json!({"op": "start", "seconds": d.as_secs()}));
         }
         let asks = !(t.starts_with("start") || t.starts_with("set") || t.starts_with("create") || t.starts_with("make"));
@@ -1121,11 +1119,12 @@ fn propose(text: &str, ctx: &IntentContext) -> Intent {
     {
         return cap("airspace_sentinel", json!({"op": "scan"}));
     }
-    if t.contains("arm sentry") || t.contains("sentry mode") || t.contains("watch the room") || t.contains("guard my desk") {
-        return cap("sentry_protocol", json!({"op": "arm"}));
-    }
+    // before the arm rule: "disarm sentry" holds "arm sentry"
     if t.contains("disarm") {
         return cap("sentry_protocol", json!({"op": "disarm"}));
+    }
+    if t.contains("arm sentry") || t.contains("sentry mode") || t.contains("watch the room") || t.contains("guard my desk") {
+        return cap("sentry_protocol", json!({"op": "arm"}));
     }
     if t.contains("who is there") || t.contains("who's there") || t.contains("who is at my desk") || t.contains("look through the camera") {
         return cap("biometric_sentinel", json!({"op": "describe"}));
@@ -2075,6 +2074,22 @@ mod tests {
             "turn on dark mode, then open notepad",
             "close chrome and shut down",
             "set a timer for 5 minutes and dim the screen",
+            "type hello and hit enter",
+            "type my address and submit it",
+            "type hello then hit tab",
+            "type the code and go to the next field",
+            "find the file budget.xlsx and email it to Rahul",
+            "find the file budget.xlsx and forward it to Rahul",
+            "remember that my flight is at 6 and set an alarm for 4",
+            "set a timer for 5 minutes and one for 10 minutes",
+            "set a 5 minute timer and a 10 minute timer",
+            "set 5 and 10 minute timers",
+            // a screenshot that is already there
+            "analyze this screenshot",
+            "read the screenshot",
+            "look at my screenshot",
+            // a step or a level
+            "reduce the brightness by half",
             "check the weather and tell Mum to take an umbrella",
             // the words mean something else
             "summarise volume 2 of Dune",
@@ -2163,7 +2178,15 @@ mod tests {
             ("how is my pc doing", "system_monitor", "snapshot"),
             ("what's using my cpu", "process_manager", "list"),
             ("set a timer for 25 minutes", "quick_timer", "start"),
+            ("set a timer for one and a half hours", "quick_timer", "start"),
+            ("set a timer for one hour and one minute", "quick_timer", "start"),
+            ("set a timer for forty minutes", "quick_timer", "start"),
             ("cancel the timer", "quick_timer", "cancel"),
+            ("disarm sentry", "sentry_protocol", "disarm"),
+            ("disarm sentry mode", "sentry_protocol", "disarm"),
+            ("arm sentry mode", "sentry_protocol", "arm"),
+            ("increase the brightness by 10", "computer_settings", "brightness"),
+            ("find the file budget.xlsx", "file_controller", "search"),
             ("scan the network", "network_scanner", "scan"),
             ("any new mail", "connectors", "inbox"),
             ("Thanks, open Notepad", "open_app", "open"),
@@ -2175,6 +2198,12 @@ mod tests {
         }
         assert_eq!(p("increase the volume to 80"), cap("audio_matrix", json!({"op": "set", "percent": 80})));
         assert_eq!(p("decrease the volume to 20"), cap("audio_matrix", json!({"op": "set", "percent": 20})));
+        assert_eq!(
+            p("increase the brightness by 10"),
+            cap("computer_settings", json!({"op": "brightness", "direction": "up", "step": 10}))
+        );
+        assert_eq!(p("set a timer for one and a half hours"), cap("quick_timer", json!({"op": "start", "seconds": 5400})));
+        assert_eq!(p("set a timer for forty minutes"), cap("quick_timer", json!({"op": "start", "seconds": 2400})));
         for thanks in ["thanks", "Thank you so much, Kratos!", "thanks for the help", "nice work"] {
             assert!(matches!(p(thanks), Intent::Reply(_)), "{thanks}");
         }

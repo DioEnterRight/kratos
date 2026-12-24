@@ -121,7 +121,7 @@ struct Question {
 struct Held {
     id: String,
     what: String,
-    /// The turn that filed it, when something is left to do after it.
+    /// The turn that filed it; `None` for a direct command or the live voice model.
     turn: Option<Paused>,
 }
 
@@ -690,13 +690,22 @@ impl Agent {
     pub fn correct_running(&self, text: &str) -> bool {
         let correction = intent::is_correction(text);
         // "stop the dev server": no safety stop, but nothing else goes on meanwhile
-        let ends_it = correction || kratos_core::safety::stop_starts_a_request(text);
-        if ends_it && matches!(self.turn.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+        let stops = kratos_core::safety::stop_starts_a_request(text);
+        if !correction && !stops {
+            return false;
+        }
+        let running = matches!(self.turn.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        if running {
             self.corrected.store(true, Ordering::SeqCst);
             // this withdraws a pending confirmation too, so its card goes as well
             self.engine.ctx.gate.cancel_run();
             self.engine.ctx.bus.confirm(None);
             let _ = self.engine.ctx.hooks.system_control("release_input", &serde_json::Value::Null);
+        } else if let Some(card) = self.engine.ctx.gate.pending_view().filter(|_| stops) {
+            // "cancel my flight" with a card open: it may be about that very card
+            self.engine.ctx.gate.cancel_local(Some(&card.id));
+            self.engine.ctx.bus.confirm(None);
+            self.withdrawn(&card.id, "withdrawn by the owner");
         }
         correction
     }
@@ -921,17 +930,24 @@ How you work:\n\
         }
     }
 
-    /// The owner approved card `id` on this PC and it ran with `out`. When the
-    /// request had more to it, the turn goes on from there and its reply comes
-    /// back; else the caller has already said all there is to say.
+    /// The owner approved card `id` on this PC and it ran with `out`. The turn
+    /// that filed it goes on from there (the model knows whether anything is
+    /// left) and its reply comes back. `None`: no turn of mine waited for it.
     pub fn approved(&self, id: &str, out: &CapabilityOutcome) -> Option<AgentReply> {
         self.settle_action(id, if out.ok { "ok, approved by the owner" } else { "approved, but it failed" });
         let held = self.take_held(id)?;
         let outcome = if out.ok { "it ran" } else { "it ran and failed" };
         let what = truncate(&held.what, 200);
-        let Some(mut turn) = held.turn.filter(|_| self.brain.has_language_model()) else {
+        let mut turn = held.turn;
+        if let Some(turn) = turn.as_mut() {
+            turn.task.record(&what, out.ok);
+        }
+        let Some(mut turn) = turn.take_if(|_| self.brain.has_language_model()) else {
             self.note_history(&format!("{NOTE_PREFIX}: the owner approved \"{what}\" on this PC and {outcome}.)"));
-            self.forget_waiting_task();
+            // no model to go on with now: "carry on" finds the rest later
+            if let Some(turn) = turn {
+                crate::taskstore::save(&self.engine, Some(&turn.task));
+            }
             return None;
         };
         // the waiting call gets its real result
@@ -939,7 +955,6 @@ How you work:\n\
         if let Some(m) = turn.messages.iter_mut().rev().find(|m| m.role == Role::Tool && m.content.contains(id)) {
             m.content = result.to_string();
         }
-        turn.task.record(&what, out.ok);
         let note = format!(
             "{NOTE_PREFIX}: the owner approved that step on this PC and {outcome}; its result is above and the owner has heard it. Do what is \
 left of the request now. Do not repeat what is done. If nothing is left, say so in a few words.)"
@@ -1519,7 +1534,15 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
         }
         kratos_core::latency::begin(text);
         kratos_core::latency::mark(kratos_core::latency::Stage::Intent);
-        let correction = matches!(source, Source::Voice | Source::Hud) && self.correct_running(text);
+        let correction = match source {
+            Source::Voice | Source::Hud => self.correct_running(text),
+            // a phone may stop what runs, not steer it
+            Source::Phone if kratos_core::safety::stop_starts_a_request(text) => {
+                self.correct_running(text);
+                false
+            }
+            _ => false,
+        };
         let _turn = if matches!(intent, Intent::Halt | Intent::Resume) {
             None
         } else {
@@ -1917,9 +1940,8 @@ left of the request now. Do not repeat what is done. If nothing is left, say so 
             if let Some(out) = needs_confirmation {
                 job.task.status = TaskStatus::Waiting;
                 *pending = serde_json::from_value(out.data.clone()).ok();
-                // is there anything to do once the owner has decided?
-                let left = actions.len() - done < reply.tool_calls.len() || crate::whole::has_tail(&job.task.request);
-                if out.needs_confirmation && left {
+                // whether anything is left is for the model to say: words cannot tell
+                if out.needs_confirmation {
                     if let Some(held) = self.held.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
                         held.turn = Some(Paused { messages, ledger, task: job.task.clone(), source: job.source });
                     }
@@ -2658,6 +2680,36 @@ mod tests {
         assert!(!agent.system_prompt("x").contains("awaiting confirmation"), "nothing is called open any more");
         assert!(crate::taskstore::load(&agent.engine).is_none(), "done");
         assert!(agent.approved(&card, &CapabilityOutcome::ok("again")).is_none(), "once");
+    }
+
+    #[test]
+    fn the_rest_of_a_request_is_never_dropped_after_an_approval() {
+        // one call, no known verb behind the "and", or no "and" at all
+        for said in ["delete the old build folder and run the installer", "get the new version going"] {
+            let shell = cap_call("system_command", json!({ "op": "run", "command": "echo hi" }));
+            let rest = cap_call("quick_timer", json!({ "op": "start", "seconds": 600, "label": "installer" }));
+            let brain = Rounds::new(vec![vec![shell], vec![rest]]);
+            let (_d, agent, _hooks) = mock_agent(brain);
+            let card = agent.handle(said, Source::Hud).pending.expect("a card").id;
+            assert!(agent.engine.ctx.gate.confirm_local(&card).is_some());
+            agent.engine.ctx.gate.end_run();
+            assert!(agent.approved(&card, &CapabilityOutcome::ok("Ran it: hi")).is_some(), "{said}");
+            assert_eq!(agent.engine.timers().len(), 1, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_card_waiting_for_the_payment_goes_with_the_words_that_cancel_it() {
+        for said in ["cancel the payment", "cancel my flight to Delhi"] {
+            for source in [Source::Hud, Source::Phone] {
+                let shell = cap_call("system_command", json!({ "op": "run", "command": "echo pay" }));
+                let (_d, agent, _hooks) = mock_agent(Rounds::new(vec![vec![shell]]));
+                let card = agent.handle("get the booking done", Source::Hud).pending.expect("a card").id;
+                agent.handle(said, source);
+                assert!(agent.engine.ctx.gate.confirm_local(&card).is_none(), "{said} from {source:?}");
+                assert!(agent.held_card().is_none(), "{said} from {source:?}");
+            }
+        }
     }
 
     #[test]

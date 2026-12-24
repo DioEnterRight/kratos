@@ -112,6 +112,15 @@ fn a_phones_go_ahead_cannot_answer_a_question_asked_at_the_pc() {
 }
 
 #[test]
+fn a_phone_can_stop_work_by_naming_it() {
+    let (_d, _brain, agent) = setup(|_| {});
+    for words in ["stop the payment", "cancel the transfer", "stop the backup"] {
+        assert_eq!(agent.handle(words, Source::Phone).text, "Stopped.", "{words}");
+    }
+    assert!(agent.handle("halt the payment", Source::Phone).halted);
+}
+
+#[test]
 fn a_phone_cannot_release_the_hard_stop() {
     let (_d, brain, agent) = setup(|_| {});
     agent.handle("halt", Source::Phone);

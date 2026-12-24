@@ -18,34 +18,53 @@ fn mem_err(x: kratos_memory::MemoryError) -> KratosError {
     KratosError::Other(x.to_string())
 }
 
-/// KRATOS's own secrets, memory database and DPAPI blobs never leave through
-/// file capabilities (MCP and prompt-injected tool calls reach these ops).
-fn deny_kratos_secrets(e: &CapabilityEngine, path: &Path) -> Result<()> {
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_lowercase();
+/// KRATOS's own secrets, config, memory database and DPAPI blobs, as real paths.
+fn kratos_secret_paths(e: &CapabilityEngine) -> Vec<PathBuf> {
     let config_dir = KratosConfig::config_dir_for(&e.ctx.config_path);
-    let blocked = [
-        config_dir.join(".env"),
-        e.ctx.config_path.clone(),
-        e.data_dir.join("secrets"),
-        e.ctx.config.resolved_memory_db(&e.ctx.config_path),
-    ];
-    for b in blocked {
-        let b = std::fs::canonicalize(&b).unwrap_or(b).to_string_lossy().to_lowercase();
-        if !b.is_empty() && real.starts_with(&b) {
-            return Err(KratosError::Denied(format!(
-                "{} holds KRATOS secrets, config or memory and is not readable through capabilities",
-                path.display()
-            )));
-        }
+    [config_dir.join(".env"), e.ctx.config_path.clone(), e.data_dir.join("secrets"), e.ctx.config.resolved_memory_db(&e.ctx.config_path)]
+        .into_iter()
+        .map(|p| files::real_path(&p).unwrap_or(p))
+        .collect()
+}
+
+/// They never leave through file capabilities (MCP and prompt-injected tool
+/// calls reach these ops). `path` must be resolved.
+fn deny_kratos_secrets(e: &CapabilityEngine, path: &Path) -> Result<()> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // `cerebro.db-wal` and `.env.bak` hold the same data as the file they sit next to.
+    let beside = |secret: &Path| {
+        path.parent().zip(secret.parent()).is_some_and(|(a, b)| files::is_inside(a, b) && files::is_inside(b, a))
+            && name(path).starts_with(&name(secret))
+    };
+    if kratos_secret_paths(e).iter().any(|s| files::is_inside(path, s) || beside(s)) {
+        return Err(KratosError::Denied(format!(
+            "{} holds KRATOS secrets, config or memory and is not readable through capabilities",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The same for a whole folder that is copied or moved: no secret below it.
+fn deny_kratos_secrets_below(e: &CapabilityEngine, folder: &Path) -> Result<()> {
+    deny_kratos_secrets(e, folder)?;
+    if kratos_secret_paths(e).iter().any(|s| s.exists() && files::is_inside(s, folder)) {
+        return Err(KratosError::Denied(format!(
+            "{} contains KRATOS secrets, config or memory; I don't copy or move those",
+            folder.display()
+        )));
     }
     Ok(())
 }
 
 /// Credential stores the user may still want to inspect, but only after
 /// seeing a card (a prompt-injected "read ~/.ssh/id_ed25519" lands here).
+/// Also takes a path relative to a folder that is being copied.
 fn credential_store(path: &Path) -> Option<String> {
-    let lower = path.to_string_lossy().replace('\\', "/").to_lowercase();
-    let name = lower.rsplit('/').next().unwrap_or("");
+    let lower = format!("/{}/", path.to_string_lossy().replace('\\', "/").to_lowercase());
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let env_file = name == ".env"
+        || name.strip_prefix(".env.").is_some_and(|kind| !matches!(kind, "example" | "sample" | "template" | "dist" | "defaults"));
     let hit = [
         "/.ssh/",
         "/.aws/",
@@ -60,6 +79,7 @@ fn credential_store(path: &Path) -> Option<String> {
     ]
     .iter()
     .any(|d| lower.contains(d))
+        || env_file
         || [
             ".git-credentials",
             ".npmrc",
@@ -75,7 +95,7 @@ fn credential_store(path: &Path) -> Option<String> {
             "id_ed25519",
             "id_ecdsa",
         ]
-        .contains(&name)
+        .contains(&name.as_str())
         || [".kdbx", ".pem", ".key", ".pfx", ".p12", ".ovpn", ".rdp"].iter().any(|x| name.ends_with(x));
     hit.then(|| format!("{} looks like a credential store; reading it hands its contents to the model", path.display()))
 }
@@ -89,6 +109,7 @@ fn persistence_target(path: &Path) -> Option<String> {
         "/windowspowershell/",
         "/documents/powershell/",
         "/.git/hooks",
+        "/.ssh/",
         "/system32",
         "/syswow64",
         "/program files",
@@ -96,15 +117,135 @@ fn persistence_target(path: &Path) -> Option<String> {
     .iter()
     .any(|d| lower.contains(d))
         || lower.ends_with("/.env")
+        || lower.ends_with("/.gitconfig")
         || lower.ends_with("kratos.toml");
     hit.then(|| format!("{} is a startup, system or configuration location", path.display()))
 }
 
-fn refuse_protected(path: &Path, verb: &str) -> Result<()> {
-    match files::protected_path_reason(path) {
+/// Why writing `to` needs the owner: it would run or change behaviour later.
+fn risky_destination(to: &Path) -> Option<String> {
+    persistence_target(to).or_else(|| {
+        kratos_core::safety::destructive_reason(&kratos_core::Action::OpenApp { app: to.to_string_lossy().to_string(), args: vec![] })
+    })
+}
+
+fn refuse_protected(real: &Path, verb: &str) -> Result<()> {
+    match files::protected_reason(real) {
         Some(why) => Err(KratosError::Denied(format!("I won't {verb} that: {why}"))),
         None => Ok(()),
     }
+}
+
+/// A path argument of a file operation, resolved to where it really is.
+struct Place {
+    path: PathBuf,
+    /// Another computer. Until the owner agreed, `path` is only cleaned-up
+    /// text: looking at it would already make Windows sign in there.
+    network: bool,
+}
+
+impl Place {
+    /// `None` when the call has no `key`. `entry` keeps a link a link.
+    fn of(a: &Args, key: &str, entry: bool, confirmed: bool) -> Result<Option<Self>> {
+        let Some(raw) = a.path(key) else { return Ok(None) };
+        let network = files::is_network(&raw);
+        if network && !confirmed {
+            return Ok(Some(Self { path: files::spelled_out(&raw)?, network }));
+        }
+        let path = if entry { files::real_entry(&raw)? } else { files::real_path(&raw)? };
+        if !network && a.bool("resolved") == Some(true) && path != raw {
+            return Err(KratosError::Denied(format!(
+                "{} leads somewhere else than when you approved it ({}); nothing was done",
+                raw.display(),
+                path.display()
+            )));
+        }
+        let network = network || files::leaves_this_pc(&raw, &path);
+        Ok(Some(Self { path, network }))
+    }
+
+    fn required(a: &Args, key: &str, entry: bool, confirmed: bool) -> Result<Self> {
+        Self::of(a, key, entry, confirmed)?.ok_or_else(|| KratosError::Denied(format!("`{key}` is required")))
+    }
+
+    fn must_exist(&self) -> Result<()> {
+        if std::fs::symlink_metadata(&self.path).is_err() {
+            return Err(KratosError::Denied(format!("{} does not exist", self.path.display())));
+        }
+        Ok(())
+    }
+}
+
+/// Everything the owner should know before a file operation runs, on one card.
+#[derive(Default)]
+struct Reasons {
+    /// Needs the hold whatever `[safety].confirm_destructive` says.
+    grave: Vec<String>,
+    mild: Vec<String>,
+    /// Data leaves this PC or a credential is handed over: Autopilot may not
+    /// answer for the owner here.
+    ask_in_person: bool,
+}
+
+impl Reasons {
+    fn network(&mut self, place: &Place) {
+        if place.network {
+            self.grave.push(format!(
+                "{} is on another computer: Windows signs in there, and what is written there leaves this PC.",
+                place.path.display()
+            ));
+        }
+    }
+
+    /// The card, or `None` when the operation may go ahead. The ticket carries
+    /// the resolved paths in `pins`.
+    fn card(
+        self,
+        e: &CapabilityEngine,
+        id: &str,
+        a: &Args,
+        confirmed: bool,
+        pins: &[(&str, &Place)],
+        summary: String,
+    ) -> Option<CapabilityOutcome> {
+        let mut args = a.0.clone();
+        for (key, place) in pins {
+            args[*key] = json!(place.path.to_string_lossy());
+        }
+        args["resolved"] = json!(true);
+        if self.ask_in_person && !confirmed {
+            let reason = self.grave.into_iter().chain(self.mild).collect::<Vec<_>>().join(" ");
+            return Some(e.file_confirmation(id, &args, summary, reason));
+        }
+        let grave = !self.grave.is_empty();
+        let reason = self.grave.into_iter().chain(self.mild).collect::<Vec<_>>().join(" ");
+        if grave {
+            e.confirm_always(confirmed, id, &args, summary, reason)
+        } else if reason.is_empty() {
+            None
+        } else {
+            e.confirm(confirmed, id, &args, summary, reason)
+        }
+    }
+}
+
+/// True once a Stop has arrived since this was made.
+fn stop_watch(e: &CapabilityEngine) -> impl Fn() -> bool + '_ {
+    let before = e.guard.stop_generation();
+    move || e.guard.stop_generation() != before || e.ctx.gate.mode() == kratos_core::SafetyMode::Stopped || files::stopped_here()
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+}
+
+/// "a, b, c and 4 more"
+fn first_names(names: &[String], show: usize) -> String {
+    let mut line = names.iter().take(show).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > show {
+        line.push_str(&format!(" and {} more", names.len() - show));
+    }
+    line
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +417,9 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                 return Ok(p);
             }
             let wiped = m.forget_everything().map_err(mem_err)?;
+            if m.mode() == MemoryMode::LongTerm {
+                let _ = e.ctx.memory.kv_delete(REMEMBERED_PROJECTS);
+            }
             outcome(format!("Done. I forgot {} memories and {} conversation turns.", wiped.memories, wiped.turns), json!(wiped))
         }
         "mode" => {
@@ -340,29 +484,57 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
 // File operations
 // ---------------------------------------------------------------------------
 
-const FILE_USAGE: &str = "list | search | organize | undo | trash | restore | trash_list | open | reveal | mkdir | copy | move";
+const FILE_USAGE: &str =
+    "list | search | organize | undo | trash | restore | trash_list | empty_trash | open | reveal | mkdir | copy | move";
 
 pub fn file_controller(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
+    const ID: &str = "file_controller";
     let hooks = &e.ctx.hooks;
     let journal = e.data_dir.join("organize-journal.json");
+    let mut why = Reasons::default();
+    // A network path is only text until the owner agreed to go there; with the
+    // agreement the operation starts over and looks for real.
+    let go_there = |why: Reasons, place: &Place, key: &str, verb: &str| {
+        why.card(e, ID, a, false, &[(key, place)], format!("{verb} {}", place.path.display()))
+            .map_or_else(|| file_controller(e, a, true), Ok)
+    };
     match a.op("list").as_str() {
         "list" | "ls" => {
-            let path = a.path("path").unwrap_or_else(crate::host::desktop_dir);
+            let place = match Place::of(a, "path", false, confirmed)? {
+                Some(p) => p,
+                None => Place { path: files::real_path(&crate::host::desktop_dir())?, network: false },
+            };
+            why.network(&place);
+            if place.network && !confirmed {
+                return go_there(why, &place, "path", "List");
+            }
+            let path = place.path;
             deny_kratos_secrets(e, &path)?;
             let v = files::list_dir(&path, a.u64("limit").unwrap_or(200).clamp(1, 1000) as usize)?;
-            let entries = v["entries"].as_array().cloned().unwrap_or_default();
-            let folders = entries.iter().filter(|x| x["directory"] == json!(true)).count();
-            outcome(format!("{} has {} files and {folders} folders.", path.display(), entries.len() - folders), v)
+            let shown = v["entries"].as_array().map_or(0, Vec::len);
+            let more = if v["truncated"] == json!(true) { format!(" I list the first {shown}.") } else { String::new() };
+            let unread = v["unreadable"].as_u64().filter(|n| *n > 0).map(|n| format!(" {n} could not be read.")).unwrap_or_default();
+            outcome(format!("{} has {} files and {} folders.{more}{unread}", path.display(), v["files"], v["folders"]), v)
         }
         "search" | "find" => {
             let q = a.any_str(&["query", "name", "pattern"]).ok_or_else(|| KratosError::Denied("`query` is required".into()))?;
-            let roots: Vec<PathBuf> = match a.path("root").or_else(|| a.path("path")) {
-                Some(r) => vec![r],
-                None => vec![crate::host::desktop_dir(), crate::host::documents_dir(), home_dir().join("Downloads"), home_dir()],
+            let key = if a.str("root").is_some() { "root" } else { "path" };
+            let roots: Vec<PathBuf> = match Place::of(a, key, false, confirmed)? {
+                Some(place) => {
+                    why.network(&place);
+                    if place.network && !confirmed {
+                        return go_there(why, &place, key, "Search");
+                    }
+                    vec![place.path]
+                }
+                None => vec![crate::host::desktop_dir(), crate::host::documents_dir(), expand("downloads"), home_dir()],
             };
-            let mut hits = Vec::new();
+            let (mut hits, mut visited, mut partial) = (Vec::<String>::new(), 0usize, false);
             for root in roots.iter().filter(|r| r.is_dir()) {
-                for h in files::find_files(root, &q, 40)? {
+                let found = files::find_files(root, &q, 40)?;
+                visited += found.visited;
+                partial |= found.partial;
+                for h in found.hits {
                     if !hits.contains(&h) {
                         hits.push(h);
                     }
@@ -371,25 +543,31 @@ pub fn file_controller(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
                     break;
                 }
             }
-            let line: Vec<String> = hits
-                .iter()
-                .take(5)
-                .map(|h| Path::new(h).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| h.clone()))
-                .collect();
-            outcome(
-                if hits.is_empty() {
-                    format!("No files matching \"{q}\".")
-                } else {
-                    format!("{} match(es) for \"{q}\": {}.", hits.len(), line.join(", "))
-                },
-                json!(hits),
-            )
+            let names: Vec<String> = hits.iter().map(|h| file_name_of(Path::new(h))).collect();
+            let summary = match (hits.is_empty(), partial) {
+                (true, false) => format!("No file or folder matches \"{q}\"; I looked at {visited} items."),
+                (true, true) => {
+                    format!("I looked at {visited} items and did not find \"{q}\", but I did not get through everything. Name a folder to search in.")
+                }
+                (false, _) => {
+                    format!("{}{} match(es) for \"{q}\": {}.", if partial { "At least " } else { "" }, hits.len(), first_names(&names, 5))
+                }
+            };
+            outcome(summary, json!({ "hits": hits, "looked_at": visited, "partial": partial, "folders_never_searched": files::SKIP_DIRS }))
         }
         "organize" | "organise" | "tidy" => {
-            let dir = a.path("path").unwrap_or_else(crate::host::desktop_dir);
+            let place = match Place::of(a, "path", false, confirmed)? {
+                Some(p) => p,
+                None => Place { path: files::real_path(&crate::host::desktop_dir())?, network: false },
+            };
+            why.network(&place);
+            if place.network && !confirmed {
+                return go_there(why, &place, "path", "Organize");
+            }
+            let dir = place.path.clone();
             refuse_protected(&dir, "organise")?;
             let dry = a.bool("dry_run").unwrap_or_else(|| !a.bool("apply").unwrap_or(false));
-            let plan = files::organize(&dir, &journal, true, 500)?;
+            let plan = files::organize(&dir, &journal, true, 500, &|| false)?;
             let count = plan["count"].as_u64().unwrap_or(0);
             if count == 0 {
                 return outcome(format!("{} is already tidy; nothing to sort.", dir.display()), plan);
@@ -406,83 +584,127 @@ pub fn file_controller(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
             let mut pinned = a.0.clone();
             pinned["dry_run"] = json!(false);
             pinned["max_files"] = json!(count);
-            if let Some(p) = e.confirm(
-                confirmed,
-                "file_controller",
-                &pinned,
-                format!("Organize {count} files in {}", dir.display()),
-                "Moves files into category folders (reversible with undo).".into(),
-            ) {
+            why.mild.push("Moves files into category folders (reversible with undo).".into());
+            if let Some(p) =
+                why.card(e, ID, &Args(&pinned), confirmed, &[("path", &place)], format!("Organize {count} files in {}", dir.display()))
+            {
                 return Ok(p);
             }
             let limit = a.u64("max_files").unwrap_or(500).clamp(1, 500) as usize;
-            let done = files::organize(&dir, &journal, false, limit)?;
-            outcome(format!("Organized {} files in {}. Say \"undo organize\" to reverse it.", done["count"], dir.display()), done)
+            let done = files::organize(&dir, &journal, false, limit, &stop_watch(e))?;
+            let failed: Vec<String> = done["failed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f["path"].as_str())
+                .map(|p| file_name_of(Path::new(p)))
+                .collect();
+            let mut summary = format!("Organized {} files in {}.", done["count"], dir.display());
+            if done["stopped"] == json!(true) {
+                summary = format!("Stopped after {} files in {}.", done["count"], dir.display());
+            }
+            if !failed.is_empty() {
+                summary.push_str(&format!(" {} could not be moved: {}.", failed.len(), first_names(&failed, 3)));
+            }
+            let left = done["left"].as_u64().unwrap_or(0) as usize;
+            if left > failed.len() {
+                summary.push_str(&format!(" {} are still loose.", left - failed.len()));
+            }
+            if done["count"].as_u64() == Some(0) {
+                return Ok(CapabilityOutcome { ok: false, summary, data: done, needs_confirmation: false });
+            }
+            outcome(summary + " Say \"undo organize\" to reverse it.", done)
         }
         "undo" | "undo_organize" => crate::signature::undo_organize(e, &journal),
         "trash" | "delete" | "recycle" | "remove" => {
-            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
-            refuse_protected(&path, "remove")?;
-            let meta = std::fs::symlink_metadata(&path)
+            let place = Place::required(a, "path", true, confirmed)?;
+            why.network(&place);
+            if place.network && !confirmed {
+                return go_there(why, &place, "path", "Move to the Kratos trash:");
+            }
+            let path = &place.path;
+            refuse_protected(path, "remove")?;
+            let meta = std::fs::symlink_metadata(path)
                 .map_err(|err| KratosError::Denied(format!("{} cannot be found ({err})", path.display())))?;
-            if meta.is_dir() && std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(false) {
+            if meta.is_dir() && std::fs::read_dir(path).map_or(true, |mut d| d.next().is_some()) {
                 return Err(KratosError::Denied("that folder is not empty; I only trash files and empty folders".into()));
             }
-            if path.starts_with(&e.data_dir) {
+            deny_kratos_secrets(e, path)?;
+            if files::real_path(&e.data_dir).is_ok_and(|own| files::is_inside(path, &own)) {
                 return Err(KratosError::Denied("that lives inside KRATOS's own data folder".into()));
             }
-            if let Some(p) = e.confirm(
-                confirmed,
-                "file_controller",
-                a.0,
-                format!("Move {} to the Kratos trash", path.display()),
-                "Removes the item from its folder (restorable from the Kratos trash).".into(),
-            ) {
+            why.mild.push("Removes the item from its folder (restorable from the Kratos trash).".into());
+            if let Some(p) = why.card(e, ID, a, confirmed, &[("path", &place)], format!("Move {} to the Kratos trash", path.display())) {
                 return Ok(p);
             }
-            let msg = files::move_to_trash(&path, &e.subdir("trash")?)?;
-            outcome(msg + ". Say \"restore\" with its trash name to bring it back.", json!({ "path": path }))
+            files::move_to_trash(path, &e.subdir("trash")?)?;
+            outcome(
+                format!("Moved {} to the Kratos trash. Say \"restore {}\" to bring it back.", path.display(), file_name_of(path)),
+                json!({ "path": path }),
+            )
         }
         "restore" | "untrash" => {
             let name = a.req_any(&["name", "path"])?;
             let trash = e.subdir("trash")?;
-            let name = Path::new(&name).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(name);
+            let name = file_name_of(Path::new(&name));
             let msg = files::restore_from_trash(&name, &trash)?;
             outcome(msg + ".", json!({ "name": name }))
         }
         "trash_list" | "trash_contents" => {
-            let items = files::trash_list(&e.subdir("trash")?, 50);
-            outcome(format!("{} item(s) in the Kratos trash.", items.len()), Value::Array(items))
-        }
-        "open" => {
-            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
-            if !path.exists() {
-                return Err(KratosError::Denied(format!("{} does not exist", path.display())));
-            }
-            deny_kratos_secrets(e, &path)?;
-            // Opening an .exe/.bat/.lnk/.hta runs it: same card as open_app.
-            let target = path.to_string_lossy().to_string();
-            let risk = launch_risk(&target)
-                .or_else(|| kratos_core::safety::destructive_reason(&kratos_core::Action::OpenApp { app: target.clone(), args: vec![] }));
-            if let Some(reason) = risk {
-                if let Some(p) = e.confirm_always(confirmed, "file_controller", a.0, format!("Open (run) {}", path.display()), reason) {
-                    return Ok(p);
-                }
-            }
-            hooks.open_target(&path.to_string_lossy(), &[])?;
+            let trash = e.subdir("trash")?;
+            let (count, bytes) = files::trash_size(&trash);
             outcome(
-                format!(
-                    "Opening {}.",
-                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
-                ),
-                json!({ "path": path }),
+                format!("{count} item(s) in the Kratos trash, {:.1} MB.", bytes as f64 / 1_048_576.0),
+                Value::Array(files::trash_list(&trash, 50)),
             )
         }
-        "reveal" | "show" => {
-            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
-            if !path.exists() {
-                return Err(KratosError::Denied(format!("{} does not exist", path.display())));
+        "empty_trash" => {
+            let trash = e.subdir("trash")?;
+            let (count, bytes) = files::trash_size(&trash);
+            if count == 0 {
+                return outcome("The Kratos trash is empty.", json!({ "deleted": 0 }));
             }
+            if let Some(p) = e.confirm_always(
+                confirmed,
+                ID,
+                a.0,
+                format!("Empty the Kratos trash: {count} item(s), {:.1} MB", bytes as f64 / 1_048_576.0),
+                "This deletes them permanently.".into(),
+            ) {
+                return Ok(p);
+            }
+            let (gone, kept) = files::empty_trash(&trash)?;
+            let rest = if kept > 0 { format!(" {kept} could not be deleted.") } else { String::new() };
+            outcome(format!("Deleted {gone} item(s) from the Kratos trash for good.{rest}"), json!({ "deleted": gone, "kept": kept }))
+        }
+        "open" => {
+            let place = Place::required(a, "path", false, confirmed)?;
+            why.network(&place);
+            if place.network && !confirmed {
+                return go_there(why, &place, "path", "Open");
+            }
+            place.must_exist()?;
+            deny_kratos_secrets(e, &place.path)?;
+            // Opening an .exe/.bat/.lnk/.hta runs it: same card as open_app.
+            let target = place.path.to_string_lossy().to_string();
+            let risk = launch_risk(&target)
+                .or_else(|| kratos_core::safety::destructive_reason(&kratos_core::Action::OpenApp { app: target.clone(), args: vec![] }));
+            let verb = if risk.is_some() { "Open (run)" } else { "Open" };
+            why.grave.extend(risk);
+            if let Some(p) = why.card(e, ID, a, confirmed, &[("path", &place)], format!("{verb} {}", place.path.display())) {
+                return Ok(p);
+            }
+            hooks.open_target(&target, &[])?;
+            outcome(format!("Opening {}.", file_name_of(&place.path)), json!({ "path": place.path }))
+        }
+        "reveal" | "show" => {
+            let place = Place::required(a, "path", true, confirmed)?;
+            why.network(&place);
+            if place.network && !confirmed {
+                return go_there(why, &place, "path", "Show");
+            }
+            place.must_exist()?;
+            let path = place.path;
             if cfg!(windows) {
                 hooks.open_target("explorer.exe", &[format!("/select,{}", path.display())])?;
             } else {
@@ -491,81 +713,113 @@ pub fn file_controller(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
             outcome(format!("Revealing {}.", path.display()), json!({ "path": path }))
         }
         "mkdir" | "create_folder" => {
-            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
-            refuse_protected(&path, "create a folder for")?;
-            std::fs::create_dir_all(&path)?;
-            outcome(format!("Folder ready: {}.", path.display()), json!({ "path": path }))
-        }
-        "copy" | "duplicate" => {
-            let (from, to) = (
-                a.path("from").ok_or_else(|| KratosError::Denied("`from` is required".into()))?,
-                a.path("to").ok_or_else(|| KratosError::Denied("`to` is required".into()))?,
-            );
-            if !from.exists() {
-                return Err(KratosError::Denied(format!("{} does not exist", from.display())));
+            let place = Place::required(a, "path", false, confirmed)?;
+            why.network(&place);
+            if place.network && !confirmed {
+                return go_there(why, &place, "path", "Create the folder");
             }
-            refuse_protected(&to, "write to")?;
-            deny_kratos_secrets(e, &from)?;
-            let to = if to.is_dir() { to.join(from.file_name().unwrap_or_default()) } else { to };
-            let executable = kratos_core::safety::destructive_reason(&kratos_core::Action::OpenApp {
-                app: to.to_string_lossy().to_string(),
-                args: vec![],
-            });
-            if let Some(reason) = persistence_target(&to).or(executable).or_else(|| credential_store(&from)) {
-                if let Some(p) =
-                    e.confirm(confirmed, "file_controller", a.0, format!("Copy {} to {}", from.display(), to.display()), reason)
-                {
-                    return Ok(p);
+            refuse_protected(&place.path, "create a folder for")?;
+            std::fs::create_dir_all(&place.path)?;
+            outcome(format!("Folder ready: {}.", place.path.display()), json!({ "path": place.path }))
+        }
+        op @ ("copy" | "duplicate" | "move" | "rename") => {
+            let moving = matches!(op, "move" | "rename");
+            let (verb, done) = if moving { ("Move", "Moved") } else { ("Copy", "Copied") };
+            let from = Place::required(a, "from", moving, confirmed)?;
+            let mut to = Place::required(a, "to", false, confirmed)?;
+            why.network(&from);
+            why.network(&to);
+            let look = |p: &Place| confirmed || !p.network;
+            if look(&from) {
+                from.must_exist()?;
+                deny_kratos_secrets_below(e, &from.path)?;
+                if moving {
+                    refuse_protected(&from.path, "move")?;
                 }
             }
-            let bytes = files::copy_recursive(&from, &to, 20_000, 20 * 1024 * 1024 * 1024)?;
-            outcome(
-                format!("Copied {} to {} ({:.1} MB).", from.display(), to.display(), bytes as f64 / 1_048_576.0),
-                json!({ "from": from, "to": to, "bytes": bytes }),
-            )
-        }
-        "move" | "rename" => {
-            let (from, to) = (
-                a.path("from").ok_or_else(|| KratosError::Denied("`from` is required".into()))?,
-                a.path("to").ok_or_else(|| KratosError::Denied("`to` is required".into()))?,
-            );
-            if !from.exists() {
-                return Err(KratosError::Denied(format!("{} does not exist", from.display())));
+            if look(&to) {
+                refuse_protected(&to.path, "write to")?;
+                if to.path.is_dir() {
+                    to.path.push(from.path.file_name().unwrap_or_default());
+                }
+                if std::fs::symlink_metadata(&to.path).is_ok() {
+                    return Err(KratosError::Denied(format!("{} already exists; I never overwrite", to.path.display())));
+                }
             }
-            refuse_protected(&from, "move")?;
-            refuse_protected(&to, "move anything into")?;
-            let to = if to.is_dir() { to.join(from.file_name().unwrap_or_default()) } else { to };
-            if to.exists() {
-                return Err(KratosError::Denied(format!("{} already exists; I never overwrite", to.display())));
+            why.grave.extend(risky_destination(&to.path));
+            why.grave.extend(credential_store(&from.path));
+            why.ask_in_person = to.network || credential_store(&from.path).is_some();
+            if !moving && !confirmed && !from.network && from.path.is_dir() {
+                let tree = files::scan_tree(&from.path, files::COPY_LIMITS, &stop_watch(e))?;
+                let secret: Vec<String> =
+                    tree.entries().filter(|p| credential_store(p).is_some()).map(|p| p.display().to_string()).collect();
+                if !secret.is_empty() {
+                    why.grave.push(format!("The folder holds files that look like credentials: {}.", first_names(&secret, 3)));
+                    why.ask_in_person = true;
+                }
             }
-            deny_kratos_secrets(e, &from)?;
-            let reason = persistence_target(&to).unwrap_or_else(|| "Moving changes where your files live.".into());
-            if let Some(p) = e.confirm(confirmed, "file_controller", a.0, format!("Move {} to {}", from.display(), to.display()), reason) {
+            if moving {
+                why.mild.push("Moving changes where your files live.".into());
+            }
+            let route = format!("{} to {}", from.path.display(), to.path.display());
+            if let Some(p) = why.card(e, ID, a, confirmed, &[("from", &from), ("to", &to)], format!("{verb} {route}")) {
                 return Ok(p);
             }
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
+            if !(look(&from) && look(&to)) {
+                return file_controller(e, a, true);
             }
-            files::move_path(&from, &to)?;
-            outcome(format!("Moved {} to {}.", from.display(), to.display()), json!({ "from": from, "to": to }))
+            if moving {
+                if let Some(parent) = to.path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                files::move_path_with(&from.path, &to.path, &stop_watch(e))?;
+                return outcome(format!("{done} {route}."), json!({ "from": from.path, "to": to.path }));
+            }
+            let report = files::copy_tree(&from.path, &to.path, files::COPY_LIMITS, &stop_watch(e))?;
+            let links = if report.links_skipped.is_empty() {
+                String::new()
+            } else {
+                format!(" Links inside it were left out: {}.", first_names(&report.links_skipped, 3))
+            };
+            outcome(
+                format!("{done} {route} ({} file(s), {:.1} MB).{links}", report.files, report.bytes as f64 / 1_048_576.0),
+                json!({ "from": from.path, "to": to.path, "bytes": report.bytes, "report": report }),
+            )
         }
-        other => Err(unknown_op("file_controller", other, FILE_USAGE)),
+        other => Err(unknown_op(ID, other, FILE_USAGE)),
     }
 }
 
 pub fn file_processor(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
-    for key in ["path", "root"] {
-        if let Some(path) = a.path(key) {
-            deny_kratos_secrets(e, &path)?;
-            if let Some(reason) = credential_store(&path) {
-                if let Some(pending) = e.confirm(confirmed, "file_processor", a.0, format!("Read {}", path.display()), reason) {
-                    return Ok(pending);
-                }
+    const ID: &str = "file_processor";
+    let op = a.op("info");
+    let mut why = Reasons::default();
+    let mut places = Vec::new();
+    for key in ["path", "root", "out"] {
+        let Some(place) = Place::of(a, key, false, confirmed)? else { continue };
+        why.network(&place);
+        if key == "out" {
+            why.grave.extend(risky_destination(&place.path));
+            why.ask_in_person |= place.network;
+        } else {
+            if confirmed || !place.network {
+                deny_kratos_secrets(e, &place.path)?;
             }
+            let secret = credential_store(&place.path);
+            why.ask_in_person |= secret.is_some();
+            why.grave.extend(secret);
         }
+        places.push((key, place));
     }
-    let need_path = || a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()));
-    match a.op("info").as_str() {
+    let find = |key: &str| places.iter().find(|(k, _)| *k == key).map(|(_, p)| p.path.clone());
+    if !confirmed && !why.grave.is_empty() {
+        let pins: Vec<(&str, &Place)> = places.iter().map(|(k, p)| (*k, p)).collect();
+        let shown = places.iter().map(|(_, p)| p.path.display().to_string()).collect::<Vec<_>>().join(" to ");
+        let verb = if op.contains("resize") || op == "thumbnail" { "Resize" } else { "Read" };
+        return why.card(e, ID, a, false, &pins, format!("{verb} {shown}")).map_or_else(|| file_processor(e, a, true), Ok);
+    }
+    let need_path = || find("path").ok_or_else(|| KratosError::Denied("`path` is required".into()));
+    match op.as_str() {
         "hash" | "sha256" | "checksum" => {
             let path = need_path()?;
             let h = files::sha256_file(&path)?;
@@ -603,7 +857,7 @@ pub fn file_processor(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
             outcome(format!("{}: {text}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()), v)
         }
         "duplicates" | "dedupe" => {
-            let root = a.path("root").or_else(|| a.path("path")).unwrap_or_else(|| home_dir().join("Downloads"));
+            let root = find("root").or_else(|| find("path")).unwrap_or_else(|| expand("downloads"));
             let v = files::find_duplicates(&root, a.u64("min_bytes").unwrap_or(64 * 1024), 20_000)?;
             let wasted: u64 = v["groups"].as_array().map(|g| g.iter().filter_map(|x| x["wasted_bytes"].as_u64()).sum()).unwrap_or(0);
             outcome(
@@ -619,7 +873,7 @@ pub fn file_processor(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
         "resize_image" | "resize" | "thumbnail" => {
             let path = need_path()?;
             let edge = a.u64("max_edge").or_else(|| a.u64("size")).unwrap_or(1280).min(8192) as u32;
-            let out = a.path("out").unwrap_or_else(|| {
+            let out = find("out").unwrap_or_else(|| {
                 let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "image".into());
                 path.with_file_name(format!("{stem}-{edge}.png"))
             });
@@ -630,7 +884,7 @@ pub fn file_processor(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
             let v = files::resize_image(&path, &out, edge)?;
             outcome(format!("Resized to {}x{}: {}.", v["width"], v["height"], out.display()), v)
         }
-        other => Err(unknown_op("file_processor", other, "hash | info | preview | duplicates | resize_image")),
+        other => Err(unknown_op(ID, other, "hash | info | preview | duplicates | resize_image")),
     }
 }
 
@@ -675,7 +929,10 @@ pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             if let Ok(mut m) = e.meeting.lock() {
                 *m = Some(Meeting { title: title.clone(), path: path.clone(), started: std::time::Instant::now() });
             }
-            outcome(format!("Meeting \"{title}\" started{closed}. Notes go to {}.", path.display()), json!({ "path": path }))
+            outcome(format!(
+                    "Meeting \"{title}\" started{closed}. I write down what you tell me; I am not listening in. Say \"record\" to capture the microphone. Notes go to {}.",
+                    path.display()
+                ), json!({ "path": path }))
         }
         "note" | "add" => {
             let text = a
@@ -706,24 +963,22 @@ pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
                 None,
                 None,
             );
-            let (samples, rate) = kratos_voice::audio::record_seconds(secs as f32, e.ctx.config.voice.input_device.as_deref())
+            let stop = stop_watch(e);
+            let (samples, rate) = kratos_voice::audio::record_seconds(secs as f32, e.ctx.config.voice.input_device.as_deref(), &stop)
                 .map_err(KratosError::Backend)?;
-            std::fs::create_dir_all(&notes_dir)?;
-            let path = notes_dir.join(format!("recording-{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-            std::fs::write(&path, kratos_voice::dsp::encode_wav(&samples, rate))?;
-            let mut summary = format!("Recorded {secs:.0} seconds to {}.", path.display());
-            let mut data = json!({ "path": path, "rate": rate });
-            match transcribe(e, &path) {
-                Ok(text) => {
-                    summary.push_str(&format!(" Transcript: {}", truncate(&text, 400)));
-                    data["transcript"] = json!(text);
-                }
-                Err(err) => data["transcript_error"] = json!(err.to_string()),
-            }
-            outcome(summary, data)
+            file_recording(e, &notes_dir, &samples, rate, stop())
         }
         "transcribe" => {
-            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            let raw = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            if files::is_network(&raw) {
+                return Err(KratosError::Denied("copy the recording to this PC first".into()));
+            }
+            // The file is sent to the Whisper server: only sound goes there.
+            let path = files::real_path(&raw)?;
+            let kind = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !["wav", "mp3", "m4a", "mp4", "ogg", "oga", "opus", "flac", "webm", "aac", "wma", "mpeg", "mpga"].contains(&kind.as_str()) {
+                return Err(KratosError::Denied(format!("{} is not a sound or video file", path.display())));
+            }
             let text = transcribe(e, &path)?;
             if let Some(m) = e.meeting.lock().ok().and_then(|g| g.as_ref().map(|m| m.path.clone())) {
                 let _ = append_line(&m, &format!("\n## Transcript ({})\n\n{text}\n", path.display()));
@@ -732,6 +987,39 @@ pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
         }
         other => Err(unknown_op("meeting_scribe", other, "start | note | stop | record | transcribe")),
     }
+}
+
+/// Save a recording, transcribe it when a Whisper server is set up, and put
+/// both into the meeting that is running.
+fn file_recording(e: &CapabilityEngine, dir: &Path, samples: &[f32], rate: u32, stopped: bool) -> Result<CapabilityOutcome> {
+    if samples.is_empty() {
+        return Err(KratosError::Denied("stopped before anything was recorded".into()));
+    }
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(format!("recording-{}.wav", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+    std::fs::write(&path, kratos_voice::dsp::encode_wav(samples, rate))?;
+    let secs = samples.len() as f32 / rate.max(1) as f32;
+    let mut summary = format!("{} {secs:.0} seconds to {}.", if stopped { "Stopped; saved" } else { "Recorded" }, path.display());
+    let mut data = json!({ "path": path, "rate": rate, "seconds": secs, "stopped": stopped });
+    // A stop means stop: nothing is uploaded afterwards.
+    let text = if stopped { Err(KratosError::Denied("you stopped it".into())) } else { transcribe(e, &path) };
+    let notes = e.meeting.lock().ok().and_then(|g| g.as_ref().map(|m| m.path.clone()));
+    if let Some(notes) = &notes {
+        let body = text.as_deref().map(str::to_string).unwrap_or_else(|err| format!("(no transcript: {err})"));
+        append_line(notes, &format!("\n## Recording ({})\n\n{body}\n", path.display()))?;
+        summary.push_str(" It is in the meeting notes.");
+    }
+    match text {
+        Ok(text) => {
+            summary.push_str(&format!(" Transcript: {}", truncate(&text, 400)));
+            data["transcript"] = json!(text);
+        }
+        Err(err) => {
+            summary.push_str(&format!(" There is no transcript: {err}."));
+            data["transcript_error"] = json!(err.to_string());
+        }
+    }
+    outcome(summary, data)
 }
 
 fn transcribe(e: &CapabilityEngine, path: &Path) -> Result<String> {
@@ -751,19 +1039,23 @@ fn transcribe(e: &CapabilityEngine, path: &Path) -> Result<String> {
 /// The project a code capability should look at: an explicit `path`, the
 /// working directory when it is a repository, the configured workspace when
 /// it exists, or the most recently touched repository in the project roots.
-fn project_root(a: &Args, e: &CapabilityEngine) -> PathBuf {
+/// A folder on another computer is refused: opening it would sign in there.
+fn project_root(a: &Args, e: &CapabilityEngine) -> Result<PathBuf> {
     if let Some(p) = a.path("path").or_else(|| a.path("repo")).or_else(|| a.path("project")) {
-        return p;
+        if files::is_network(&p) {
+            return Err(KratosError::Denied(format!("{} is on another computer; copy the project to this PC first", p.display())));
+        }
+        return Ok(p);
     }
     let cwd = crate::host::current_dir_or_home();
     if cwd.join(".git").exists() {
-        return cwd;
+        return Ok(cwd);
     }
     let ws = e.ctx.config.resolved_workspace(&e.ctx.config_path);
     if ws.is_dir() {
-        return ws;
+        return Ok(ws);
     }
-    recent_repos(e, 1).into_iter().next().map(|(_, p)| p).unwrap_or(ws)
+    Ok(recent_repos(e, 1).into_iter().next().map(|(_, p)| p).unwrap_or(ws))
 }
 
 const CODE_EXTS: &[&str] = &[
@@ -816,7 +1108,7 @@ pub(crate) fn secret_kind(line: &str) -> Option<&'static str> {
 }
 
 pub fn code_helper(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
-    let root = project_root(a, e);
+    let root = project_root(a, e)?;
     if !root.is_dir() {
         return Err(KratosError::Denied(format!("{} is not a folder; pass `path` to a project", root.display())));
     }
@@ -949,6 +1241,15 @@ pub fn detect_project(root: &Path) -> Option<(&'static str, [&'static str; 3])> 
     }
 }
 
+/// `npm run lint --if-present` succeeds without doing anything when there is no
+/// such script; that must not be reported as "passed".
+fn missing_npm_script(root: &Path, kind: &str, cmd: &str) -> Option<String> {
+    let script = cmd.strip_prefix("npm run ").filter(|_| kind == "node")?.split_whitespace().next()?;
+    let package = std::fs::read_to_string(root.join("package.json")).ok()?;
+    let package: Value = serde_json::from_str(package.trim_start_matches('\u{feff}')).ok()?;
+    package["scripts"].get(script).is_none().then(|| script.to_string())
+}
+
 fn failure_lines(output: &str) -> Vec<String> {
     output
         .lines()
@@ -968,11 +1269,12 @@ fn failure_lines(output: &str) -> Vec<String> {
 }
 
 fn trust_key(root: &Path) -> String {
-    format!("devagent:trusted:{}", files::lexical_normalize(root).display().to_string().to_ascii_lowercase())
+    let real = files::real_path(root).unwrap_or_else(|_| files::lexical_normalize(root));
+    format!("devagent:trusted:{}", real.display().to_string().to_ascii_lowercase())
 }
 
 pub fn dev_agent(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
-    let root = project_root(a, e);
+    let root = project_root(a, e)?;
     let (kind, cmds) = detect_project(&root)
         .ok_or_else(|| KratosError::Denied(format!("I don't recognise a project at {}; pass `path` to its folder", root.display())))?;
     let op = a.op("detect");
@@ -988,6 +1290,14 @@ pub fn dev_agent(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capa
         "lint" | "check" => cmds[2],
         other => return Err(unknown_op("dev_agent", other, "detect | test | build | lint")),
     };
+    if let Some(script) = missing_npm_script(&root, kind, cmd) {
+        return Ok(CapabilityOutcome {
+            ok: false,
+            summary: format!("Nothing ran: {} has no `{script}` script in package.json.", root.display()),
+            data: json!({ "kind": kind, "command": cmd, "ok": false, "missing_script": script }),
+            needs_confirmation: false,
+        });
+    }
     // Build and test scripts run the project's own code: the first run in a
     // project needs one local confirmation, after which it is trusted.
     let trusted = e.ctx.memory.kv_get(&trust_key(&root)).ok().flatten().is_some();
@@ -1158,16 +1468,45 @@ pub(crate) fn workspace_roots(cfg: &KratosConfig, config_path: &Path) -> Vec<Pat
     roots
 }
 
-/// Repositories under the project roots, most recently touched first.
+/// Folders the owner asked KRATOS to remember as projects.
+const REMEMBERED_PROJECTS: &str = "workspace:projects";
+const MAX_REMEMBERED: usize = 50;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct RememberedProject {
+    path: PathBuf,
+    note: String,
+    at: u64,
+}
+
+fn remembered_projects(e: &CapabilityEngine) -> Vec<RememberedProject> {
+    e.ctx.memory.kv_get(REMEMBERED_PROJECTS).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    files::is_inside(a, b) && files::is_inside(b, a)
+}
+
+/// Repositories under the project roots and remembered projects, most
+/// recently touched first.
 fn recent_repos(e: &CapabilityEngine, limit: usize) -> Vec<(u64, PathBuf)> {
-    let mut dated: Vec<(u64, PathBuf)> = find_repos(&e.paths.projects, 3)
+    let remembered: Vec<RememberedProject> = remembered_projects(e).into_iter().filter(|p| p.path.is_dir()).collect();
+    let mut folders = find_repos(&e.paths.projects, 3);
+    for p in &remembered {
+        if !folders.iter().any(|f| same_folder(&files::real_path(f).unwrap_or_else(|_| f.clone()), &p.path)) {
+            folders.push(p.path.clone());
+        }
+    }
+    let mut dated: Vec<(u64, PathBuf)> = folders
         .into_iter()
         .map(|r| {
             let t = std::fs::metadata(r.join(".git").join("index"))
                 .or_else(|_| std::fs::metadata(&r))
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            (t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), r)
+            let touched = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let named = remembered.iter().find(|p| same_folder(&p.path, &r)).map_or(0, |p| p.at);
+            (touched.max(named), r)
         })
         .collect();
     dated.sort_by_key(|x| std::cmp::Reverse(x.0));
@@ -1212,7 +1551,7 @@ fn repo_statuses(repos: &[PathBuf]) -> Vec<Value> {
 pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     match a.op("status").as_str() {
         "status" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let v = repo_status(&root)?;
             let dirty = v["dirty"].as_u64().unwrap_or(0);
@@ -1230,7 +1569,7 @@ pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "log" | "history" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let n = a.u64("n").or_else(|| a.u64("limit")).unwrap_or(10).clamp(1, 50).to_string();
             let out = git_run(&root, &["log", "-n", &n, "--pretty=format:%h %an %ar %s"])?;
@@ -1244,7 +1583,7 @@ pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "diff" | "changes" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let stat = git_run(&root, &["diff", "--stat", "--no-ext-diff", "--no-textconv"])?;
             outcome(
@@ -1257,14 +1596,14 @@ pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "branches" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let out = git_run(&root, &["branch", "--sort=-committerdate", "--format=%(refname:short)"])?;
             let list: Vec<&str> = out.lines().collect();
             outcome(format!("{} branch(es): {}.", list.len(), list.iter().take(8).cloned().collect::<Vec<_>>().join(", ")), json!(list))
         }
         "scan" => {
-            let repos: Vec<PathBuf> = recent_repos(e, 30).into_iter().map(|(_, p)| p).collect();
+            let repos: Vec<PathBuf> = recent_repos(e, 30).into_iter().map(|(_, p)| p).filter(|p| p.join(".git").exists()).collect();
             let rows = repo_statuses(&repos);
             let dirty: Vec<String> = rows
                 .iter()
@@ -1317,30 +1656,62 @@ pub fn workspace_recall(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutc
                 let name = top.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 return outcome(format!("Reopening {name} where you left off."), json!({ "path": top }));
             }
-            let names: Vec<String> =
-                dated.iter().take(5).map(|(_, p)| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
+            let top: Vec<PathBuf> = dated.iter().take(5).map(|(_, p)| p.clone()).collect();
+            let repos: Vec<PathBuf> = top.iter().filter(|p| p.join(".git").exists()).cloned().collect();
+            let states = repo_statuses(&repos);
+            let lines: Vec<String> = top
+                .iter()
+                .map(|p| {
+                    let state = states.iter().find(|s| s["path"].as_str() == p.to_str());
+                    match state {
+                        Some(s) if s["dirty"].as_u64() > Some(0) => {
+                            format!("{} ({}, {} uncommitted)", file_name_of(p), s["branch"].as_str().unwrap_or("?"), s["dirty"])
+                        }
+                        Some(s) => format!("{} ({}, clean)", file_name_of(p), s["branch"].as_str().unwrap_or("?")),
+                        None => file_name_of(p),
+                    }
+                })
+                .collect();
             outcome(
-                if names.is_empty() {
-                    "I couldn't find recent projects in your workspace folders.".to_string()
+                if lines.is_empty() {
+                    "I couldn't find recent projects in your workspace folders. Tell me one: \"remember project D:\\code\\app\"."
+                        .to_string()
                 } else {
-                    format!("Most recent projects: {}.", names.join(", "))
+                    format!("Most recent projects: {}.", lines.join(", "))
                 },
-                json!({ "projects": dated.iter().map(|(t, p)| json!({"path": p, "modified": t})).collect::<Vec<_>>(), "notes": notes }),
+                json!({
+                    "projects": dated.iter().map(|(t, p)| json!({"path": p, "modified": t})).collect::<Vec<_>>(),
+                    "states": states,
+                    "remembered": remembered_projects(e),
+                    "notes": notes,
+                }),
             )
         }
         "remember" | "save" => {
-            let path = a.req_any(&["path", "project"])?;
+            let asked = a.req_any(&["path", "project"])?;
             let note = a.any_str(&["note", "text"]).unwrap_or_default();
-            let content = if note.is_empty() { format!("project {path}") } else { format!("project {path}: {note}") };
+            if !e.mind.mode().stores() {
+                return outcome(format!("Memory is off, so I won't keep {asked}."), json!({ "id": Value::Null }));
+            }
+            // A full path, or just the name of a project I already see.
+            let folder = files::real_path(&expand(&asked)).ok().filter(|p| p.is_dir()).or_else(|| {
+                recent_repos(e, usize::MAX).into_iter().map(|(_, p)| p).find(|p| file_name_of(p).eq_ignore_ascii_case(asked.trim()))
+            });
+            let Some(folder) = folder else {
+                return Err(KratosError::Denied(format!("{asked} is not a folder I can find; give its full path")));
+            };
+            let mut projects = remembered_projects(e);
+            projects.retain(|p| !same_folder(&p.path, &folder));
+            projects.insert(0, RememberedProject { path: folder.clone(), note: note.clone(), at: kratos_core::unix_secs() as u64 });
+            projects.truncate(MAX_REMEMBERED);
+            e.ctx.memory.kv_set(REMEMBERED_PROJECTS, &json!(projects)).map_err(mem_err)?;
+            let shown = folder.display();
+            let content = if note.is_empty() { format!("project {shown}") } else { format!("project {shown}: {note}") };
             let report = e
                 .mind
                 .remember(kratos_memory::NewMemory::new(content).kind("project").source("assistant").importance(0.7))
                 .map_err(mem_err)?;
-            let id = report.map(|r| r.id);
-            outcome(
-                if id.is_some() { format!("I'll remember {path}.") } else { format!("Memory is off, so I won't keep {path}.") },
-                json!({ "id": id }),
-            )
+            outcome(format!("I'll remember {shown}."), json!({ "id": report.map(|r| r.id), "path": folder }))
         }
         other => Err(unknown_op("workspace_recall", other, "recent | remember | continue")),
     }
@@ -1766,7 +2137,7 @@ pub fn purge(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabili
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{engine, mock_engine};
+    use super::super::test_support::{engine, mock_engine, mock_engine_with};
     use super::*;
 
     #[test]
@@ -1988,7 +2359,7 @@ mod tests {
         let (dir, e, m) = mock_engine();
         let proj = dir.path().join("app");
         std::fs::create_dir_all(&proj).unwrap();
-        std::fs::write(proj.join("package.json"), "{}").unwrap();
+        std::fs::write(proj.join("package.json"), r#"{"scripts": {"test": "x", "build": "y"}}"#).unwrap();
         let held = e.invoke("dev_agent", &json!({"op": "test", "path": proj.to_string_lossy()}));
         assert!(held.needs_confirmation, "{}", held.summary);
         assert!(!m.called("run_shell"));
@@ -1999,6 +2370,9 @@ mod tests {
         let second = e.invoke("dev_agent", &json!({"op": "build", "path": proj.to_string_lossy()}));
         assert!(second.ok, "{}", second.summary);
         assert_eq!(m.calls_of("run_shell").len(), 2, "trusted projects run straight away");
+        let lint = e.invoke("dev_agent", &json!({"op": "lint", "path": proj.to_string_lossy()}));
+        assert!(!lint.ok && lint.summary.contains("Nothing ran"), "{}", lint.summary);
+        assert_eq!(m.calls_of("run_shell").len(), 2, "no script, no \"passed\"");
     }
 
     #[test]
@@ -2136,5 +2510,212 @@ mod tests {
         assert!(!startup.join("payload.txt").exists());
         assert!(persistence_target(Path::new("C:/Users/me/.git/hooks/pre-commit")).is_some());
         assert!(credential_store(Path::new("C:/Users/me/Documents/notes.txt")).is_none());
+    }
+
+    #[test]
+    fn a_dotted_or_linked_spelling_of_startup_still_gets_the_card() {
+        let (dir, e, _m) = mock_engine_with(|c| c.safety.confirm_destructive = false);
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, "x").unwrap();
+        let startup = dir.path().join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Startup");
+        std::fs::create_dir_all(&startup).unwrap();
+        let mut spellings = vec![startup.join("x.vbs"), dir.path().join("notes").join("run.vbs")];
+        if cfg!(windows) {
+            let dotted = startup.to_string_lossy().replace("Windows", "Windows.").replace("Programs", "Programs. ");
+            spellings.push(PathBuf::from(format!("{dotted}\\y.txt.")));
+            spellings.push(dir.path().join("notes").join("run.vbs."));
+        }
+        for to in spellings {
+            let args = json!({"op": "copy", "from": src.to_string_lossy(), "to": to.to_string_lossy()});
+            let held = e.invoke("file_controller", &args);
+            assert!(held.needs_confirmation, "{}: {}", to.display(), held.summary);
+            assert_eq!(std::fs::read_dir(&startup).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_network_place_is_asked_about_before_it_is_touched() {
+        let (dir, e, m) = mock_engine_with(|c| c.safety.confirm_destructive = false);
+        let src = dir.path().join("taxes.pdf");
+        std::fs::write(&src, "x").unwrap();
+        let share = "//kratos-no-such-host.invalid/share";
+        for args in [
+            json!({"op": "copy", "from": src.to_string_lossy(), "to": format!("{share}/taxes.pdf")}),
+            json!({"op": "move", "from": src.to_string_lossy(), "to": format!("{share}/taxes.pdf")}),
+            json!({"op": "list", "path": share}),
+            json!({"op": "search", "query": "x", "root": share}),
+            json!({"op": "open", "path": format!("{share}/x.txt")}),
+            json!({"op": "mkdir", "path": format!("{share}/new")}),
+        ] {
+            if !cfg!(windows) {
+                break;
+            }
+            let started = std::time::Instant::now();
+            let held = e.invoke("file_controller", &args);
+            assert!(held.needs_confirmation, "{args}: {}", held.summary);
+            let view = e.ctx.gate.pending_view().unwrap();
+            assert!(view.reason.contains("another computer"), "{}", view.reason);
+            assert!(started.elapsed() < Duration::from_secs(2), "no server was contacted");
+        }
+        assert!(src.exists() && !m.called("open_target"));
+    }
+
+    #[test]
+    fn a_folder_with_keys_or_kratos_secrets_does_not_slip_out() {
+        let (dir, e, _m) = mock_engine_with(|c| c.safety.confirm_destructive = false);
+        let ssh = dir.path().join("me").join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_ed25519"), "key").unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join("app")).unwrap();
+        std::fs::write(project.join("app").join(".env"), "TOKEN=x").unwrap();
+        let copy = |from: &Path, to: &str| {
+            e.invoke("file_controller", &json!({"op": "copy", "from": from.to_string_lossy(), "to": dir.path().join(to).to_string_lossy()}))
+        };
+        for (from, to) in [(ssh.as_path(), "s"), (dir.path().join("me").as_path(), "m"), (project.as_path(), "p")] {
+            let held = copy(from, to);
+            assert!(held.needs_confirmation, "{}: {}", from.display(), held.summary);
+            assert!(!dir.path().join(to).exists());
+        }
+        let own = dir.path().join("data");
+        std::fs::create_dir_all(own.join("secrets")).unwrap();
+        let refused = copy(&own, "k");
+        assert!(!refused.ok && !refused.needs_confirmation && refused.summary.contains("KRATOS secrets"), "{}", refused.summary);
+        let read = e.invoke("file_processor", &json!({"op": "preview", "path": project.join("app").join(".env").to_string_lossy()}));
+        assert!(read.needs_confirmation, "{}", read.summary);
+        assert!(credential_store(Path::new("app/.env.example")).is_none());
+    }
+
+    #[test]
+    fn an_approved_move_runs_only_where_the_card_said() {
+        let (dir, e) = engine();
+        let (src, there) = (dir.path().join("a.txt"), dir.path().join("there"));
+        std::fs::write(&src, "x").unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        let held =
+            e.invoke("file_controller", &json!({"op": "move", "from": src.to_string_lossy(), "to": there.join("b.txt").to_string_lossy()}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+        // the folder is swapped for a link to somewhere else while the card is open
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::remove_dir(&there).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&there)
+            .arg(&other)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &there).unwrap();
+        let view = e.ctx.gate.pending_view().unwrap();
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        let out = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(!out.ok && out.summary.contains("somewhere else"), "{}", out.summary);
+        assert!(src.exists() && std::fs::read_dir(&other).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn file_results_say_only_what_was_checked() {
+        let (dir, e) = engine();
+        let many = dir.path().join("many");
+        std::fs::create_dir_all(many.join("Tax folder")).unwrap();
+        for i in 0..12 {
+            std::fs::write(many.join(format!("{i}.txt")), "x").unwrap();
+        }
+        let path = many.to_string_lossy().to_string();
+        let list = e.invoke("file_controller", &json!({"op": "list", "path": path, "limit": 5}));
+        assert!(list.summary.contains("12 files and 1 folders") && list.summary.contains("first 5"), "{}", list.summary);
+        let found = e.invoke("file_controller", &json!({"op": "search", "query": "tax", "root": path}));
+        assert!(found.summary.contains("Tax folder"), "{}", found.summary);
+        let none = e.invoke("file_controller", &json!({"op": "search", "query": "zebra", "root": path}));
+        assert!(none.summary.contains("I looked at 13 items"), "{}", none.summary);
+    }
+
+    #[test]
+    fn the_trash_restores_by_plain_name_and_empties_only_after_the_hold() {
+        let (dir, e, _m) = mock_engine_with(|c| c.safety.confirm_destructive = false);
+        let file = dir.path().join("scan.pdf");
+        std::fs::write(&file, "x").unwrap();
+        let gone = e.invoke("file_controller", &json!({"op": "trash", "path": file.to_string_lossy()}));
+        assert!(gone.ok && gone.summary.contains("Kratos trash"), "{}", gone.summary);
+        let back = e.invoke("file_controller", &json!({"op": "restore", "name": "scan.pdf"}));
+        assert!(back.ok && file.exists(), "{}", back.summary);
+        assert!(e.invoke("file_controller", &json!({"op": "trash", "path": file.to_string_lossy()})).ok);
+        let held = e.invoke("file_controller", &json!({"op": "empty_trash"}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+        assert_eq!(files::trash_size(&e.data_dir.join("trash")).0, 1);
+        assert!(e.invoke_confirmed("file_controller", &json!({"op": "empty_trash"})).ok);
+        assert_eq!(files::trash_size(&e.data_dir.join("trash")).0, 0);
+    }
+
+    #[test]
+    fn a_recording_lands_in_the_open_meeting_and_a_missing_transcript_is_said() {
+        let (dir, e, _m) = mock_engine();
+        let start = e.invoke("meeting_scribe", &json!({"op": "start", "title": "Review"}));
+        assert!(start.summary.contains("not listening"), "{}", start.summary);
+        let notes = start.data["path"].as_str().unwrap().to_string();
+        let second = vec![0.1_f32; 16_000];
+        let out = file_recording(&e, dir.path(), &second, 16_000, false).unwrap();
+        assert!(out.summary.contains("Recorded 1 seconds") && out.summary.contains("no transcript"), "{}", out.summary);
+        let wav = out.data["path"].as_str().unwrap();
+        assert!(Path::new(wav).is_file());
+        assert!(std::fs::read_to_string(&notes).unwrap().contains(wav));
+        let cut = file_recording(&e, dir.path(), &second, 16_000, true).unwrap();
+        assert!(cut.summary.starts_with("Stopped; saved"), "{}", cut.summary);
+        assert!(file_recording(&e, dir.path(), &[], 16_000, true).is_err());
+    }
+
+    #[test]
+    fn a_remembered_project_is_what_continue_opens() {
+        let (dir, e, m) = mock_engine();
+        let app = dir.path().join("elsewhere").join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        assert!(!e.invoke("workspace_recall", &json!({"op": "continue"})).ok);
+        let kept = e.invoke("workspace_recall", &json!({"op": "remember", "path": app.to_string_lossy()}));
+        assert!(kept.ok, "{}", kept.summary);
+        let recent = e.invoke("workspace_recall", &json!({"op": "recent"}));
+        assert!(recent.summary.contains("app"), "{}", recent.summary);
+        let resumed = e.invoke("workspace_recall", &json!({"op": "continue"}));
+        assert!(resumed.ok && resumed.summary.contains("app"), "{}", resumed.summary);
+        assert!(m.calls_of("open_target")[0]["args"][0].as_str().unwrap().ends_with("app"));
+        let gone = e.invoke("workspace_recall", &json!({"op": "remember", "path": dir.path().join("nope").to_string_lossy()}));
+        assert!(!gone.ok, "{}", gone.summary);
+    }
+
+    #[test]
+    fn autopilot_never_answers_for_data_that_leaves_or_for_credentials() {
+        use kratos_core::autopilot::{self, Origin};
+        let (dir, e, _m) = mock_engine();
+        e.ctx.gate.set_autopilot(true);
+        let _local = autopilot::enter(Origin::Hud);
+        let key = dir.path().join("server.pem");
+        std::fs::write(&key, "key").unwrap();
+        let read = e.invoke("file_processor", &json!({"op": "preview", "path": key.to_string_lossy()}));
+        assert!(read.needs_confirmation, "{}", read.summary);
+        let copy = e.invoke(
+            "file_controller",
+            &json!({"op": "copy", "from": key.to_string_lossy(), "to": dir.path().join("a.txt").to_string_lossy()}),
+        );
+        assert!(copy.needs_confirmation, "{}", copy.summary);
+        // an ordinary move goes ahead: that is what Autopilot is for
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "x").unwrap();
+        let moved = e.invoke(
+            "file_controller",
+            &json!({"op": "move", "from": note.to_string_lossy(), "to": dir.path().join("b.txt").to_string_lossy()}),
+        );
+        assert!(moved.ok, "{}", moved.summary);
+    }
+
+    #[test]
+    fn only_sound_goes_to_the_transcription_server() {
+        let (dir, e, _m) = mock_engine();
+        let env = dir.path().join("notes.txt");
+        std::fs::write(&env, "x").unwrap();
+        let out = e.invoke("meeting_scribe", &json!({"op": "transcribe", "path": env.to_string_lossy()}));
+        assert!(!out.ok && out.summary.contains("not a sound"), "{}", out.summary);
     }
 }

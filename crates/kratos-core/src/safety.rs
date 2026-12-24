@@ -576,11 +576,34 @@ fn is_own_work(word: &str) -> bool {
     OWN.split_whitespace().any(|w| w == word)
 }
 
+/// Things KRATOS is never in the middle of doing itself: stopping or
+/// cancelling one of these is a request. Everything it does not know ("stop
+/// the payment", "cancel the transfer") may be its own work and stays a stop.
+const FOREIGN_OBJECTS: &str = "row rows column columns pane panes merge rebase server servers container containers docker flight flights \
+     appointment appointments class classes membership subscription meeting meetings timer timers pomodoro reminder reminders alarm alarms \
+     music song playlist podcast movie shutdown restart reboot";
+
+/// What the stop word is about: the last word of its first noun phrase
+/// ("cancel my 3 pm meeting with Rahul" → "meeting").
+fn stopped_thing<'a>(rest: &[&'a str]) -> Option<&'a str> {
+    const ENDS: &[&str] = &[
+        "to", "for", "on", "in", "at", "of", "from", "with", "by", "and", "or", "then", "that", "which", "before", "after", "until", "if",
+        "when", "please", "now", "right", "today", "tomorrow", "tonight", "sir", "kratos",
+    ];
+    rest.iter().copied().skip(1).take_while(|w| !ENDS.contains(w)).last()
+}
+
 /// Whether the stop word is only the verb of an ordinary request: "stop
 /// Spotify", "cancel my flight to Delhi", "freeze the top row". Narrow on
 /// purpose: a sentence that may speak of what KRATOS is doing stays a stop.
 fn names_a_request(words: &[String]) -> bool {
     const FILLER: &[&str] = &["the", "my", "our", "this", "that", "a", "an", "all", "please", "now", "right", "sir", "kratos"];
+    // KRATOS's own work, the PC under its hands, or a protest
+    const OWN: &str =
+        "you you're your yourself it no not don't dont wrong wait doing task tasks mission action actions operation operations \
+                       work job step steps plan request command commands script everything anything automation agent autopilot process \
+                       processes program system computer pc screen mouse cursor keyboard hands window deletion delete copy move email mail \
+                       message send upload install installation run search scan click clicks";
     const PLAYERS: &[&str] = &["spotify", "youtube", "netflix", "vlc", "teams", "zoom", "discord", "steam"];
     const SECOND: &str = "what what's when where who how why is are open play show tell find search start set send call remind close";
     const HINGLISH_ENDS: &[&str] = &["do", "karo", "kholo", "chalao", "bajao", "batao", "dikhao", "lagao"];
@@ -590,10 +613,11 @@ fn names_a_request(words: &[String]) -> bool {
     let objects: Vec<&str> = rest.iter().copied().filter(|w| !FILLER.contains(w) && *w != first.as_str()).collect();
     let Some(object) = objects.first() else { return false };
     let own = rest.iter().any(|w| is_own_work(w));
-    let determined = matches!(rest[0], "the" | "my" | "our");
+    let foreign = matches!(rest[0], "the" | "my" | "our")
+        && stopped_thing(&rest).is_some_and(|thing| in_list(FOREIGN_OBJECTS, thing) || PLAYERS.contains(&thing));
     match first.as_str() {
-        "halt" | "abort" | "freeze" => determined && !own && !object.ends_with("ing"),
-        "stop" | "cancel" => !own && ((determined && !object.ends_with("ing")) || (objects.len() == 1 && PLAYERS.contains(object))),
+        "halt" | "abort" | "freeze" => !own && foreign,
+        "stop" | "cancel" => !own && (foreign || (objects.len() == 1 && PLAYERS.contains(object))),
         // "enough about that, what's on tomorrow?"
         "enough" => rest[0] == "about" && rest.iter().skip(2).any(|w| in_list(SECOND, w)),
         // "bas" is also "just": "bas youtube chala do"
@@ -1364,6 +1388,7 @@ mod tests {
             "cancel my 3 pm meeting",
             "cancel my 10 minute timer",
             "stop the pomodoro",
+            "cancel my netflix subscription",
             "enough about that, what's on tomorrow?",
             "Bas youtube chala do",
         ] {
@@ -1383,6 +1408,13 @@ mod tests {
             "stop what you're doing",
             "cancel the task",
             "cancel the email",
+            "stop the payment",
+            "cancel the transfer",
+            "stop the backup",
+            "cancel the pizza order",
+            "cancel the payment for my flight",
+            "cancel my flight payment",
+            "stop the",
             "stop opening spotify",
             "enough about that",
             "bas kar do",
@@ -1390,8 +1422,17 @@ mod tests {
         ] {
             assert_eq!(stop_command(soft), Some(StopWord::Soft), "{soft}");
         }
-        for hard in ["freeze", "freeze freeze", "abort now", "abort the task", "halt the mouse", "freeze what you are doing", "abort this"]
-        {
+        for hard in [
+            "freeze",
+            "freeze freeze",
+            "abort now",
+            "abort the task",
+            "halt the mouse",
+            "halt the payment",
+            "abort the transfer",
+            "freeze what you are doing",
+            "abort this",
+        ] {
             assert_eq!(stop_command(hard), Some(StopWord::Hard), "{hard}");
         }
     }

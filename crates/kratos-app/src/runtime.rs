@@ -836,6 +836,8 @@ Do what is left of the request. If nothing is left, stay silent.)"
 
     /// Start the HUD session workers and the boot sequence.
     pub fn start(self: &Arc<Self>, commands: Receiver<HudCommand>, opts: StartOptions) {
+        // an overdrive the last run could not end (crash, power cut)
+        self.engine.restore_power_plan();
         let (jobs_tx, jobs_rx) = channel::<Job>();
         self.spawn("dispatch", move |rt| rt.dispatch_loop(commands, jobs_tx));
         self.spawn("agent", move |rt| rt.agent_loop(jobs_rx));
@@ -1022,6 +1024,9 @@ Do what is left of the request. If nothing is left, stay silent.)"
                         self.resume_local();
                     }
                     None => {
+                        // a correction, or "stop the dev server": what runs ends
+                        // now, whoever answers the line
+                        self.agent.correct_running(&text);
                         // Mid-conversation with the Live model (microphone
                         // open or KRATOS answering aloud): the typed line
                         // joins that session instead of starting a text turn.
@@ -1030,7 +1035,6 @@ Do what is left of the request. If nothing is left, stay silent.)"
                             return true;
                         }
                         if self.busy.load(Ordering::SeqCst) {
-                            self.agent.correct_running(&text);
                             self.bus.feed(FeedKind::Info, "Queued", truncate(&text, 120), None, None);
                         }
                         if jobs.send(Job::Directive(text)).is_err() {
@@ -1415,6 +1419,7 @@ Do what is left of the request. If nothing is left, stay silent.)"
             voice.send(VoiceCommand::Shutdown);
         }
         self.agent.engine.connectors().shutdown();
+        self.engine.restore_power_plan();
         tracing::info!("runtime shutting down");
     }
 
@@ -1994,7 +1999,7 @@ impl VitalsSentinel {
             ))
         } else if self.hot_memory >= self.samples_needed {
             Some(format!(
-                "Memory pressure: {:.0}% in use for {} seconds. Closing a heavy app or a working-set trim will help.",
+                "Memory pressure: {:.0}% in use for {} seconds. Closing a heavy app will help.",
                 memory * 100.0,
                 Self::WINDOW.as_secs()
             ))
@@ -2793,6 +2798,9 @@ mod tests {
         assert_eq!(rt.safety_word("bas karo"), Some(SafetyWord::Stop));
         assert_eq!(rt.safety_word("resume"), Some(SafetyWord::Resume));
         assert_eq!(rt.safety_word("stop the music"), None);
+        // what a paired phone may say about work in progress
+        assert_eq!(rt.safety_word("cancel the transfer"), Some(SafetyWord::Stop));
+        assert_eq!(rt.safety_word("halt the payment"), Some(SafetyWord::Halt));
         assert_eq!(rt.safety_word("open spotify"), None);
     }
 

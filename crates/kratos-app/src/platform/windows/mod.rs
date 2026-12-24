@@ -252,6 +252,8 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
         "now_playing" => media::now_playing(),
         "volume" => volume(arg),
         "power_plan" => Ok(json!({ "summary": power::set_plan(arg.get("performance").and_then(Value::as_bool).unwrap_or(false))? })),
+        "power_plan_state" => power::plan_state(),
+        "power_plan_restore" => Ok(json!({ "summary": power::restore_plan(arg)? })),
         "trim_working_set" => Ok(json!({ "summary": power::trim_working_set()? })),
         "lock" => Ok(json!({ "summary": power::lock()? })),
         "power_state" => power::power_state(require_str(arg, "state")?),

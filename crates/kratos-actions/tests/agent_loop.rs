@@ -284,22 +284,23 @@ impl Brain for Slow {
 
 #[test]
 fn a_correction_ends_the_running_turn_and_keeps_what_was_done() {
-    a_second_line_ends_the_running_turn("no, use one labelled other instead");
+    a_second_line_ends_the_running_turn("no, use one labelled other instead", Source::Hud);
 }
 
 #[test]
 fn a_request_that_starts_with_stop_is_answered_and_ends_the_running_turn() {
-    a_second_line_ends_the_running_turn("stop the dev server on port 3000");
+    a_second_line_ends_the_running_turn("stop the dev server on port 3000", Source::Hud);
+    a_second_line_ends_the_running_turn("stop the dev server on port 3000", Source::Phone);
 }
 
-fn a_second_line_ends_the_running_turn(line: &str) {
+fn a_second_line_ends_the_running_turn(line: &str, from: Source) {
     let (out, waiting) = std::sync::mpsc::channel();
     let brain = Arc::new(Slow { round: Mutex::new(0), out, seen: Mutex::new(Vec::new()) });
     let (_d, agent) = agent_over(brain.clone(), Arc::new(SafetyGate::default()), |_| {});
     std::thread::scope(|s| {
         let first = s.spawn(|| agent.handle("please set up the timers I talked about", Source::Hud));
         waiting.recv_timeout(std::time::Duration::from_secs(30)).expect("the second model call");
-        let second = agent.handle(line, Source::Hud);
+        let second = agent.handle(line, from);
         assert_eq!(second.text, "Done the other way.");
         assert!(first.join().unwrap().text.starts_with("Changing course."));
     });

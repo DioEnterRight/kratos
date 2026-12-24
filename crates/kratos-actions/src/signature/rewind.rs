@@ -434,7 +434,9 @@ pub(crate) fn commit(e: &CapabilityEngine, cap: &str, pre: Pre, args: &Value, ou
             }
             "restore" | "untrash" => {
                 let Some(name) = data.get("name").and_then(Value::as_str) else { return Vec::new() };
-                match trash_record(e, |_, to| to.file_name().is_some_and(|n| n.to_string_lossy() == name)) {
+                // by its trash name, or by the name it had
+                let named = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name.to_lowercase());
+                match trash_record(e, |from, to| (named(to) || named(from)) && from.exists() && !to.exists()) {
                     Some((original, stored)) => {
                         let what = format!("restored {}", file_name(&original));
                         one(what, Change::Files { moves: vec![moved(stored, original)], organize: false })

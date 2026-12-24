@@ -85,6 +85,7 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
     let mut total = 0.0f64;
     let mut pending: Option<f64> = None;
     let mut found = false;
+    let mut last_unit = None;
     let mut i = 0;
     while i < tokens.len() {
         let t = tokens[i].as_str();
@@ -99,16 +100,27 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
                     i += 1;
                 }
             } else {
-                pending = Some(pending.map(|p| if p < 1.0 { p } else { p * n }).unwrap_or(n));
+                pending = Some(match pending {
+                    // "twenty five" is 25, not 20 × 5
+                    Some(p) if p >= 20.0 && p % 10.0 == 0.0 && (1.0..10.0).contains(&n) => p + n,
+                    Some(p) if p < 1.0 => p,
+                    Some(p) => p * n,
+                    None => n,
+                });
             }
         } else if let Some(secs) = unit_seconds(t) {
             total += pending.take().unwrap_or(1.0) * secs;
+            last_unit = Some(secs);
             found = true;
         } else if t == "and" {
-            // "an hour and a half"
             if i + 2 < tokens.len() && tokens[i + 1] == "a" && tokens[i + 2] == "half" {
-                // Half of the previous unit: approximate with the largest unit seen.
-                total += if total >= 3600.0 { 1800.0 } else { 30.0 };
+                match (pending.as_mut(), last_unit) {
+                    // "one and a half hours": half of the unit still to come
+                    (Some(n), _) => *n += 0.5,
+                    // "an hour and a half": half of the one before
+                    (None, Some(secs)) => total += secs / 2.0,
+                    (None, None) => pending = Some(0.5),
+                }
                 i += 2;
             }
         } else if !matches!(t, "of" | "for" | "just" | "about") {
@@ -465,6 +477,12 @@ mod tests {
         assert_eq!(parse_duration("two minutes"), Some(Duration::from_secs(120)));
         assert_eq!(parse_duration("1.5 hours"), Some(Duration::from_secs(5400)));
         assert_eq!(parse_duration("an hour and a half"), Some(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("one and a half hours"), Some(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("2 and a half hours"), Some(Duration::from_secs(9000)));
+        assert_eq!(parse_duration("two and a half minutes"), Some(Duration::from_secs(150)));
+        assert_eq!(parse_duration("5 minutes and a half"), Some(Duration::from_secs(330)));
+        assert_eq!(parse_duration("a day and a half"), Some(Duration::from_secs(129_600)));
+        assert_eq!(parse_duration("twenty five minutes"), Some(Duration::from_secs(1500)));
         assert_eq!(parse_duration("nothing here"), None);
     }
 

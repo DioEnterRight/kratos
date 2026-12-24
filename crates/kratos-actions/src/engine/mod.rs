@@ -763,7 +763,7 @@ impl CapabilityEngine {
             "network_auditor" => security::network_auditor(self, &a),
             "network_scanner" => security::network_scanner(self, &a),
             "airspace_sentinel" => security::airspace(self, &a),
-            "sentry_protocol" => security::sentry(self, &a),
+            "sentry_protocol" => security::sentry(self, &a, confirmed),
             "biometric_sentinel" => security::biometric(self, &a),
             "background_monitor" => security::background(self, &a),
             "send_message" => web::send_message(self, &a, confirmed),
@@ -841,6 +841,11 @@ impl CapabilityEngine {
     /// One Chronos observation: foreground context, focus streak, overdrive.
     pub fn tick_chronos(&self) -> Option<ActiveContext> {
         autonomy::chronos_tick(self)
+    }
+
+    /// Undo an overdrive power plan left on by a quit or a crash.
+    pub fn restore_power_plan(&self) {
+        autonomy::restore_power_plan(self)
     }
 
     /// Background watchdog sweep; emits proactive notes for outliers.
