@@ -1247,7 +1247,6 @@ impl App {
         self.request_redraw();
     }
 
-    /// An injected press while a hold is in progress aborts the hold.
     /// Write the owner's caption and density choices when they change.
     fn keep_appearance(&mut self) {
         let now = self.state.presence.appearance;
@@ -1261,6 +1260,7 @@ impl App {
         }
     }
 
+    /// An injected press while a hold is in progress aborts the hold.
     fn guard_hold(&mut self) {
         let holding = self.state.confirm.as_ref().is_some_and(|c| c.holding())
             || self.state.settings.holding()
