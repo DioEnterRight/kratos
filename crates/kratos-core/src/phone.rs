@@ -6,8 +6,35 @@ use crate::settings::SecretValue;
 use serde::{Deserialize, Serialize};
 
 /// What a phone can be asked to do (the protocol's `do` ops).
-pub const OPS: &[&str] =
-    &["notify", "say", "ring", "open_url", "open_app", "torch", "clip_set", "clip_get", "battery", "volume", "timer", "alarm", "dial"];
+pub const OPS: &[&str] = &[
+    "notify",
+    "say",
+    "ring",
+    "open_url",
+    "open_app",
+    "torch",
+    "clip_set",
+    "clip_get",
+    "battery",
+    "volume",
+    "timer",
+    "alarm",
+    "dial",
+    "screen",
+    "tap",
+    "long_press",
+    "type",
+    "scroll",
+    "back",
+    "home",
+    "recents",
+];
+
+/// The ones that look at the phone's screen or use it (KRATOS control in the phone app).
+pub const CONTROL_OPS: &[&str] = &["screen", "tap", "long_press", "type", "scroll", "back", "home", "recents"];
+
+/// The ability a PC lists for the phone app when it knows [`CONTROL_OPS`].
+pub const CONTROL: &str = "control";
 
 /// A paired phone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

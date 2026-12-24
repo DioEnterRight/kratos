@@ -35,6 +35,8 @@ struct TaskClock {
     id: u64,
     asked: String,
     last_ms: u64,
+    /// The request before this one, and when it was last worked on.
+    before: (String, u64),
 }
 
 /// State shared by the signature features; one per engine.
@@ -97,6 +99,9 @@ impl Signature {
     pub fn begin_task(&self, asked: &str) {
         let mut task = lock(&self.task);
         task.id += 1;
+        if !task.asked.is_empty() {
+            task.before = (std::mem::take(&mut task.asked), task.last_ms);
+        }
         task.asked = kratos_core::safety::redact_secrets(asked.trim());
         task.last_ms = kratos_core::unix_ms();
         TURN.with(|t| t.set(task.id));
@@ -140,6 +145,14 @@ impl Signature {
         }
         task.last_ms = now;
         (task.id, task.asked.clone())
+    }
+
+    /// What the owner said right before the running request, unless that is
+    /// longer ago than `within_ms`: "Ada Sharma" answers a question about it.
+    pub(crate) fn said_before(&self, within_ms: u64) -> Option<String> {
+        let task = lock(&self.task);
+        let (said, at) = &task.before;
+        (!said.is_empty() && kratos_core::unix_ms().saturating_sub(*at) <= within_ms).then(|| said.clone())
     }
 
     pub(crate) fn keep_clipboard(&self, replaced_by: u64, previous: String) {

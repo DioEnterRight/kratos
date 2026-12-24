@@ -47,7 +47,7 @@ class KratosApp : Application() {
         }
         control = Control(this, scope, device)
         link = LinkManager(this, store, device, control, scope)
-        control.stopPc = { link.cancel() }
+        control.stopAll = { link.dropJobs(); link.cancel() }
         pairing = Pairing(scope, link::askPairing, link::sealPairing, link::adoptPairing)
         mind = Gemini({ store.geminiKey() }, { n, a -> device.tool(n, a) }, { store.hasGeminiKey.value })
         val brain = Brain(device::run, mind, link) { store.paired.value != null }

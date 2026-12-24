@@ -124,7 +124,7 @@ fun SettingsScreen(ui: SettingsUi, act: SettingsActions, scroll: ScrollState = r
         if (ui.pcName != null) Section("KRATOS control") {
             LinkRow(
                 "Use the apps on this phone", act.control,
-                sub = if (ui.oldPc) "Your PC needs a newer KRATOS for this." else "Your PC reads the screen, taps and types here when you ask it to. Never passwords or bank apps, never while the phone is locked.",
+                sub = if (ui.oldPc) "Your PC needs a newer KRATOS for this." else if (ui.control && !ui.notifications) "Allow notifications below first: KRATOS only works here while its sign with Stop shows." else "Your PC reads the screen, taps and types here when you ask it to. Never passwords or bank apps, never while the phone is locked.",
                 value = if (ui.control) "On" else "Off", glyph = Glyph.External,
             )
             if (!ui.control && ui.restricts) {

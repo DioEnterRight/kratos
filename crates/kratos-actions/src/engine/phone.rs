@@ -27,6 +27,11 @@ pub trait PhonePort: Send + Sync {
 
     /// Every paired phone.
     fn phones(&self) -> std::result::Result<Vec<PhoneRow>, String>;
+    /// Whether the app on phone `id` knows `op`; `None` when that is not known.
+    fn can(&self, _id: &str, _op: &str) -> Option<bool> {
+        None
+    }
+
     /// Ask a connected phone (by id, or the latest one that can) to do `op`.
     /// `cancelled` is asked while waiting for its answer.
     fn send(&self, id: Option<&str>, op: &str, args: Value, cancelled: &dyn Fn() -> bool) -> std::result::Result<PhoneAnswer, String>;
@@ -47,7 +52,8 @@ pub struct PhoneAnswer {
 
 const USAGE: &str = "devices | notify {title?, text} | say {text} | ring {on?} | open_url {url} | open_app {name} | torch {on?} | \
                      clip_set {text?} | clip_get | battery | volume {level} | timer {seconds, label?} | \
-                     alarm {hour, minute, label?} | dial {number} | pair | unpair {name}";
+                     alarm {hour, minute, label?} | dial {number} | pair | unpair {name} | screen | tap {n | text | x, y} | \
+                     long_press {n | text | x, y} | type {text, n? | field?, add?, enter?} | scroll {direction, n?} | back | home | recents";
 const MAX_TEXT: usize = 100_000;
 const SCHEMES: [&str; 5] = ["http", "https", "tel", "mailto", "geo"];
 
@@ -63,7 +69,7 @@ impl CapabilityEngine {
         }
     }
 
-    fn phone_port(&self) -> Result<Arc<dyn PhonePort>> {
+    pub(super) fn phone_port(&self) -> Result<Arc<dyn PhonePort>> {
         self.phone_port
             .read()
             .ok()
@@ -73,7 +79,7 @@ impl CapabilityEngine {
 }
 
 /// The paired phone named by id or name (case-insensitive).
-fn named<'a>(phones: &'a [PhoneRow], wanted: &str) -> Result<&'a PhoneRow> {
+pub(super) fn named<'a>(phones: &'a [PhoneRow], wanted: &str) -> Result<&'a PhoneRow> {
     phones
         .iter()
         .find(|p| p.id == wanted || p.name.eq_ignore_ascii_case(wanted))
@@ -192,6 +198,9 @@ fn done(op: &str, args: &Value, answer: &PhoneAnswer) -> String {
 
 pub(super) fn phone_link(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let op = a.op("devices");
+    if let Some(op) = super::phone_screen::control_op(&op) {
+        return super::phone_screen::control(e, op, a, confirmed);
+    }
     let port = e.phone_port()?;
     match op.as_str() {
         "devices" | "list" | "status" => {
@@ -242,6 +251,7 @@ pub(super) fn phone_link(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Res
                 "clipboard_set" | "send_clipboard" => "clip_set",
                 "clipboard_get" => "clip_get",
                 "find" => "ring",
+                "open" | "launch" => "open_app",
                 op => op,
             };
             if !kratos_core::phone::OPS.contains(&other) {
@@ -256,10 +266,17 @@ pub(super) fn phone_link(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Res
             let cancelled = || fence.as_ref().is_some_and(|(gate, epoch)| kratos_core::fence::cancelled_reason(gate, *epoch).is_some());
             let answer = port.send(id.as_deref(), other, args.clone(), &cancelled).map_err(denied)?;
             if !answer.ok {
+                if let Some(why) = answer.data.get("why").and_then(Value::as_str) {
+                    return Err(denied(super::phone_screen::reason(why)));
+                }
                 let why = if answer.text.trim().is_empty() { "it could not do that" } else { answer.text.trim() };
                 return Err(denied(format!("the phone said: {}", crate::host::truncate(why, 300))));
             }
-            outcome(done(other, &args, &answer), json!({ "data": answer.data, "text": answer.text }))
+            let did = done(other, &args, &answer);
+            if let Some(shown) = super::phone_screen::opened(e, id.as_deref(), &answer, &did) {
+                return Ok(shown);
+            }
+            outcome(did, json!({ "data": answer.data, "text": answer.text }))
         }
     }
 }

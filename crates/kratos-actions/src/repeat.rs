@@ -103,9 +103,14 @@ fn moves_only(id: &str, args: &Value) -> bool {
         None => match id {
             "media_controller" => matches!(op, "next" | "previous"),
             "audio_matrix" => matches!(op, "up" | "down"),
+            "phone_link" => matches!(op, "scroll" | "swipe" | "back"),
             _ => false,
         },
     }
+}
+
+fn on_phone_screen(op: &str) -> bool {
+    crate::engine::phone_control_op(&op.trim().to_ascii_lowercase().replace(['-', ' '], "_")).is_some()
 }
 
 /// Creates, sends or starts something: a second one is a second message,
@@ -118,7 +123,6 @@ fn once_only(id: &str, args: &Value, connector: bool) -> bool {
                 | "quick_timer"
                 | "reminder"
                 | "send_message"
-                | "phone_link"
                 | "android_bridge"
                 | "youtube_video"
                 | "cerebro_memory"
@@ -126,6 +130,8 @@ fn once_only(id: &str, args: &Value, connector: bool) -> bool {
                 | "skill"
                 | "macro_protocol"
         )
+        // steps inside the phone's apps follow the screen, like clicks do
+        || (id == "phone_link" && !args.get("op").and_then(Value::as_str).is_some_and(on_phone_screen))
         || args.pointer("/action/type").and_then(Value::as_str) == Some("open_app")
 }
 
@@ -267,6 +273,32 @@ mod tests {
             ledger.record(&calls[i], out);
         }
         run
+    }
+
+    /// Steps inside the phone's apps follow its screen; what the phone does
+    /// once (a timer, a call, an app) stays once.
+    #[test]
+    fn steps_on_the_phone_screen_may_repeat_and_the_rest_may_not() {
+        let mut ledger = Ledger::default();
+        let phone = |args: Value| cap("phone_link", args);
+        let runs = |ledger: &Ledger, c: &ToolCall| ledger.admit(std::slice::from_ref(c), &lane, &|_| false).len();
+        let done = |status: &str| CapabilityOutcome::with_data("ok", json!({ "verify": { "status": status } }));
+        let next = phone(json!({ "op": "tap", "text": "Next" }));
+        ledger.record(&next, &done("observed"));
+        assert_eq!(runs(&ledger, &next), 1, "the page moved on: the second Next is another one");
+        ledger.record(&next, &done("uncertain"));
+        assert_eq!(runs(&ledger, &next), 0, "nothing moved: look first");
+        ledger.record(&phone(json!({ "op": "screen" })), &done("observed"));
+        assert_eq!(runs(&ledger, &next), 1);
+        for args in [json!({ "op": "scroll", "direction": "down" }), json!({ "op": "back" })] {
+            let step = phone(args);
+            ledger.record(&step, &done("uncertain"));
+            assert_eq!(runs(&ledger, &step), 1, "{}", step.arguments);
+        }
+        let timer = phone(json!({ "op": "timer", "seconds": 60 }));
+        ledger.record(&timer, &done("observed"));
+        ledger.record(&phone(json!({ "op": "screen" })), &done("observed"));
+        assert_eq!(runs(&ledger, &timer), 0);
     }
 
     #[test]

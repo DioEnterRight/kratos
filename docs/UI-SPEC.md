@@ -868,7 +868,8 @@ characters, never a secret, never raw JSON. With no target use the text in brack
 | cloud_watchtower | check {t} | Checking {t} | {t} is up ({ms} ms) · {t} is down |
 | flight_finder | find trips | Building travel searches | Opened searches for {t} |
 | drone_swarm | run these checks | Running {n} checks | Finished {n} checks |
-| phone_link | use your phone | Using your phone | Sent to your phone: {t} |
+| phone_link | use your phone | Using your phone | Done on your phone: {t} |
+| phone_link, screen | look at your phone | Looking at your phone | Looked at your phone |
 | android_bridge | use your Android phone | Using your phone | Done on your phone: {t} |
 | game_updater | find game updates | Looking for games | Opened updates for {t} |
 | purge_protocol | clean temporary files | Finding old files | Freed {size} |

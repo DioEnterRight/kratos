@@ -22,6 +22,10 @@
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
         <intent><action android:name="android.speech.RecognitionService" /></intent>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+        <!-- to know which apps pay or keep passwords: their screens are never read -->
+        <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="upi" android:host="pay" /></intent>
+        <intent><action android:name="android.service.autofill.AutofillService" /></intent>
+        <intent><action android:name="android.service.credentials.CredentialProviderService" /></intent>
     </queries>
 
     <application

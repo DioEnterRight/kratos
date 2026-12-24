@@ -812,6 +812,310 @@ pub fn judge_web(el: &WebElement) -> Verdict {
     Verdict::Free
 }
 
+// ---------------------------------------------------------------------------
+// The paired phone
+// ---------------------------------------------------------------------------
+
+/// The thing a step inside an app on the owner's phone would press, as the
+/// phone described it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PhoneSpot<'a> {
+    /// The app's package name (`com.whatsapp`).
+    pub package: &'a str,
+    /// What kind of page it is: its title and headings.
+    pub titles: &'a [&'a str],
+    /// Every text of a small page or dialog, empty for a long one.
+    pub dialog: &'a [&'a str],
+    /// `button`, `switch`, `item`, `text`, `field`, ...; empty when the phone cannot say.
+    pub role: &'a str,
+    pub label: &'a str,
+}
+
+/// What the owner's own words ask for in the chat or call that is open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhoneLeave {
+    pub message: bool,
+    pub call: bool,
+}
+
+/// Apps whose "Send" sends a chat message.
+const PHONE_CHATS: &[&str] = &[
+    "whatsapp",
+    "telegram",
+    "thunderdog",
+    "securesms",
+    "messaging",
+    "messenger",
+    "facebook.orca",
+    "instagram",
+    "discord",
+    "snapchat",
+    "viber",
+    "tencent.mm",
+    "line.android",
+    "zalo",
+    "slack",
+    "microsoft.teams",
+    "google.android.apps.dynamite",
+    "bsb.hike",
+    "beeper",
+    "element",
+    "threema",
+    "signal",
+];
+
+/// The phone's own settings, store, services and questions, whoever made it:
+/// what they ask is not always in words known here, so a press waits unless it
+/// plainly only leads somewhere.
+const PHONE_GUARDED: &[&str] = &[
+    "settings",
+    "securit",
+    "permission",
+    "installer",
+    "vpndialogs",
+    "safecenter",
+    "safetycenter",
+    "systemmanager",
+    "phonemanager",
+    "guardprovider",
+    "com.android.vending",
+    "com.google.android.gms",
+    "com.google.android.gsf",
+    "systemui",
+    "samsung.android.lool",
+    "samsung.android.sm",
+    "knox",
+    "devicepolicy",
+    "managedprovisioning",
+    "intentresolver",
+    "companiondevicemanager",
+    "credentialmanager",
+];
+
+const PHONE_DIALERS: &[&str] = &["dialer", "incallui", "android.phone", "server.telecom", "com.android.contacts"];
+
+/// Programs that run what is typed.
+const PHONE_TERMINALS: &[&str] = &["termux", "connectbot", "juicessh", "terminal", "termius", "jackpal.androidterm"];
+
+/// A page of the phone's settings with one of these words decides what protects the phone.
+const PHONE_SECURITY: &[&str] = &[
+    "accessibility",
+    "permission",
+    "permissions",
+    "security",
+    "privacy",
+    "lock",
+    "password",
+    "passwords",
+    "passcode",
+    "passkeys",
+    "pin",
+    "fingerprint",
+    "fingerprints",
+    "face",
+    "biometric",
+    "biometrics",
+    "admin",
+    "administrator",
+    "administrators",
+    "unknown",
+    "developer",
+    "debugging",
+    "protect",
+    "vpn",
+    "certificate",
+    "certificates",
+    "credential",
+    "credentials",
+    "encryption",
+    "autofill",
+    "special",
+    "reset",
+    "erase",
+    "account",
+    "accounts",
+    "sicherheit",
+    "datenschutz",
+    "berechtigungen",
+    "bedienungshilfen",
+    "entwickleroptionen",
+    "sperre",
+    "seguridad",
+    "sécurité",
+    "सुरक्षा",
+    "अनुमतियां",
+    "सुलभता",
+];
+
+/// Everything a plain send button says.
+const JUST_SEND: &[&str] = &[
+    "send",
+    "message",
+    "sms",
+    "mms",
+    "text",
+    "reply",
+    "bhejo",
+    "bhejein",
+    "भेजें",
+    "भेजो",
+    "भेजिए",
+    "संदेश",
+    "senden",
+    "absenden",
+    "nachricht",
+    "enviar",
+    "mensaje",
+    "envoyer",
+    "invia",
+];
+
+fn is_app(package: &str, parts: &[&str]) -> bool {
+    let package = package.to_lowercase();
+    parts.iter().any(|p| package.contains(p))
+}
+
+fn is_guarded(package: &str) -> bool {
+    // "android" itself draws the system's own dialogs
+    package.trim().is_empty() || package == "android" || is_app(package, PHONE_GUARDED)
+}
+
+fn has_price(label: &str) -> bool {
+    let near = |c: char| label.split(c).skip(1).any(|r| r.trim_start().starts_with(|c: char| c.is_ascii_digit()));
+    let words = label_words(label);
+    let coded = |w: &String| matches!(w.as_str(), "rs" | "inr" | "usd" | "eur" | "gbp");
+    "₹$€£¥".chars().any(near)
+        || label.trim_end().ends_with(['€', '₹'])
+        || (words.iter().any(coded) && words.iter().any(|w| w.chars().all(|c| c.is_ascii_digit())))
+}
+
+fn searches(words: &[String]) -> bool {
+    words.len() <= 6 && words.iter().any(|w| matches!(w.as_str(), "search" | "suchen" | "suche" | "buscar" | "rechercher" | "खोजें" | "खोज"))
+}
+
+/// "OK", "Yes", "Continue": means whatever its page asks.
+pub fn is_plain_yes(label: &str) -> bool {
+    is_yes(label)
+}
+
+/// The app is one for chats.
+pub fn is_phone_chat(package: &str) -> bool {
+    is_app(package, PHONE_CHATS)
+}
+
+/// The verdict on pressing something on the paired phone. The rules are the
+/// PC's, with one leave: a message or a call goes without a hold when the
+/// owner's own words ask for exactly that (`leave`).
+pub fn judge_phone_press(spot: &PhoneSpot, leave: PhoneLeave) -> Verdict {
+    const WAYS_OUT: &[&str] =
+        &["cancel", "dont allow", "deny", "close", "no", "not now", "back", "navigate up", "abbrechen", "ablehnen", "cancelar", "annuler"];
+    let words = label_words(spot.label);
+    let said = words.join(" ");
+    if spot.role == "field" {
+        return Verdict::Free;
+    }
+    if words.is_empty() {
+        return confirm(Risk::Commit, "The phone does not say what is there, so I cannot tell what this presses.");
+    }
+    if WAYS_OUT.contains(&said.as_str()) {
+        return Verdict::Free;
+    }
+    let guards = |text: &str| label_words(text).iter().any(|w| PHONE_SECURITY.contains(&w.as_str()));
+    let guarded = is_guarded(spot.package);
+    if guarded && (spot.titles.iter().chain(spot.dialog).any(|t| guards(t)) || guards(spot.label)) {
+        return confirm(Risk::Security, "This may change what protects the phone.");
+    }
+
+    let chat = is_phone_chat(spot.package);
+    let button = !matches!(spot.role, "item" | "text" | "heading");
+    // a row says several things in one line: each of them counts by itself
+    let parts: Vec<&str> = if button || chat {
+        vec![spot.label]
+    } else {
+        spot.label.split(", ").flat_map(|p| p.split(['·', '•', '|'])).filter(|p| !p.trim().is_empty()).collect()
+    };
+    let priced = parts.iter().any(|p| has_price(p)) && !(chat && !button);
+    for part in &parts {
+        // a long name is only what something is about, except next to a price
+        if !(button || priced || is_short(part)) {
+            continue;
+        }
+        let words = label_words(part);
+        if let Some(hold) = label_hold(part) {
+            let plain = hold.risk == Risk::Sending && chat && words.iter().all(|w| JUST_SEND.contains(&w.as_str()));
+            if !plain {
+                return Verdict::Confirm(hold);
+            }
+            if !leave.message {
+                return confirm(Risk::Sending, "This sends a message from the phone, and your own words did not ask for this one.");
+            }
+        }
+        if sensitive_words(&words).is_some_and(|h| h.risk == Risk::Payment) {
+            return Verdict::Confirm(Hold::new(Risk::Payment, why(Risk::Payment, part)));
+        }
+        let has = |w: &str| words.iter().any(|x| x == w);
+        if has("share") && (has("location") || has("live")) {
+            return Verdict::Confirm(Hold::new(Risk::Sending, why(Risk::Sending, part)));
+        }
+    }
+    // a product with its name and price leads to its page; a price alone buys
+    if priced && (button || parts.iter().all(|p| is_short(p))) {
+        return Verdict::Confirm(Hold::new(Risk::Payment, why(Risk::Payment, spot.label)));
+    }
+
+    let has = |set: &[&str]| words.iter().any(|w| set.contains(&w.as_str()));
+    let dialer = is_app(spot.package, PHONE_DIALERS);
+    let calls = (button
+        && words.len() <= 6
+        && has(&["call", "dial", "anrufen", "llamar", "appeler", "कॉल"])
+        && !has(&["end", "missed", "recent", "history", "log", "ended", "declined"]))
+        || ((dialer || chat) && matches!(said.as_str(), "answer" | "accept" | "pick up"))
+        // some phones call at once when a row of the call list is touched
+        || (dialer && spot.role == "item");
+    if calls && !leave.call {
+        return confirm(Risk::Sending, "This calls somebody from the phone, and your own words did not ask for this call.");
+    }
+
+    if guarded && spot.role != "item" && !searches(&words) {
+        return confirm(Risk::Security, "This belongs to the phone itself: its settings, its store or what apps may do.");
+    }
+    if is_yes(spot.label) {
+        let asked = |t: &&str| {
+            let hold = label_hold(t).or_else(|| sensitive_words(&label_words(t)))?;
+            (hold.risk != Risk::Sending || !leave.message).then_some(hold)
+        };
+        if let Some(hold) = spot.dialog.iter().chain(spot.titles).find_map(asked) {
+            return Verdict::Confirm(hold);
+        }
+    }
+    Verdict::Free
+}
+
+/// The verdict on typing into a field (`spot`) on the paired phone; `enter`:
+/// the text is also confirmed with the keyboard's own key.
+pub fn judge_phone_typing(spot: &PhoneSpot, enter: bool, leave: PhoneLeave) -> Verdict {
+    if is_app(spot.package, PHONE_TERMINALS) {
+        return confirm(Risk::Command, "What is typed there runs on the phone.");
+    }
+    if searches(&label_words(spot.label)) {
+        return Verdict::Free;
+    }
+    if is_guarded(spot.package) {
+        return confirm(Risk::Security, "This changes something in the phone's own settings or store.");
+    }
+    if !enter {
+        return Verdict::Free;
+    }
+    if is_phone_chat(spot.package) {
+        return if leave.message {
+            Verdict::Free
+        } else {
+            confirm(Risk::Sending, "Enter sends the message from the phone, and your own words did not ask for this one.")
+        };
+    }
+    judge_phone_press(&PhoneSpot { role: "button", label: "OK", ..*spot }, leave)
+}
+
 fn address_hold(url: &str, shown: &str) -> Option<Hold> {
     let lower = url.to_lowercase();
     let rest = lower.split_once("://").map_or(lower.as_str(), |(_, r)| r);
@@ -1058,6 +1362,10 @@ const SETS: &[(Risk, &[&str])] = &[
     (Risk::PermanentDeletion, &["clear", "history"]),
     (Risk::PermanentDeletion, &["clear", "browsing"]),
     (Risk::PermanentDeletion, &["clear", "data"]),
+    (Risk::PermanentDeletion, &["clear", "storage"]),
+    (Risk::PermanentDeletion, &["clear", "chat"]),
+    (Risk::PermanentDeletion, &["clear", "chats"]),
+    (Risk::PermanentDeletion, &["clear", "messages"]),
     (Risk::Security, &["grant", "access"]),
     (Risk::Security, &["allow", "access"]),
     (Risk::Security, &["run", "administrator"]),
@@ -1287,6 +1595,137 @@ pub fn expect_window(hwnd: i64) -> Expectation {
 
 pub fn expected_window() -> Option<i64> {
     EXPECTED.with(Cell::get)
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+
+    const NONE: PhoneLeave = PhoneLeave { message: false, call: false };
+    const ASKED: PhoneLeave = PhoneLeave { message: true, call: true };
+
+    fn risk(spot: PhoneSpot, leave: PhoneLeave) -> Option<Risk> {
+        judge_phone_press(&spot, leave).hold().map(|h| h.risk)
+    }
+
+    fn in_app<'a>(package: &'a str, role: &'a str, label: &'a str) -> PhoneSpot<'a> {
+        PhoneSpot { package, role, label, ..PhoneSpot::default() }
+    }
+
+    #[test]
+    fn a_message_or_call_goes_only_when_the_owners_words_asked_for_it() {
+        for (package, label) in [
+            ("com.whatsapp", "Send"),
+            ("com.google.android.apps.messaging", "Send SMS"),
+            ("org.telegram.messenger", "Senden"),
+            ("com.whatsapp", "Voice call"),
+            ("com.google.android.dialer", "Call Ada"),
+            ("com.google.android.dialer", "Answer"),
+        ] {
+            assert_eq!(risk(in_app(package, "button", label), ASKED), None, "{package} {label}");
+            assert_eq!(risk(in_app(package, "button", label), NONE), Some(Risk::Sending), "{package} {label}");
+        }
+        // asking for a message is no leave for a mail, a post or his whereabouts
+        for (package, label) in [
+            ("com.google.android.gm", "Send"),
+            ("com.instagram.android", "Post"),
+            ("com.whatsapp", "Send your current location"),
+            ("com.whatsapp", "Share live location"),
+        ] {
+            assert_eq!(risk(in_app(package, "button", label), ASKED), Some(Risk::Sending), "{package} {label}");
+        }
+        assert_eq!(risk(in_app("com.samsung.android.dialer", "item", "Ada, yesterday"), NONE), Some(Risk::Sending));
+        assert_eq!(risk(in_app("com.google.android.dialer", "button", "End call"), NONE), None);
+        let typing =
+            |package: &'static str, field: &'static str, enter, leave| judge_phone_typing(&in_app(package, "field", field), enter, leave);
+        assert_eq!(typing("com.whatsapp", "Message", false, NONE), Verdict::Free);
+        assert_eq!(typing("com.whatsapp", "Message", true, ASKED), Verdict::Free);
+        assert!(typing("com.whatsapp", "Message", true, NONE).hold().is_some());
+        assert_eq!(typing("com.whatsapp", "Search", true, NONE), Verdict::Free);
+        assert_eq!(typing("com.termux", "", false, ASKED).hold().map(|h| h.risk), Some(Risk::Command));
+        assert_eq!(
+            typing("com.android.settings", "Private DNS provider hostname", false, ASKED).hold().map(|h| h.risk),
+            Some(Risk::Security)
+        );
+        assert_eq!(typing("com.android.settings", "Search settings", false, NONE), Verdict::Free);
+    }
+
+    #[test]
+    fn ordinary_steps_on_the_phone_need_nobody() {
+        for (package, role, label) in [
+            ("com.whatsapp", "item", "Delete everything team, Ada: see you there tomorrow, pay me ₹500"),
+            ("com.whatsapp", "item", "Ada, On my way, 20:15"),
+            ("com.whatsapp", "field", "Pay attention"),
+            ("com.google.android.youtube", "button", "Search"),
+            ("com.android.settings", "item", "Network & internet, Mobile, Wi-Fi, hotspot"),
+            ("com.android.settings", "button", "Search settings"),
+            ("com.example.shop", "item", "Red shoes for running in the rain, 4.5 stars, ₹1,499"),
+            ("com.google.android.permissioncontroller", "button", "Don't allow"),
+            ("com.google.android.packageinstaller", "button", "Cancel"),
+            ("com.google.android.apps.nexuslauncher", "button", "WhatsApp"),
+        ] {
+            assert_eq!(risk(in_app(package, role, label), NONE), None, "{package} {label}");
+        }
+    }
+
+    #[test]
+    fn paying_and_deleting_on_the_phone_wait_in_every_part_of_a_row() {
+        for (package, role, label, wanted) in [
+            ("com.example.shop", "button", "Buy now", Risk::Payment),
+            ("com.example.shop", "item", "Place order, Rs 1,499 · 3 items", Risk::Payment),
+            ("com.example.shop", "item", "Subscribe to the whole premium plan today, ₹999", Risk::Payment),
+            ("com.example.shop", "item", "Monthly, ₹199", Risk::Payment),
+            ("com.example.shop", "button", "Continue with the yearly plan for ₹999", Risk::Payment),
+            ("com.example.shop", "item", "3 items, Proceed to payment", Risk::Payment),
+            ("com.whatsapp", "button", "Payment", Risk::Payment),
+            ("com.whatsapp", "button", "Send money", Risk::Payment),
+            ("com.whatsapp", "button", "Delete for everyone", Risk::PermanentDeletion),
+            ("com.whatsapp", "item", "Delete chat", Risk::PermanentDeletion),
+            ("com.whatsapp", "item", "Clear chat", Risk::PermanentDeletion),
+            ("com.example.files", "button", "Clear storage", Risk::PermanentDeletion),
+            ("com.android.vending", "button", "₹499.00", Risk::Payment),
+            ("com.android.vending", "button", "Uninstall", Risk::PermanentDeletion),
+        ] {
+            assert_eq!(risk(in_app(package, role, label), ASKED), Some(wanted), "{package} {label}");
+        }
+    }
+
+    #[test]
+    fn what_belongs_to_the_phone_itself_waits_in_every_language() {
+        for (package, role, label) in [
+            ("com.android.settings", "switch", "Wi-Fi"),
+            ("com.android.settings", "switch", "USB-Debugging"),
+            ("com.android.settings", "button", "Einschalten"),
+            ("com.android.settings", "item", "Security & privacy, App security, device lock"),
+            ("com.android.vending", "button", "Install"),
+            ("com.android.vending", "button", "Turn off"),
+            ("com.google.android.permissioncontroller", "button", "While using the app"),
+            ("com.google.android.packageinstaller", "button", "OK"),
+            ("com.android.vpndialogs", "button", "OK"),
+            ("com.android.certinstaller", "button", "Weiter"),
+            ("com.android.systemui", "switch", "Aeroplane mode"),
+            ("com.miui.securitycenter", "button", "अनुमति दें"),
+            ("com.samsung.android.sm.devicesecurity", "button", "Scan"),
+            ("android", "button", "Always"),
+            ("", "button", "Go"),
+        ] {
+            assert!(risk(in_app(package, role, label), ASKED).is_some(), "{package} {label}");
+        }
+        let page = |titles: &[&str], role: &str| risk(PhoneSpot { titles, ..in_app("com.android.settings", role, "Use service") }, ASKED);
+        assert_eq!(page(&["Accessibility"], "item"), Some(Risk::Security));
+        assert_eq!(page(&["Display"], "item"), None, "a plain row leads somewhere");
+    }
+
+    #[test]
+    fn a_spot_the_phone_does_not_name_waits_and_ok_means_what_its_dialog_asks() {
+        for (role, label) in [("", ""), ("button", ""), ("button", "…"), ("item", "  ")] {
+            assert_eq!(risk(in_app("com.whatsapp", role, label), ASKED), Some(Risk::Commit), "{role} {label:?}");
+        }
+        let ask = |dialog: &[&str]| risk(PhoneSpot { dialog, ..in_app("com.example.files", "button", "OK") }, NONE);
+        assert_eq!(ask(&["Delete 3 photos?", "Cancel", "OK"]), Some(Risk::PermanentDeletion));
+        assert_eq!(ask(&["Proceed to checkout"]), Some(Risk::Payment));
+        assert_eq!(ask(&["Rate this app"]), None);
+    }
 }
 
 #[cfg(test)]

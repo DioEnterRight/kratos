@@ -17,7 +17,7 @@ Reduced motion: still frames of the same shapes. It matches the desktop orb over
 
 **Words** (same on both): Ask anything · Read replies aloud · Read messages aloud · Language you speak · CPU · Memory · Send to PC · 5 minute timer · Start calls (you press Call) · New chat · Pair a different PC · Your PC · This phone only (iOS: This iPhone only).
 
-**Settings order.** Your PC, Voice and language, Appearance, What KRATOS may use, Gemini key (optional), About. Unpair in danger style.
+**Settings order.** Your PC, KRATOS control (Android only: "Use the apps on this phone", On or Off, and the way past "Restricted setting"), Voice and language, Appearance, What KRATOS may use, Gemini key (optional), About. Unpair in danger style.
 
 **Text.** Yours is dim, KRATOS bright. Contrast 4.5:1, disabled 3:1. Chips wrap, never clip. Scrolled content fades under bars. With a conversation the Home header collapses to one line.
 

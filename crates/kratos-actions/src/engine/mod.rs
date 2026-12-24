@@ -25,6 +25,8 @@ mod input_gate;
 mod knowledge;
 mod phone;
 mod phone_gate;
+mod phone_screen;
+mod phone_words;
 mod pointer;
 mod security;
 mod settings;
@@ -53,6 +55,7 @@ pub use connectors::{connector_host, CREDENTIAL_NAMES};
 pub(crate) use desktop::run_action_for;
 pub use phone::{PhoneAnswer, PhonePort};
 pub(crate) use phone_gate::APPROVE_ON_PC;
+pub(crate) use phone_screen::control_op as phone_control_op;
 pub use security::SentryHandle;
 pub use settings::{colour_hex, colour_names, SettingsPort, SETTABLE};
 
@@ -131,6 +134,10 @@ pub struct CapabilityEngine {
     pub(crate) settings_port: RwLock<Option<Arc<dyn settings::SettingsPort>>>,
     /// The app's paired-phone link for `phone_link`.
     pub(crate) phone_port: RwLock<Option<Arc<dyn phone::PhonePort>>>,
+    /// What each phone showed last, for the steps inside its apps.
+    pub(crate) phone_screens: phone_screen::Screens,
+    /// Which messages and calls the owner's words already allowed there.
+    pub(crate) phone_words: phone_words::Used,
     /// Live `[safety].confirm_destructive` (the settings tool changes it).
     pub(crate) confirm_destructive: AtomicBool,
     /// Long tasks: durable plans the runtime's plan worker drives.
@@ -447,6 +454,8 @@ impl CapabilityEngine {
             effects: crate::effect::EffectState::default(),
             settings_port: RwLock::new(None),
             phone_port: RwLock::new(None),
+            phone_screens: phone_screen::Screens::default(),
+            phone_words: phone_words::Used::default(),
             confirm_destructive,
             draw,
             signature,

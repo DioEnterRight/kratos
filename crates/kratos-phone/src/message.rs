@@ -155,6 +155,10 @@ pub enum PcMessage {
         op: String,
         args: Value,
     },
+    /// Nobody waits for `Do` number `id` any more: end it, or never start it.
+    Drop {
+        id: u64,
+    },
     #[serde(other)]
     Unknown,
 }

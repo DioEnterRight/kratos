@@ -366,6 +366,11 @@ pub fn phrase(capability: &str, args: &Value, data: &Value) -> Phrase {
             let checks = if n == 0 { "several checks".to_string() } else { plural(n, "check", "checks") };
             Phrase::new("run these checks", format!("Running {checks}"), format!("Finished {checks}"))
         }
+        "phone_link" => match op {
+            "screen" => Phrase::new("look at your phone", "Looking at your phone", "Looked at your phone"),
+            "pair" => Phrase::new("pair your phone", "Opening the pairing code", "Opened the pairing code"),
+            _ => Phrase::new("use your phone", "Using your phone", "Done on your phone"),
+        },
         "android_bridge" => Phrase::new("use your Android phone", "Using your phone", "Done on your phone"),
         "game_updater" => match op {
             "update" => Phrase::new("update your games", "Opening updates", named("Opened updates for", "Opened game updates")),
@@ -632,7 +637,7 @@ mod tests {
                    audio_matrix media_controller weather_report web_search web_autopilot browser_control youtube_video video_player \
                    meeting_scribe code_helper dev_agent git_sentinel workspace_recall workspace_matrix war_room macro_protocol quick_timer \
                    reminder proactive network_auditor network_scanner airspace_sentinel sentry_protocol biometric_sentinel \
-                   background_monitor send_message connectors omni_telepathy cloud_watchtower flight_finder drone_swarm android_bridge \
+                   background_monitor send_message connectors omni_telepathy cloud_watchtower flight_finder drone_swarm android_bridge phone_link \
                    game_updater purge_protocol system_utility computer_settings kratos_help self_learn kratos_settings ask_user";
         for id in ids.split_whitespace() {
             let phrase = p(id, json!({}));
@@ -642,6 +647,6 @@ mod tests {
             }
             assert!(phrase.done.starts_with(char::is_uppercase), "{id}: {}", phrase.done);
         }
-        assert_eq!(ids.split_whitespace().count(), 56);
+        assert_eq!(ids.split_whitespace().count(), 57);
     }
 }

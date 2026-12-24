@@ -52,8 +52,9 @@ def shot(name):
         f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True, timeout=60).stdout)
 
 
-def press(text):
-    """A finger on something of the app itself. Only while control is off: uiautomator pauses such services."""
+def press(text, scroll=True):
+    """A finger on something by its words. uiautomator pauses KRATOS control for a moment while it looks."""
+    nodes = []
     for _ in range(4):
         sh("uiautomator dump /sdcard/ui.xml >/dev/null 2>&1")
         try:
@@ -61,13 +62,15 @@ def press(text):
         except ET.ParseError:
             nodes = []
         for n in nodes:
-            if text in (n.get("text"), n.get("content-desc")):
+            if (n.get("text") or n.get("content-desc") or "").startswith(text):
                 x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
                 sh(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
                 return True
-        sh("input swipe 500 1500 500 900 300")
+        if scroll:
+            sh("input swipe 500 1500 500 900 300")
         time.sleep(1)
-    return check(f"found on screen: {text}", False)
+    said = [n.get("text") or n.get("content-desc") for n in nodes if n.get("text") or n.get("content-desc")]
+    return check(f"found on screen: {text}", False, str(said)[:600])
 
 
 class Pc:
@@ -96,9 +99,9 @@ class Pc:
             time.sleep(0.05)
         return None
 
-    def ask(self, op, **args):
+    def ask(self, op, wait_ms=10000, **args):
         since = time.time()
-        self.p.stdin.write(json.dumps({"op": op, "args": args}) + "\n")
+        self.p.stdin.write(json.dumps({"op": op, "args": args, "wait_ms": wait_ms}) + "\n")
         self.p.stdin.flush()
         got = self.wait("answer ", since, 15)
         a = json.loads(got[1][7:]) if got else {"error": "no answer"}
@@ -178,18 +181,8 @@ a = pc.ask("screen")
 check("a dark phone refuses", not a["ok"] and a["why"] == "locked", a.get("text", ""))
 sh("dumpsys deviceidle unforce; dumpsys battery reset")
 
-# ---- D. locked
-sh("locksettings set-pin 1234")
-sh("input keyevent KEYCODE_SLEEP")
-time.sleep(2)
-sh("input keyevent KEYCODE_WAKEUP")
-time.sleep(2)
-for op, args in (("screen", {}), ("tap", {"x": 500, "y": 500}), ("home", {})):
-    a = pc.ask(op, **args)
-    check(f"a locked phone refuses {op}", not a["ok"] and a["why"] == "locked", a.get("text", ""))
-sh("locksettings clear --old 1234")
 sh("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
-time.sleep(3)
+time.sleep(2)
 
 # ---- B. control off, then on
 sh("input keyevent KEYCODE_HOME")
@@ -201,6 +194,21 @@ check("and the phone offers the switch", "Let your PC use this phone?" in sh("du
 sh(f"settings put secure enabled_accessibility_services {SERVICE}")
 sh("settings put secure accessibility_enabled 1")
 time.sleep(4)
+
+# ---- D. locked
+say("lock: " + sh("locksettings set-disabled false; locksettings set-pin 1234").strip())
+sh("input keyevent KEYCODE_SLEEP")
+time.sleep(6)
+sh("input keyevent KEYCODE_WAKEUP")
+time.sleep(3)
+say("lock: " + " ".join(re.findall(r"(?:mShowing|showing|mKeyguardShowing|isKeyguardShowing|mDreamingLockscreen|mInputRestricted)=\w+", sh("dumpsys window policy; dumpsys window"))[:8]))
+shot("locked")
+for op, args in (("screen", {}), ("tap", {"x": 500, "y": 500}), ("home", {})):
+    a = pc.ask(op, **args)
+    check(f"a locked phone refuses {op}", not a["ok"] and a["why"] == "locked", a.get("text", ""))
+sh("locksettings clear --old 1234")
+sh("input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard")
+time.sleep(3)
 
 a = pc.ask("open_app", name="Settings")
 check("opens an app from the background", a["ok"] and a["screen"].get("package") == SETTINGS, f"{a.get('text')} {a['screen'].get('package')} {a['took']} s")
@@ -217,11 +225,27 @@ if check("found a row to tap", row is not None):
     shot("control-tapped")
     t = pc.ask("tap", item=row, app=SETTINGS)
     check("the same number does not fit the new page", not t["ok"] and t["why"] == "stale" and len(names(t)) > 0, t.get("text", ""))
+    t = pc.ask("tap", item=row, app="")
+    check("no app never means any app", not t["ok"] and t["why"] == "stale")
     b = pc.ask("back")
     check("back", b["ok"] and b["data"].get("changed") is True, f"{b['took']} s: {names(b)[:4]}")
-    s = pc.ask("scroll", direction="down")
+    before = pc.ask("screen")
+    x, y = (row["at"][0] + row["at"][2]) // 2, (row["at"][1] + row["at"][3]) // 2
+    late = pc.ask("tap", wait_ms=1, item=row, app=SETTINGS)
+    time.sleep(2)
+    check("a step nobody waits for any more is not done", "in time" in late.get("error", "") and names(pc.ask("screen")) == names(before), late.get("error", ""))
+    t = pc.ask("tap", x=x, y=y, over="Something else", app=SETTINGS)
+    check("a point where something else was seen is refused", not t["ok"] and t["why"] == "stale")
+    t = pc.ask("tap", x=x, y=y, over=row["text"], app=SETTINGS, held=True)
+    check("a step from a card names its page", not t["ok"] and t["why"] == "stale")
+    t = pc.ask("tap", x=x, y=y, over=row["text"], app=SETTINGS, held=True, mark=before["screen"]["mark"])
+    check("a finger on a point opens the same page", t["ok"] and t["data"].get("changed") is True and names(t) != names(before), f"{t['why']} {names(t)[:4]}")
+    pc.ask("back")
+    s = pc.ask("scroll", direction="left", app=SETTINGS)
+    check("sideways only where the app scrolls", not s["ok"] and s["why"] == "no_scroll", s["why"])
+    s = pc.ask("scroll", direction="down", app=SETTINGS)
     check("scroll down", s["ok"] and s["data"].get("changed") is True, f"{s['took']} s: {names(s)[:4]}")
-    s = pc.ask("scroll", direction="up")
+    s = pc.ask("scroll", direction="up", app=SETTINGS)
     check("scroll up", s["ok"] and s["data"].get("changed") is True)
 
 a = pc.ask("screen")
@@ -229,7 +253,8 @@ search = item(a, "search")
 if search:
     a = pc.ask("tap", item=search, app=a["screen"]["package"])
     time.sleep(1)
-    a = pc.ask("type", text="battery")
+    field = item(a, "", "field") or item(pc.ask("screen"), "", "field")
+    a = pc.ask("type", text="battery", item=field, app=a["screen"]["package"])
     field = next((i for i in a["screen"].get("items", []) if i["role"] == "field"), None)
     check("typing into a field", a["ok"] and field is not None and field.get("value") == "battery", f"{a.get('text')} {field}")
     shot("control-typed")
@@ -250,12 +275,14 @@ a = pc.ask("tap", x=500, y=500)
 check("and are not tapped", not a["ok"] and a["why"] == "own", a.get("text", ""))
 
 # ---- Stop on the phone
-pc.ask("open_app", name="Settings")
+a = pc.ask("open_app", name="Settings")
 since = time.time()
 sh("cmd statusbar expand-notifications")
-time.sleep(2)
+time.sleep(1)
 shot("control-notification")
-if press("Stop"):
+t = pc.ask("tap", x=500, y=500, over="", app=SETTINGS)
+check("a page under the notifications is not touched", not t["ok"] and t["why"] in ("stale", "covered"), t["why"])
+if press("Stop", scroll=False):
     check("Stop reaches the PC", pc.wait("cancel", since, 5) is not None)
     time.sleep(3)
     a = pc.ask("screen")

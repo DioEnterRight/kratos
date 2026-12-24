@@ -1,5 +1,6 @@
 package app.kratos.mobile.control
 
+import android.accessibilityservice.AccessibilityService
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -16,7 +17,9 @@ import app.kratos.mobile.brain.Device
 import app.kratos.mobile.brain.Outcome
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,21 +37,27 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
     @Volatile private var stoppedAt = 0L
     @Volatile private var offeredAt = 0L
 
-    /** Tells the PC to end the task it is on. */
-    var stopPc: () -> Unit = {}
+    /** Ends the requests that run on this phone and tells the PC to end its task. */
+    var stopAll: () -> Unit = {}
 
     init {
-        nm.createNotificationChannel(NotificationChannel(CHANNEL, ctx.getString(R.string.ch_control), NotificationManager.IMPORTANCE_LOW))
+        // above the quiet ones, so that Stop is there at one glance, and without a sound
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, ctx.getString(R.string.ch_control), NotificationManager.IMPORTANCE_DEFAULT).apply { setSound(null, null); enableVibration(false) },
+        )
         // an app that is not on screen may not open others, except through the service the person switched on
-        device.starter = { intent -> ControlService.live?.takeIf { it.awake && !it.locked }?.let { it.startActivity(intent); true } ?: false }
+        device.starter = { intent -> if (check() != null) false else ControlService.live?.let { it.startActivity(intent); true } ?: false }
     }
 
-    /** "Stop" on the phone: this step is the last, and the PC's task ends too. */
+    /** "Stop" on the phone: nothing more is touched from this moment, and the PC's task ends too. */
     fun stop() {
         stoppedAt = SystemClock.elapsedRealtime()
         nm.cancel(NOTE)
-        stopPc()
+        stopAll()
     }
+
+    /** What was asked before Stop does not open anything after it. */
+    fun refuseOpening(): Outcome? = if (stopped()) refused(Refusal.Stopped) else null
 
     /** Switches KRATOS control off in Android's settings: the PC it was allowed for is gone. */
     fun withdraw() { ControlService.live?.disableSelf() }
@@ -60,8 +69,9 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
         return Outcome(false, why.text, JSONObject().put("why", why.code))
     }
 
-    private fun refused(why: String, text: String, screen: ScreenText? = null) =
-        Outcome(false, text, JSONObject().put("why", why).apply { if (screen != null) put("screen", screen.json()) })
+    /** The PC has its own sentence for every reason. */
+    private fun refused(why: String, screen: ScreenText? = null) =
+        Outcome(false, "That did not work on the phone.", JSONObject().put("why", why).apply { if (screen != null) put("screen", screen.json()) })
 
     /** The switch is in Android's settings. It is offered on the phone at the moment it would have helped. */
     private fun offer() {
@@ -73,18 +83,21 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
         else device.notify("Let your PC use this phone?", "Tap to turn on KRATOS control.", page)
     }
 
+    /** The sign with Stop would show: without it nobody could see or end what happens. */
+    private fun signs(): Boolean = nm.areNotificationsEnabled() && nm.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+
     private fun check(): Refusal? {
         val s = ControlService.live
         val pm = ctx.getSystemService(android.os.PowerManager::class.java)
         val km = ctx.getSystemService(android.app.KeyguardManager::class.java)
-        return refusal(locked = km.isKeyguardLocked, awake = pm.isInteractive, on = s != null, stopped = stopped())
+        return refusal(locked = km.isKeyguardLocked, awake = pm.isInteractive, on = s != null, sign = signs(), stopped = stopped())
     }
 
     suspend fun run(op: String, args: JSONObject): Outcome = step.withLock {
         check()?.let { return refused(it) }
         val s = ControlService.live ?: return refused(Refusal.Off)
         using(s) {
-            withTimeoutOrNull(STEP_MS) { act(s, op, args) } ?: refused("slow", "The phone took too long for that step. Look at the screen again.")
+            withTimeoutOrNull(STEP_MS) { act(s, op, args) } ?: refused("slow")
         }
     }
 
@@ -123,23 +136,24 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
         if (op == "screen") return Outcome(true, "", JSONObject().put("screen", before.json()))
         // leaving such an app is fine, using it is not
         val leaves = op == "back" || op == "home" || op == "recents"
-        before.hidden?.let { if (!leaves) return refused(it.code, it.text, before) }
+        before.hidden?.let { if (!leaves) return refused(it.code, before) }
         val pin = Pin.from(args.optJSONObject("item"))
         val item = pin?.let { before.find(it) }
-        if (!before.fits(args.optString("app"), args.optString("mark")) || pin != null && item == null) {
-            return refused("stale", "That is not on the phone's screen any more. This is what it shows now.", before)
-        }
+        val fits = before.fits(args.optString("app"), args.optString("mark"), args.optBoolean("held"))
+        if (!leaves && (!fits || pin != null && item == null)) return refused("stale", before)
+        val may: suspend () -> Boolean = { currentCoroutineContext().ensureActive(); check() == null }
         val start = SystemClock.elapsedRealtime()
         val problem = when (op) {
-            "tap", "long_press" -> press(s, before, item, args, op == "long_press")
-            "type" -> type(s, before, item, args)
-            "scroll" -> if (s.scroll(before, args.optString("direction", "down"), item)) null else "The phone did not scroll."
-            "back" -> global(s, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-            "home" -> global(s, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
-            "recents" -> global(s, android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS)
-            else -> "This phone cannot do that."
+            "tap", "long_press" -> press(s, before, item, args, op == "long_press", may)
+            "type" -> type(s, before, item, args, may)
+            "scroll" -> s.scroll(before, args.optString("direction", "down"), item, before.pkg, may)
+            "back" -> s.global(AccessibilityService.GLOBAL_ACTION_BACK, may)
+            "home" -> s.global(AccessibilityService.GLOBAL_ACTION_HOME, may)
+            "recents" -> s.global(AccessibilityService.GLOBAL_ACTION_RECENTS, may)
+            else -> "failed"
         }
-        if (problem != null) return refused("failed", problem, before)
+        check()?.let { return refused(it) }
+        if (problem != null) return refused(problem, s.look())
         s.rest(start)
         return answer(s, true, "", before)
     }
@@ -151,31 +165,23 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
         return Outcome(ok, text, JSONObject().put("changed", before == null || before.print != now.print).put("screen", now.json()))
     }
 
-    private suspend fun press(s: ControlService, screen: ScreenText, item: Item?, args: JSONObject, long: Boolean): String? {
-        if (item != null) {
-            if (!item.node.enabled) return "\"${item.text}\" is greyed out on the phone right now."
-            return if (s.press(item, long)) null else "The phone did not take the tap."
-        }
+    private suspend fun press(s: ControlService, screen: ScreenText, item: Item?, args: JSONObject, long: Boolean, may: suspend () -> Boolean): String? {
+        if (item != null) return if (!item.node.enabled) "greyed" else s.press(item, long, screen.pkg, may)
         val x = args.optInt("x", -1); val y = args.optInt("y", -1)
-        if (x !in 0..1000 || y !in 0..1000) return "Say what to tap."
         // the PC judged what it saw there; something else in that place is not what it meant
-        if (args.has("over") && (screen.at(x, y)?.text.orEmpty()) != args.optString("over")) return "Something else is in that place now."
-        return if (s.touch(x, y, long)) null else "The phone did not take the tap."
+        if (x !in 0..1000 || y !in 0..1000 || !args.has("over") || screen.at(x, y)?.text.orEmpty() != args.optString("over")) return "stale"
+        return s.touch(x, y, long, screen.pkg, may)
     }
 
-    private suspend fun type(s: ControlService, screen: ScreenText, item: Item?, args: JSONObject): String? {
-        val text = args.optString("text")
-        val fields = screen.items.filter { it.role == "field" }
-        val field = item ?: screen.focusedField ?: fields.singleOrNull() ?: return if (fields.isEmpty()) "There is no text field on the phone's screen." else "Say which field: more than one is on the screen."
-        if (field.text == PASSWORD_FIELD) return "That is a password field. I never fill those in."
-        if (field.role != "field") return "\"${field.text}\" is not a text field."
-        if (!s.fill(field, text, args.optBoolean("add"))) return "The app did not take the text."
+    private suspend fun type(s: ControlService, screen: ScreenText, item: Item?, args: JSONObject, may: suspend () -> Boolean): String? {
+        val field = item ?: return "which_field"
+        if (field.text == PASSWORD_FIELD) return "password"
+        if (field.role != "field") return "not_field"
+        s.fill(field, args.optString("text"), args.optBoolean("add"), screen.pkg, may)?.let { return it }
         if (!args.optBoolean("enter")) return null
         delay(120)
-        return if (s.enter(field)) null else "The text is in, but this app has no key to confirm it. Tap its button."
+        return s.enter(field, may)
     }
-
-    private fun global(s: ControlService, action: Int): String? = if (s.performGlobalAction(action)) null else "The phone did not do that."
 
     private fun show() {
         val stop = PendingIntent.getBroadcast(ctx, NOTE, Intent(ctx, StopControlReceiver::class.java), PendingIntent.FLAG_IMMUTABLE)

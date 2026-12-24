@@ -689,8 +689,12 @@ fn propose(text: &str, ctx: &IntentContext) -> Intent {
         return memory;
     }
     // ---- the paired phone: "ring my phone", "mera phone dhundo" ---------------
-    if let Some(args) = phone_intent(&t) {
+    if let Some(args) = phone_intent(&t).or_else(|| on_phone_intent(&t)) {
         return cap("phone_link", args);
+    }
+    // "... on my phone" is never about this PC: the model works on the phone
+    if phone_place(&t).is_some_and(|(_, sure)| sure) {
+        return Intent::None;
     }
     // ---- KRATOS's own settings: voice, orb colour, Autopilot ------------------
     if let Some(intent) = settings_intent(&t) {
@@ -1312,6 +1316,68 @@ pub fn is_consent(text: &str) -> bool {
     only_consent && asks
 }
 
+/// `t` without its "on my phone", and whether that can mean nothing but the
+/// owner's phone ("on the phone" may also be somebody on a call).
+fn phone_place(t: &str) -> Option<(String, bool)> {
+    const SURE: &[&str] = &[
+        "on my phone",
+        "in my phone",
+        "on my mobile",
+        "in my mobile",
+        "on mobile",
+        "in mobile",
+        "in phone",
+        "on my android",
+        "mere phone mein",
+        "mere phone me",
+        "mere phone pe",
+        "mere phone par",
+        "phone mein",
+        "phone me",
+        "phone pe",
+        "phone par",
+        "mere mobile mein",
+        "mere mobile me",
+        "mere mobile pe",
+        "mere mobile par",
+        "mobile mein",
+        "mobile me",
+        "mobile pe",
+        "mobile par",
+    ];
+    const MAYBE: &[&str] = &["on the phone", "in the phone", "on phone", "on the mobile"];
+    let padded = format!(" {} ", t.trim_end_matches(['?', '.', '!']));
+    let cut = |place: &&str| {
+        let at = padded.find(&format!(" {place} "))?;
+        let rest = format!("{} {}", &padded[..at], &padded[at + place.len() + 2..]);
+        Some(rest.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    SURE.iter().find_map(cut).map(|rest| (rest, true)).or_else(|| MAYBE.iter().find_map(cut).map(|rest| (rest, false)))
+}
+
+/// What can be done on the phone without asking the model: open an app, go
+/// back, go home, scroll.
+fn on_phone_intent(t: &str) -> Option<Value> {
+    let (rest, _) = phone_place(t)?;
+    let rest = ["please ", "can you ", "could you ", "kratos ", "zara "].iter().fold(rest.as_str(), |r, p| r.strip_prefix(p).unwrap_or(r));
+    let rest = rest.trim_end_matches(" please").trim();
+    match rest {
+        "go back" | "back" => return Some(json!({ "op": "back" })),
+        "go home" | "go to the home screen" => return Some(json!({ "op": "home" })),
+        "scroll down" => return Some(json!({ "op": "scroll", "direction": "down" })),
+        "scroll up" => return Some(json!({ "op": "scroll", "direction": "up" })),
+        _ => {}
+    }
+    let name = ["open ", "launch ", "start "].iter().find_map(|p| rest.strip_prefix(p)).or_else(|| {
+        [" kholo", " khol do", " khol", " open karo", " open kar do", " open kar", " chalao", " chalu karo"]
+            .iter()
+            .find_map(|p| rest.strip_suffix(p))
+    })?;
+    let name = name.trim().trim_start_matches("the ").trim_end_matches(" app").trim();
+    (!name.is_empty() && name.split_whitespace().count() <= 4 && looks_like_app_name(name))
+        .then(|| json!({ "op": "open_app", "name": name }))
+}
+
 fn phone_intent(t: &str) -> Option<Value> {
     let t = ["please ", "can you ", "could you ", "kratos ", "zara "]
         .iter()
@@ -1746,6 +1812,41 @@ mod tests {
         }
         assert!(matches!(p("battery"), Intent::Capability { id: "power_controls", .. }), "the PC's own battery");
         assert!(!matches!(p("open my phone notes"), Intent::Capability { id: "phone_link", args } if args.get("op").is_some()));
+    }
+
+    #[test]
+    fn on_my_phone_never_means_this_pc() {
+        for (text, app) in [
+            ("open whatsapp on my phone", "whatsapp"),
+            ("Can you open WhatsApp on my phone?", "whatsapp"),
+            ("open chrome in mobile", "chrome"),
+            ("on my phone open the camera app", "camera"),
+            ("mere phone me youtube kholo", "youtube"),
+            ("open google maps on the phone", "google maps"),
+        ] {
+            match p(text) {
+                Intent::Capability { id: "phone_link", args } => {
+                    assert_eq!((args["op"].as_str(), args["name"].as_str()), (Some("open_app"), Some(app)), "{text}")
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        for (text, op) in [("go back on my phone", "back"), ("scroll down on my mobile", "scroll")] {
+            assert!(matches!(p(text), Intent::Capability { id: "phone_link", args } if args["op"] == op), "{text}");
+        }
+        // more than one step: the model does it, on the phone
+        for text in [
+            "send hi to ada on whatsapp on my phone",
+            "open whatsapp and write to ada on my phone",
+            "type hello on my phone",
+            "play lofi on my phone",
+            "close whatsapp on my phone",
+            "set the volume to 40 in mobile",
+        ] {
+            assert_eq!(p(text), Intent::None, "{text}");
+        }
+        // somebody else is on the phone
+        assert!(matches!(p("open notepad"), Intent::Capability { id: "open_app", .. }));
     }
 
     #[test]

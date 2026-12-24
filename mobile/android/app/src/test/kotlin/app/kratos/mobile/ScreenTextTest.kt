@@ -4,6 +4,7 @@ import app.kratos.mobile.control.Box
 import app.kratos.mobile.control.Hidden
 import app.kratos.mobile.control.Node
 import app.kratos.mobile.control.PASSWORD_FIELD
+import app.kratos.mobile.control.Pane
 import app.kratos.mobile.control.Pin
 import app.kratos.mobile.control.PrivateApps
 import app.kratos.mobile.control.Refusal
@@ -11,6 +12,7 @@ import app.kratos.mobile.control.ScreenText
 import app.kratos.mobile.control.asksForSecret
 import app.kratos.mobile.control.refusal
 import app.kratos.mobile.control.settled
+import app.kratos.mobile.control.touches
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -65,7 +67,7 @@ class ScreenTextTest {
             Node(cls = "android.widget.EditText", hint = "Name", text = "Ada", editable = true, box = row(400)),
         )
         assertEquals(listOf("switch Wi-Fi", "button menu search", "button Next", "field Message", "field Name"), lines(s))
-        assertEquals(listOf(listOf("on"), emptyList(), listOf("greyed out"), listOf("focused"), emptyList()), s.items.map { it.state })
+        assertEquals(listOf(listOf("on"), listOf("unnamed"), listOf("greyed out"), listOf("focused"), emptyList()), s.items.map { it.state })
         assertEquals(listOf(null, "Ada"), s.items.drop(3).map { it.value })
         assertSame(s.items[3], s.focusedField)
     }
@@ -107,11 +109,62 @@ class ScreenTextTest {
         val rate = screen(text("Rate this app"), button("OK", 500))
         val delete = screen(text("Delete the chat?"), button("OK", 500))
         assertNotNull(delete.find(pin(rate, 1)))
-        assertTrue(rate.fits("org.example.chat", rate.mark))
-        assertFalse(delete.fits("org.example.chat", rate.mark))
-        assertFalse("another app", rate.fits("org.example.other", ""))
-        assertTrue("an old PC names neither", rate.fits("", ""))
+        val app = "org.example.chat"
+        for (held in listOf(true, false)) {
+            assertTrue(rate.fits(app, rate.mark, held))
+            assertFalse(delete.fits(app, rate.mark, held))
+            assertFalse("another app", rate.fits("org.example.other", rate.mark, held))
+            assertFalse("no app never means any app", rate.fits("", rate.mark, held))
+        }
+        assertTrue("a plain tap goes by the thing itself", delete.fits(app, "", false))
+        assertFalse("a step from a card names its page", delete.fits(app, "", true))
         assertEquals(rate.mark, rate.json().getString("mark"))
+        fun chat(status: String) = screen(button("Ada", 50), text(status, 80), button("Send", 900))
+        assertEquals("a status that comes and goes is no new page", chat("online").mark, chat("last seen today at 9:41").mark)
+        assertEquals(chat("typing…").mark, chat("20:15").mark)
+        assertNotEquals(chat("online").mark, chat("Delete the chat?").mark)
+    }
+
+    /** What pays or keeps passwords says so to Android, whatever it is called. */
+    @Test fun appsThatPayOrFillInPasswordsStayShut() {
+        val offered = listOf("com.example.shopandpay", "com.whatsapp", "com.whatsapp.w4b", "org.mozilla.firefox", "com.example.vault", "com.android.chrome")
+        val keepers = PrivateApps.keepers(offered)
+        assertEquals(setOf("com.example.shopandpay", "com.example.vault"), keepers)
+        assertTrue(PrivateApps.hides("com.example.vault", "Notes", keepers))
+        assertFalse("WhatsApp also takes payment links", PrivateApps.hides("com.whatsapp", "WhatsApp", keepers))
+        assertTrue(PrivateApps.hides("com.android.credentialmanager", "", emptySet()))
+        assertTrue(PrivateApps.hidesPage(sequenceOf("Ada", "ENTER 6-DIGIT UPI PIN")))
+        assertFalse(PrivateApps.hidesPage(sequenceOf("Pin this chat", "UPI payments")))
+    }
+
+    /** The finger lands on what lies on top, not on what was read below it. */
+    @Test fun aFingerOnlyTouchesTheAppItWasMeantFor() {
+        fun pane(pkg: String?, layer: Int, top: Int, bottom: Int) = Pane(pkg, layer) { _, y -> y in top until bottom }
+        val chat = pane("com.whatsapp", 1, 0, 2000)
+        val never = { _: String -> false }
+        assertTrue(touches(listOf(chat), 500, 900, "com.whatsapp", never))
+        val panes = listOf(chat, pane("com.android.systemui", 9, 0, 300), pane("com.example.keyboard", 5, 1400, 2000), pane(null, 7, 1000, 1100))
+        assertTrue(touches(panes, 500, 900, "com.whatsapp", never))
+        assertFalse("a message slid in", touches(panes, 500, 200, "com.whatsapp", never))
+        assertFalse("the keyboard", touches(panes, 500, 1500, "com.whatsapp", never))
+        assertFalse("a window that does not say whose it is", touches(panes, 500, 1050, "com.whatsapp", never))
+        assertFalse("beside every window", touches(panes, 500, 5000, "com.whatsapp", never))
+        val split = listOf(pane("com.whatsapp", 1, 0, 1000), pane("org.example.bank", 1, 1000, 2000))
+        assertFalse(touches(split, 500, 1500, "com.whatsapp", never))
+        assertFalse("shut", touches(split, 500, 1500, "org.example.bank") { it == "org.example.bank" })
+    }
+
+    /** A row with a switch in it is that switch: a press on the row turns it. */
+    @Test fun aRowSaysWhatAPressOnItTurns() {
+        val switch = Node(cls = "android.widget.Switch", checkable = true, checked = true, box = Box(850, 100, 950, 180))
+        val s = screen(
+            Node(cls = "android.widget.LinearLayout", clickable = true, box = row(100), children = listOf(text("USB debugging", 100), switch)),
+            Node(cls = "android.widget.LinearLayout", clickable = true, box = row(300), children = listOf(text("About phone", 300))),
+            Node(cls = "android.widget.ImageButton", key = "0_resource_name_obfuscated", clickable = true, box = Box(0, 500, 90, 580)),
+            Node(cls = "android.widget.ImageButton", key = "fab", clickable = true, box = Box(0, 600, 90, 680)),
+        )
+        assertEquals(listOf("switch USB debugging", "item About phone", "button ", "button fab"), lines(s))
+        assertEquals(listOf(listOf("on"), emptyList(), listOf("unnamed"), listOf("unnamed")), s.items.map { it.state })
     }
 
     @Test fun aPointFindsTheSmallestThingThere() {
@@ -136,13 +189,15 @@ class ScreenTextTest {
     }
 
     @Test fun theLockGoesBeforeEverything() {
-        assertEquals(Refusal.Locked, refusal(locked = true, awake = true, on = true, stopped = false))
-        assertEquals(Refusal.Locked, refusal(locked = true, awake = true, on = false, stopped = false))
-        assertEquals(Refusal.Asleep, refusal(locked = false, awake = false, on = true, stopped = false))
+        fun why(locked: Boolean = false, awake: Boolean = true, on: Boolean = true, sign: Boolean = true, stopped: Boolean = false) = refusal(locked, awake, on, sign, stopped)
+        assertEquals(Refusal.Locked, why(locked = true))
+        assertEquals(Refusal.Locked, why(locked = true, on = false, sign = false, stopped = true))
+        assertEquals(Refusal.Asleep, why(awake = false))
         assertEquals("locked", Refusal.Asleep.code)
-        assertEquals(Refusal.Off, refusal(locked = false, awake = true, on = false, stopped = false))
-        assertEquals(Refusal.Stopped, refusal(locked = false, awake = true, on = true, stopped = true))
-        assertNull(refusal(locked = false, awake = true, on = true, stopped = false))
+        assertEquals(Refusal.Off, why(on = false))
+        assertEquals("no notification, so no sign and no Stop", Refusal.NoSign, why(sign = false))
+        assertEquals(Refusal.Stopped, why(stopped = true))
+        assertNull(why())
     }
 
     @Test fun bankAndPasswordAppsStayShut() {

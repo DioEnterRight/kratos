@@ -415,6 +415,7 @@ fn state_of(rt: &KratosRuntime, link: &PhoneLink) -> State {
         halted,
         pending: rt.gate.pending_view().map(|p| p.summary),
         screen: rt.live_config().phone.allow_screen,
+        can: vec![kratos_core::phone::CONTROL.into()],
     }
 }
 
@@ -618,6 +619,10 @@ impl PhonePort for Port {
 
     fn phones(&self) -> Result<Vec<PhoneRow>, String> {
         self.link()?.rows()
+    }
+
+    fn can(&self, id: &str, op: &str) -> Option<bool> {
+        self.link().ok()?.server()?.can(id, op)
     }
 
     fn send(&self, id: Option<&str>, op: &str, args: Value, cancelled: &dyn Fn() -> bool) -> Result<PhoneAnswer, String> {

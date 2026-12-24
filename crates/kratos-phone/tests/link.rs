@@ -183,6 +183,33 @@ fn a_tampered_or_silent_link_is_closed() {
 }
 
 #[test]
+fn a_request_nobody_waits_for_is_called_off_on_the_phone() {
+    let (_, _, server) = start(Limits::default());
+    let (id, key) = paired(&server);
+    let mut phone = Client::hello(server.addr(), &id, &key, &["tap"]).unwrap();
+    phone.recv_until(is_state).unwrap();
+    let mut call = |wait: Duration, stopped: bool| {
+        let error = server.call(None, "tap", serde_json::json!({}), wait, &|| stopped).unwrap_err();
+        let PcMessage::Do { id, .. } = phone.recv_until(|m| matches!(m, PcMessage::Do { .. })).unwrap() else { unreachable!() };
+        assert_eq!(phone.recv_until(|m| matches!(m, PcMessage::Drop { .. })).unwrap(), PcMessage::Drop { id });
+        // an answer that comes all the same is for nobody
+        phone.send(&PhoneMessage::Did { id, ok: true, text: String::new(), data: serde_json::Value::Null }).unwrap();
+        error
+    };
+    assert_eq!(call(Duration::from_secs(5), true), CallError::Cancelled);
+    assert_eq!(call(Duration::from_millis(50), false), CallError::Timeout);
+    // one that was answered is not
+    let answering = std::thread::spawn(move || {
+        let PcMessage::Do { id, .. } = phone.recv_until(|m| matches!(m, PcMessage::Do { .. })).unwrap() else { unreachable!() };
+        phone.send(&PhoneMessage::Did { id, ok: true, text: "ok".into(), data: serde_json::Value::Null }).unwrap();
+        phone.send(&PhoneMessage::Ping).unwrap();
+        phone.recv_until(|m| !matches!(m, PcMessage::State(_))).unwrap()
+    });
+    assert!(server.call(None, "tap", serde_json::json!({}), Duration::from_secs(5), &|| false).unwrap().ok);
+    assert_eq!(answering.join().unwrap(), PcMessage::Pong);
+}
+
+#[test]
 fn a_phone_that_sleeps_is_asked_and_stays_linked_when_it_answers() {
     let limits = Limits { ask_after: Duration::from_millis(150), silence: Duration::from_millis(700), ..Limits::default() };
     let (_, _, server) = start(limits);

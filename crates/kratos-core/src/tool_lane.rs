@@ -61,7 +61,7 @@ const READ_ONLY: &[(&str, &[&str])] = &[
     ("flight_finder", &["search", "hotels"]),
     ("android_bridge", &["devices", "notifications", "battery"]),
     ("game_updater", &["scan"]),
-    ("phone_link", &["devices", "battery", "clip_get"]),
+    ("phone_link", &["devices", "battery", "clip_get", "screen"]),
     ("purge_protocol", &["scan"]),
     ("system_utility", &["*"]),
     ("kratos_settings", &["get", "list"]),
@@ -153,6 +153,10 @@ mod tests {
         assert_eq!(lane("capability", &json!({ "id": "web_search", "args": { "query": "rust" } })), Lane::Read);
         assert_eq!(lane("capability", &json!({ "id": "web_search", "args": { "op": "open", "query": "rust" } })), Lane::Effect);
         assert_eq!(lane("desktop_action", &json!({ "action": { "type": "move" } })), Lane::Effect);
+        assert_eq!(cap("phone_link", "screen"), Lane::Read);
+        for op in crate::phone::CONTROL_OPS.iter().filter(|op| **op != "screen") {
+            assert_eq!(cap("phone_link", op), Lane::Effect, "{op}: one at a time");
+        }
         assert_eq!(lane("System-Monitor", &json!({})), Lane::Read);
         assert_eq!(lane("capability", &json!({ "id": "made_up", "args": { "op": "list" } })), Lane::Effect);
     }

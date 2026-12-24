@@ -6,8 +6,8 @@
 //! Without `--seconds` it lives 30 minutes: CI starts it before the phone
 //! app is built.
 //! (`--host` is only what the link says; the server always binds 127.0.0.1.)
-//! With `--stdin` every line `{"op": "...", "args": {...}}` is sent to the
-//! phone and its answer printed as `answer {...}`.
+//! With `--stdin` every line `{"op": "...", "args": {...}, "wait_ms"?: n}` is
+//! sent to the phone and its answer printed as `answer {...}`.
 
 use kratos_phone::{AskReply, Device, DeviceBook, Limits, LinkHost, LinkServer, MemoryStore, Shot, State};
 use std::sync::mpsc::{channel, Sender};
@@ -89,7 +89,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let Ok(ask) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
                 let op = ask["op"].as_str().unwrap_or_default();
                 let args = ask.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
-                let answer = match server.call(None, op, args, Duration::from_secs(10), &|| false) {
+                let wait = Duration::from_millis(ask["wait_ms"].as_u64().unwrap_or(10_000));
+                let answer = match server.call(None, op, args, wait, &|| false) {
                     Ok(did) => serde_json::json!({ "ok": did.ok, "text": did.text, "data": did.data }),
                     Err(e) => serde_json::json!({ "error": e.to_string() }),
                 };

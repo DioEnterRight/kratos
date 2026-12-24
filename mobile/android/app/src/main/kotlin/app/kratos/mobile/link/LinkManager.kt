@@ -16,9 +16,11 @@ import app.kratos.mobile.control.Control
 import app.kratos.mobile.control.OPENING_OPS
 import app.kratos.mobile.store.Paired
 import app.kratos.mobile.store.Store
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel as KChannel
@@ -85,6 +87,8 @@ class LinkManager(
     private val asks = Asks()
     /** How many of the PC's requests this phone carries out at the same time. */
     private val doing = Semaphore(8)
+    /** The PC's requests that run here, by their number: one that nobody waits for any more is ended. */
+    private val jobs = ConcurrentHashMap<Int, Job>()
     private var netRegistered = false
 
     private val deviceName: String get() = (Build.MODEL ?: "Android").take(40)
@@ -133,6 +137,7 @@ class LinkManager(
         synchronized(gate) {
             loop?.cancel(); loop = null
             session?.close(); session = null
+            dropJobs()
             _pc.value = null
             _status.value = if (store.paired.value == null) LinkStatus.Unpaired else LinkStatus.Offline("Paused.")
         }
@@ -204,6 +209,7 @@ class LinkManager(
                     s.close() // also runs when the loop is cancelled: never leave a socket behind
                     synchronized(gate) { if (session === s) { session = null; _pc.value = null } }
                     asks.drop()
+                    dropJobs()
                 }
                 if (store.paired.value == null) return
             }
@@ -246,7 +252,8 @@ class LinkManager(
             }
             // said about this pairing: it must not undo a newer one that was made in the meantime
             "unpaired" -> scope.launch(Dispatchers.Main) { if (store.paired.value?.id == pairedAs) unpair() }
-            "do" -> if (!doing.tryAcquire()) session?.send(Msg.did(m.optInt("id"), false, "The phone is still busy with the last requests.")) else scope.launch(Dispatchers.Default) {
+            "drop" -> jobs.remove(m.optInt("id"))?.cancel()
+            "do" -> if (!doing.tryAcquire()) session?.send(Msg.did(m.optInt("id"), false, "The phone is still busy with the last requests.")) else runJob(m.optInt("id")) {
                 // held only while this request runs, so a phone in a pocket finishes what it began
                 val awake = ctx.getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "kratos:request")
                 awake.setReferenceCounted(false)
@@ -255,7 +262,6 @@ class LinkManager(
                     val r = carryOut(m.optString("op"), m.optJSONObject("args") ?: JSONObject())
                     session?.send(Msg.did(m.optInt("id"), r.ok, r.text, r.data))
                 } finally {
-                    doing.release()
                     awake.release()
                 }
             }
@@ -266,8 +272,21 @@ class LinkManager(
         }
     }
 
+    /** Runs one request of the PC until it is done, called off, or the link it came over is gone. */
+    private fun runJob(id: Int, work: suspend CoroutineScope.() -> Unit) {
+        val job = scope.launch(Dispatchers.Default, CoroutineStart.LAZY, work)
+        jobs[id] = job
+        job.invokeOnCompletion { jobs.remove(id, job); doing.release() }
+        job.start()
+    }
+
+    /** Ends every request that still runs: Stop, Disconnect, or the PC is gone. */
+    fun dropJobs() { for (id in jobs.keys.toList()) jobs.remove(id)?.cancel() }
+
     private suspend fun carryOut(op: String, args: JSONObject): Outcome = try {
+        val refused = if (op in OPENING_OPS) control.refuseOpening() else null
         if (op in CONTROL_OPS) control.run(op, args)
+        else if (refused != null) refused
         else {
             // the microphone is opened on the main thread: speech is decided there too, so the two never overlap
             val r = withContext(if (op == "say") Dispatchers.Main else Dispatchers.Default) { device.doOp(op, args, store.settings.value.allowedOps) }

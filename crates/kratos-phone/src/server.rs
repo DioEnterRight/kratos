@@ -178,7 +178,11 @@ enum Out {
         op: String,
         args: Value,
         reply: std_mpsc::Sender<Did>,
+        /// Names this request until the connection gives it its number.
+        token: u64,
     },
+    /// The caller of the `Do` with this token stopped waiting.
+    Drop(u64),
     /// The PC removed this phone.
     Unpaired,
     /// The same phone connected again.
@@ -422,7 +426,8 @@ impl LinkServer {
     /// `cancelled` is asked while waiting.
     pub fn call(&self, id: Option<&str>, op: &str, args: Value, wait: Duration, cancelled: &dyn Fn() -> bool) -> Result<Did, CallError> {
         let (reply, answer) = std_mpsc::channel();
-        {
+        let token = self.shared.serial.fetch_add(1, Ordering::Relaxed);
+        let phone = {
             let live = lock(&self.shared.live);
             let mut phones: Vec<&Live> =
                 live.iter().filter(|(k, l)| l.can.is_some() && id.is_none_or(|id| id == *k)).map(|(_, l)| l).collect();
@@ -431,16 +436,22 @@ impl LinkServer {
             }
             phones.retain(|l| l.can.as_ref().is_some_and(|can| can.iter().any(|c| c == op)));
             let phone = phones.into_iter().max_by_key(|l| l.serial).ok_or(CallError::Unsupported)?;
-            phone.tx.try_send(Out::Do { op: op.into(), args, reply }).map_err(|_| CallError::Lost)?;
-        }
+            phone.tx.try_send(Out::Do { op: op.into(), args, reply, token }).map_err(|_| CallError::Lost)?;
+            phone.tx.clone()
+        };
+        // what was stopped or came too late must not still happen on the phone
+        let give_up = |why: CallError| {
+            let _ = phone.try_send(Out::Drop(token));
+            Err(why)
+        };
         let deadline = Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match answer.recv_timeout(left.min(Duration::from_millis(100))) {
                 Ok(did) => return Ok(did),
                 Err(std_mpsc::RecvTimeoutError::Disconnected) => return Err(CallError::Lost),
-                Err(std_mpsc::RecvTimeoutError::Timeout) if cancelled() => return Err(CallError::Cancelled),
-                Err(std_mpsc::RecvTimeoutError::Timeout) if left.is_zero() => return Err(CallError::Timeout),
+                Err(std_mpsc::RecvTimeoutError::Timeout) if cancelled() => return give_up(CallError::Cancelled),
+                Err(std_mpsc::RecvTimeoutError::Timeout) if left.is_zero() => return give_up(CallError::Timeout),
                 Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
@@ -779,7 +790,7 @@ struct Phone {
     tx: mpsc::Sender<Out>,
     requests: Arc<Semaphore>,
     /// `do` calls waiting for their `did`.
-    calls: BTreeMap<u64, std_mpsc::Sender<Did>>,
+    calls: BTreeMap<u64, (u64, std_mpsc::Sender<Did>)>,
     next_call: u64,
     sent: Option<State>,
     sent_at: Option<Instant>,
@@ -936,7 +947,7 @@ impl Phone {
                 .await
             }
             PhoneMessage::Did { id, ok, text, data } => {
-                if let Some(reply) = self.calls.remove(&id) {
+                if let Some((_, reply)) = self.calls.remove(&id) {
                     let _ = reply.send(Did { ok, text, data });
                 }
                 Ok(())
@@ -963,13 +974,18 @@ impl Phone {
                 }
                 self.send_state(state, session).await
             }
-            Out::Do { op, args, reply } => {
+            Out::Drop(token) => {
+                let Some(id) = self.calls.iter().find(|(_, (t, _))| *t == token).map(|(id, _)| *id) else { return Ok(()) };
+                self.calls.remove(&id);
+                session.send(&PcMessage::Drop { id }).await
+            }
+            Out::Do { op, args, reply, token } => {
                 let id = self.next_call;
                 self.next_call += 1;
                 if self.calls.len() >= 64 {
                     self.calls.pop_first(); // its caller timed out long ago
                 }
-                self.calls.insert(id, reply);
+                self.calls.insert(id, (token, reply));
                 session.send(&PcMessage::Do { id, op, args }).await
             }
             Out::Unpaired => {

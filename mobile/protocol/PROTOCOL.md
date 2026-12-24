@@ -8,7 +8,9 @@ reproduce in its unit tests (regenerate with `node make-vectors.mjs`).
 - Plain WebSocket on the local network: `ws://<host>:47815/link` (the port is configurable). The PC listens, the phone connects.
 - Confidentiality and authentication come from the layer below, not from TLS.
 - The handshake uses text frames (JSON). Everything after it is binary frames (sealed).
-- Maximum frame: 4 MiB. Handshake deadline: 10 s. `ping` every 20 s from the phone; either side drops the link after 60 s of silence.
+- Maximum frame: 4 MiB. Handshake deadline: 10 s. `ping` every 20 s from the phone, which drops the link after 60 s of silence.
+  A sleeping phone's timers stand still, so the PC sends `ping` itself after 25 s without a message and drops the link after 90 s of silence. A phone answers
+  `pong`; an older one ignores the message and keeps to its own pings.
 - `b64` below is always base64url without padding. JSON is UTF-8; unknown fields and unknown message types are ignored.
 
 ## Pairing code (QR or copied link)
@@ -70,12 +72,14 @@ A phone can never approve a pending confirmation, resume a hard stop, or change 
 answered with a reply that says so, and `state.pending` shows it until it is handled at the PC.
 
 ## PC -> phone
-- `{"t":"state","name","mode":"idle|listening|thinking|executing|speaking|halted","brain","cpu":12,"ram":48,"battery":80|null,"halted":false,"pending":"summary"|null,"screen":true|false,"can":["quote"]}` after `hi` and on change (at most one every 2 s)
+- `{"t":"state","name","mode":"idle|listening|thinking|executing|speaking|halted","brain","cpu":12,"ram":48,"battery":80|null,"halted":false,"pending":"summary"|null,"screen":true|false,"can":["quote","control"]}` after `hi` and on change (at most one every 2 s)
   (`can` lists optional abilities of this PC; missing means none)
 - `{"t":"event","kind":"alert|confirm|info","title":"...","text":"..."}`: the phone shows a notification
 - `{"t":"error","id"?:n,"code","text"}`
+- `{"t":"ping"}`: is the phone still there? It answers `{"t":"pong"}`
 - `{"t":"unpaired"}`: the PC removed this phone; the phone forgets the key
 - `{"t":"do","id":7,"op":"...","args":{...}}`, answered by `{"t":"did","id":7,"ok":true,"text":"...","data":{...}}`
+- `{"t":"drop","id":7}`: nobody waits for that `do` any more (Stop, or it took too long). The phone ends it, or never starts it, and need not answer
 
 | op | args | Android | iPhone |
 |---|---|---|---|
@@ -91,5 +95,34 @@ answered with a reply that says so, and `state.pending` shows it until it is han
 | `timer` | `seconds`, `label` | yes | notification |
 | `alarm` | `hour`, `minute`, `label` | yes | notification |
 | `dial` | `number` | opens the dialer, never calls | same |
+
+### KRATOS control (Android)
+The PC works inside the apps of the phone. The phone lists these ops in `hi.can` whenever its app knows them, also while the switch
+for them (an accessibility service, off until the person turns it on in Android's settings) is off; a PC that knows them lists `control`
+in `state.can`. A missing entry means the other side is too old, and is said in those words. An iPhone never lists them.
+
+| op | args | |
+|---|---|---|
+| `screen` | - | what the screen shows now |
+| `tap`, `long_press` | `app` + `item`, or `app` + `x`, `y` (0..1000) + `over` | `item` is the entry exactly as the phone sent it, `over` the text the PC saw at that point |
+| `type` | `app`, `item`, `text`, `add`, `enter` | `add` keeps what is there, `enter` presses the keyboard's own key |
+| `scroll` | `app`, `direction` (up, down, left, right), `item`? | sideways only where the app itself scrolls: a finger could throw a message away |
+| `back`, `home`, `recents` | - | |
+
+Every step, and `open_app`, `open_url` and `dial` while control is on, answers once the screen has been quiet for 300 ms (2.5 s at most) with
+`data.changed` and `data.screen`: `{"app","package","title"?,"mark","items":[{"role","text","value"?,"state"?,"key"?,"at":[l,t,r,b]}],"more"?,"hidden"?}`.
+`at` is in thousandths of the screen. `mark` tells one page or dialog from the next: the PC sends it back with an "OK", and with every step that waited for
+the owner's approval (`held`: true), which then runs exactly as its card showed it or not at all. `app` is never empty.
+Right before anything is touched the phone checks again: not locked, no Stop, not dropped, and at that point the judged app lies on top (no keyboard,
+no message that slid in, no other half of a split screen).
+
+A refusal is `ok:false` with a sentence and `data.why`: `control_off`, `locked` (also with a dark screen; the phone is never unlocked), `stopped` (Stop on the phone),
+`no_sign` (notifications are off, so nobody would see the sign with Stop), `covered` (something else lies there now), and for single steps `greyed`, `password`,
+`which_field`, `not_field`, `no_text`, `no_enter`, `no_scroll`, `no_press`,
+`stale` (what was meant is no longer there; `data.screen` shows what is), `private` (banking, payment and password apps), `own` (KRATOS itself), `failed`, `slow`. The PC has its own sentence for each and never repeats words from the phone outside the quoted screen.
+Password fields are listed as `password field` without their text and never filled in. The phone checks all of this itself; whether a step
+needs the owner's approval (payments, deleting, uninstalling, permissions, security settings, and a message or call his own words did not ask for)
+is judged on the PC before it is sent. Only the owner at the PC, or his phone itself, may ask for these ops; MCP clients, the relay and routines may not.
+A different PC does not inherit the switch: pairing one, or unpairing, turns the service off.
 
 Anything else answers `ok:false`. A phone never runs code, shell commands or arbitrary intents from the PC.

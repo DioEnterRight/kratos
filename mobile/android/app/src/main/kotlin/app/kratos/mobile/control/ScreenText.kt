@@ -20,6 +20,7 @@ private const val MAX_VALUE = 500
 /** A pressable thing taller than this is a page or a card that holds others: its parts are listed, not the whole. */
 private const val TALL = 450
 private const val MANY_PARTS = 8
+private const val WIDE = 800
 /** How far a thing may have moved and still count as the same one, in thousandths of the screen. */
 private const val NEAR = 40
 
@@ -58,7 +59,10 @@ class Node(
     /** Android's own handle, to act on it. */
     val ref: Any? = null,
 ) {
-    val acts: Boolean get() = clickable || longClickable || editable || password || checkable
+    /** It takes a press or text itself. A switch without that belongs to the row around it. */
+    val presses: Boolean get() = clickable || longClickable || editable || password
+    val acts: Boolean get() = presses || checkable
+    val all: Sequence<Node> get() = sequence { yield(this@Node); children.forEach { yieldAll(it.all) } }
 }
 
 /** One line of the list. */
@@ -81,8 +85,8 @@ class ScreenText(val app: String, val pkg: String, val title: String, val items:
     /** Two screens with the same print show the same. */
     val print: String by lazy { "$pkg|$title|$hidden|" + items.joinToString("\n") { it.mark } }
 
-    /** Tells one question from the next: "OK" is only pressed in the dialog the PC saw. */
-    val mark: String get() = "$title|${items.joinToString("|") { "${it.role} ${it.text}" }}".hashCode().toUInt().toString(16)
+    /** Tells one page or question from the next. A clock or "typing" that comes and goes does not make it another one. */
+    val mark: String get() = "$pkg|$title|${items.filterNot { it.role == "text" && passing.matches(it.text) }.joinToString("|") { "${it.role} ${it.text}" }}".hashCode().toUInt().toString(16)
 
     fun json(): JSONObject = JSONObject().put("app", app).put("package", pkg).put("mark", mark).put("items", JSONArray(items.map { it.json() })).apply {
         if (title.isNotBlank() && title != app) put("title", title)
@@ -104,8 +108,8 @@ class ScreenText(val app: String, val pkg: String, val title: String, val items:
         }
     }
 
-    /** The PC means this very screen: the same app, and where it named one, the same dialog. */
-    fun fits(app: String, mark: String) = (app.isEmpty() || app == pkg) && (mark.isEmpty() || mark == this.mark)
+    /** The PC means this very screen: the same app, and the same page where it named one. A step that waited for its card always names it. */
+    fun fits(app: String, mark: String, held: Boolean) = app.isNotEmpty() && app == pkg && (if (mark.isEmpty()) !held else mark == this.mark)
 
     /** The smallest thing at a point; something that can be pressed goes before plain text. */
     fun at(x: Int, y: Int): Item? = items.filter { it.box.holds(x, y) }.sortedBy { it.box.area }.let { all -> all.firstOrNull { it.node.acts } ?: all.firstOrNull() }
@@ -113,6 +117,8 @@ class ScreenText(val app: String, val pkg: String, val title: String, val items:
     val focusedField: Item? get() = items.firstOrNull { it.role == "field" && "focused" in it.state }
 
     companion object {
+        private val passing = Regex("\\d{1,2}[:.]\\d{2}( ?[AaPp]\\.?[Mm]\\.?)?|online|typing.*|last seen.*|recording.*", RegexOption.IGNORE_CASE)
+
         fun hidden(app: String, pkg: String, why: Hidden) = ScreenText(app, pkg, "", emptyList(), hidden = why)
 
         /** [roots]: the windows of the app in front, the topmost first. */
@@ -169,29 +175,35 @@ private class Reader {
     private fun pressable(n: Node) {
         val parts = mutableListOf<String>()
         gather(n, parts)
+        val switch = if (n.checkable) n else toggle(n)
         if (n.children.isNotEmpty() && (n.box.height > TALL || parts.size > MANY_PARTS)) {
             n.children.forEach { visit(it) }
             return
         }
-        add(n, role(n, parts.size), tidy(parts.distinct().joinToString(", ")).ifEmpty { name(n) }, null)
+        val said = tidy(parts.distinct().joinToString(", "))
+        add(n, role(switch ?: n, n, parts.size), said.ifEmpty { name(n) }, null, switch, unnamed = said.isEmpty())
         n.children.forEach { inside(it) }
     }
 
     /** What a pressable thing says: its own words and those of its parts that cannot be pressed themselves. */
     private fun gather(n: Node, into: MutableList<String>) {
         n.text.ifBlank { n.desc }.takeIf { it.isNotBlank() }?.let { into += it }
-        n.children.forEach { if (!it.acts) gather(it, into) }
+        n.children.forEach { if (!it.presses) gather(it, into) }
     }
 
+    /** The switch that a press on this row turns. */
+    private fun toggle(n: Node): Node? = n.children.firstNotNullOfOrNull { if (it.presses) null else if (it.checkable) it else toggle(it) }
+
     private fun inside(n: Node) {
-        if (n.acts) return visit(n)
+        if (n.presses) return visit(n)
         if (n.scrollable) scrolls += n
         n.children.forEach { inside(it) }
     }
 
-    private fun name(n: Node) = n.key.replace('_', ' ').trim()
+    /** The app's own name for it, as far as that is one: release builds often have none left. */
+    private fun name(n: Node) = n.key.replace('_', ' ').trim().takeIf { it.length > 2 && "obfuscated" !in it }.orEmpty()
 
-    private fun role(n: Node, parts: Int): String {
+    private fun role(n: Node, row: Node, parts: Int): String {
         val c = n.cls.substringAfterLast('.')
         return when {
             "Switch" in c || "Toggle" in c -> "switch"
@@ -199,24 +211,38 @@ private class Reader {
             "RadioButton" in c -> "radio"
             "SeekBar" in c || "Slider" in c -> "slider"
             "Button" in c || "Image" in c -> "button"
-            n.checkable -> "checkbox"
-            parts > 1 -> "item"
+            n.checkable -> "switch"
+            // a line across the page is a row, however little it says
+            parts > 1 || row.box.r - row.box.l > WIDE -> "item"
             else -> "button"
         }
     }
 
-    private fun add(n: Node, role: String, text: String, value: String?) {
+    private fun add(n: Node, role: String, text: String, value: String?, switch: Node? = n.takeIf { it.checkable }, unnamed: Boolean = false) {
         if (items.size >= MAX_ITEMS) { more++; return }
         // the same words twice in one place are one thing to a person
         if (role == "text" && items.lastOrNull()?.let { it.text == text && it.box.near(n.box) } == true) return
         val state = buildList {
-            if (n.checkable) add(if (n.checked) "on" else "off")
+            if (switch != null) add(if (switch.checked) "on" else "off")
             if (n.selected) add("selected")
             if (n.focused && role == "field") add("focused")
             if (!n.enabled) add("greyed out")
+            if (unnamed) add("unnamed")
         }
         items += Item(role, text, value, state, n.key, n.box, n)
     }
+}
+
+/** A window as it lies on the screen; a higher [layer] covers a lower one. */
+class Pane(val pkg: String?, val layer: Int, val holds: (Int, Int) -> Boolean)
+
+/**
+ * A finger at this point touches the app it is meant for and nothing else: no keyboard, no message that slid in,
+ * no other half of a split screen, and never an app that stays shut.
+ */
+fun touches(panes: List<Pane>, x: Int, y: Int, pkg: String, shut: (String) -> Boolean): Boolean {
+    val top = panes.filter { it.holds(x, y) }.maxByOrNull { it.layer }?.pkg ?: return false
+    return top == pkg && !shut(top)
 }
 
 /** Why nothing is done right now. */
@@ -224,14 +250,16 @@ enum class Refusal(val code: String, val text: String) {
     Off("control_off", "KRATOS control is off on the phone. Tap the message from KRATOS there, or open Settings, Accessibility, KRATOS control, and turn it on."),
     Asleep("locked", "The phone's screen is off. Wake and unlock it first; I never unlock it."),
     Locked("locked", "The phone is locked. Unlock it first; I never unlock it."),
+    NoSign("no_sign", "KRATOS may not show notifications on the phone, so nobody would see that it is used or could stop it. Allow them in KRATOS, Settings, Notifications."),
     Stopped("stopped", "You pressed Stop on the phone, so I stopped using it."),
 }
 
 /** The one place that decides whether a request may touch the screen at all. The lock goes before everything. */
-fun refusal(locked: Boolean, awake: Boolean, on: Boolean, stopped: Boolean): Refusal? = when {
+fun refusal(locked: Boolean, awake: Boolean, on: Boolean, sign: Boolean, stopped: Boolean): Refusal? = when {
     !awake -> Refusal.Asleep
     locked -> Refusal.Locked
     !on -> Refusal.Off
+    !sign -> Refusal.NoSign
     stopped -> Refusal.Stopped
     else -> null
 }

@@ -5,6 +5,7 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 ## Unreleased
 
 ### Added
+- KRATOS works inside the apps of your Android phone: "open WhatsApp on my phone and write to Ada". The phone lists its screen, and KRATOS taps, types and scrolls there step by step. You turn it on once in Android's accessibility settings; it never reads or fills in passwords, stays out of banking and password apps, does nothing while the phone is locked, and shows a notification with Stop while it works. Payments, deleting, uninstalling and permissions wait for your hold on the PC.
 - Groq, Cerebras, OpenRouter and Qwen as backup answers: store a key in Settings or paste it into the command line (`gsk_`, `csk-` and `sk-or-` keys are recognised) and they answer when the chosen model is used up.
 - Qwen (`qwen3.8-omni-flash-realtime`) as the live voice when no Gemini model is left or when you choose it: a Model Studio key and its workspace id in Settings.
 - KRATOS on the iPhone (`mobile/ios`): paired with your PC over your own network, or on its own; voice, typing and sharing into it, with the same rule that a phone can stop work but never approve it.
@@ -17,6 +18,8 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 - One look a day for a newer version (`[general] update_check`), and `check for updates`.
 
 ### Changed
+- The phone stays linked with another app in front, a dark screen, after a restart and after the network was gone: the background link is on from the start, with a quiet notification and Disconnect.
+- "On my phone" and "in mobile" always mean the phone, never an app or browser of the PC.
 - The live voice looks before it acts: after each step on the desktop it gets a picture of the screen and is told whether anything changed. Steps that do nothing are slowed down, the same one is not sent twice, and after six KRATOS stops and says what is in the way. "Keep an eye on the chat" really watches the window until something changes. Mouse and keyboard steps work in every spelling a model sends them.
 - Live voice uses `gemini-4-live`, which acts a third of a second after the last word and sees the picture that comes with each result. `gemini-live-1` and `gemini-live-duplex-1` can be chosen in Settings. A model whose free sessions of the day are used up is passed over in silence until midnight Pacific; only when none is left KRATOS says so, with the hour. Sessions stay open for ten minutes instead of 45 seconds, so far fewer of them are used up.
 - A calm HUD: one word and one line say what KRATOS is doing, the side panels show the running task step by step, what comes next, recent activity and what is wrong in plain words. One approval card with the whole text, one command bar with a menu, and Tab, Enter and Esc reach everything. "Show full detail" brings the instruments back; "make the text bigger" and similar change the captions.

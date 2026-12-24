@@ -231,7 +231,8 @@ pub(super) fn reads_outside(id: &str, args: &Value) -> bool {
     match id {
         "screen_processor" => !matches!(op.as_str(), "capture" | "screenshot"),
         "clipboard_control" => matches!(op.as_str(), "read" | "get" | "paste" | "history" | "transform"),
-        "phone_link" => matches!(op.as_str(), "clip_get" | "clipboard_get"),
+        // every step on the phone answers with what its screen shows then
+        "phone_link" => matches!(op.as_str(), "clip_get" | "clipboard_get") || super::phone_screen::control_op(&op).is_some(),
         "desktop_control" => matches!(op.as_str(), "ui_snapshot" | "ui_tree" | "ui_dump") || reads_clipboard(args),
         "web_search" => !matches!(op.as_str(), "open" | "browse"),
         "web_autopilot" => matches!(op.as_str(), "read" | "text" | "extract" | "eval" | "script" | "run" | "title" | "url" | "where"),
@@ -509,6 +510,15 @@ mod tests {
             ("clipboard_control", json!({}), true),
             ("clipboard_control", json!({"op": "write", "text": "x"}), false),
             ("phone_link", json!({"op": "clip_get"}), true),
+            ("phone_link", json!({"op": "screen"}), true),
+            ("phone_link", json!({"op": "tap", "n": 1}), true),
+            ("phone_link", json!({"op": "long-press", "n": 1}), true),
+            ("phone_link", json!({"op": "type", "text": "x"}), true),
+            ("phone_link", json!({"op": "scroll"}), true),
+            ("phone_link", json!({"op": "back"}), true),
+            ("phone_link", json!({"op": "home"}), true),
+            ("phone_link", json!({"op": "recents"}), true),
+            ("phone_link", json!({"op": "torch"}), false),
         ] {
             assert_eq!(reads_outside(id, &args), outside, "{id} {args}");
         }
