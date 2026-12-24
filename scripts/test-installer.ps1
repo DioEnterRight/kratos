@@ -114,8 +114,9 @@ Assert ($groups -match '"S-1-5-32-544","Group used for deny only"') 'the program
 Write-Host '== DLLs beside kratos.exe are not loaded'
 $planted = 'dwmapi.dll', 'powrprof.dll', 'wlanapi.dll', 'iphlpapi.dll', 'uiautomationcore.dll' | ForEach-Object { Join-Path $app $_ }
 foreach ($dll in $planted) { Set-Content -Path $dll -Value 'not a library' }
-$version = Run $exe '--version'
-Assert ($version.Code -eq 0) "kratos.exe starts beside planted DLLs: $($version.Code) $($version.Err)"
+$planting = Run $exe '--version'
+# Not `$version`: that is the [string] parameter $Version, which turns the result into text.
+Assert ($planting.Code -eq 0 -and $planting.Out -match [regex]::Escape($Version)) "kratos.exe starts beside planted DLLs: $($planting.Code) $($planting.Out) $($planting.Err)"
 $planted | Remove-Item
 
 Write-Host '== full access'
