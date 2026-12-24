@@ -217,6 +217,28 @@ const VERBS: &[&str] = &[
     "raise",
     "cancel",
     "check",
+    "hit",
+    "submit",
+    "enter",
+    "go",
+    "run",
+    "upload",
+    "install",
+    "uninstall",
+    "rename",
+    "remove",
+    "dim",
+    "scroll",
+    "select",
+    "attach",
+    "forward",
+    "print",
+    "commit",
+    "push",
+    "compare",
+    "buy",
+    "order",
+    "pay",
 ];
 
 /// Endings of a Hinglish request.
@@ -324,10 +346,20 @@ pub fn is_whole(t: &str, raw: &str, id: &str, args: &Value) -> bool {
     if exact || (op.is_empty() && args.get("query").is_some() && id != "web_search") {
         return true;
     }
+    // a second request swallowed by a value: "find the file x and email it to
+    // Rahul". What a reminder or a routine will do later may have two parts.
+    let later = id == "reminder" || (id == "macro_protocol" && op != "skill_run");
+    if !later && tail_in(args) {
+        return false;
+    }
+    // "type hello and …": typed text or the next step, only the model can tell
+    let typed = args.get("text").and_then(Value::as_str).filter(|_| id == "desktop_control" && op == "type");
+    if typed.is_some_and(|text| tokens(text).iter().any(|w| matches!(w.as_str(), "and" | "then" | "aur" | "phir"))) {
+        return false;
+    }
     let Some(command) = COMMANDS.iter().find(|c| c.id == id) else {
         return match id {
-            "desktop_control" | "open_app" | "browser_control" | "youtube_video" => !asks(t) && !forbids(t) && !tail_in(args),
-            "web_search" => !tail_in(args),
+            "desktop_control" | "open_app" | "browser_control" | "youtube_video" => !asks(t) && !forbids(t),
             "macro_protocol" if matches!(op, "routine_add" | "skill_run") => {
                 let words = tokens(t);
                 let any = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
@@ -345,6 +377,13 @@ pub fn is_whole(t: &str, raw: &str, id: &str, args: &Value) -> bool {
     if !reads && raw.trim_end().ends_with('?') && !words.first().is_some_and(|w| VERBS.contains(&w.as_str()) || w == "volume") {
         return false;
     }
+    // "read the screenshot" is about one that is already there
+    if op == "capture" && words.iter().any(|w| matches!(w.as_str(), "read" | "look" | "analyze" | "analyse" | "ocr")) {
+        return false;
+    }
+    if id == "quick_timer" && op == "start" && several_timers(&words) {
+        return false;
+    }
     let mut known = Vec::new();
     values(args, &mut known);
     let disturb = words.iter().any(|w| w == "disturb");
@@ -359,6 +398,19 @@ pub fn is_whole(t: &str, raw: &str, id: &str, args: &Value) -> bool {
             || matches!(w, "dnd" | "assist" | "focus") && op == "dnd"
             || (timer && w.starts_with(|c: char| c.is_ascii_digit()))
     })
+}
+
+/// "5 minutes and one for 10 minutes", "a 5 minute timer and a 10 minute timer".
+fn several_timers(words: &[String]) -> bool {
+    let count = |of: &[&str]| words.iter().filter(|w| of.contains(&w.as_str())).count();
+    let minutes = ["minute", "minutes", "min", "mins"];
+    let hours = ["hour", "hours", "hr", "hrs"];
+    count(&["timers"]) > 0
+        || [&["timer"][..], &["for"], &minutes, &hours].iter().any(|of| count(of) > 1)
+        || words.windows(3).any(|w| {
+            let next = w[2].as_str();
+            w[0] == "and" && w[1] == "one" && !minutes.contains(&next) && !hours.contains(&next) && !next.starts_with("sec")
+        })
 }
 
 fn tail_in(args: &Value) -> bool {

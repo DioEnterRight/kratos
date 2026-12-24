@@ -57,8 +57,22 @@ pub fn parse(t: &str) -> Option<Intent> {
     }
     // ---- brightness ----------------------------------------------------
     if has_any(t, &["brightness", "brighter", "dimmer", "dim", "brighten", "roshni"]) || t.contains("screen bright") {
+        let up = has_any(t, &["up", "increase", "raise", "brighter", "brighten", "more", "badhao", "badha", "zyada", "jyada"]);
+        let down = has_any(t, &["down", "decrease", "lower", "reduce", "dim", "dimmer", "less", "kam", "ghatao"]);
+        let by = has_any(t, &["by"]);
         if let Some(n) = first_number(t) {
-            return Some(cap(json!({"op": "brightness", "percent": n.min(100)})));
+            return match (up, down) {
+                // "by 10" is a step, "to 80" is where it goes, "increase it 10" could be either
+                (true, false) if by => Some(cap(json!({"op": "brightness", "direction": "up", "step": n.min(100)}))),
+                (false, true) if by => Some(cap(json!({"op": "brightness", "direction": "down", "step": n.min(100)}))),
+                (false, false) if !by => Some(cap(json!({"op": "brightness", "percent": n.min(100)}))),
+                _ if !by && has_any(t, &["to", "at", "pe", "par", "tak"]) => Some(cap(json!({"op": "brightness", "percent": n.min(100)}))),
+                _ => None,
+            };
+        }
+        // "reduce it by half" is not "set it to half"
+        if by && has_any(t, &["half", "max", "maximum", "full", "min", "minimum"]) {
+            return None;
         }
         let level = if has_any(t, &["max", "maximum", "full", "100"]) {
             Some(100)
@@ -72,8 +86,6 @@ pub fn parse(t: &str) -> Option<Intent> {
         if let Some(level) = level {
             return Some(cap(json!({"op": "brightness", "percent": level})));
         }
-        let up = has_any(t, &["up", "increase", "raise", "brighter", "brighten", "more", "badhao", "badha", "zyada", "jyada"]);
-        let down = has_any(t, &["down", "decrease", "lower", "reduce", "dim", "dimmer", "less", "kam", "ghatao"]);
         return match (up, down) {
             (true, false) => Some(cap(json!({"op": "brightness", "direction": "up"}))),
             (false, true) => Some(cap(json!({"op": "brightness", "direction": "down"}))),
@@ -271,6 +283,18 @@ mod tests {
         assert_eq!(op("brightness up").unwrap().1["direction"], "up");
         assert_eq!(op("dim the screen").unwrap().1["direction"], "down");
         assert_eq!(op("brightness max").unwrap().1["percent"], 100);
+        for (said, direction, step) in [
+            ("increase the brightness by 10", "up", 10),
+            ("reduce the brightness by 20 percent", "down", 20),
+            ("make the screen brighter by 10", "up", 10),
+        ] {
+            let args = op(said).unwrap().1;
+            assert_eq!((args["direction"].as_str(), args["step"].as_u64()), (Some(direction), Some(step)), "{said}");
+            assert!(args.get("percent").is_none(), "{said}");
+        }
+        assert_eq!(op("reduce the brightness to 20 percent").unwrap().1["percent"], 20);
+        assert!(op("increase the brightness 10 percent").is_none(), "a step or a level: the model decides");
+        assert!(op("reduce the brightness by half").is_none());
         assert_eq!(op("brightness kam karo").unwrap().1["direction"], "down");
         assert_eq!(op("turn on dark mode").unwrap().1["mode"], "dark");
         assert_eq!(op("switch to light theme").unwrap().1["mode"], "light");
