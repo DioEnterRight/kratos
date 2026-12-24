@@ -1,7 +1,7 @@
 # Pilot: any AI plugged into KRATOS drives a PC well, without training it
 
-Status: design. Nothing in this file is in the current tree except the building blocks it names (`verify.rs`, `selflearn`,
-`uiconn`, skills). See [ROADMAP.md](ROADMAP.md).
+Status: playbooks and learned failures (points 2 and 3) are in the tree, in `kratos-actions/src/selflearn/playbooks.rs`, on top of
+`verify.rs`, `selflearn`, `uiconn` and skills. The gym, the night coach, the share pack and the rest are design only. See [ROADMAP.md](ROADMAP.md).
 
 Why not train: a 7-14B vision model does not fit the 4 GB graphics cards many PCs have, and online RL needs hundreds of virtual machines. Public
 grounding datasets are partly gated or bundle third-party data, so none of them goes into this repo. The recipe's three

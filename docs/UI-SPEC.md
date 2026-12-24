@@ -36,7 +36,7 @@ feature branch. Apply: `live`, `restart`, `live?` or `restart?` (not verified, c
 Tier: `B` basic, `M` behind More, `T` stays in `kratos.toml`. A restart row shows "Restart KRATOS to apply" with a
 Restart button after a change.
 
-**Save paths.** `SettingsUpdate` (C/settings.rs:243) has no field for any `F` or `N` row. Each needs a new update
+**Save paths.** `SettingsUpdate` (C/settings.rs:243) has no field for any `F` or `N` row, unless the row names a `SettingsHit`. Each needs a new update
 field or a `kratos.toml` setter, plus its place in the snapshot, before the control can ship.
 
 ### 1.1 General
@@ -44,9 +44,9 @@ field or a `kratos.toml` setter, plus its place in the snapshot, before the cont
 | ID | Src | Key or action · where | Label | Description | Control · values | Depends | Apply | Tier |
 |---|---|---|---|---|---|---|---|---|
 | G1 | U | `general.startup` C/config.rs:43; `WakeHit::StartWithWindows` H/wake.rs:48 | Start with Windows | Opens quietly when you sign in. | toggle | note under row when Task Manager has it disabled | live | B |
-| G2 | U | `general.startup_briefing` C/config.rs:59; `WakeHit::Briefing` H/wake.rs:49 | Morning briefing | A short summary when KRATOS starts. | toggle | none | live (next start) | B |
+| G2 | U | `general.startup_briefing` C/config.rs:59; `WakeHit::Briefing` H/wake.rs:49 | Morning briefing | A short summary when KRATOS starts with Windows. | toggle | G1 on | live (next start) | B |
 | G3 | F | `general.hotkey` C/config.rs:42 | Summon keys | Opens KRATOS from anywhere. | key capture, default Alt + Space | none | restart? | B |
-| G4 | F | `general.honorific` C/config.rs:50 | What to call you | Used in spoken and written replies. | text, default "sir"; empty = no title | none | live? | B |
+| G4 | F | `general.honorific` C/config.rs:50 | What to call you | Used in spoken and written replies. | text, default empty = no title | none | live? | B |
 | G5 | N | `[hud] pace` NEW | Pace | How fast KRATOS moves the pointer and types. | segmented: Calm, Normal, Fast; default Normal | none | live | B |
 | G6 | F | `general.user_name` C/config.rs:52 | Your name | For greetings and messages. | text | none | live? | M |
 | G7 | F | `general.greet_on_start` C/config.rs:54 | Greet me on start | Says hello when it opens. | toggle | none | live (next start) | M |
@@ -75,9 +75,9 @@ promise translation that does not exist.
 | V13 | U | `voice.wake_sensitivity` C/config.rs:196; `WakeHit::Sensitivity` H/wake.rs:43 | Wake sensitivity | Strict ignores more, Relaxed catches more. | segmented: Strict, Normal, Relaxed | V2 = Wake word | live | B |
 | V14 | U | `WakeHit::Enroll` H/wake.rs:44 | Record wake phrase | Say it four times. Stays on this PC. | button: Record / Record again | V2 = Wake word | live | B |
 | V15 | U | `WakeHit::Delete` H/wake.rs:45 | Delete wake recording | Goes back to hold-to-talk. | button, hold to confirm (NEW confirm) | recording exists | live | M |
-| V16 | U | `voice.voice_lock` C/config.rs:190; `VoiceLock` H/settings.rs:108 | Only my voice | Checks it is you, on this PC, before any audio is sent. | toggle | no recording: opens enrollment | live | B |
+| V16 | U | `voice.voice_lock` C/config.rs:190; `VoiceLock` H/settings.rs:108 | Only my voice | Checks it is you, on this PC, before open mic or wake phrase audio is sent. Hold-to-talk is separate. | toggle | no recording: opens enrollment | live | B |
 | V17 | U | `voice.voice_lock_sensitivity` C/config.rs:192; `LockSensitivity` :110 | How strict | Strict refuses more often. | segmented: Strict, Normal, Relaxed | V16 on | live | B |
-| V18 | U | `voice.voice_lock_ptt` C/config.rs:194; `LockPtt` :112 | Check hold-to-talk too | | toggle | V16 on | live | M |
+| V18 | U | `voice.voice_lock_ptt` C/config.rs:194; `LockPtt` :112 | Check hold-to-talk too | Off: hold-to-talk audio is sent without this check. | toggle, directly under V16 | V16 on | live | B |
 | V19 | U | `ReEnroll` H/settings.rs:113 | Record your voice | Six short sentences. | button: Record / Record again | none | live | B |
 | V20 | U | `ResetLock` H/settings.rs:114 | Delete voiceprint | Removes your voice recording from this PC. | button, hold to confirm (NEW confirm; today one click deletes) | voiceprint exists | live | M |
 | V21 | U | `voice.patience_ms` C/config.rs:201; `Patience` :101 | Pause before replying | Longer waits while you think mid-sentence. | slider: 0.6, 0.75, 0.9, 1.0, 1.1, 1.2, 1.4, 1.7, 2.0 s | V1 | live | M |
@@ -95,9 +95,9 @@ promise translation that does not exist.
 | B1 | U | `persona.style` C/config.rs:595; `Style` H/settings.rs:104 | Reply length | (selected value's line) | segmented: Tiny = "Up to 12 words, facts first." (`caveman`); Short = "Two short sentences." (`brief`); Full = "Full, courteous sentences." (`normal`) | none | live | B |
 | B2 | U | `snapshot.brain_chain` H/settings_view.rs:459 | Answers come from | The first that is reachable answers. | read-only ordered list, "Gemini, then local model, then offline commands" | none | live | B |
 | B3 | U | `snapshot.voice_route` H/settings_view.rs:473 | Voice goes through | | read-only, one phrase | V1 | live | B |
-| B4 | N | `brain.local_model` NEW | Use a local model | Runs on this PC with Ollama. KRATOS never downloads models. | toggle, default off | none | live? | B |
-| B5 | N | `brain.local_model_name` NEW | Local model name | A model you already installed in Ollama. | text, default `qwen3.5:4b-q4_K_M` | B4 on | live? | M |
-| B6 | U | `brain.base_url` C/config.rs:94; `Field::Ollama` | Ollama address | Usually http://localhost:11434. | text, http or https | B4 on | live | M |
+| B4 | U | `brain.local_model`; `SettingsHit::LocalModel` | Use a local model | Runs on this PC with Ollama. KRATOS never downloads models. | toggle, default off | none | live? | B |
+| B5 | F | `brain.local_model_name` | Local model name | A model you already installed in Ollama. | text, default `qwen3.5:4b-q4_K_M` | B4 on | live? | M |
+| B6 | U | `brain.base_url` C/config.rs:94; `Field::Ollama` | Ollama address | Usually http://127.0.0.1:11434/v1. | text, http or https | B4 on | live | M |
 | B7 | U | `persona.instructions` C/config.rs:599; `InstrHit::{Open,Field,Save,Revert,Clear}` H/instructions.rs:18-30 | Your instructions | What KRATOS should always do. Do not put passwords here. | multiline, 4000 characters; Save, Undo changes, Clear | none | live (next reply) | B |
 | B8 | F | `brain.provider` C/config.rs:92 (list at :858) | Provider | Leave on Automatic unless you need one service. | picker: Automatic, Gemini, Gemini Live, OpenAI, DeepSeek, OpenRouter, Groq, Ollama, LM Studio, Offline only | none | live | M |
 
@@ -151,7 +151,7 @@ are unreachable).
 | M4 | U | `MemHit::Pin` H/memory.rs:34 | Pin | Always included when KRATOS answers. | toggle per row | | live | B |
 | M5 | U | `MemHit::Delete` H/memory.rs:36 | Forget | | button, second press "Forget this?" | | live | B |
 | M6 | U | `MemHit::Page` H/memory.rs:38 | (list) | Becomes one scrolling list. | scroll | | live | B |
-| M7 | U | `MemHit::Wipe` H/memory.rs:40 | Forget everything | Deletes every memory and the conversation log. Reminders stay. | hold 1 s; session mode says "Forget this session" | M1 not Off | live | B |
+| M7 | U | `MemHit::Wipe` H/memory.rs:40 | Forget everything | Deletes every memory, the conversation log, the activity log and everything KRATOS learned, with its playbooks and the unfinished task. Reminders stay. | hold 1 s; session mode says "Forget this session" | M1 not Off | live | B |
 | M8 | U | `LearnHit::{Open,Row,Field,Save,Delete,Clear,Page}` H/learned.rs:21-37 | Things KRATOS learned | How it got things done in apps and how you like people addressed. Stays on this PC. | list with edit (Save), Delete, Clear all (hold); Page becomes scroll | M1 not Off | live | B |
 | M9 | F | `memory.auto_capture` C/config.rs:288 | Learn from conversations | Saves facts you mention without being asked. | toggle | M1 not Off | live | M |
 
@@ -163,7 +163,7 @@ Fixed footnote: "Reminders, timers, saved routines and clipboard history are kep
 |---|---|---|---|---|---|---|---|---|
 | R1 | U | `proactive.enabled`; `RoutinesHit::Enabled` H/routines.rs:28 | Alerts | KRATOS tells you when something needs you. | toggle | none | live | B |
 | R2 | U | `proactive.speak`; `RoutinesHit::Speak` H/routines.rs:29 | Say alerts aloud | Off shows them silently. | toggle | R1 | live | B |
-| R3 | U | `proactive.dnd` C/proactive.rs:83; `RoutinesHit::Dnd` H/routines.rs:30 | Do not disturb | Holds alerts until you turn this off. | toggle | R1 | live | B |
+| R3 | U | `proactive.dnd` C/proactive.rs:83; `RoutinesHit::Dnd` H/routines.rs:30 | Do not disturb | Shows alerts without speaking until you turn this off. | toggle | R1 | live | B |
 | R4 | F | `proactive.quiet_hours` C/proactive.rs:81 | Quiet hours | No spoken alerts in this window. | time range, default 23:00 to 07:00; Off | R1 | live? | B |
 | R5 | U | `proactive.alert_*`; `RoutinesHit::Alert` H/routines.rs:27; names C/proactive.rs:40-63 | Alert types | | 9 toggles: Battery low or critical, Disk nearly full, CPU or GPU temperature, Network lost or back, Headset battery, Upcoming meetings, Long task finished, Check-ins, Routine results | R1 | live | B |
 | R6 | U | `RoutinesHit::Run` H/routines.rs:31 | Run now | | button per routine | R1 and routine active | live | B |
@@ -175,7 +175,7 @@ Fixed footnote: "Reminders, timers, saved routines and clipboard history are kep
 
 The routine list scrolls; today only 7 rows are reachable (`MAX_ROWS`).
 
-### 1.8 Phone (the config and commands exist; no HUD view does)
+### 1.8 Phone
 
 | ID | Src | Key or action · where | Label | Description | Control · values | Depends | Apply | Tier |
 |---|---|---|---|---|---|---|---|---|
@@ -198,7 +198,7 @@ Top, read-only: "Touch the mouse and KRATOS pauses. Press Esc twice to stop ever
 | S2 | V | `autopilot` A/engine/settings.rs:37; C/safety.rs:72 | Autopilot | Skips the hold for tasks you start. Payments, permanent deletion and security switches still ask. Off after a hard stop or restart. | toggle; turning on takes a hold | none | live, not saved | B |
 | S3 | U | `HudCommand::FullAccess` (`FullAccess` H/settings.rs:91) | Full access | Lets KRATOS control administrator windows. Windows asks once. | toggle | none | live | B |
 | S4 | U | `general.activity_log` C/config.rs:63; `WakeHit::Activity` H/wake.rs:50 | Remember my activity | Front app and window title once a minute, kept 7 days on this PC. Off deletes it. | toggle | none | live | B |
-| S5 | F | `chronos.enabled` C/config.rs:355 | Notice what I am working on | Tracks the front app to suggest help. | toggle | none | live? | B |
+| S5 | F | `chronos.enabled` C/config.rs:355 | Notice what I am working on | Tracks the front app to suggest help, and uses full power while a heavy app is in front. | toggle | none | live? | B |
 | S6 | F | `hud.lock_on_start` C/config.rs:494 | Start locked | Wake it with the keys or a click. | toggle | none | restart? | M |
 | S7 | F | `hud.relock_after_secs` C/config.rs:496 | Lock after | | picker (proposed): Never, 1, 5, 15, 60 minutes; default Never | none | live? | M |
 | S8 | F | `safety.confirm_ttl_secs` C/config.rs:261 | Approval expires after | | stepper 10 to 120 s (proposed; `validate` only requires more than 0), default 30 | none | live? | M |
@@ -249,7 +249,9 @@ Stay in `kratos.toml` (T): `general.theme` (the colour swatch is the one accent 
 
 Checked against `KratosConfig` and `ProactiveConfig` of 0.2.5. Keys added since need a row or a reason: the `[sense]` switches
 (`natural_pause`, `sounds`, `sound_volume`, `etas`, `habit_offers`, `away_card`, `away_after_mins`, `clipboard_guard`,
-`throw_window`) belong in Routines and alerts.
+`throw_window`) belong in Routines and alerts. `general.briefing_projects` belongs under Morning briefing in General,
+`general.update_check` beside Version in About, `brain.expert_model` in Brain behind More, and the `[history]` switches
+(`rewind`, `receipts`, `pointer`) in Privacy and safety, because each keeps a record of what you did.
 
 | Keys | Why not in Settings |
 |---|---|
@@ -319,7 +321,7 @@ Drawn at 1600×900. `[x]` = existing state field in `H/state.rs`. `{NEW y}` = ne
   17:30  Call the dentist                \           /                 16:40  Found 3 large files     Done
   in 12 min  Tea timer                     '-.___.-'                   16:12  Couldn't reach GitHub   Failed
                                             Ready
-  Suggestion                     Hold Ctrl + Space and talk, or type.
+  Suggestion                     Hold Ctrl + Alt + Space and talk, or type.   [talk_hint]
   "Save this desk before you go?"
                                   you   what's using my memory
                                   KRATOS  Chrome, mostly. 3.1 GB.
@@ -331,7 +333,7 @@ Drawn at 1600×900. `[x]` = existing state field in `H/state.rs`. `{NEW y}` = ne
 |---|---|---|
 | Date and time | clock | above core |
 | State word "Ready" | [`mode`, `gate_mode`, `sealed`] | 28 px |
-| Status line | [`prefs`, `voice_active`, `voice_route`] | one hint, never "Last · {tool}" (Activity already says it) |
+| Status line | [`prefs`, `voice_active`, `voice_route`] | one hint. The talk keys come from `voice.ptt_hotkey` (`talk_hint`), never from fixed text; never "Last · {tool}" (Activity already says it) |
 | Conversation | [`captions.user`, `captions.kratos`] | last exchange, 3 lines max |
 | Up next | {NEW UpNext}; fallback [`stats.reminders`, `stats.timers`] | 3 items max |
 | Suggestion | [`context.overdrive`] or {NEW} | at most one, dismissible |
@@ -367,7 +369,7 @@ Drawn at 1600×900. `[x]` = existing state field in `H/state.rs`. `{NEW y}` = ne
                  │ This changes where files are. You can undo it.        │  [confirm.view.reason] + {NEW undoable}
                  │ From  C:\Users\…\Downloads                            │  {NEW target}
                  │        ( Hold to approve )      Cancel                │  [confirm.hold, confirm.ttl]
-                 │ Ctrl + Enter also approves · Esc cancels · 24 s       │
+                 │ Holding Ctrl + Enter also approves · Esc cancels · 24 s│
                  └──────────────────────────────────────────────────────┘
 ```
 
@@ -391,7 +393,7 @@ Line 1 state word [`mode`]; line 2 {NEW Health}. Say a quota notice once per per
 ```
                                              Stopped
                                  You pressed Esc twice. Nothing is running.
-                                   [ Resume ]      or say "resume"
+                                   [ Resume ]      or type "resume"
 ```
 
 [`gate_mode` = Stopped, `halted_reason`]. Core clamps shut. Command field stays usable for typing "resume".
@@ -577,7 +579,7 @@ The wake-word line shows only when V2 = Wake word; otherwise "Press {hotkey} or 
 | RESUME / STOP | H/ui.rs:2898, 2908 | Resume / Stop |
 | AUTHORIZATION REQUIRED · {n} S | H/ui.rs:3094 | Needs your OK · {n} s |
 | AUTHORIZING / AUTHORIZED / EXPIRED | H/ui.rs:3088-3092 | Approving / Approved / Expired |
-| HOLD THE CORE OR CTRL+ENTER · ESC ABORTS | H/ui.rs:3120 | Hold to approve · Ctrl + Enter · Esc cancels |
+| HOLD THE CORE OR CTRL+ENTER · ESC ABORTS | H/ui.rs:3120 | Hold to approve, or hold Ctrl + Enter · Esc cancels |
 | ABORT | H/ui.rs:3129 | Cancel |
 | Hold to confirm / Hold: {body} | H/orb/confirm.rs:224-231 | Hold to approve / Hold: {body} |
 | Clipboard unavailable | H/mod.rs:633 | Couldn't reach the clipboard. |
@@ -611,12 +613,12 @@ Section 1 labels and descriptions replace today's row text. These are the remain
 | RATE / PITCH | H/settings_view.rs:402-403 | Speaking speed / Pitch |
 | HOLD-TO-TALK KEYS / TEST VOICE / Click, then press the combo · hold to talk in any mode | H/settings_view.rs:409-415 | Hold-to-talk keys / Test voice / Works in every listening mode. |
 | VOICE LOCK · OWNER ONLY / STRICT, NORMAL, RELAXED / RE-ENROLL, ENROLL / RESET / Push-to-talk too | H/settings_view.rs:417-440 | Only my voice / Strict, Normal, Relaxed / Record again, Record / Delete voiceprint / Check hold-to-talk too |
-| On · free · checked on this PC before any audio is sent | H/settings.rs:292 | On. Checked on this PC before audio is sent. |
+| On · free · checked on this PC before any audio is sent | H/settings.rs:292 | On. Checked on this PC before open mic or wake phrase audio is sent. (With "Check hold-to-talk too": before any audio is sent.) |
 | Voiceprint enrolled · switch on to use it | H/settings.rs:293 | Your voice is recorded. Turn this on to use it. |
 | Only your voice reaches the model · free · offline | H/settings.rs:294 | Only your voice gets through. Works offline. |
 | 03 BRAIN / REPLY STYLE / CAVEMAN, BRIEF, NORMAL | H/settings_view.rs:448-449 | Brain / Reply length / Tiny, Short, Full |
 | ≤12 words. Facts first. / Two short sentences. / Calm J.A.R.V.I.S. register. | H/settings_view.rs:454-456 | Up to 12 words, facts first. / Two short sentences. / Full, courteous sentences. |
-| PROVIDER CHAIN / OLLAMA URL / Local brain · ollama.com / VOICE ROUTE | H/settings_view.rs:459-473 | Answers come from / Ollama address / Usually http://localhost:11434. / Voice goes through |
+| PROVIDER CHAIN / OLLAMA URL / Local brain · ollama.com / VOICE ROUTE | H/settings_view.rs:459-473 | Answers come from / Ollama address / Usually http://127.0.0.1:11434/v1. / Voice goes through |
 | PATIENCE · PAUSE BEFORE REPLY / Longer = waits while you think mid-sentence | H/settings_view.rs:480-485 | Pause before replying / Longer waits while you think mid-sentence. |
 | FULL ACCESS · ADMIN / Control every window / Runs as admin · one UAC prompt · payment / delete asks stay | H/settings_view.rs:487-492 | Full access / Lets KRATOS control administrator windows. Windows asks once. / Payments and deletes still ask. |
 | 04 APPEARANCE / ORB COLOUR / Applies live to HUD, orb and cursor | H/settings_view.rs:496-536 | Appearance / Colour / (removed) |
@@ -710,7 +712,7 @@ Section 1 labels and descriptions replace today's row text. These are the remain
 | PRESS RECORD AND SAY: / SAY: | H/voicelock_view.rs:186-187 | Press Record, then say / Say |
 | BUILDING YOUR WAKE WORD… / Templates are built on this PC… | H/voicelock_view.rs:189 | Learning your wake phrase / Done on this PC. Recordings are deleted after. |
 | WAKE WORD ON ✓ / Say it any time. Nothing is sent anywhere until KRATOS hears it. | H/voicelock_view.rs:191 | Wake phrase is on / Nothing is sent until KRATOS hears it. |
-| TRAINING YOUR VOICEPRINT… / VOICE LOCK ON ✓ / Only your voice is sent on. Push-to-talk stays the bulletproof option. / ENROLLMENT STOPPED | H/voicelock_view.rs:192-194 | Learning your voice / Only my voice is on / Hold-to-talk always works. / Recording stopped |
+| TRAINING YOUR VOICEPRINT… / VOICE LOCK ON ✓ / Only your voice is sent on. Push-to-talk stays the bulletproof option. / ENROLLMENT STOPPED | H/voicelock_view.rs:192-194 | Learning your voice / Only my voice is on / Hold-to-talk always works. (With "Check hold-to-talk too": Hold-to-talk is checked too.) / Recording stopped |
 | MIC / REC / CANCEL / Pause for a second to stop · Esc cancels / Enter or Space records · Esc cancels | H/voicelock_view.rs:238-298 | Mic / Recording / Cancel / Pause to finish. Esc cancels. / Space records. Esc cancels. |
 
 ### 3.7 Toasts, feed notices, spoken lines, voice status

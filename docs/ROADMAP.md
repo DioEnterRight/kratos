@@ -11,17 +11,17 @@ Status words: **in the tree** = the code is in this repository; **planned** = de
 
 | Idea | What you get | Status |
 |---|---|---|
-| This and there | "Move this over there", "close that one" while pointing. A two-second trail of the mouse is matched to the moment each word was said | planned |
-| Rewind | Each action is kept with its opposite: "undo that", "undo the last five minutes", "what did you change?" What cannot be undone is said before, not after. Today only *organize* can be undone and trashed files restored | planned |
-| Desks | "Save this desk as physics": apps, windows, positions, folders and links, rebuilt on whichever screens exist | planned |
-| Cloak | Windows vanish, sound mutes, media pauses, alerts hold; "uncloak" restores all of it | planned |
-| Receipts | Each finished task keeps what was asked, what was done, how it was checked and what is unsure | planned |
+| This and there | "Move this over there", "close that one" while pointing. A three-second trail of the mouse is matched to the moment each word was said | in the tree |
+| Rewind | Each action is kept with its opposite: "undo that", "undo the last five minutes", "what did you change?" What cannot be undone is said before, not after. | in the tree |
+| Desks | "Save this desk as physics": apps, windows, positions, folders and links, rebuilt on whichever screens exist | in the tree |
+| Cloak | Windows vanish, sound mutes, media pauses, alerts hold; "uncloak" restores all of it | in the tree |
+| Receipts | Each finished task keeps what was asked, what was done, how it was checked and what is unsure | in the tree |
 
 ## 2. Light
 
 | Idea | What you get | Status |
 |---|---|---|
-| Orbiting tasks | Running work is a satellite on the core that docks when done and changes when it needs you | drawing in the tree, not connected to real tasks yet |
+| Orbiting tasks | Running work is a satellite on the core that docks when done and changes when it needs you | in the tree |
 | Flight plan | Before a multi-step job the cursor path is drawn faintly and numbered; say "go" or "skip two" | drawing in the tree, nothing feeds it yet |
 | Honest cursor | Solid ring = the control was identified; dashed = best guess from pixels | drawing in the tree, nothing feeds it yet |
 | Core with a pulse | The core shows listening, thinking, speaking and halting from real audio and state | in the tree |
@@ -42,7 +42,7 @@ Status words: **in the tree** = the code is in this repository; **planned** = de
 | Circle to ask | Hold a key, lasso anything on screen, talk about it | planned |
 | Whisper back | Speak quietly and it answers quietly, or in text only | planned |
 | Read with me | Reads a page aloud while a light follows the words | planned |
-| Hand over | "Continue on my phone", and back | later: needs the phone apps |
+| Hand over | "Continue on my phone", and back | planned |
 
 ## 4. Working together
 
@@ -62,7 +62,7 @@ Status words: **in the tree** = the code is in this repository; **planned** = de
 ## 5. Pilot
 
 Playbooks from checked runs, a practice gym with a score per model, learned failures, a night coach, teacher and driver, and a
-share pack. All planned; the design is in [PILOT.md](PILOT.md).
+share pack. Playbooks and learned failures are in the tree, the rest is planned; the design is in [PILOT.md](PILOT.md).
 
 ## 6. Explaining the PC
 
@@ -107,7 +107,7 @@ in memory. *Limits:* some editors expose no text; then it says it found the page
 **Live wire.** Joins a value in one app to a field in another and keeps it in step. *Limits:* one short line of data, no formulas, no
 loops, and never into a password field, terminal, address bar, message box or send control. It stops when either side changes.
 
-**Paper to screen.** The phone photographs a paper form and KRATOS fills the form on screen. *Limits:* later, it needs the phone apps.
+**Paper to screen.** The phone photographs a paper form and KRATOS fills the form on screen. *Limits:* planned; it needs a camera step in the phone apps.
 Unsure values stay empty and marked, submit is never pressed, the photo stays in memory.
 
 ## 9. Presence

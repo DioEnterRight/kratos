@@ -13,7 +13,7 @@ Coding agents read this file before every change. Add anything they should alway
 - Pushing a source zip: `git clone` into a new empty folder, `Expand-Archive` into it, then `git add/commit/push`. Nothing in that flow deletes files.
 
 ## Toolchain
-- Rust **1.97.0**, pinned in `rust-toolchain.toml` and in CI (`dtolnay/rust-toolchain`). Edition 2021.
+- Rust **1.97.0**, pinned in `rust-toolchain.toml`; CI installs it with `rustup toolchain install`. Edition 2021.
 - In the cloud VM `static.rust-lang.org` is blocked, so `rustup` cannot install toolchains, targets or `rust-src`. The installed `stable` is 1.97.0: run cargo with `RUSTUP_TOOLCHAIN=stable`. The Windows std is built from source with `-Zbuild-std`; if `rust-src` is missing, sparse-clone `library/` of rust-lang/rust at the toolchain's commit (`rustc -vV`) and symlink it to `$(rustc --print sysroot)/lib/rustlib/src/rust/library`.
 - Never share one `CARGO_TARGET_DIR` between different copies of this repo: Cargo names workspace crates by their workspace-relative path, so a build can silently reuse another copy's artifacts. If you must share, run `find crates -name '*.rs' -exec touch {} +` before every cargo command.
 - Linux build deps: `libasound2-dev` + `pkg-config` (cpal/ALSA), `gcc-mingw-w64-x86-64` (windows-gnu builds), `mesa-vulkan-drivers` (lavapipe, for offscreen HUD snapshots), `wine64` (smoke tests).
@@ -23,24 +23,26 @@ Coding agents read this file before every change. Add anything they should alway
 
 ## Workspace layout
 - `kratos-core`: `config` (all `[sections]` incl. `[hud]`, `[orb]`, validation, `Secrets` + `with_credential_store`, `user_data_dir()` = `%APPDATA%\Kratos`), `safety` (`SafetyGate`), `events` (`EventBus`, `KratosEvent` incl. `Stats`/`Lock`, `LiveLevels` with 48-band spectra), `types`.
-- `kratos-memory`: Cerebro schema v3 (tags, importance, pins, content hash), hybrid recall (FTS5 BM25 + word/char-trigram embeddings + recency + importance), near-duplicate merge, export/import, turns, reminders, key/value, `prune`.
-- `kratos-actions`: `registry` (53 capabilities), `engine/` (dispatch for all 53 ids), `engine/uia.rs` = `desktop_control` ops `ui_snapshot`/`ui_act`, `uia` (pure UI Automation logic: compaction, fuzzy names, destructive labels, app maps, verifier; the Windows half is `kratos-app/src/platform/windows/uia.rs`), `agent` (tools: `capability`, `desktop_action`, `app_action`, `app_list_actions`, `skill`, `ui_snapshot`, `ui_act`), `brain` (`FallbackBrain`), `intent`, `timeparse`, `apps`, `prometheus` (wasmi plugins), `telemetry`, `files`, `network`, `host`.
+- `kratos-memory`: Cerebro (one SQLite file, version `SCHEMA_VERSION` in `schema.rs`; tags, importance, pins, content hash), hybrid recall (FTS5 BM25 + word/char-trigram embeddings + recency + importance), near-duplicate merge, export/import, turns, reminders, key/value, `prune`.
+- `kratos-actions`: `registry` (53 capabilities), `engine/` (dispatch for all 53 ids), `engine/uia.rs` = `desktop_control` ops `ui_snapshot`/`ui_act`, `uia` (pure UI Automation logic: compaction, fuzzy names, destructive labels, app maps, verifier; the Windows half is `kratos-app/src/platform/windows/uia.rs`), `agent` (the tools a model sees, listed under "Agent tools" below), `brain` (`FallbackBrain`), `intent`, `timeparse`, `apps`, `prometheus` (wasmi plugins), `telemetry`, `files`, `network`, `host`.
 - `kratos-voice`: `dsp`, `audio` (cpal capture, `StreamingPlayer` with soft limiter), `spectrum` (in-crate FFT → 48 bands), `realtime` (Gemini Live incl. tool calls and typed text), `speech`, `engine` (`VoiceEngine` + `VoiceHost`), `speaker` (voice lock: MFCC + GMM speaker verification, `SpeakerGate`/`VoiceLockGate`), `enroll` (enrollment recorder/session), `uplink_lock` (per-route voice lock glue used by `engine`).
 - `kratos-connectors`: MCP *client* (stdio with a kill-on-close Job Object; Streamable HTTP + SSE; OAuth 2.1 PKCE loopback, RFC 9728/8414 discovery, RFC 7591 registration), `Hub` (tool registry `<server>__<tool>`, write classification, untrusted wrapping, rate limit), native `google` (Gmail/Calendar/Drive), `github`, `spotify`, `catalog`. The engine's `connectors` capability and `Agent::all_tools` expose it; tokens live only in the DPAPI vault (`Kratos:connector:<name>`).
 - `kratos-mcp`: stdio JSON-RPC server (tools, resources, prompts, completion, logging), `DesktopBridge` trait (new methods need default bodies).
+- `kratos-phone`: PC side of the phone link: pairing, encryption, WebSocket server. `examples/link_server.rs` is what the phone tests talk to.
 - `kratos-console`: the `kratos.com` launcher (forwards args/stdio to `kratos.exe`, returns its exit code).
 - `kratos-app`: `main`, `cli`, `commands`, `runtime`, `live` (real data for `kratos snapshot`), `link` (HUD/runtime contract), `bridge`, `doctor`, `bench`, `logging`, `crash`, `hud/` (`frame.rs` = Rust↔WGSL uniform contract; `core.rs` arc core, `fx.rs` bloom/glass/wing compositor, `orb/` particle orb + overlay window + glass panel, `cursor.rs`, `detail.rs` micro-instruments, `ui.rs`/`state.rs`/`input.rs`/`gpu.rs`, `text.rs` with embedded OFL fonts), `platform/` (facade + Windows backend), `build.rs`.
+- `mobile/`: the Android (Kotlin) and iPhone (Swift) apps. `mobile/protocol/PROTOCOL.md` and `vectors.json` define the link; the tests of `kratos-phone` and of both apps read the same vectors.
 
 ## Contracts that tests or scripts depend on
 - **App pack:** every `apppack/*.toml` entry must pass `apppack::tests::every_embedded_pack_file_parses_and_validates_cleanly` (≥150 apps, ≥1500 actions). Never invent shortcuts or URIs; pack shortcuts only go to a verified foreground window (`apppack/exec.rs`). WhatsApp stays out of the pack.
 - **Preview sync:** `registry::preview_js()` must appear verbatim in `preview/app.js` (test `preview_registry_is_in_sync`). Regenerate with `kratos capabilities --preview-js`.
 - **doctor/bench JSON** (used by scripts and CI): `doctor --json` → `.ok`, `.config_path`, `.config_exists`, `.checks[].{level,label,detail}` (`Ok`/`Warn`/`Fail`); `bench --json` → `.memory.{entries,search.p50_ms,search.p95_ms,remember_total_ms,embed_us_per_call}`, `.telemetry.p50_ms`. Add fields freely; never rename these.
 - **CI smoke tests:** `kratos --version`, `kratos capabilities --json` = exactly 53 entries.
-- **Config:** `kratos.example.toml` must parse to exactly `KratosConfig::default()`. Notable defaults: `general.theme = "orb"` (palette follows `orb.color`, default `#FF3B1F`), `orb.size = 120`, `hud.lock_on_start = true`, `hud.transparent = false` (opaque by default: transparent composition left some GPUs with a blank window).
+- **Config:** `kratos.example.toml` must parse to exactly `KratosConfig::default()`. Notable defaults: `general.theme = "orb"` (palette follows `orb.color`, default `#FF3B1F`), `orb.size = 120`, `hud.transparent = false` (opaque by default: transparent composition left some GPUs with a blank window).
 - **frame.rs:** WGSL structs mirror `CoreParams`/`FxParams` field-for-field; sizes are pinned by tests.
 
 - **UI maps:** Cerebro key/value keys `uia.map.*` are operational data (per-app UI Automation locators). They must stay on disk in every memory mode and are not user memories.
-- **Agent tools:** `agent::tools()` = `capability`, `desktop_action`, `ui_snapshot`, `ui_act` (in that order; Gemini Live gets the same list).
+- **Agent tools:** `agent::tools()` in `agent.rs` is the one list: `capability`, `desktop_action`, `app_action`, `app_list_actions`, `skill`, `ui_snapshot`, `ui_act`, `kratos_help`, `ask_user`, `self_learn`, `kratos_settings`, `draw`. Gemini Live gets the same list.
 
 ## Windows specifics
 - Type-check from Linux (zero warnings): `RUSTUP_TOOLCHAIN=stable RUSTC_BOOTSTRAP=1 cargo clippy -Zbuild-std=std,panic_abort --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings`. MSVC is verified by CI.

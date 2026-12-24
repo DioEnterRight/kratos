@@ -57,7 +57,8 @@ The toolchain is pinned in `rust-toolchain.toml`; the README lists the [requirem
 - Do not share one target directory between several checkouts. Cargo can reuse the wrong crate silently.
 - Leave release builds to CI. They use fat LTO with one codegen unit and are slow.
 - Let GitHub run the full suite: a push to `feat/**` that touches code starts **Branch check**, with formatting and clippy, three
-  test groups and `cargo-deny` in parallel. A new push cancels the older run of that branch. Documents alone do not start it.
+  test groups and `cargo-deny` in parallel. A new push cancels the older run of that branch. Of the documents only `README.md` starts it,
+  because a test compares its tables with the code.
 
 Before a push: `cargo fmt --all`. Clippy runs with `-D warnings`.
 
@@ -74,6 +75,10 @@ data. Render galleries are ignored tests, because they need a GPU or a software 
 4. `installer` builds `kratos-setup.exe` and tests install, upgrade while running, and uninstall.
 5. `release`, for tags only, writes `SHA256SUMS`, attests the build and publishes through `scripts/publish-release.sh`.
 
+The same tag starts **mobile-android** and **mobile-ios** (`mobile-android.yml`, `mobile-ios.yml`). They test the phone apps and
+attach an APK and an unsigned IPA to the same release; see [mobile/RELEASE.md](../mobile/RELEASE.md). The release stays a prerelease
+until the Windows files are on it.
+
 To release:
 
 1. Set the version in `Cargo.toml` under `[workspace.package]` and update `Cargo.lock`.
@@ -87,7 +92,7 @@ The publish and attestation steps run only for tags, so the first tag is their f
 ## Test machines
 
 There is no private test lab. The checks run on GitHub's hosted runners: `windows-2025` for builds, tests and the installer,
-`ubuntu-latest` for notes, supply chain and publishing.
+`ubuntu-latest` for notes, supply chain, publishing and the Android app with its emulator, `macos-15` for the iPhone app.
 
 Those runners have no graphics card, microphone, speakers, camera, Wi-Fi or API keys. CI therefore does not prove:
 
@@ -102,16 +107,16 @@ Test those by hand on a Windows 11 PC before a release. Start with `kratos docto
 ## Known limits
 
 - **Not code-signed.** SmartScreen warns on first start.
-- **Phone apps are not in this tree.** `mobile/` holds the protocol only. The PC side works and is off by default, but pairing has no
-  HUD screen yet.
-- **Closing for an upgrade.** The installer asks a running KRATOS to quit with a window message that the app does not answer yet, so
-  it falls back to ending the process.
-- **Drawn but not connected.** The HUD can draw task satellites, a flight plan and a solid or dashed cursor ring, but nothing feeds
-  them yet. It also has a calm and a full detail level, and no setting switches them.
+- **Phone link.** Off by default; pairing is in Settings, Phone. The iPhone app is not signed, so each user signs it with their own
+  Apple ID (`mobile/ios/INSTALL.md`).
+- **Closing for an upgrade.** The installer asks the HUD to quit (`KRATOS.Quit`) and waits 5 seconds. What does not answer, such as an
+  MCP server or a HUD that hangs, is ended.
+- **Drawn but not connected.** The HUD can draw a flight plan and a solid or dashed cursor ring, but nothing feeds them yet.
 - **Default audio device.** Windows has no public call to change it; KRATOS opens the Settings page instead.
 - **Apps without accessibility data** (many games, some canvas apps) can only be driven from pixels, which is less certain.
 - **Wake word and voice lock** use classic matching. A similar voice can pass, and a recording of your voice is not detected.
-- **Automatic weather location** uses an IP lookup, with a plain-HTTP service as fallback. Setting `[weather] place` avoids it.
+- **Automatic weather location** (`[weather] place = "auto"`) uses one HTTPS lookup at ipwho.is. By default no place is set and
+  KRATOS asks for a city.
 - **`chrono`** carries an "unmaintained" notice, which `deny.toml` ignores for now. A replacement is planned.
 - **Pinned crates:** `sysinfo` and `windows` 0.61. The reasons are in [AGENTS.md](../AGENTS.md).
 
