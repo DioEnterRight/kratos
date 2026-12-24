@@ -19,7 +19,7 @@
 
 use crate::platform;
 use crate::runtime::KratosRuntime;
-use kratos_actions::routines::hub::SweepReadings;
+use kratos_actions::routines::hub::{DirectiveReply, SweepReadings};
 use kratos_actions::routines::{Fire, SystemEvent};
 use kratos_actions::sentinel::{self, Alert, DiskReading};
 use kratos_actions::{Brain, CapabilityEngine, Source};
@@ -30,21 +30,32 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Started at sign-in when the machine has been up for less than this.
+/// A start without `--startup` counts as the sign-in when Windows booted less than this ago.
 const LOGIN_WINDOW_SECS: u64 = 600;
+/// Unix time of the last sign-in event.
+const LOGIN_KEY: &str = "proactive:login_at";
+
+/// Is this start the owner's sign-in? `--startup` says so (Windows runs it once
+/// per sign-in; uptime does not, because Fast Startup keeps it running through
+/// a shutdown). Otherwise a start soon after a boot that had no sign-in yet.
+fn is_sign_in(startup_launch: bool, uptime_secs: u64, now: i64, last: Option<i64>) -> bool {
+    startup_launch || (uptime_secs < LOGIN_WINDOW_SECS && last.is_none_or(|t| t < now - uptime_secs as i64))
+}
 
 /// Install the agent behind routine directive steps (weak: no cycles).
 pub fn install_directive_runner(rt: &Arc<KratosRuntime>) {
     let weak = Arc::downgrade(rt);
+    rt.engine.proactive.set_background(&rt.engine);
     rt.engine.proactive.set_directive_runner(Some(Arc::new(move |text: &str| {
-        let Some(rt) = weak.upgrade() else { return "KRATOS is shutting down".to_string() };
+        let Some(rt) = weak.upgrade() else { return DirectiveReply::failed("KRATOS is shutting down") };
         let reply = rt.agent.handle(text, Source::Routine);
         let line = reply.text.trim().to_string();
         if !line.is_empty() {
             let key = format!("routine-reply:{}", kratos_actions::truncate(&line, 80));
             rt.engine.proactive.alert(&rt.engine, Alert::new(AlertKind::Routine, key, line.clone()), true);
         }
-        line
+        let pending = reply.pending.is_some();
+        DirectiveReply { ok: !pending && !reply.failed && !reply.halted, pending, text: line }
     })));
 }
 
@@ -67,10 +78,10 @@ pub fn run_plans(rt: Arc<KratosRuntime>) {
     }
 }
 
-fn run_fire(engine: &Arc<CapabilityEngine>, fire: Fire) {
+fn run_fire(engine: &Arc<CapabilityEngine>, fire: Fire, step: usize) {
     let engine = engine.clone();
     let spawned = std::thread::Builder::new().name("kratos-routine".into()).spawn(move || {
-        let report = engine.proactive.execute(&engine, &fire);
+        let report = engine.proactive.execute_unattended(&engine, &fire, step);
         tracing::info!(routine = report.routine_id, ok = report.ok, "routine ran: {}", report.detail);
     });
     if let Err(e) = spawned {
@@ -210,7 +221,7 @@ pub fn settings_command(rt: &Arc<KratosRuntime>, cmd: RoutinesCommand) {
         },
         RoutinesCommand::Run(id) => {
             let out = rt.engine.invoke("macro_protocol", &serde_json::json!({"op": "routine_run", "id": id.to_string()}));
-            (out.summary, out.ok)
+            (out.summary, out.ok || out.needs_confirmation)
         }
         RoutinesCommand::Delete(id) => {
             let out = rt.engine.invoke("macro_protocol", &serde_json::json!({"op": "routine_delete", "id": id.to_string()}));
@@ -256,7 +267,10 @@ pub fn run(rt: Arc<KratosRuntime>) {
     install_directive_runner(&rt);
     // from here on this loop releases held notices at natural breaks
     engine.sense.set_gating(true);
-    if engine.snapshot().uptime_secs < LOGIN_WINDOW_SECS {
+    let now = kratos_core::unix_secs();
+    let last = rt.memory.kv_get(LOGIN_KEY).ok().flatten().and_then(|v| v.as_i64());
+    if is_sign_in(engine.proactive.take_sign_in(), engine.snapshot().uptime_secs, now, last) {
+        let _ = rt.memory.kv_set(LOGIN_KEY, &serde_json::json!(now));
         let _ = tx.send(SystemEvent::Startup);
     }
     let mut folders: Vec<String> = Vec::new();
@@ -277,8 +291,15 @@ pub fn run(rt: Arc<KratosRuntime>) {
                 engine.sense.observe_event(&event);
                 engine.sense.observe_presence(&engine, &event);
                 engine.proactive.observe_event(&engine, &event);
+                if matches!(event, SystemEvent::Returned { .. } | SystemEvent::Unlock) {
+                    // the owner is back: ask again what nobody answered
+                    engine.plans.owner_back();
+                    for (fire, step) in engine.proactive.take_unanswered(&engine) {
+                        run_fire(&engine, fire, step);
+                    }
+                }
                 for fire in engine.proactive.fires_for(&event) {
-                    run_fire(&engine, fire);
+                    run_fire(&engine, fire, 0);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -291,7 +312,7 @@ pub fn run(rt: Arc<KratosRuntime>) {
         let now = Instant::now();
         if clock.due(now) {
             for fire in engine.proactive.due() {
-                run_fire(&engine, fire);
+                run_fire(&engine, fire, 0);
             }
         }
         if procs.due(now) && engine.proactive.wants_process_table() {
@@ -339,4 +360,20 @@ pub fn run(rt: Arc<KratosRuntime>) {
         }
     }
     engine.sense.set_gating(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_is_the_startup_launch_or_the_first_start_after_a_boot() {
+        let now = 1_000_000;
+        // Fast Startup: the clock of the last real boot runs on for days
+        assert!(is_sign_in(true, 95_000, now, Some(now - 86_400)));
+        assert!(!is_sign_in(false, 95_000, now, None));
+        // a manual start right after a restart counts, a second one does not
+        assert!(is_sign_in(false, 120, now, Some(now - 86_400)));
+        assert!(!is_sign_in(false, 300, now, Some(now - 180)));
+    }
 }

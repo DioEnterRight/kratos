@@ -25,7 +25,7 @@ use crate::link::HudInfo;
 use crate::platform::NativeHooks;
 use crate::runtime::{count_plugins, host_label, with_vault, VOICE_DISABLED};
 use chrono::Timelike;
-use kratos_actions::timeparse::describe_due;
+use kratos_actions::timeparse::reminders_line;
 use kratos_actions::{build_brain, CapabilityEngine, EngineContext, PlatformHooks, CAPABILITIES};
 use kratos_core::{
     ActiveContext, EventBus, FeedEntry, FeedKind, KratosConfig, KratosEvent, LiveStats, SafetyGate, Secrets, Speaker, SystemSnapshot,
@@ -376,15 +376,7 @@ fn compact_briefing(
     if let Some(list) = reminders {
         let now_unix = now.timestamp();
         let soon: Vec<&Reminder> = list.iter().filter(|r| r.due_at <= now_unix + REMINDER_HORIZON_SECS).collect();
-        if let Some(next) = soon.first() {
-            parts.push(format!(
-                "{} reminder{} ahead; next: {} {}.",
-                soon.len(),
-                if soon.len() == 1 { "" } else { "s" },
-                next.text.trim_end_matches('.'),
-                describe_due(next.due_at, now_unix)
-            ));
-        }
+        parts.extend(reminders_line(&soon, now_unix));
     }
     parts.push("Standing by.".to_string());
     parts.join(" ")

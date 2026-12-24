@@ -243,6 +243,16 @@ impl Step {
         matches!(self.action, StepAction::WatchUntil(_))
     }
 
+    /// [`Self::describe`] with nothing shortened (the confirmation card).
+    pub fn describe_full(&self) -> String {
+        match &self.action {
+            StepAction::Capability { id, args } => crate::routines::describe_call(id, args),
+            StepAction::Directive { text } => format!("ask the agent: {text}"),
+            StepAction::Say { text } => format!("say \"{text}\""),
+            StepAction::WatchUntil(_) => self.describe(),
+        }
+    }
+
     pub fn describe(&self) -> String {
         match &self.action {
             StepAction::Capability { id, args } => {

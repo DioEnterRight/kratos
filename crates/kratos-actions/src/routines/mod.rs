@@ -310,6 +310,24 @@ impl Step {
     }
 }
 
+/// One capability call with every argument, for a card that must not hide any.
+pub(crate) fn describe_call(id: &str, args: &Value) -> String {
+    match args {
+        Value::Null => id.to_string(),
+        Value::Object(m) if m.is_empty() => id.to_string(),
+        Value::Object(m) => format!("{id} {{{}}}", m.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ")),
+        other => format!("{id} {other}"),
+    }
+}
+
+/// Refuse a card that could not show all of `summary`.
+pub(crate) fn fits_card(what: &str, summary: &str) -> Result<(), String> {
+    if summary.chars().count() > crate::apppack::skills::CARD_LIMIT {
+        return Err(format!("that {what} is too long to show in full on a confirmation card; make it shorter or split it"));
+    }
+    Ok(())
+}
+
 impl Routine {
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
@@ -354,6 +372,22 @@ impl Routine {
     /// "daily 09:00 → open_app open github; \"read my calendar\"".
     pub fn describe(&self) -> String {
         format!("{} → {}", self.trigger.describe(), self.steps.iter().map(Step::describe).collect::<Vec<_>>().join("; "))
+    }
+
+    /// [`Self::describe`] with every argument of every step (the confirmation card).
+    pub fn describe_full(&self) -> String {
+        let step = |s: &Step| match s {
+            Step::Capability { id, args } => describe_call(id, args),
+            other => other.describe(),
+        };
+        format!("{} → {}", self.trigger.describe(), self.steps.iter().map(step).collect::<Vec<_>>().join("; "))
+    }
+
+    /// Fingerprint of the steps: a confirmed step runs only while they are unchanged.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let steps = serde_json::to_string(&self.steps).unwrap_or_default();
+        Sha256::digest(steps.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
     }
 
     pub fn to_spec(&self) -> Value {
@@ -442,6 +476,9 @@ pub struct Scheduler {
     network: Option<(bool, Option<String>)>,
     /// Idle routines that already fired during the current idle stretch.
     idle_fired: Vec<i64>,
+    /// When each routine was made (unix seconds): the start of its schedule
+    /// until it has run once.
+    pub created: HashMap<i64, i64>,
     pub skipped: Vec<(i64, Skip)>,
 }
 
@@ -457,6 +494,7 @@ impl Scheduler {
             battery: None,
             network: None,
             idle_fired: Vec::new(),
+            created: HashMap::new(),
             skipped: Vec::new(),
         }
     }
@@ -559,7 +597,9 @@ impl Scheduler {
                 None => {
                     // First sight: resume from the last run so a fire missed
                     // while KRATOS was closed can still run within the grace.
-                    let from = last.unwrap_or(now_utc);
+                    let made = self.created.get(&id).filter(|_| !self.last_fire.contains_key(&id));
+                    let made = made.and_then(|t| chrono::DateTime::<chrono::Utc>::from_timestamp(*t, 0));
+                    let from = last.or(made).unwrap_or(now_utc);
                     match schedule.next_after(tz, from, last) {
                         Some(n) => {
                             self.next.insert(id, n);
@@ -573,15 +613,21 @@ impl Scheduler {
                 continue;
             }
             let late = (now_utc - next).to_std().unwrap_or_default();
+            if late <= self.limits.missed_grace {
+                match self.admit(id, None, None, now) {
+                    Some(fire) => due.push(fire),
+                    // Too many runs this minute: still due at the next tick.
+                    None if self.skipped.last() == Some(&(id, Skip::Budget)) => {
+                        self.skipped.pop();
+                        continue;
+                    }
+                    None => {}
+                }
+            }
             if let Some(n) = schedule.next_after(tz, now_utc, Some(now_utc)) {
                 self.next.insert(id, n);
             } else {
                 self.next.remove(&id);
-            }
-            if late <= self.limits.missed_grace {
-                if let Some(fire) = self.admit(id, None, None, now) {
-                    due.push(fire);
-                }
             }
         }
         due
@@ -773,6 +819,25 @@ mod tests {
         let fires = s.on_event(&SystemEvent::Unlock, Instant::now());
         assert_eq!(fires.len(), 6);
         assert_eq!(s.skipped.iter().filter(|(_, k)| *k == Skip::Budget).count(), 4);
+    }
+
+    #[test]
+    fn a_full_minute_delays_a_scheduled_run_and_a_first_run_is_caught_up() {
+        use chrono::TimeZone;
+        let day = || Trigger::Schedule { schedule: Schedule::Day { at: "09:00".into() } };
+        let mut s = sched((1..=8).map(|i| routine(i, day())).collect());
+        let nine = chrono::Utc.with_ymd_and_hms(2026, 12, 24, 9, 0, 0).unwrap();
+        let t0 = Instant::now();
+        assert!(s.tick(&chrono::Utc, nine - chrono::Duration::minutes(1), t0).is_empty());
+        assert_eq!(s.tick(&chrono::Utc, nine, t0).len(), 6);
+        assert!(s.tick(&chrono::Utc, nine + chrono::Duration::seconds(15), t0 + Duration::from_secs(15)).is_empty());
+        let rest = s.tick(&chrono::Utc, nine + chrono::Duration::seconds(75), t0 + Duration::from_secs(75));
+        assert_eq!(rest.len(), 2, "the runs over the budget happen a minute later");
+        // made last night, KRATOS started five minutes late: inside the grace
+        let mut s = sched(vec![routine(1, day())]);
+        s.created.insert(1, (nine - chrono::Duration::hours(11)).timestamp());
+        assert_eq!(s.tick(&chrono::Utc, nine + chrono::Duration::minutes(5), t0).len(), 1);
+        assert!(s.tick(&chrono::Utc, nine + chrono::Duration::minutes(6), t0 + Duration::from_secs(60)).is_empty(), "once");
     }
 
     #[test]

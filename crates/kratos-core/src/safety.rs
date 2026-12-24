@@ -56,6 +56,8 @@ struct Inner {
     mode: SafetyMode,
     pending: Option<PendingConfirmation>,
     last_esc: Option<Instant>,
+    /// Ids of the last cards that were turned down (not expired or replaced).
+    declined: std::collections::VecDeque<String>,
 }
 
 pub struct SafetyGate {
@@ -93,7 +95,7 @@ impl Default for SafetyGate {
 impl SafetyGate {
     pub fn new(deadband_px: f32, double_esc_window: Duration, confirm_ttl: Duration) -> Self {
         Self {
-            inner: Mutex::new(Inner { mode: SafetyMode::Idle, pending: None, last_esc: None }),
+            inner: Mutex::new(Inner { mode: SafetyMode::Idle, pending: None, last_esc: None, declined: Default::default() }),
             deadband_px,
             double_esc_window,
             confirm_ttl,
@@ -365,12 +367,22 @@ impl SafetyGate {
             _ => false,
         };
         if matches || id.is_none() {
-            g.pending = None;
+            if let Some(p) = g.pending.take() {
+                if g.declined.len() == 16 {
+                    g.declined.pop_front();
+                }
+                g.declined.push_back(p.id);
+            }
             if g.mode == SafetyMode::AwaitingConfirmation {
                 g.mode = SafetyMode::Idle;
             }
         }
         matches
+    }
+
+    /// True when card `id` was turned down here, rather than expired or replaced.
+    pub fn declined(&self, id: &str) -> bool {
+        self.inner.lock().is_ok_and(|g| g.declined.iter().any(|d| d == id))
     }
 
     /// Expire a stale confirmation prompt if its TTL elapsed.

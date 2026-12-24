@@ -14,6 +14,7 @@
 use super::schedule::Schedule;
 use super::{Routine, Step, Trigger};
 use crate::intent::{self, Intent, IntentContext};
+use crate::timeparse::{day_part, usual, DayPart};
 use chrono::NaiveTime;
 use serde_json::json;
 
@@ -196,25 +197,6 @@ fn find_trigger(tokens: &[String]) -> Option<(Trigger, usize, usize)> {
     None
 }
 
-/// Part of day that shifts a bare hour ("every evening at 7" → 19:00).
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum DayPart {
-    Morning,
-    Afternoon,
-    Evening,
-    Night,
-}
-
-fn day_part(w: &str) -> Option<DayPart> {
-    Some(match w {
-        "morning" | "mornings" | "subah" => DayPart::Morning,
-        "afternoon" | "afternoons" | "dopahar" => DayPart::Afternoon,
-        "evening" | "evenings" | "shaam" | "sham" => DayPart::Evening,
-        "night" | "nights" | "raat" | "tonight" => DayPart::Night,
-        _ => return None,
-    })
-}
-
 fn default_time(part: Option<DayPart>) -> NaiveTime {
     let h = match part {
         Some(DayPart::Morning) | None => 9,
@@ -225,22 +207,18 @@ fn default_time(part: Option<DayPart>) -> NaiveTime {
     NaiveTime::from_hms_opt(h, 0, 0).unwrap_or_default()
 }
 
-pub(crate) fn shift(time: NaiveTime, part: Option<DayPart>, had_meridiem: bool) -> NaiveTime {
-    use chrono::Timelike;
-    let h = time.hour();
-    if had_meridiem || h >= 12 {
-        return time;
-    }
-    let h = match part {
-        Some(DayPart::Afternoon | DayPart::Evening) if h < 12 => h + 12,
-        Some(DayPart::Night) if (5..12).contains(&h) => h + 12,
-        _ => h,
+/// A part of day at `j` ("subah", "in the evening", "at night") and the index after it.
+fn part_at(tokens: &[String], j: usize) -> Option<(DayPart, usize)> {
+    let skip = match (get(tokens, j), get(tokens, j + 1)) {
+        ("in", "the") => 2,
+        ("at", "night") => 1,
+        _ => 0,
     };
-    time.with_hour(h).unwrap_or(time)
+    day_part(get(tokens, j + skip)).map(|p| (p, j + skip + 1))
 }
 
 /// A clock time at `i` ("9", "9am", "9 am", "9:30", "21:30", "9 baje", "noon").
-/// Returns the time, whether it carried am/pm, and the index after it.
+/// Returns the time, whether it says its half of the day, and the index after it.
 fn clock_at(tokens: &[String], i: usize) -> Option<(NaiveTime, bool, usize)> {
     let w = get(tokens, i).replace('.', ":");
     if w.is_empty() {
@@ -256,12 +234,12 @@ fn clock_at(tokens: &[String], i: usize) -> Option<(NaiveTime, bool, usize)> {
         return None;
     }
     let t = crate::timeparse::parse_clock(&w)?;
-    let meridiem = w.ends_with("am") || w.ends_with("pm") || matches!(w.as_str(), "noon" | "midnight" | "midday");
+    let explicit = crate::timeparse::says_half(&w);
     let mut end = i + 1;
     if matches!(get(tokens, end), "baje" | "o'clock" | "oclock" | "bajey") {
         end += 1;
     }
-    Some((t, meridiem, end))
+    Some((t, explicit, end))
 }
 
 fn hhmm(t: NaiveTime) -> String {
@@ -374,32 +352,22 @@ fn schedule_at(tokens: &[String], i: usize) -> Option<(Trigger, usize)> {
         _ => return None,
     }
     // Optional part of day after the period ("every day in the morning", "roz subah").
-    if get(tokens, j) == "in" && get(tokens, j + 1) == "the" && day_part(get(tokens, j + 2)).is_some() {
-        part = day_part(get(tokens, j + 2));
-        j += 3;
-    } else if let Some(p) = day_part(get(tokens, j)) {
+    if let Some((p, end)) = part_at(tokens, j) {
         part = Some(p);
-        j += 1;
-    }
-    let mut time = None;
-    if matches!(get(tokens, j), "at" | "around" | "by") {
-        if let Some((t, meridiem, end)) = clock_at(tokens, j + 1) {
-            time = Some(shift(t, part, meridiem));
-            j = end;
-        }
-    } else if let Some((t, meridiem, end)) = clock_at(tokens, j) {
-        time = Some(shift(t, part, meridiem));
         j = end;
     }
-    // Hindi order: "roz 9 baje subah".
-    if let Some(p) = day_part(get(tokens, j)) {
-        if let Some(t) = time {
-            time = Some(shift(t, Some(p), false));
-        }
-        part = Some(p);
-        j += 1;
+    let mut clock = None;
+    let lead = usize::from(matches!(get(tokens, j), "at" | "around" | "by"));
+    if let Some((t, explicit, end)) = clock_at(tokens, j + lead) {
+        clock = Some((t, explicit));
+        j = end;
     }
-    let at = hhmm(time.unwrap_or_else(|| default_time(part)));
+    // The part can follow the time: "roz 9 baje subah", "every day at 5 in the evening".
+    if let Some((p, end)) = part_at(tokens, j) {
+        part = Some(p);
+        j = end;
+    }
+    let at = hhmm(clock.map(|(t, explicit)| usual(t, part, explicit)).unwrap_or_else(|| default_time(part)));
     let schedule = match days {
         Some(days) if !days.is_empty() => Schedule::Week { days, at },
         _ => Schedule::Day { at },
@@ -409,16 +377,18 @@ fn schedule_at(tokens: &[String], i: usize) -> Option<(Trigger, usize)> {
 
 /// "at 9 every day …", "at 7 pm on weekdays …".
 fn time_first(tokens: &[String], i: usize) -> Option<(Trigger, usize)> {
-    let (t, meridiem, end) = clock_at(tokens, i + 1)?;
+    let (t, explicit, end) = clock_at(tokens, i + 1)?;
     let mut j = end;
     let mut part = None;
-    if let Some(p) = day_part(get(tokens, j)) {
+    if let Some((p, end)) = part_at(tokens, j) {
         part = Some(p);
-        j += 1;
+        j = end;
     }
     let (trigger, after) = schedule_at(tokens, j)?;
     let Trigger::Schedule { schedule } = trigger else { return None };
-    let at = hhmm(shift(t, part, meridiem));
+    // "at 7 every evening" names the part inside the period
+    let part = part.or_else(|| (j..after).find_map(|k| day_part(get(tokens, k))));
+    let at = hhmm(usual(t, part, explicit));
     let schedule = match schedule {
         Schedule::Day { .. } => Schedule::Day { at },
         Schedule::Week { days, .. } => Schedule::Week { days, at },
@@ -970,6 +940,17 @@ mod tests {
         assert_eq!(sched(&p("remind me every day at 9 to drink water")), Schedule::Day { at: "09:00".into() });
         assert_eq!(p("remind me every day at 9 to drink water").steps, vec![Step::Say { text: "Reminder: drink water.".into() }]);
         assert_eq!(sched(&p("every night open spotify")), Schedule::Day { at: "22:00".into() });
+    }
+
+    #[test]
+    fn a_bare_hour_is_not_set_in_the_small_hours() {
+        let day = |at: &str| Schedule::Day { at: at.into() };
+        assert_eq!(sched(&p("every day at 5 remind me to stretch")), day("17:00"));
+        assert_eq!(sched(&p("every day at 5 in the morning open spotify")), day("05:00"));
+        assert_eq!(sched(&p("every day at 05:00 open spotify")), day("05:00"));
+        assert_eq!(sched(&p("roz 5 baje subah github kholo")), day("05:00"));
+        assert_eq!(sched(&p("at 7 every evening play lofi")), day("19:00"));
+        assert_eq!(sched(&p("every day at 8 open github")), day("08:00"));
     }
 
     #[test]

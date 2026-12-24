@@ -809,6 +809,7 @@ Do what is left of the request. If nothing is left, stay silent.)"
                 actions: Vec::new(),
                 pending: self.gate.pending_view(),
                 halted: false,
+                failed: false,
                 elapsed_ms: 0.0,
             };
         }
