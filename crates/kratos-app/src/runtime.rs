@@ -410,14 +410,21 @@ impl KratosRuntime {
     /// atomically and hot-reload, serialized with every other settings save.
     pub fn save_config_with(&self, edit: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), String> {
         let _serial = self.reload.lock();
-        let existing = match std::fs::read_to_string(&self.config_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot read {}: {e}", self.config_path.display())),
-        };
-        let text = edit(existing.as_deref())?;
-        write_atomically(&self.config_path, &text)?;
+        let text = kratos_core::configstore::update(&self.config_path, edit)?;
         self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?);
+        Ok(())
+    }
+
+    /// Like [`Self::save_config_with`] for a switch that is already in force:
+    /// the file and the live configuration follow, nothing is restarted.
+    pub fn save_applied_config(&self, edit: impl FnOnce(Option<&str>) -> Result<String, String>) -> Result<(), String> {
+        let _serial = self.reload.lock();
+        let text = kratos_core::configstore::update(&self.config_path, edit)?;
+        let cfg = Arc::new(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?);
+        if let Ok(mut live) = self.live_config.lock() {
+            *live = cfg.clone();
+        }
+        self.agent.set_live_config(cfg);
         Ok(())
     }
 
@@ -425,13 +432,7 @@ impl KratosRuntime {
     /// engine (enrollment finished / voice lock reset).
     pub fn set_voice_lock(&self, on: bool) -> Result<(), String> {
         let _serial = self.reload.lock();
-        let existing = match std::fs::read_to_string(&self.config_path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot read {}: {e}", self.config_path.display())),
-        };
-        let text = kratos_core::settings::set_voice_lock_in_toml(existing.as_deref(), on)?;
-        write_atomically(&self.config_path, &text)?;
+        let text = kratos_core::configstore::update(&self.config_path, |old| kratos_core::settings::set_voice_lock_in_toml(old, on))?;
         self.reload_with(KratosConfig::from_toml(&text).map_err(|e| e.to_string())?);
         Ok(())
     }
@@ -483,13 +484,7 @@ impl KratosRuntime {
                 .map_err(|e| format!("{name} not stored: {e}"))?;
         }
         let path = &self.config_path;
-        let existing = match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-        };
-        let text = apply_to_toml(existing.as_deref(), &update)?;
-        write_atomically(path, &text)?;
+        let text = kratos_core::configstore::update(path, |old| apply_to_toml(old, &update))?;
         let cfg = KratosConfig::from_toml(&text).map_err(|e| e.to_string())?;
         tracing::info!(keys = update.keys.len(), path = %path.display(), "settings saved");
         self.reload_with(cfg);
@@ -850,11 +845,6 @@ Do what is left of the request. If nothing is left, stay silent.)"
         self.start_safety_listener(true);
         self.boot(opts);
         self.phone.activate();
-    }
-
-    /// The kratos.toml this runtime was started from.
-    pub fn config_path(&self) -> PathBuf {
-        self.config_path.clone()
     }
 
     /// Sleep up to `timeout`; true once the session is shutting down.
@@ -1451,12 +1441,17 @@ Do what is left of the request. If nothing is left, stay silent.)"
     }
 }
 
-/// Read one credential from the platform vault (DPAPI on Windows).
+/// Read one credential from the platform vault (DPAPI on Windows). A stored
+/// key that cannot be decrypted is reported; it is not the same as "not set".
 pub fn vault_load(hooks: &dyn PlatformHooks, name: &str) -> Option<String> {
-    hooks
-        .system_control("secret_load", &json!({ "name": name }))
-        .ok()
-        .and_then(|v| v.get("value").and_then(Value::as_str).map(str::to_string))
+    match hooks.system_control("secret_load", &json!({ "name": name })) {
+        Ok(v) => v.get("value").and_then(Value::as_str).map(str::to_string),
+        Err(kratos_core::KratosError::Backend(why)) => {
+            tracing::warn!("`{name}` is stored but unreadable, enter it again: {why}");
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// Fill every configured secret name the environment left unset from the vault.
@@ -1481,20 +1476,6 @@ pub fn probed_voice_settings(cfg: &KratosConfig, secrets: &Secrets) -> VoiceSett
     settings.voice_lock = crate::voicelock::lock_settings(cfg);
     settings.wake = crate::wakeword::wake_settings(cfg);
     settings
-}
-
-/// Write `text` to `path` through a temporary file and a rename (the parent
-/// folder is created first), so a crash never leaves half a kratos.toml.
-pub fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    let tmp = path.with_extension("toml.saving");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("cannot replace {}: {e}", path.display())
-    })
 }
 
 fn open_memory(cfg: &KratosConfig, config_path: &Path) -> anyhow::Result<Arc<Cerebro>> {
@@ -2957,12 +2938,35 @@ mod tests {
     }
 
     #[test]
+    fn an_alert_switch_never_replaces_a_config_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _events) = runtime(dir.path());
+        let path = dir.path().join("kratos.toml");
+        // saved as ANSI by another editor while KRATOS runs
+        let ansi = b"[identity]\n# Jos\xe9\n".to_vec();
+        std::fs::write(&path, &ansi).unwrap();
+        let flip = |on| kratos_core::proactive::RoutinesCommand::Alert { kind: "battery".into(), on };
+        crate::proactive::settings_command(&rt, flip(false));
+        assert_eq!(std::fs::read(&path).unwrap(), ansi, "byte-identical");
+        std::fs::write(&path, "# mine\n[memory]\nmode = \"off\"\n").unwrap();
+        crate::proactive::settings_command(&rt, flip(false));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine") && text.contains("alert_battery = false") && text.contains("\"off\""), "{text}");
+        rt.shutdown();
+    }
+
+    #[test]
     fn voice_host_logs_live_turns_and_answers_typed_text_as_hud_input() {
         let dir = tempfile::tempdir().unwrap();
         let (rt, _, events) = runtime(dir.path());
         let host = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone());
         host.on_live_turn("  status report ", "All systems nominal.");
         host.on_live_turn("my token: hunter2-but-longer", "");
+        // off the record: neither the request nor the next exchange is written
+        rt.engine.mind.skip_next_capture();
+        host.on_live_turn("off the record", "Understood.");
+        host.on_live_turn("my salary is fifty lakh", "On it.");
+        host.on_live_turn("", "Your salary is fifty lakh.");
         let turns = rt.memory.recent_turns(5).unwrap();
         let logged: Vec<(String, String)> = turns.iter().map(|t| (t.role.clone(), t.content.clone())).collect();
         assert_eq!(logged[0], ("user".to_string(), "status report".to_string()));
@@ -3179,6 +3183,26 @@ mod tests {
         }
         assert_eq!(count_plugins(dir.path()), 2);
         assert_eq!(count_plugins(&dir.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn a_live_exchange_that_forgets_is_not_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _) = runtime(dir.path());
+        let host = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone());
+        host.on_live_turn("the Falcon merger closes in March", "I see.");
+        let asked = host.tool_call("memory_forget", &json!({ "query": "the Falcon merger" }));
+        assert_eq!(asked["needs_confirmation"], true, "{asked}");
+        // the owner holds CONFIRM while the model is still talking
+        let view = rt.engine.ctx.gate.pending_view().unwrap();
+        let ticket = rt.engine.ctx.gate.confirm_local(&view.id).unwrap();
+        assert!(rt.engine.execute_ticket_action(ticket.action()).unwrap().ok);
+        host.on_live_turn("please drop the Falcon merger in March", "On it.");
+        host.on_live_turn("", "The Falcon merger is forgotten.");
+        assert!(rt.memory.recent_turns(9).unwrap().is_empty(), "{:?}", rt.memory.recent_turns(9));
+        host.on_live_turn("status report", "All systems nominal.");
+        assert_eq!(rt.memory.recent_turns(9).unwrap().len(), 2);
+        rt.shutdown();
     }
 
     #[test]

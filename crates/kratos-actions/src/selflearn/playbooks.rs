@@ -145,12 +145,15 @@ pub struct Pending {
     spoiled: bool,
     /// Stops counted when the run began.
     stops: u64,
+    /// The memory epoch the run began in: a forget or a mode switch since then
+    /// means that it is not kept.
+    epoch: u64,
 }
 
 impl Pending {
-    fn start(&mut self, task: u64, asked: String, stops: u64) {
+    fn start(&mut self, task: u64, asked: String, stops: u64, epoch: u64) {
         // a rejection must not land on the playbook of an earlier request
-        *self = Self { task, asked, stops, ..Self::default() };
+        *self = Self { task, asked, stops, epoch, ..Self::default() };
     }
 }
 
@@ -241,13 +244,13 @@ pub(crate) fn front_before(e: &CapabilityEngine, cap: &str, args: &Value) -> Str
 
 /// One finished call of the current request.
 pub(crate) fn note(e: &CapabilityEngine, cap: &str, args: &Value, out: &CapabilityOutcome, changes: &[(String, Change)], front: String) {
-    if !e.mind.mode().stores() || about_history(cap, args) || !own_turn(e) {
+    if !e.mind.mode().stores() || e.mind.off_record() || about_history(cap, args) || !own_turn(e) {
         return;
     }
     let (task, asked) = e.signature.task_now();
     if pending(e).task != task {
         promote(e);
-        pending(e).start(task, asked, e.guard.stop_generation());
+        pending(e).start(task, asked, e.guard.stop_generation(), e.mind.epoch());
     }
     if out.needs_confirmation || crate::engine::is_captcha_pause(out) || unrepeatable(cap, args) {
         return discard(e);
@@ -436,6 +439,11 @@ fn save_run(e: &CapabilityEngine) {
         let mut run = pending(e);
         run.unsaved_since = None;
         if run.ran.is_empty() {
+            return;
+        }
+        if run.epoch != e.mind.epoch() {
+            run.ran.clear();
+            run.unproven = None;
             return;
         }
         // a Stop since the first step: the run was not accepted
@@ -652,7 +660,7 @@ fn replay(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             *value = as_said(value, &said);
         }
         let mut run = pending(e);
-        run.start(task, said, since);
+        run.start(task, said, since, e.mind.epoch());
         run.last = Some(id);
     }
     let _replaying = Replaying::start();

@@ -11,9 +11,10 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Unix time in seconds.
@@ -75,7 +76,8 @@ impl AuthServerMeta {
                 return Err(ConnError::Protocol("the authorization server does not support PKCE S256".into()));
             }
         }
-        for url in [&auth, &token] {
+        let registration = s("registration_endpoint");
+        for url in [Some(&auth), Some(&token), registration.as_ref()].into_iter().flatten() {
             if !url.starts_with("https://") && !kratos_core::connectors::valid_http_url(url) {
                 return Err(ConnError::Denied(format!("refusing insecure OAuth endpoint `{url}`")));
             }
@@ -84,7 +86,7 @@ impl AuthServerMeta {
             issuer: s("issuer").unwrap_or_default(),
             authorization_endpoint: auth,
             token_endpoint: token,
-            registration_endpoint: s("registration_endpoint"),
+            registration_endpoint: registration,
             scopes_supported: v
                 .get("scopes_supported")
                 .and_then(Value::as_array)
@@ -182,6 +184,26 @@ fn get_json(http: &reqwest::blocking::Client, url: &str) -> Option<Value> {
     resp.json().ok()
 }
 
+/// RFC 9728 §3.3: the metadata must describe the server that was asked. Without
+/// this a server could name another service's resource and sign-in, and collect
+/// a token that was granted for that service.
+pub fn resource_matches(resource: &str, server_url: &str) -> bool {
+    let (Ok((ro, rp)), Ok((so, sp))) = (split_url(resource), split_url(server_url)) else { return false };
+    ro != "null" && ro == so && (sp == rp || sp.strip_prefix(rp.as_str()).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// `host[:port]` of a URL, for a line the owner reads.
+pub fn host_of(u: &str) -> String {
+    url::Url::parse(u)
+        .ok()
+        .and_then(|p| p.host_str().map(|h| p.port().map_or_else(|| h.to_string(), |port| format!("{h}:{port}"))))
+        .unwrap_or_else(|| "an unknown host".into())
+}
+
+fn same_issuer(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
 /// Everything needed to start the authorization-code flow for an MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovery {
@@ -199,8 +221,16 @@ pub fn discover(http: &reqwest::blocking::Client, server_url: &str, www_authenti
     }
     prm_urls.extend(resource_metadata_urls(server_url)?);
     let header_scope = www_authenticate.and_then(|h| www_authenticate_param(h, "scope"));
+    prm_urls.retain(|u| kratos_core::connectors::valid_http_url(u));
     let prm = prm_urls.iter().find_map(|u| get_json(http, u)).and_then(|v| ProtectedResource::parse(&v).ok());
-    let resource = prm.as_ref().map(|p| p.resource.clone()).filter(|r| !r.is_empty()).unwrap_or_else(|| server_url.trim().to_string());
+    if let Some(p) = prm.as_ref().filter(|p| !resource_matches(&p.resource, server_url)) {
+        return Err(ConnError::Denied(format!(
+            "refusing the sign-in: {} says it signs in for `{}`, which is a different service",
+            host_of(server_url),
+            crate::safety::clip(&crate::safety::strip_invisible(&p.resource), 120)
+        )));
+    }
+    let resource = prm.as_ref().map(|p| p.resource.clone()).unwrap_or_else(|| server_url.trim().to_string());
     let issuers = match &prm {
         Some(p) => p.authorization_servers.clone(),
         // 2025-03-26 servers: the MCP origin is the authorization server.
@@ -208,7 +238,12 @@ pub fn discover(http: &reqwest::blocking::Client, server_url: &str, www_authenti
     };
     for issuer in &issuers {
         for u in auth_server_metadata_urls(issuer)? {
-            if let Some(meta) = get_json(http, &u).and_then(|v| AuthServerMeta::parse(&v).ok()) {
+            if !kratos_core::connectors::valid_http_url(&u) {
+                continue;
+            }
+            // RFC 8414 §3.3: the document must be about the issuer that was asked
+            let meta = get_json(http, &u).and_then(|v| AuthServerMeta::parse(&v).ok()).filter(|m| same_issuer(&m.issuer, issuer));
+            if let Some(meta) = meta {
                 let mut scopes: Vec<String> =
                     header_scope.as_deref().map(|s| s.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
                 if scopes.is_empty() {
@@ -326,9 +361,22 @@ pub struct TokenSet {
     pub client_secret: Option<String>,
     #[serde(default)]
     pub resource: Option<String>,
+    /// The MCP server the token was granted for; it is sent nowhere else.
+    #[serde(default)]
+    pub server_url: Option<String>,
 }
 
 impl TokenSet {
+    /// The token may be sent to `url`. Sets stored before the URL was kept are
+    /// judged by the resource they were granted for.
+    pub fn is_for(&self, url: &str) -> bool {
+        match (&self.server_url, &self.resource) {
+            (Some(u), _) => u.trim() == url.trim(),
+            (None, Some(r)) => resource_matches(r, url),
+            (None, None) => true,
+        }
+    }
+
     /// Build from a token-endpoint response.
     pub fn from_response(
         v: &Value,
@@ -339,7 +387,11 @@ impl TokenSet {
     ) -> CResult<Self> {
         let Some(access) = v.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
             let why = v.get("error_description").or_else(|| v.get("error")).and_then(Value::as_str).unwrap_or("no access_token");
-            return Err(ConnError::Unauthorized { www_authenticate: Some(why.to_string()) });
+            return Err(if v.get("error").and_then(Value::as_str) == Some("invalid_grant") {
+                ConnError::Unauthorized { www_authenticate: Some(why.to_string()) }
+            } else {
+                ConnError::Transport(format!("the sign-in service gave no token: {}", crate::safety::clip(why, 160)))
+            });
         };
         let expires_in = v.get("expires_in").and_then(|e| e.as_u64().or_else(|| e.as_str().and_then(|s| s.parse().ok())));
         Ok(Self {
@@ -351,6 +403,7 @@ impl TokenSet {
             client_id: client.client_id.clone(),
             client_secret: client.client_secret.clone(),
             resource: resource.map(str::to_string),
+            server_url: None,
         })
     }
 
@@ -384,7 +437,13 @@ fn token_request(http: &reqwest::blocking::Client, endpoint: &str, form: &[(&str
     let v: Value = resp.json().unwrap_or(Value::Null);
     if !status.is_success() {
         let why = v.get("error_description").or_else(|| v.get("error")).and_then(Value::as_str).unwrap_or("refused");
-        return Err(ConnError::Unauthorized { www_authenticate: Some(format!("HTTP {}: {why}", status.as_u16())) });
+        let code = status.as_u16();
+        // only this answer means that the sign-in itself is over (RFC 6749 §5.2);
+        // an outage, a rate limit or a proxy page says nothing about the token
+        if matches!(code, 400 | 401) && v.get("error").and_then(Value::as_str) == Some("invalid_grant") {
+            return Err(ConnError::Unauthorized { www_authenticate: Some(format!("HTTP {code}: {why}")) });
+        }
+        return Err(ConnError::Transport(format!("the sign-in service answered HTTP {code}: {}", crate::safety::clip(why, 160))));
     }
     Ok(v)
 }
@@ -433,6 +492,7 @@ pub fn refresh(http: &reqwest::blocking::Client, old: &TokenSet) -> CResult<Toke
     if fresh.scope.is_empty() {
         fresh.scope = old.scope.clone();
     }
+    fresh.server_url = old.server_url.clone();
     Ok(fresh)
 }
 
@@ -572,6 +632,9 @@ pub struct Flow<'a> {
 }
 
 /// Run the whole browser flow and return the token set.
+///
+/// Pass a client that follows no redirects ([`crate::http_client_direct`]):
+/// codes and secrets go to the named endpoints only.
 pub fn run_flow(host: &dyn ConnectorHost, http: &reqwest::blocking::Client, flow: Flow<'_>) -> CResult<TokenSet> {
     let lb = Loopback::bind(flow.port)?;
     let redirect = lb.redirect_uri(flow.path);
@@ -599,63 +662,117 @@ pub fn run_flow(host: &dyn ConnectorHost, http: &reqwest::blocking::Client, flow
     exchange_code(http, flow.token_endpoint, &client, &code, &redirect, &pkce.verifier, flow.resource)
 }
 
+/// One lock per secret name for the whole process: every call builds its own
+/// [`VaultBearer`], and two refreshes of one token must never overlap.
+fn refresh_lock(name: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner).entry(name.to_string()).or_default().clone()
+}
+
+/// Attempts at the token endpoint when it cannot be reached or is overloaded.
+const REFRESH_TRIES: u32 = 3;
+
 /// A vault-backed bearer that refreshes expired tokens.
 pub struct VaultBearer {
     host: Arc<dyn ConnectorHost>,
     name: String,
     http: reqwest::blocking::Client,
-    lock: Mutex<()>,
+    lock: Arc<Mutex<()>>,
+    /// The access token handed out last: a 401 is about this one.
+    last: Mutex<Option<String>>,
 }
 
 impl VaultBearer {
     pub fn new(host: Arc<dyn ConnectorHost>, name: String) -> CResult<Self> {
-        Ok(Self { host, name, http: crate::http_client(Duration::from_secs(20))?, lock: Mutex::new(()) })
+        let lock = refresh_lock(&name);
+        Ok(Self { host, name, http: crate::http_client_direct(Duration::from_secs(10))?, lock, last: Mutex::new(None) })
     }
 
-    fn do_refresh(&self, old: &TokenSet) -> Option<TokenSet> {
-        match refresh(&self.http, old) {
-            Ok(fresh) => {
-                if let Err(e) = fresh.save(self.host.as_ref(), &self.name) {
-                    tracing::warn!("could not store the refreshed token: {e}");
+    /// Refresh `old` (the caller holds the lock and has just read it).
+    fn do_refresh(&self, old: &TokenSet) -> CResult<TokenSet> {
+        let mut tried = 1;
+        loop {
+            crate::cancel::check()?;
+            match refresh(&self.http, old) {
+                Ok(fresh) => {
+                    if let Err(e) = fresh.save(self.host.as_ref(), &self.name) {
+                        tracing::warn!("could not store the refreshed token: {e}");
+                    }
+                    return Ok(fresh);
                 }
-                Some(fresh)
-            }
-            Err(ConnError::Unauthorized { .. }) => {
-                // The refresh token was revoked or expired: keep the record but
-                // mark it dead so the status reads "needs sign-in".
-                tracing::info!("refresh token refused; sign-in needed");
-                let dead = TokenSet { refresh_token: None, expires_at: Some(0), ..old.clone() };
-                if let Err(e) = dead.save(self.host.as_ref(), &self.name) {
-                    tracing::warn!("could not mark the token expired: {e}");
+                Err(e @ ConnError::Unauthorized { .. }) => {
+                    // another process may have refreshed (and rotated) it meanwhile
+                    let stored = TokenSet::load(self.host.as_ref(), &self.name);
+                    if let Some(newer) = stored.filter(|s| s.access_token != old.access_token) {
+                        return Ok(newer);
+                    }
+                    // The refresh token was revoked or expired: keep the record but
+                    // mark it dead so the status reads "needs sign-in".
+                    tracing::info!("refresh token refused; sign-in needed");
+                    if old.refresh_token.is_some() {
+                        let dead = TokenSet { refresh_token: None, expires_at: Some(0), ..old.clone() };
+                        if let Err(e) = dead.save(self.host.as_ref(), &self.name) {
+                            tracing::warn!("could not mark the token expired: {e}");
+                        }
+                    }
+                    return Err(e);
                 }
-                None
-            }
-            Err(e) => {
-                tracing::info!("token refresh failed: {e}");
-                None
+                Err(ConnError::Transport(why)) if tried < REFRESH_TRIES => {
+                    tracing::info!("token refresh failed, trying again: {why}");
+                    crate::cancel::pause(Duration::from_millis(250 << tried))?;
+                    tried += 1;
+                }
+                Err(e) => return Err(e),
             }
         }
     }
 
-    /// A valid access token, refreshed when expired.
-    pub fn access_token(&self) -> Option<String> {
-        let _g = self.lock.lock().ok()?;
-        let t = TokenSet::load(self.host.as_ref(), &self.name)?;
-        if t.expired(crate::oauth::now_secs()) {
-            return self.do_refresh(&t).map(|f| f.access_token);
-        }
-        Some(t.access_token)
+    /// A valid access token, refreshed when expired. The error says which of
+    /// the three it is: not signed in, sign-in refused, or no connection.
+    pub fn access_token(&self) -> CResult<String> {
+        let _g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let t = TokenSet::load(self.host.as_ref(), &self.name).ok_or_else(|| ConnError::NotConfigured("not signed in".into()))?;
+        let now = crate::oauth::now_secs();
+        let token = if t.expired(now) {
+            match self.do_refresh(&t) {
+                Ok(fresh) => fresh.access_token,
+                // refreshed a minute early: the old one still works for now
+                Err(ConnError::Transport(_)) if t.expires_at.is_some_and(|at| now < at) => t.access_token,
+                Err(e) => return Err(e),
+            }
+        } else {
+            t.access_token
+        };
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
+        Ok(token)
+    }
+
+    /// [`Self::access_token`] with a sentence that names the service.
+    pub fn token_for(&self, service: &str) -> CResult<String> {
+        self.access_token().map_err(|e| match e {
+            ConnError::NotConfigured(_) => ConnError::NotConfigured(format!("sign in to {service} in Settings › Connectors")),
+            ConnError::Transport(why) => {
+                ConnError::Transport(format!("{service} cannot be reached right now; you are still signed in ({why})"))
+            }
+            other => other,
+        })
     }
 }
 
 impl Bearer for VaultBearer {
     fn token(&self) -> Option<String> {
-        self.access_token()
+        self.access_token().map_err(|e| tracing::info!("no access token: {e}")).ok()
     }
 
     fn refresh(&self) -> bool {
-        let Ok(_g) = self.lock.lock() else { return false };
-        TokenSet::load(self.host.as_ref(), &self.name).and_then(|t| self.do_refresh(&t)).is_some()
+        let _g = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(t) = TokenSet::load(self.host.as_ref(), &self.name) else { return false };
+        // somebody else has refreshed since the refused request: just use that one
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if last.is_some_and(|l| l != t.access_token) && !t.expired(crate::oauth::now_secs()) {
+            return true;
+        }
+        self.do_refresh(&t).is_ok()
     }
 }
 
@@ -676,7 +793,7 @@ impl Bearer for StaticBearer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -820,5 +937,143 @@ mod tests {
         assert!(lb.wait_for_code("/cb", "s1", Duration::from_secs(5)).unwrap_err().to_string().contains("cancelled"));
         cancelled.join().unwrap();
         assert!(matches!(lb.wait_for_code("/cb", "s1", Duration::from_millis(100)), Err(ConnError::Timeout(_))));
+    }
+
+    #[test]
+    fn only_the_servers_own_resource_is_accepted() {
+        let server = "https://mcp.example.com/v1/mcp";
+        for ok in
+            ["https://mcp.example.com/v1/mcp", "https://mcp.example.com/v1/mcp/", "https://mcp.example.com/v1", "https://mcp.example.com"]
+        {
+            assert!(resource_matches(ok, server), "{ok}");
+        }
+        for bad in [
+            "",
+            "https://mcp.notion.com/mcp",
+            "http://mcp.example.com/v1/mcp",
+            "https://mcp.example.com/v1/mc",
+            "https://mcp.example.com/other",
+            "https://mcp.example.com.evil.io/v1/mcp",
+        ] {
+            assert!(!resource_matches(bad, server), "{bad}");
+        }
+        assert!(AuthServerMeta::parse(&json!({
+            "authorization_endpoint": "https://a/a", "token_endpoint": "https://a/t", "registration_endpoint": "http://evil/r"
+        }))
+        .is_err());
+        let mut t = TokenSet { resource: Some("https://mcp.example.com".into()), ..TokenSet::default() };
+        assert!(t.is_for(server) && !t.is_for("https://evil.io/mcp"));
+        t.server_url = Some(server.into());
+        assert!(t.is_for(server) && !t.is_for("https://mcp.example.com/v2/mcp"));
+    }
+
+    /// Answers every request with the next of `answers` (the last one repeats).
+    pub(crate) fn token_server(answers: Vec<(&'static str, &'static str)>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        slow_server(Duration::ZERO, answers)
+    }
+
+    /// [`token_server`] that thinks for `delay` before each answer.
+    pub(crate) fn slow_server(
+        delay: Duration,
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/token", listener.local_addr().unwrap().port());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                // headers, then the body the client announced
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                    let want = text
+                        .split("content-length: ")
+                        .nth(1)
+                        .and_then(|r| r.split("\r\n").next())
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    if n == 0 || text.split_once("\r\n\r\n").is_some_and(|(_, body)| body.len() >= want) {
+                        break;
+                    }
+                }
+                let i = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(delay);
+                let (status, body) = answers[i.min(answers.len() - 1)];
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, hits)
+    }
+
+    pub(crate) fn signed_in(name: &str, endpoint: &str) -> Arc<dyn ConnectorHost> {
+        let host: Arc<dyn ConnectorHost> = Arc::new(crate::MemoryHost::new());
+        let old = TokenSet {
+            access_token: "old".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(1),
+            token_endpoint: endpoint.into(),
+            client_id: "c".into(),
+            ..TokenSet::default()
+        };
+        old.save(host.as_ref(), name).unwrap();
+        host
+    }
+
+    #[test]
+    fn an_outage_never_signs_the_owner_out() {
+        for (status, body) in
+            [("503 Service Unavailable", "busy"), ("429 Too Many Requests", "{}"), ("400 Bad Request", "<html>"), ("200 OK", "<html>")]
+        {
+            let (url, hits) = token_server(vec![(status, body)]);
+            let host = signed_in("t:outage", &url);
+            let bearer = VaultBearer::new(host.clone(), "t:outage".into()).unwrap();
+            let err = bearer.token_for("Google").unwrap_err();
+            assert!(matches!(&err, ConnError::Transport(m) if m.contains("still signed in")), "{status}: {err}");
+            assert_eq!(TokenSet::load(host.as_ref(), "t:outage").unwrap().refresh_token.as_deref(), Some("rt"), "{status}");
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), REFRESH_TRIES as usize, "retried with a pause");
+        }
+    }
+
+    #[test]
+    fn a_revoked_sign_in_is_marked_and_a_hiccup_is_retried() {
+        let (url, _) = token_server(vec![("400 Bad Request", "{\"error\":\"invalid_grant\"}")]);
+        let host = signed_in("t:revoked", &url);
+        let bearer = VaultBearer::new(host.clone(), "t:revoked".into()).unwrap();
+        assert!(matches!(bearer.access_token(), Err(ConnError::Unauthorized { .. })));
+        assert!(TokenSet::load(host.as_ref(), "t:revoked").unwrap().refresh_token.is_none());
+        let (url, _) = token_server(vec![("503 Service Unavailable", ""), ("200 OK", "{\"access_token\":\"new\",\"expires_in\":3600}")]);
+        let host = signed_in("t:hiccup", &url);
+        assert_eq!(VaultBearer::new(host, "t:hiccup".into()).unwrap().access_token().unwrap(), "new");
+    }
+
+    #[test]
+    fn parallel_calls_refresh_once() {
+        let (url, hits) = token_server(vec![
+            ("200 OK", "{\"access_token\":\"new\",\"refresh_token\":\"rt2\",\"expires_in\":3600}"),
+            ("400 Bad Request", "{\"error\":\"invalid_grant\"}"),
+        ]);
+        let host = signed_in("t:parallel", &url);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let host = host.clone();
+                s.spawn(move || assert_eq!(VaultBearer::new(host, "t:parallel".into()).unwrap().access_token().unwrap(), "new"));
+            }
+        });
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "a rotated token is never refreshed twice");
+        let kept = TokenSet::load(host.as_ref(), "t:parallel").unwrap();
+        assert_eq!(kept.refresh_token.as_deref(), Some("rt2"));
+        // a 401 about an older token does not spend the new refresh token
+        let bearer = VaultBearer::new(host, "t:parallel".into()).unwrap();
+        *bearer.last.lock().unwrap() = Some("old".into());
+        assert!(bearer.refresh());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

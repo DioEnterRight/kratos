@@ -12,6 +12,8 @@ pub trait ConnectorHost: Send + Sync {
     fn remove_secret(&self, name: &str) -> CResult<()>;
     /// Open `url` in the system browser (OAuth sign-in).
     fn open_browser(&self, url: &str) -> CResult<()>;
+    /// Tell the owner something now (which site is about to ask for a sign-in).
+    fn notice(&self, _line: &str) {}
 }
 
 /// An in-process vault: used by tests and by hosts without a persistent

@@ -3,6 +3,7 @@
 //! the HUD and doctor, per-server rate limits and untrusted-result wrapping.
 
 use crate::apiconn::{self, ConnectorSpec, CustomStore};
+use crate::cancel;
 use crate::catalog::{self, CatalogKind};
 use crate::client::{McpClient, RemoteTool};
 use crate::host::ConnectorHost;
@@ -14,7 +15,7 @@ use crate::{CResult, ConnError};
 use kratos_core::connectors::{token_secret_name, ConnState, ConnectorConfig, ConnectorStatus, ConnectorsSnapshot};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,8 @@ pub trait Builtin: Send + Sync {
     /// Interactive sign-in (browser); returns a line for the user.
     fn sign_in(&self, host: &Arc<dyn ConnectorHost>) -> CResult<String>;
     fn sign_out(&self, host: &dyn ConnectorHost) -> CResult<()>;
+    /// Runs on a thread that is left behind when the owner says stop: call
+    /// [`crate::cancel::begin_write`] right before a request that changes something.
     fn call(&self, host: &Arc<dyn ConnectorHost>, tool: &str, args: &Value) -> CResult<CallOutput>;
     /// Today's agenda for the morning briefing. Only called when [`Builtin::state`]
     /// is connected; connectors without a calendar or inbox keep the default.
@@ -96,6 +99,8 @@ pub const CUSTOM_KIND: &str = "custom-api";
 
 /// Calls allowed per server per minute.
 const RATE_PER_MINUTE: usize = 30;
+/// Long results with pages left to read.
+const MAX_PAGED: usize = 8;
 /// Most connector tools offered to a model at once.
 pub const MAX_EXPOSED_TOOLS: usize = 96;
 
@@ -110,6 +115,9 @@ pub struct Hub {
     /// Built-in states were read from the vault at least once.
     refreshed: AtomicBool,
     message: Mutex<Option<(String, bool)>>,
+    /// Unread rest of long results: `(page id, source, text)`, in RAM only.
+    pages: Mutex<VecDeque<(String, String, String)>>,
+    page_ids: AtomicU64,
     /// Where custom (auto-built API) connectors live; `None` = none offered.
     custom_store: RwLock<Option<CustomStore>>,
     /// Loaded custom specs; `None` until first needed (lazy, no disk at start).
@@ -143,6 +151,8 @@ impl Hub {
             started: AtomicBool::new(false),
             refreshed: AtomicBool::new(false),
             message: Mutex::new(None),
+            pages: Mutex::new(VecDeque::new()),
+            page_ids: AtomicU64::new(0),
             custom_store: RwLock::new(None),
             custom: RwLock::new(None),
         });
@@ -306,7 +316,11 @@ impl Hub {
             return Ok(Some(Arc::new(StaticBearer { host: self.host.clone(), name: cfg.token_secret.trim().to_string() })));
         }
         let name = token_secret_name(&cfg.name);
-        if self.host.secret(&name).is_some() {
+        if let Some(t) = TokenSet::load(self.host.as_ref(), &name) {
+            if !t.is_for(&cfg.url) {
+                tracing::warn!("{}: the stored sign-in belongs to another address; not sending it", cfg.name);
+                return Ok(None);
+            }
             return Ok(Some(Arc::new(VaultBearer::new(self.host.clone(), name)?)));
         }
         Ok(None)
@@ -428,9 +442,17 @@ impl Hub {
         }
         let http = crate::http_client(Duration::from_secs(20))?;
         let found = oauth::discover(&http, &cfg.url, www.as_deref())?;
-        let tokens = oauth::run_flow(
+        // the owner should know whose page it is before saying yes on it
+        let line = format!(
+            "Signing in to {name} ({}) on {}. Close the page if that is not the service you expect.",
+            oauth::host_of(&cfg.url),
+            oauth::host_of(&found.meta.authorization_endpoint)
+        );
+        self.host.notice(&line);
+        self.set_message(line, true);
+        let mut tokens = oauth::run_flow(
             self.host.as_ref(),
-            &http,
+            &crate::http_client_direct(Duration::from_secs(20))?,
             oauth::Flow {
                 authorization_endpoint: &found.meta.authorization_endpoint,
                 token_endpoint: &found.meta.token_endpoint,
@@ -444,6 +466,7 @@ impl Hub {
                 timeout: Duration::from_secs(300),
             },
         )?;
+        tokens.server_url = Some(cfg.url.clone());
         tokens.save(self.host.as_ref(), &token_secret_name(name))?;
         let n = self.connect(name)?;
         Ok(format!("{name} connected: {n} tools."))
@@ -516,7 +539,6 @@ impl Hub {
         }
         let mut seen = std::collections::HashSet::new();
         entries.retain(|e| seen.insert(e.name.clone()));
-        entries.truncate(MAX_EXPOSED_TOOLS);
         if let Ok(mut idx) = self.index.write() {
             *idx = entries;
         }
@@ -526,7 +548,8 @@ impl Hub {
     pub fn tools(&self) -> Vec<ToolEntry> {
         self.ensure_refreshed();
         self.refresh_changed_lists();
-        self.index.read().map(|i| i.clone()).unwrap_or_default()
+        // the full index stays callable by name ([`Self::find_tool`])
+        self.index.read().map(|i| i.iter().take(MAX_EXPOSED_TOOLS).cloned().collect()).unwrap_or_default()
     }
 
     pub fn find_tool(&self, name: &str) -> Option<ToolEntry> {
@@ -580,12 +603,44 @@ impl Hub {
     /// Call an exposed tool. The caller has already applied the write
     /// confirmation; the result comes back wrapped as untrusted data.
     pub fn call(&self, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> CResult<CallOutput> {
+        self.call_whole(name, args, cancel).map(|out| self.paged(out))
+    }
+
+    /// Keep what did not fit into `out` and say how to read on.
+    fn paged(&self, mut out: CallOutput) -> CallOutput {
+        let Some(data) = out.data.as_object_mut() else { return out };
+        let Some(Value::String(rest)) = data.remove("rest") else { return out };
+        let id = format!("p{}", self.page_ids.fetch_add(1, Ordering::SeqCst) + 1);
+        data.insert("more".into(), json!(true));
+        data.insert("chars_left".into(), json!(rest.chars().count()));
+        data.insert("next".into(), json!(format!("connectors {{op: \"more\", page: \"{id}\"}}")));
+        let source = data.get("source").and_then(Value::as_str).unwrap_or("connector").to_string();
+        if let Ok(mut pages) = self.pages.lock() {
+            pages.push_back((id, source, rest));
+            while pages.len() > MAX_PAGED {
+                pages.pop_front();
+            }
+        }
+        out
+    }
+
+    /// The next page of a long result (`data.next` names it).
+    pub fn next_page(&self, id: &str) -> CResult<CallOutput> {
+        let found = self.pages.lock().ok().and_then(|p| p.iter().find(|(i, _, _)| i == id.trim()).cloned());
+        let Some((_, source, text)) = found else {
+            return Err(ConnError::Denied(format!("there is no page `{}` any more; make the call again", safety::clip(id, 20))));
+        };
+        Ok(self.paged(CallOutput { summary: format!("Next part of {source}."), data: safety::wrap_untrusted(&source, &text, None) }))
+    }
+
+    fn call_whole(&self, name: &str, args: &Value, cancel: Option<&AtomicBool>) -> CResult<CallOutput> {
         let entry = self.find_tool(name).ok_or_else(|| ConnError::Denied(format!("no connected tool named `{name}`")))?;
         self.rate_check(&entry.server)?;
         if entry.builtin {
             let b =
                 self.builtin(&entry.server).cloned().ok_or_else(|| ConnError::Denied(format!("unknown connector `{}`", entry.server)))?;
-            let out = b.call(&self.host, &entry.remote, args);
+            let (host, tool, args) = (self.host.clone(), entry.remote.clone(), args.clone());
+            let out = cancel::run(cancel, move |_| b.call(&host, &tool, &args));
             if matches!(out, Err(ConnError::Unauthorized { .. })) {
                 self.refresh_builtins();
             }
@@ -593,11 +648,14 @@ impl Hub {
         }
         let custom = self.custom.read().ok().and_then(|c| c.as_ref().and_then(|c| c.iter().find(|s| s.name == entry.server).cloned()));
         if let Some(spec) = custom {
-            let ep = spec.endpoint(&entry.remote).ok_or_else(|| ConnError::Denied(format!("no endpoint `{}`", entry.remote)))?;
-            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err(ConnError::Cancelled);
-            }
-            return apiconn::runtime::call(&spec, ep, args, self.host.as_ref(), CUSTOM_TIMEOUT);
+            let (host, tool, args) = (self.host.clone(), entry.remote.clone(), args.clone());
+            return cancel::run(cancel, move |_| {
+                let ep = spec.endpoint(&tool).ok_or_else(|| ConnError::Denied(format!("no endpoint `{tool}`")))?;
+                if !ep.read {
+                    cancel::begin_write()?;
+                }
+                apiconn::runtime::call(&spec, ep, &args, host.as_ref(), CUSTOM_TIMEOUT)
+            });
         }
         let (client, timeout) = self
             .servers
@@ -613,7 +671,9 @@ impl Hub {
             self.rebuild_index();
             return Err(ConnError::Transport(format!("{} disconnected; reconnect it in Settings › Connectors", entry.server)));
         }
-        let result = client.call_tool(&entry.remote, args, Duration::from_secs(timeout.clamp(1, 600)), cancel);
+        let (tool, args) = (entry.remote.clone(), args.clone());
+        let timeout = Duration::from_secs(timeout.clamp(1, 600));
+        let result = cancel::run(cancel, move |stop| client.call_tool(&tool, &args, timeout, stop));
         let result = match result {
             Err(ConnError::Unauthorized { www_authenticate }) => {
                 self.set_server(&entry.server, |s| {
@@ -815,5 +875,74 @@ impl Hub {
 impl Drop for Hub {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::google::Google;
+    use crate::oauth::tests::{signed_in, slow_server, token_server};
+    use std::sync::atomic::AtomicUsize;
+
+    const TOKEN: (&str, &str) = ("200 OK", "{\"access_token\":\"new\",\"expires_in\":3600}");
+
+    /// Google with an expired token, `token_url` to refresh it and a mailbox that counts.
+    fn mail_hub(token_url: &str) -> (Arc<Hub>, Arc<dyn ConnectorHost>, Arc<AtomicUsize>) {
+        let host = signed_in(&token_secret_name("google"), token_url);
+        host.store_secret(kratos_core::connectors::GOOGLE_CLIENT_ID, "id").unwrap();
+        host.store_secret(kratos_core::connectors::GOOGLE_CLIENT_SECRET, "not-a-secret").unwrap();
+        let (gmail, sent) = token_server(vec![("200 OK", "{\"id\":\"m1\"}")]);
+        let hub = Hub::with_builtins(host.clone(), &[], vec![Arc::new(Google { gmail, ..Google::default() })]);
+        hub.refresh_builtins();
+        (hub, host, sent)
+    }
+
+    fn send_and_stop_after(hub: &Hub, ms: u64) -> (CResult<CallOutput>, Duration) {
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(ms));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let begun = Instant::now();
+            let mail = json!({ "to": "a@example.com", "subject": "Plan", "body": "Hi" });
+            (hub.call("google__gmail_send", &mail, Some(&cancel)), begun.elapsed())
+        })
+    }
+
+    #[test]
+    fn no_mail_leaves_after_a_stop_during_the_token_refresh() {
+        // stopped while the first refresh is on its way: it still ends and is kept
+        let (url, _) = slow_server(Duration::from_millis(1500), vec![TOKEN]);
+        let (hub, host, sent) = mail_hub(&url);
+        let (out, took) = send_and_stop_after(&hub, 200);
+        assert!(matches!(out, Err(ConnError::Cancelled)), "{out:?}");
+        assert!(took < Duration::from_millis(1200), "stop answers within a second: {took:?}");
+        let name = token_secret_name("google");
+        let begun = Instant::now();
+        while TokenSet::load(host.as_ref(), &name).unwrap().access_token != "new" {
+            assert!(begun.elapsed() < Duration::from_secs(20), "the rotated token is stored");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        // stopped between two attempts: there is no second one
+        let (url, asked) = token_server(vec![("503 Service Unavailable", ""), TOKEN]);
+        let (hub, _host, sent) = mail_hub(&url);
+        let (out, _) = send_and_stop_after(&hub, 200);
+        assert!(matches!(out, Err(ConnError::Cancelled)), "{out:?}");
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!((asked.load(Ordering::SeqCst), sent.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn a_send_nobody_stops_goes_out_once() {
+        let (url, _) = token_server(vec![TOKEN]);
+        let (hub, _host, sent) = mail_hub(&url);
+        let (out, _) = send_and_stop_after(&hub, 5000);
+        assert!(out.unwrap().summary.contains("Mail sent"));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 }

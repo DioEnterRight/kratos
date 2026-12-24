@@ -111,6 +111,8 @@ pub enum StillAsks {
     SecurityOff,
     /// Turning Autopilot on or otherwise lowering KRATOS's confirmations.
     LowersSafety,
+    /// Sending or changing something in an online account, or linking one.
+    Outward,
 }
 
 impl StillAsks {
@@ -121,6 +123,7 @@ impl StillAsks {
             StillAsks::Payment => "Autopilot never pays or moves money on its own.",
             StillAsks::PermanentDeletion => "Autopilot never deletes anything permanently on its own.",
             StillAsks::SecurityOff => "Autopilot never turns off antivirus or the firewall on its own.",
+            StillAsks::Outward => "Autopilot never sends or changes anything in your online accounts on its own.",
             StillAsks::LowersSafety => "Lowering KRATOS's own safety always needs your hold.",
         }
     }
@@ -171,6 +174,9 @@ pub fn still_asks(id: &str, args: &Value, summary: &str, reason: &str) -> Option
     }
     if permanent_deletion(id, args, &text, &words) {
         return Some(StillAsks::PermanentDeletion);
+    }
+    if outward(id, args) {
+        return Some(StillAsks::Outward);
     }
     // the name on the control decides like it does for the card itself
     let label = ["/name", "/pin/name", "/label"].iter().find_map(|p| args.pointer(p)).and_then(Value::as_str);
@@ -234,6 +240,15 @@ fn sending(id: &str, words: &[&str]) -> bool {
     // files, memories and windows may be called anything
     let speaks = !matches!(id, "file_controller" | "cerebro_memory" | "process_manager" | "power_controls" | "open_app" | "purge_protocol");
     id == "send_message" || (speaks && has_word(words, WORDS))
+}
+
+/// Connector writes reach other people, and what a connector reads (mail,
+/// pages, chats) is written by strangers who can ask for exactly that. So every
+/// connector confirmation counts, a new one too, except those that only cut a link.
+fn outward(id: &str, args: &Value) -> bool {
+    const CUTS: &[&str] = &["sign_out", "signout", "logout", "disconnect", "custom_disable", "custom_remove"];
+    let cuts = args.get("tool").is_none() && args.get("op").and_then(Value::as_str).is_some_and(|op| CUTS.contains(&op));
+    id == "connectors" && !cuts
 }
 
 /// Every string, key and scalar of a JSON value, space-separated.
@@ -699,10 +714,11 @@ mod tests {
             ("send_message", json!({"text": "hi"}), "Send WhatsApp to Priya: hi"),
             ("desktop_control", json!({"op": "ui_act", "pin": {"name": "Send"}}), "click \"Send\" in outlook"),
             ("desktop_control", json!({"op": "ui_act", "pin": {"name": "भेजें"}}), "click \"भेजें\" in outlook"),
-            ("connectors", json!({"tool": "gmail__reply"}), "gmail reply"),
         ] {
             assert_eq!(ask(id, args, summary), Decision::Ask(Some(StillAsks::Sending)), "{summary}");
         }
+        // through a connector it is an online account that would change
+        assert_eq!(ask("connectors", json!({"tool": "gmail__reply"}), "gmail reply"), Decision::Ask(Some(StillAsks::Outward)));
         assert_eq!(ask("file_controller", json!({"op": "move", "from": "C:/send.txt"}), "Move C:/send.txt"), Decision::Skip);
     }
 
@@ -721,6 +737,21 @@ mod tests {
             ask("open_app", json!({"app": "windows defender"}), "Open Windows Defender"),
             Decision::Ask(Some(StillAsks::SecurityOff))
         );
+    }
+
+    #[test]
+    fn connector_writes_and_new_links_still_ask() {
+        let mail = json!({"op": "call", "tool": "google__gmail_send", "args": {"to": "a@b.c", "body": "see you at five"}});
+        assert_eq!(ask("connectors", mail, "google · gmail_send"), Decision::Ask(Some(StillAsks::Outward)));
+        assert_eq!(
+            ask("connectors", json!({"op": "connect", "name": "notion"}), "Connect Notion"),
+            Decision::Ask(Some(StillAsks::Outward))
+        );
+        for op in ["build", "custom_enable", "an_op_added_later"] {
+            let args = json!({"op": op, "name": "shop", "site": "https://shop.example/"});
+            assert_eq!(ask("connectors", args, "Shop"), Decision::Ask(Some(StillAsks::Outward)), "{op}");
+        }
+        assert_eq!(ask("connectors", json!({"op": "sign_out", "name": "notion"}), "Disconnect notion"), Decision::Skip);
     }
 
     #[test]

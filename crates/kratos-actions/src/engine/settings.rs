@@ -223,16 +223,7 @@ impl CapabilityEngine {
             return Ok(true);
         }
         let path = &self.ctx.config_path;
-        let existing = match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(KratosError::Io(e)),
-        };
-        let text = edit(existing.as_deref()).map_err(KratosError::Denied)?;
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, text)?;
+        kratos_core::configstore::update(path, edit).map_err(KratosError::Denied)?;
         Ok(false)
     }
 

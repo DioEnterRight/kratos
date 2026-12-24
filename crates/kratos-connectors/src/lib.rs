@@ -10,6 +10,7 @@
 //! inside an email or a web page can never act by itself.
 
 pub mod apiconn;
+pub mod cancel;
 pub mod catalog;
 pub mod client;
 pub mod github;
@@ -73,7 +74,18 @@ impl From<ConnError> for kratos_core::KratosError {
 
 /// Shared blocking HTTP client for connector calls.
 pub fn http_client(timeout: std::time::Duration) -> CResult<reqwest::blocking::Client> {
+    build_client(timeout, reqwest::redirect::Policy::default())
+}
+
+/// A client that follows no redirect: for requests that carry a code, a
+/// refresh token or a client secret.
+pub fn http_client_direct(timeout: std::time::Duration) -> CResult<reqwest::blocking::Client> {
+    build_client(timeout, reqwest::redirect::Policy::none())
+}
+
+fn build_client(timeout: std::time::Duration, redirects: reqwest::redirect::Policy) -> CResult<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .redirect(redirects)
         .timeout(timeout)
         .connect_timeout(std::time::Duration::from_secs(10))
         .user_agent(concat!("KRATOS/", env!("CARGO_PKG_VERSION")))

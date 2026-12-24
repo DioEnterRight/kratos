@@ -65,7 +65,8 @@ impl PipelineOptions {
 }
 
 enum Job {
-    Turn(String, String),
+    /// One exchange and the memory epoch it belongs to.
+    Turn(u64, String, String),
     Consolidate,
     Flush(Sender<()>),
 }
@@ -106,6 +107,7 @@ impl MemoryPipeline {
     /// `legacy_gate` keeps the older broad keyword capture ("I work …",
     /// "my wife …") for statements no specific pattern understood.
     pub fn capture(&self, user: &str, reply: &str, legacy_gate: bool) -> Vec<Applied> {
+        let epoch = self.router.epoch();
         let skip = self.router.take_skip_capture();
         if skip || !self.router.mode().stores() || !self.opts.auto_capture.load(Ordering::SeqCst) {
             return Vec::new();
@@ -132,7 +134,7 @@ impl MemoryPipeline {
                 applied.push(a);
             }
         }
-        self.send(Job::Turn(user.to_string(), reply.trim().to_string()));
+        self.send(Job::Turn(epoch, user.to_string(), reply.trim().to_string()));
         applied
     }
 
@@ -185,29 +187,33 @@ struct Worker {
     router: Arc<MemoryRouter>,
     brain: Arc<FallbackBrain>,
     opts: Arc<PipelineOptions>,
-    batch: Vec<(String, String)>,
-    window: VecDeque<(String, String)>,
+    batch: Vec<(u64, (String, String))>,
+    window: VecDeque<(u64, (String, String))>,
     turns: u64,
 }
 
 impl Worker {
     fn handle(&mut self, job: Job) {
         match job {
-            Job::Turn(user, reply) => {
-                self.window.push_back((user.clone(), reply.clone()));
+            Job::Turn(epoch, user, reply) => {
+                self.window.push_back((epoch, (user.clone(), reply.clone())));
                 while self.window.len() > NUDGE_EVERY as usize {
                     self.window.pop_front();
                 }
-                self.batch.push((user, reply));
+                self.batch.push((epoch, (user, reply)));
                 self.turns += 1;
                 self.daily();
                 if self.batch.len() >= BATCH_TURNS {
                     self.extract_batch();
                 }
                 if self.turns.is_multiple_of(NUDGE_EVERY) {
-                    let window: Vec<(String, String)> = self.window.iter().cloned().collect();
-                    let known = self.router.summary_bundle(&joined(&window), 700).unwrap_or_default();
-                    self.model_facts(&pipeline::nudge_prompt(&window, &known), "nudge");
+                    let epoch = self.router.epoch();
+                    self.window.retain(|(e, _)| *e == epoch);
+                    let window: Vec<(String, String)> = self.window.iter().map(|(_, x)| x.clone()).collect();
+                    if !window.is_empty() {
+                        let known = self.router.summary_bundle(&joined(&window), 700).unwrap_or_default();
+                        self.model_facts(&pipeline::nudge_prompt(&window, &known), "nudge", epoch);
+                    }
                 }
             }
             Job::Consolidate => {
@@ -241,16 +247,19 @@ impl Worker {
         if self.batch.is_empty() {
             return;
         }
-        let batch = std::mem::take(&mut self.batch);
-        if !self.model_ready() {
+        // what was said before a forget or a mode switch is not learned after it
+        let epoch = self.router.epoch();
+        let batch: Vec<(String, String)> =
+            std::mem::take(&mut self.batch).into_iter().filter(|(e, _)| *e == epoch).map(|(_, x)| x).collect();
+        if batch.is_empty() || !self.model_ready() {
             return;
         }
         let known = self.router.summary_bundle(&joined(&batch), 700).unwrap_or_default();
-        self.model_facts(&pipeline::extraction_prompt(&batch, &known), "model");
+        self.model_facts(&pipeline::extraction_prompt(&batch, &known), "model", epoch);
     }
 
     /// One extraction call, then reconcile and apply each fact.
-    fn model_facts(&self, prompt: &str, source: &str) {
+    fn model_facts(&self, prompt: &str, source: &str, epoch: u64) {
         if !self.model_ready() {
             return;
         }
@@ -270,6 +279,9 @@ impl Worker {
                     .and_then(|t| pipeline::parse_decision(&t, &similar))
                     .unwrap_or_else(|| pipeline::reconcile_rules(&fact, &similar))
             };
+            if self.router.epoch() != epoch {
+                return; // forgotten, or another mode, while the model was thinking
+            }
             match pipeline::apply(&self.router, &fact, &decision, source) {
                 Ok(a) if a.action != "noop" => {
                     tracing::info!(action = %a.action, "memory {}: {}", a.action, crate::host::truncate(&a.content, 80))
@@ -325,6 +337,7 @@ pub fn consolidate(
         let end = local_midnight(today);
         let already = !router.recall(&day, &RecallOptions::new(3).no_touch()).unwrap_or_default().iter().all(|h| !h.tags.contains(&tag));
         if let (Some(start), Some(end), false) = (start, end, already) {
+            let epoch = router.epoch();
             let turns = router.turns_between(start, end, 600)?;
             let model = brain
                 .filter(|b| {
@@ -336,6 +349,11 @@ pub fn consolidate(
                 .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|t| t.len() >= 20 && t.len() <= 1200 && !pipeline::looks_sensitive(t))
                 .map(|t| format!("On {day}: {t}"));
+            if router.epoch() != epoch {
+                // something was forgotten meanwhile: summarise again from what is left
+                disk.kv_delete(CONSOLIDATED_KEY)?;
+                return Ok(None);
+            }
             if let Some(text) = model.or_else(|| pipeline::episode_digest(&day, &turns)) {
                 router.remember(
                     NewMemory::new(text.clone())
@@ -389,13 +407,24 @@ pub fn remember_explicit(router: &MemoryRouter, content: &str, kind: &str, impor
     let facts = pipeline::extract_rules(content);
     let mut out = Vec::new();
     if facts.is_empty() {
-        let fact = Fact { content: content.trim().to_string(), kind: kind.to_string(), slot: None, importance, pin: false, negated: false };
+        let fact = Fact {
+            content: content.trim().to_string(),
+            kind: kind.to_string(),
+            slot: None,
+            importance,
+            pin: false,
+            negated: false,
+            tentative: false,
+        };
         let report = router.remember(NewMemory::new(fact.content.clone()).kind(kind).source("user").importance(importance))?;
         out.push(Applied { action: "add".into(), id: report.map(|r| r.id), content: fact.content });
         return Ok(Some(out));
     }
     for mut fact in facts {
         fact.importance = fact.importance.max(importance);
+        // asked for in so many words: it may replace what was known
+        fact.pin |= fact.tentative;
+        fact.tentative = false;
         let similar = pipeline::similar_to(router, &fact)?;
         let decision = pipeline::reconcile_rules(&fact, &similar);
         out.push(pipeline::apply(router, &fact, &decision, "user")?);
@@ -406,18 +435,7 @@ pub fn remember_explicit(router: &MemoryRouter, content: &str, kind: &str, impor
 /// Switch `[memory] mode` now and persist it in kratos.toml (no restart).
 /// Never deletes anything.
 pub fn switch_mode(router: &MemoryRouter, config_path: &std::path::Path, mode: MemoryMode) -> Result<String, String> {
-    let existing = match std::fs::read_to_string(config_path) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot read {}: {e}", config_path.display())),
-    };
-    let text = kratos_core::memview::set_memory_mode_in_toml(existing.as_deref(), mode.as_str())?;
-    if let Some(dir) = config_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    }
-    let tmp = config_path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, config_path).map_err(|e| format!("cannot replace {}: {e}", config_path.display()))?;
+    kratos_core::configstore::update(config_path, |old| kratos_core::memview::set_memory_mode_in_toml(old, mode.as_str()))?;
     router.set_mode(mode);
     Ok(match mode {
         MemoryMode::LongTerm => "Long-term memory on. I'll keep what I learn on this PC.".to_string(),
@@ -565,6 +583,21 @@ mod tests {
         let rec = p.router().get(id).unwrap().unwrap();
         assert_eq!(rec.content, "User's main project is the KRATOS assistant in Rust.");
         assert_eq!(p.router().stats().unwrap().memories, 1, "UPDATE, not a duplicate ADD");
+    }
+
+    #[test]
+    fn nothing_said_before_a_forget_or_a_mode_switch_is_learned_after_it() {
+        let p = pipeline_with(Arc::new(Scripted), MemoryMode::LongTerm);
+        p.capture("let's keep going on kratos", "On it.", false);
+        p.router().forget_everything().unwrap();
+        assert!(p.flush(Duration::from_secs(10)));
+        assert_eq!(p.router().stats().unwrap().memories, 0, "the queued exchange went with the wipe");
+
+        let p = pipeline_with(Arc::new(Scripted), MemoryMode::ShortTerm);
+        p.capture("let's keep going on kratos", "On it.", false);
+        p.router().set_mode(MemoryMode::LongTerm);
+        assert!(p.flush(Duration::from_secs(10)));
+        assert_eq!(p.router().disk().stats().unwrap().memories, 0, "a session-only exchange never reaches the disk");
     }
 
     #[test]

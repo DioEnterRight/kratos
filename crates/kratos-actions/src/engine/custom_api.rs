@@ -342,6 +342,26 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_neither_builds_nor_turns_on_a_connector() {
+        use kratos_core::autopilot::{enter, Origin};
+        let (_d, e, _m) = mock_engine();
+        saved(&e, "shop");
+        e.ctx.gate.set_autopilot(true);
+        let _me = enter(Origin::Voice);
+        for args in [
+            json!({"op": "connect", "name": "shop"}),
+            json!({"op": "custom_enable", "name": "shop"}),
+            json!({"op": "build", "site": "other.example"}),
+            json!({"op": "make", "site": "other.example"}),
+        ] {
+            let out = e.invoke("connectors", &args);
+            assert!(out.needs_confirmation, "{args}: {}", out.summary);
+            e.ctx.gate.cancel_local(None);
+        }
+        assert!(e.connectors().tools().is_empty());
+    }
+
+    #[test]
     fn remove_needs_confirmation_and_clears_the_vault() {
         let (_d, e, m) = mock_engine();
         saved(&e, "shop");

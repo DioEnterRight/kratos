@@ -346,7 +346,8 @@ impl CapabilityEngine {
             temp: knowledge::temp_dirs(),
             projects: knowledge::workspace_roots(&ctx.config, &ctx.config_path),
         };
-        let vault = Arc::new(connectors::EngineVault { secrets: ctx.secrets.clone(), hooks: ctx.hooks.clone() });
+        let vault =
+            Arc::new(connectors::EngineVault { secrets: ctx.secrets.clone(), hooks: ctx.hooks.clone(), bus: Some(ctx.bus.clone()) });
         let connectors = kratos_connectors::Hub::new(vault, &ctx.config.connectors);
         // Custom API connectors are read from disk lazily, on first use.
         connectors.set_custom_dir(custom_api::custom_dir(&data_dir));

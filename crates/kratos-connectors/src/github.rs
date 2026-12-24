@@ -115,6 +115,7 @@ impl GitHub {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> CResult<Value> {
+        let write = method != reqwest::Method::GET;
         let http = crate::http_client(Duration::from_secs(20))?;
         let mut req = http
             .request(method, format!("{}{path}", self.api))
@@ -124,6 +125,9 @@ impl GitHub {
             .query(query);
         if let Some(b) = body {
             req = req.json(b);
+        }
+        if write {
+            crate::cancel::begin_write()?;
         }
         let resp = req.send().map_err(|e| ConnError::Transport(format!("GitHub unreachable: {e}")))?;
         let status = resp.status().as_u16();

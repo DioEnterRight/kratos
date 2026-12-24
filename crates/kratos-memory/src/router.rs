@@ -27,7 +27,7 @@ use crate::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// `kv` key of the activity trail inside the episodic store.
@@ -153,11 +153,29 @@ pub struct MemoryRouter {
     /// "Off the record": exchanges left that are not captured (the one that
     /// asked, then the next).
     skip_next: AtomicU8,
+    /// The exchange that ended last was off the record.
+    was_private: AtomicBool,
+    /// Moves on every forget and mode switch: text queued before it is stale.
+    epoch: AtomicU64,
+    /// Moves on every forget: chat history kept in RAM must go as well.
+    forgets: AtomicU64,
 }
+
+/// `kv` keys and key prefixes that hold a personal trail. "Forget everything"
+/// deletes them all; a new trail belongs in this list.
+pub const PERSONAL_KV: [&str; 5] = [ACTIVITY_KEY, "activity/", "habit:book", "playbooks", "task:active"];
 
 impl MemoryRouter {
     pub fn new(disk: Arc<Cerebro>, mode: MemoryMode) -> Self {
-        Self { disk, mode: RwLock::new(mode), ram: Mutex::new(None), skip_next: AtomicU8::new(0) }
+        Self {
+            disk,
+            mode: RwLock::new(mode),
+            ram: Mutex::new(None),
+            skip_next: AtomicU8::new(0),
+            was_private: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            forgets: AtomicU64::new(0),
+        }
     }
 
     /// Do not capture facts from the current exchange or the next one ("off the record").
@@ -167,7 +185,40 @@ impl MemoryRouter {
 
     /// True for the two exchanges after [`Self::skip_next_capture`].
     pub fn take_skip_capture(&self) -> bool {
-        self.skip_next.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
+        let private = self.skip_next.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+        self.was_private.store(private, Ordering::SeqCst);
+        private
+    }
+
+    /// The current exchange is off the record (nothing is consumed).
+    pub fn off_record(&self) -> bool {
+        self.skip_next.load(Ordering::SeqCst) > 0
+    }
+
+    /// The current exchange, or the one that just ended, is off the record.
+    pub fn private_turn(&self) -> bool {
+        self.off_record() || self.was_private.load(Ordering::SeqCst)
+    }
+
+    /// Changes on every forget and mode switch. Text queued under an older
+    /// value must not be stored any more.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// How often something was forgotten in this run.
+    pub fn forgets(&self) -> u64 {
+        self.forgets.load(Ordering::SeqCst)
+    }
+
+    /// What was heard but not learned yet stays unlearned.
+    pub fn drop_queued(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn note_forget(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.forgets.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn mode(&self) -> MemoryMode {
@@ -181,6 +232,9 @@ impl MemoryRouter {
             Ok(mut m) => std::mem::replace(&mut *m, mode),
             Err(p) => std::mem::replace(&mut *p.into_inner(), mode),
         };
+        if previous != mode {
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         if mode != MemoryMode::ShortTerm {
             if let Ok(mut ram) = self.ram.lock() {
                 *ram = None;
@@ -297,12 +351,40 @@ impl MemoryRouter {
         Ok(self.with_store(|s| s.set_importance(id, importance))?.unwrap_or(false))
     }
 
+    /// Forget one memory at the owner's request (see [`Self::forget_ids`]).
     pub fn forget(&self, id: i64) -> Result<bool> {
-        Ok(self.with_store(|s| s.forget(id))?.unwrap_or(false))
+        Ok(self.forget_ids(&[id])? > 0)
     }
 
+    /// Forget these memories at the owner's request, with the conversation
+    /// turns that said the same and everything still queued for extraction.
     pub fn forget_ids(&self, ids: &[i64]) -> Result<usize> {
-        Ok(self.with_store(|s| s.forget_ids(ids))?.unwrap_or(0))
+        self.note_forget();
+        Ok(self
+            .with_store(|s| {
+                let mut texts = Vec::new();
+                for id in ids {
+                    texts.extend(s.get(*id)?.map(|r| r.content));
+                }
+                let removed = s.forget_ids(ids)?;
+                for text in &texts {
+                    s.forget_turns_about(text)?;
+                }
+                Ok(removed)
+            })?
+            .unwrap_or(0))
+    }
+
+    /// Delete the logged conversation turns about `topic` (every content word
+    /// of it occurs) and the replies to them.
+    pub fn forget_turns_about(&self, topic: &str) -> Result<usize> {
+        self.note_forget();
+        Ok(self.with_store(|s| s.forget_turns_about(topic))?.unwrap_or(0))
+    }
+
+    /// How many turns [`Self::forget_turns_about`] would delete.
+    pub fn count_turns_about(&self, topic: &str) -> Result<usize> {
+        Ok(self.with_store(|s| s.count_turns_about(topic))?.unwrap_or(0))
     }
 
     pub fn forget_preview(&self, query: &str, limit: usize) -> Result<ForgetPreview> {
@@ -319,14 +401,18 @@ impl MemoryRouter {
     /// clipboard history and other operational state are kept. In
     /// short-term mode only the RAM store is wiped; the disk is untouched.
     pub fn forget_everything(&self) -> Result<WipeReport> {
+        self.note_forget();
         Ok(self
             .with_store(|s| {
                 let ids = s.all_memory_ids()?;
                 let memories = s.forget_ids(&ids)? as u64;
                 let turns = s.clear_turns()?;
-                let _ = s.kv_delete(ACTIVITY_KEY)?;
+                for prefix in PERSONAL_KV {
+                    for key in s.kv_keys(prefix)? {
+                        s.kv_delete(&key)?;
+                    }
+                }
                 let _ = s.learn_clear()?;
-                let _ = s.kv_delete("playbooks")?;
                 let _ = s.maintain(u64::MAX);
                 Ok(WipeReport { memories, turns })
             })?
@@ -477,6 +563,24 @@ impl Cerebro {
         Ok(inner.conn.execute("DELETE FROM turns", [])? as u64)
     }
 
+    /// Delete the turns that contain every content word of `text` ("User
+    /// lives in Pune." → "I moved to Pune") and the replies to them. A text
+    /// without content words deletes nothing.
+    pub fn forget_turns_about(&self, text: &str) -> Result<usize> {
+        let inner = self.lock()?;
+        let ids = turns_about(&inner.conn, text)?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let json = serde_json::json!(ids).to_string();
+        Ok(inner.conn.execute("DELETE FROM turns WHERE id IN (SELECT value FROM json_each(?1))", params![json])?)
+    }
+
+    /// How many turns [`Self::forget_turns_about`] would delete.
+    pub fn count_turns_about(&self, text: &str) -> Result<usize> {
+        Ok(turns_about(&self.lock()?.conn, text)?.len())
+    }
+
     /// Turns logged in `[from, to)`, oldest first.
     pub fn turns_between(&self, from: i64, to: i64, limit: usize) -> Result<Vec<Turn>> {
         let inner = self.lock()?;
@@ -513,12 +617,17 @@ impl Cerebro {
         let recent = self.list(&RecallOptions::new(scan.clamp(1, 5000)), 0)?;
         let mut removed: Vec<i64> = Vec::new();
         for rec in &recent {
-            if rec.pinned || removed.contains(&rec.id) {
+            // one episode per day is kept on purpose, however alike two days read
+            if rec.pinned || rec.kind == "episode" || removed.contains(&rec.id) {
                 continue;
             }
             let hits = self.recall(&rec.content, &RecallOptions::new(4).no_touch())?;
             for h in hits {
                 if h.id == rec.id || h.pinned || removed.contains(&h.id) || h.kind != rec.kind || h.vector_similarity < min_cosine {
+                    continue;
+                }
+                // the same rule as on write: another number or word is another fact
+                if crate::overlap(&rec.content, &h.content) == crate::Overlap::Different {
                     continue;
                 }
                 // keep the more important, then the newer one
@@ -531,6 +640,63 @@ impl Cerebro {
         }
         self.forget_ids(&removed)
     }
+}
+
+/// The turns that contain every content word of `text`, and the replies to them.
+fn turns_about(conn: &rusqlite::Connection, text: &str) -> Result<Vec<i64>> {
+    /// Words the extractor adds or varies; they say nothing about the topic.
+    const FILLER: &[&str] = &[
+        "about",
+        "birthday",
+        "brother",
+        "called",
+        "dislikes",
+        "father",
+        "favorite",
+        "favourite",
+        "friend",
+        "like",
+        "likes",
+        "live",
+        "lives",
+        "mother",
+        "name",
+        "old",
+        "prefer",
+        "prefers",
+        "remember",
+        "sister",
+        "user",
+        "users",
+        "work",
+        "working",
+        "works",
+    ];
+    let all = crate::embed::token_set(text);
+    let mut words: Vec<&String> = all.iter().filter(|w| !FILLER.contains(&w.as_str())).collect();
+    if words.is_empty() {
+        // "forget my birthday": the filler word is the topic itself
+        words = all.iter().filter(|w| matches!(w.as_str(), "birthday" | "brother" | "father" | "mother" | "sister")).collect();
+    }
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let turns: Vec<(i64, String, String)> = {
+        let mut stmt = conn.prepare_cached("SELECT id, role, content FROM turns ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    let mut asked = false;
+    for (id, role, content) in &turns {
+        let said = crate::embed::token_set(content);
+        let hit = words.iter().all(|w| said.contains(*w));
+        if hit || (asked && role == "assistant") {
+            ids.push(*id);
+        }
+        asked = hit && role == "user";
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -685,6 +851,52 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert!((left[0].importance - 0.8).abs() < 1e-3, "the more important copy stays");
         assert_eq!(c.stats().unwrap().memories, 2);
+    }
+
+    #[test]
+    fn dedupe_pass_keeps_facts_that_differ_in_a_number_and_every_episode() {
+        let c = Cerebro::open_in_memory().unwrap();
+        for port in ["8080", "8081"] {
+            let text = format!("The staging build server on the office network listens on port {port}");
+            c.remember_with(NewMemory::new(text).kind("fact").no_dedupe()).unwrap();
+        }
+        for _ in 0..2 {
+            c.remember_with(NewMemory::new("The user worked with KRATOS on the lobby map").kind("episode").no_dedupe()).unwrap();
+        }
+        assert_eq!(c.dedupe_pass(100, 0.5).unwrap(), 0);
+        assert_eq!(c.stats().unwrap().memories, 4);
+    }
+
+    #[test]
+    fn forgetting_a_fact_takes_the_sentence_that_said_it() {
+        let r = MemoryRouter::new(Arc::new(Cerebro::open_in_memory().unwrap()), MemoryMode::LongTerm);
+        r.log_turn("user", "By the way, my salary is 50 lakh").unwrap();
+        r.log_turn("assistant", "Noted, sir.").unwrap();
+        r.log_turn("user", "open spotify").unwrap();
+        r.log_turn("assistant", "Opening it.").unwrap();
+        let id = r.remember(fact("User's salary is 50 lakh.")).unwrap().unwrap().id;
+        let epoch = r.epoch();
+        assert_eq!(r.forget_ids(&[id]).unwrap(), 1);
+        assert!(r.epoch() > epoch && r.forgets() > 0);
+        let left: Vec<String> = r.recent_turns(10).unwrap().into_iter().map(|t| t.content).collect();
+        assert_eq!(left, ["open spotify", "Opening it."]);
+        r.log_turn("user", "I earn well, my salary is fine").unwrap();
+        assert_eq!(r.count_turns_about("my salary").unwrap(), 1);
+        assert_eq!(r.forget_turns_about("my salary").unwrap(), 1);
+        assert_eq!(r.forget_turns_about("my").unwrap(), 0, "no content word, nothing deleted");
+        assert_eq!(r.recent_turns(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_wipe_takes_every_personal_trail() {
+        let (_dir, _path, c) = disk();
+        let r = MemoryRouter::new(c.clone(), MemoryMode::LongTerm);
+        for key in ["activity/2026-12-24", "activity:log", "habit:book", "playbooks", "task:active", "clipboard:history"] {
+            c.kv_set(key, &serde_json::json!(["x"])).unwrap();
+        }
+        r.forget_everything().unwrap();
+        assert_eq!(c.kv_keys("").unwrap(), ["clipboard:history"]);
+        assert!(c.kv_get("clipboard:history").unwrap().is_some(), "operational state stays");
     }
 
     #[test]

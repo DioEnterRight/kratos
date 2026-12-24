@@ -84,6 +84,10 @@ pub struct Fact {
     /// "No longer …": retracts the slot's current value instead of setting one.
     #[serde(default)]
     pub negated: bool,
+    /// Said in passing ("I moved to pune", "my boss is Ravi"): never replaces
+    /// a pinned fact and is not pinned itself.
+    #[serde(default)]
+    pub tentative: bool,
 }
 
 fn default_importance() -> f32 {
@@ -92,7 +96,7 @@ fn default_importance() -> f32 {
 
 impl Fact {
     pub fn new(content: impl Into<String>, kind: &str) -> Self {
-        Self { content: content.into(), kind: kind.into(), slot: None, importance: 0.6, pin: false, negated: false }
+        Self { content: content.into(), kind: kind.into(), slot: None, importance: 0.6, pin: false, negated: false, tentative: false }
     }
 
     fn slot(mut self, slot: impl Into<String>) -> Self {
@@ -112,6 +116,12 @@ impl Fact {
 
     fn negated(mut self) -> Self {
         self.negated = true;
+        self
+    }
+
+    fn tentative_if(mut self, weak: bool) -> Self {
+        self.tentative = weak;
+        self.pin &= !weak;
         self
     }
 
@@ -257,6 +267,181 @@ fn strip<'a>(t: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     prefixes.iter().find_map(|p| t.strip_prefix(p)).map(str::trim).filter(|r| !r.is_empty())
 }
 
+/// `lower` as it was written in `raw` (matched without regard to case).
+fn as_written(raw: &str, lower: &str) -> Option<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let want: Vec<char> = lower.chars().collect();
+    // one character stays one character, so positions match
+    let low: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    if want.is_empty() {
+        return None;
+    }
+    let at = (0..=low.len().checked_sub(want.len())?).find(|i| low[*i..*i + want.len()] == want[..])?;
+    Some(chars[at..at + want.len()].iter().collect())
+}
+
+/// `v` was written (or transcribed) as a proper noun: a capital first letter
+/// in a sentence that is not all capitals.
+fn is_named(raw: &str, v: &str) -> bool {
+    raw.chars().any(char::is_lowercase)
+        && as_written(raw, v).is_some_and(|o| o.chars().next().is_some_and(|c| c.is_alphanumeric() && !c.is_lowercase()))
+}
+
+/// Words that never occur in a name: "call me when …", "mujhe kal bulao".
+const NOT_IN_A_NAME: &[&str] = &[
+    "a",
+    "about",
+    "after",
+    "again",
+    "an",
+    "and",
+    "anytime",
+    "as",
+    "asap",
+    "at",
+    "back",
+    "before",
+    "by",
+    "for",
+    "from",
+    "if",
+    "in",
+    "it",
+    "later",
+    "maybe",
+    "me",
+    "not",
+    "now",
+    "on",
+    "once",
+    "or",
+    "out",
+    "over",
+    "please",
+    "something",
+    "soon",
+    "that",
+    "the",
+    "then",
+    "this",
+    "to",
+    "today",
+    "tomorrow",
+    "tonight",
+    "until",
+    "up",
+    "when",
+    "whenever",
+    "with",
+    "morning",
+    "afternoon",
+    "evening",
+    "night",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+    "abhi",
+    "baad",
+    "ghar",
+    "jaldi",
+    "kal",
+    "mat",
+    "mein",
+    "phir",
+    "raat",
+    "shaam",
+    "subah",
+    "wapas",
+];
+
+/// One to three words that can be somebody's name.
+fn valid_name(v: &str) -> bool {
+    let words: Vec<&str> = v.split_whitespace().collect();
+    (1..=3).contains(&words.len())
+        && words.iter().all(|w| {
+            !NOT_IN_A_NAME.contains(w)
+                && w.chars().any(char::is_alphabetic)
+                && w.chars().all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || "'-.".contains(c))
+        })
+}
+
+/// Openers and words that make "in X" / "at X" something else than a home or
+/// an employer.
+const NOT_A_PLACE_OPENER: &[&str] = &[
+    "a", "an", "any", "bed", "day", "fear", "her", "here", "him", "home", "it", "last", "me", "my", "myself", "new", "next", "night",
+    "our", "over", "school", "some", "that", "the", "their", "them", "there", "this", "touch", "us", "what", "work", "you", "your",
+];
+const NOT_IN_A_PLACE: &[&str] =
+    &["about", "after", "because", "before", "but", "for", "if", "later", "so", "till", "until", "when", "while", "with", "without"];
+/// Programs people "move to", "join" or "stay in".
+const NOT_A_PLACE_APP: &[&str] = &[
+    "android",
+    "brave",
+    "chatgpt",
+    "chrome",
+    "claude",
+    "cursor",
+    "discord",
+    "edge",
+    "excel",
+    "figma",
+    "firefox",
+    "gemini",
+    "github",
+    "gitlab",
+    "gmail",
+    "google chrome",
+    "ios",
+    "iphone",
+    "linux",
+    "mac",
+    "macos",
+    "notion",
+    "obsidian",
+    "opera",
+    "outlook",
+    "photoshop",
+    "powershell",
+    "python",
+    "roblox studio",
+    "rust",
+    "safari",
+    "skype",
+    "slack",
+    "spotify",
+    "teams",
+    "telegram",
+    "ubuntu",
+    "unity",
+    "unreal",
+    "vivaldi",
+    "vs code",
+    "vscode",
+    "whatsapp",
+    "windows",
+    "windows 10",
+    "windows 11",
+    "word",
+    "youtube",
+    "zoom",
+];
+
+/// A home or an employer: short, not "the office", "my room" or an app.
+fn valid_place(raw: &str, v: &str) -> bool {
+    let words: Vec<&str> = v.split_whitespace().collect();
+    let Some(first) = words.first() else { return false };
+    // "The Home Depot", "the Netherlands": an article is fine before a proper noun
+    let article = *first == "the" && words.len() > 1 && is_named(raw, &words[1..].join(" "));
+    words.len() <= 5
+        && (article || !NOT_A_PLACE_OPENER.contains(first))
+        && !words.iter().any(|w| NOT_IN_A_PLACE.contains(w))
+        && !NOT_A_PLACE_APP.contains(&v)
+}
+
 /// Facts the rule patterns find in one user utterance (English + Hinglish).
 /// Questions, commands and anything that looks like a credential yield none.
 pub fn extract_rules(text: &str) -> Vec<Fact> {
@@ -271,7 +456,7 @@ pub fn extract_rules(text: &str) -> Vec<Fact> {
     }
     let mut out: Vec<Fact> = Vec::new();
     for clause in clauses(raw) {
-        if let Some(f) = clause_fact(&clause) {
+        if let Some(f) = clause_fact(raw, &clause) {
             if !out.iter().any(|o| o.content == f.content) {
                 out.push(f);
             }
@@ -280,20 +465,28 @@ pub fn extract_rules(text: &str) -> Vec<Fact> {
     out
 }
 
-fn clause_fact(c: &str) -> Option<Fact> {
+fn clause_fact(raw: &str, c: &str) -> Option<Fact> {
     let c = c.trim_start_matches("btw ").trim_start_matches("by the way ").trim_start_matches("also ").trim();
     let neg =
         c.contains(" no longer ") || c.contains(" anymore") || c.contains(" any more") || c.contains(" ab nahi") || c.ends_with(" nahi");
 
     // ---- name ---------------------------------------------------------------
-    if let Some(v) = strip(c, &["my name is ", "my name's ", "call me ", "you can call me ", "mera naam "]) {
+    if let Some(v) = strip(c, &["my name is ", "my name's ", "mera naam "]) {
         let v = v.trim_end_matches(" hai").trim_end_matches(" he");
-        let v = value(v)?;
+        let v = value(v).filter(|v| valid_name(v))?;
         return Some(Fact::new(format!("User's name is {}.", proper(&v)), "identity").slot("name").importance(0.95).pinned());
     }
+    if let Some(v) = strip(c, &["call me ", "you can call me "]) {
+        // "call me when it is done", "call me crazy": only a name written as one counts,
+        // and it stands beside the name, never in its place
+        let v = value(v).filter(|v| valid_name(v) && is_named(raw, v))?;
+        return Some(Fact::new(format!("User likes to be called {}.", proper(&v)), "identity").slot("called").importance(0.85));
+    }
     if let Some(v) = c.strip_prefix("mujhe ").and_then(|r| r.strip_suffix(" bulao").or_else(|| r.strip_suffix(" bulaya karo"))) {
-        let v = value(v)?;
-        return Some(Fact::new(format!("User's name is {}.", proper(&v)), "identity").slot("name").importance(0.95).pinned());
+        let v = value(v).filter(|v| valid_name(v))?;
+        return Some(
+            Fact::new(format!("User's name is {}.", proper(&v)), "identity").slot("name").importance(0.95).pinned().tentative_if(true),
+        );
     }
 
     // ---- home -----------------------------------------------------------------
@@ -314,15 +507,18 @@ fn clause_fact(c: &str) -> Option<Fact> {
             "i stay in ",
         ],
     ) {
-        let v = value(v)?;
-        return Some(Fact::new(format!("User lives in {}.", proper(&v)), "identity").slot("home").importance(0.85).pinned());
+        let v = value(v).filter(|v| valid_place(raw, v))?;
+        let sure = is_named(raw, &v) || c.starts_with("i live in ") || c.contains(" based in ");
+        return Some(
+            Fact::new(format!("User lives in {}.", proper(&v)), "identity").slot("home").importance(0.85).pinned().tentative_if(!sure),
+        );
     }
     if let Some(r) = strip(c, &["main ", "mai ", "hum "]) {
         for marker in
             [" mein rehta", " mein rehti", " me rehta", " me rehti", " mein rahta", " mein rahti", " shift ho gaya", " shift ho gayi"]
         {
             if let Some(i) = r.find(marker) {
-                let v = value(&r[..i])?;
+                let v = value(&r[..i]).filter(|v| valid_place(raw, v))?;
                 return Some(Fact::new(format!("User lives in {}.", proper(&v)), "identity").slot("home").importance(0.85).pinned());
             }
         }
@@ -334,12 +530,19 @@ fn clause_fact(c: &str) -> Option<Fact> {
         return Some(Fact::new(format!("User works at {}.", proper(&v)), "identity").slot("work").negated());
     }
     if let Some(v) = strip(c, &["i work at ", "i work for ", "i'm employed at ", "i joined "]) {
-        let v = value(v)?;
-        return Some(Fact::new(format!("User works at {}.", proper(&v)), "identity").slot("work").importance(0.8).pinned());
+        let v = value(v).filter(|v| valid_place(raw, v))?;
+        let sure = !c.starts_with("i joined ");
+        if !sure && !is_named(raw, &v) {
+            return None;
+        }
+        return Some(
+            Fact::new(format!("User works at {}.", proper(&v)), "identity").slot("work").importance(0.8).pinned().tentative_if(!sure),
+        );
     }
     if let Some(v) = strip(c, &["i work as ", "i'm a ", "i am a ", "i'm an ", "i am an "]) {
         let v = value(v)?;
-        if v.split_whitespace().count() <= 5 {
+        let passing = ["big", "bit", "fan", "little", "lot"].iter().any(|w| v.split_whitespace().next() == Some(w));
+        if v.split_whitespace().count() <= 5 && !passing {
             return Some(Fact::new(format!("User is a {v}."), "identity").slot("role").importance(0.75));
         }
     }
@@ -392,23 +595,29 @@ fn clause_fact(c: &str) -> Option<Fact> {
 
     // ---- family and people ------------------------------------------------------------
     for (word, rel) in RELATIONS {
-        for prefix in [
-            format!("my {word}'s name is "),
-            format!("my {word} is called "),
-            format!("my {word} is "),
-            format!("meri {word} ka naam "),
-            format!("mere {word} ka naam "),
-            format!("meri {word} ki naam "),
-            format!("mera {word} "),
+        // "my mom is calling" says nothing about her name: the loose forms need a
+        // proper noun and never replace a name that is already known
+        for (prefix, sure) in [
+            (format!("my {word}'s name is "), true),
+            (format!("my {word} is called "), true),
+            (format!("my {word} is "), false),
+            (format!("meri {word} ka naam "), true),
+            (format!("mere {word} ka naam "), true),
+            (format!("meri {word} ki naam "), true),
+            (format!("mera {word} "), false),
         ] {
             if let Some(v) = c.strip_prefix(prefix.as_str()) {
                 let v = v.trim_end_matches(" hai").trim_end_matches(" he");
                 let v = value(v)?;
-                if v.split_whitespace().count() > 4 {
+                if !valid_name(&v) || (!sure && (!is_named(raw, &v) || v.ends_with("ing"))) {
                     return None;
                 }
                 return Some(
-                    Fact::new(format!("User's {rel} is {}.", proper(&v)), "person").slot(format!("rel-{rel}")).importance(0.8).pinned(),
+                    Fact::new(format!("User's {rel} is {}.", proper(&v)), "person")
+                        .slot(format!("rel-{rel}"))
+                        .importance(0.8)
+                        .pinned()
+                        .tentative_if(!sure),
                 );
             }
         }
@@ -486,6 +695,14 @@ fn object_of(content: &str) -> String {
     n
 }
 
+/// Numbers are facts: "port 8080" is not "port 8081".
+fn same_numbers(a: &str, b: &str) -> bool {
+    let numbers = |s: &str| -> Vec<String> {
+        norm(s).split_whitespace().filter(|w| w.chars().any(|c| c.is_ascii_digit())).map(str::to_string).collect()
+    };
+    numbers(a) == numbers(b)
+}
+
 /// Reconcile by rule against the most similar memories.
 pub fn reconcile_rules(fact: &Fact, similar: &[SearchHit]) -> Decision {
     let content = norm(&fact.content);
@@ -503,6 +720,9 @@ pub fn reconcile_rules(fact: &Fact, similar: &[SearchHit]) -> Decision {
             if norm(&hit.content) == content {
                 return Decision::Noop { id: Some(hit.id) };
             }
+            if fact.tentative && hit.pinned {
+                return Decision::Noop { id: Some(hit.id) };
+            }
             return Decision::Update { id: hit.id, content: fact.content.clone() };
         }
     }
@@ -513,7 +733,10 @@ pub fn reconcile_rules(fact: &Fact, similar: &[SearchHit]) -> Decision {
             None => Decision::Noop { id: None },
         };
     }
-    if let Some(hit) = similar.iter().find(|h| norm(&h.content) == content || h.vector_similarity >= KNOWN_COSINE) {
+    if let Some(hit) = similar
+        .iter()
+        .find(|h| norm(&h.content) == content || (h.vector_similarity >= KNOWN_COSINE && same_numbers(&h.content, &fact.content)))
+    {
         return Decision::Noop { id: Some(hit.id) };
     }
     Decision::Add
@@ -530,7 +753,27 @@ pub struct Applied {
 
 /// The `similar` list a fact is reconciled against (no access-count touch).
 pub fn similar_to(router: &MemoryRouter, fact: &Fact) -> Result<Vec<SearchHit>> {
-    router.recall(&fact.content, &RecallOptions::new(RECONCILE_TOP_K).no_touch())
+    let mut hits = router.recall(&fact.content, &RecallOptions::new(RECONCILE_TOP_K).no_touch())?;
+    // a pinned value of the same attribute counts however different it reads
+    if let Some(tag) = fact.slot_tag().filter(|t| !hits.iter().any(|h| h.tags.contains(t))) {
+        hits.extend(router.pinned(100)?.into_iter().filter(|r| r.tags.contains(&tag)).take(1).map(|r| SearchHit {
+            id: r.id,
+            content: r.content,
+            kind: r.kind,
+            source: r.source,
+            score: 0.0,
+            lexical: false,
+            vector_similarity: 0.0,
+            created_at: r.created_at,
+            tags: r.tags,
+            importance: r.importance,
+            pinned: r.pinned,
+            access_count: r.access_count,
+            updated_at: r.updated_at,
+            explain: None,
+        }));
+    }
+    Ok(hits)
 }
 
 /// Apply a decision through the router (nothing happens when memory is off).
@@ -566,7 +809,8 @@ pub fn apply(router: &MemoryRouter, fact: &Fact, decision: &Decision, source: &s
             Ok(Applied { action: "update".into(), id: Some(*id), content: content.clone() })
         }
         Decision::Delete { id } => {
-            router.forget(*id)?;
+            // a correction, not a request to forget: the conversation log stays
+            router.with_store(|s| s.forget(*id))?;
             Ok(applied("delete", Some(*id)))
         }
         Decision::Noop { id } => Ok(applied("noop", *id)),
@@ -814,7 +1058,8 @@ pub fn parse_command(text: &str) -> Option<MemoryCommand> {
             "yaad rakho ",
         ],
     ) {
-        return Some(MemoryCommand::Remember(fact.to_string()));
+        // kept word for word, as the owner wrote it
+        return Some(MemoryCommand::Remember(as_written(text, fact).unwrap_or_else(|| fact.to_string())));
     }
     for suffix in [" yaad rakhna", " yaad rakho", " yaad rakh lo"] {
         if let Some(fact) = t.strip_suffix(suffix).map(str::trim).filter(|f| f.len() > 2) {
@@ -950,6 +1195,55 @@ mod tests {
         assert_eq!(contents(&extract_rules("my sister's name is riya")), ["User's sister is Riya."]);
         assert_eq!(contents(&extract_rules("I prefer dark themes")), ["User prefers dark themes."]);
         assert!(extract_rules("I no longer live in Delhi")[0].negated);
+    }
+
+    #[test]
+    fn ordinary_speech_never_becomes_an_identity_fact() {
+        let r = router();
+        capture_rules(&r, "My name is Dexter and I live in Pune", "test").unwrap();
+        capture_rules(&r, "I work at Acme Robotics", "test").unwrap();
+        capture_rules(&r, "my mom's name is Asha", "test").unwrap();
+        for t in [
+            "Call me when the render is done",
+            "call me later",
+            "Call me back tomorrow",
+            "call me crazy",
+            "I moved to Chrome",
+            "I moved to the next step",
+            "I stay in bed",
+            "I joined the meeting",
+            "I joined Discord",
+            "I work at night",
+            "I work for myself",
+            "My mom is calling",
+            "my mom is Calling",
+            "my mom is not at home",
+            "mera bhai aa raha hai",
+            "mujhe kal bulao",
+            "my name is not important",
+        ] {
+            assert_eq!(contents(&extract_rules(t)), Vec::<String>::new(), "{t}");
+        }
+        // plausible but said in passing: a known pinned value stays
+        for t in ["mujhe Dex bulao", "i moved to delhi", "I joined Initech", "my mom is Rita"] {
+            assert_eq!(capture_rules(&r, t, "test").unwrap()[0].action, "noop", "{t}");
+        }
+        assert_eq!(contents(&extract_rules("Call me Dex")), ["User likes to be called Dex."]);
+        capture_rules(&r, "Call me Dex", "test").unwrap();
+        let mut pinned: Vec<String> = r.pinned(10).unwrap().into_iter().map(|m| m.content).collect();
+        pinned.sort();
+        assert_eq!(pinned, ["User lives in Pune.", "User works at Acme Robotics.", "User's mother is Asha.", "User's name is Dexter."]);
+        // an explicit statement still replaces it
+        assert_eq!(capture_rules(&r, "my name is Max", "test").unwrap()[0].action, "update");
+        assert_eq!(contents(&extract_rules("I live in the Netherlands")), ["User lives in The Netherlands."]);
+    }
+
+    #[test]
+    fn an_explicit_remember_keeps_the_owners_spelling() {
+        assert_eq!(
+            parse_command("Remember that KRATOS runs on the UE5 box"),
+            Some(MemoryCommand::Remember("KRATOS runs on the UE5 box".into()))
+        );
     }
 
     #[test]

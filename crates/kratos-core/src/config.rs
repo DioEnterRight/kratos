@@ -895,7 +895,11 @@ impl KratosConfig {
         if !path.exists() {
             return Ok((Self::default(), path));
         }
-        let text = std::fs::read_to_string(&path)?;
+        let mut text = std::fs::read_to_string(&path)?;
+        if crate::configstore::is_blank(&text) {
+            // a blank file is a write that was cut short: the backup stands in for it
+            text = crate::configstore::read(&path).map_err(crate::KratosError::Config)?.unwrap_or_default();
+        }
         Ok((Self::from_toml(&text)?, path))
     }
 
