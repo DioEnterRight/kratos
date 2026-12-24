@@ -422,6 +422,8 @@ effect_watching = true
 auto_draw = true
 # Seconds those automatic marks stay before they fade (explicit drawings hold longer).
 auto_draw_secs = 6.0
+# how fast KRATOS moves the pointer and types: calm | normal | fast
+pace = "normal"
 
 # The particle orb overlay: an always-on-top orb of GPU particles that takes over
 # from the HUD while you work in other apps. Click it to open the HUD, right-click

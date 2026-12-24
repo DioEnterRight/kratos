@@ -1436,6 +1436,12 @@ impl TextRenderer {
         self.engine.ellipsize_chars(&chars, style, max_width).into_iter().collect()
     }
 
+    /// A script outside the embedded faces was asked for and its system font is
+    /// still being read; [`TextRenderer::clear`] adopts it when it is there.
+    pub fn fonts_loading(&self) -> bool {
+        matches!(self.engine.fallback.state, FallbackState::Loading(_))
+    }
+
     /// Whether the embedded `face` (not a fallback) has a glyph for `ch`.
     pub fn has_glyph(&self, face: FontFace, ch: char) -> bool {
         lookup(&self.engine.fonts[face.index()], ch).is_some()

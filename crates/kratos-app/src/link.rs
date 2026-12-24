@@ -5,7 +5,7 @@
 //! lock-free from `bus.levels` every frame.
 
 use kratos_core::connectors::ConnectorRequest;
-use kratos_core::{AssistantMode, EventBus, KratosConfig, KratosEvent, SafetyGate, SettingsSnapshot, SettingsUpdate};
+use kratos_core::{AssistantMode, EventBus, KratosConfig, KratosEvent, SafetyGate, SettingsSnapshot};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -34,22 +34,14 @@ pub enum HudCommand {
     /// The HUD opens the panel itself; the runtime answers with a fresh
     /// [`KratosEvent::Settings`] snapshot (key presence re-read from the vault).
     OpenSettings,
-    /// Apply the SETTINGS panel: keys to the DPAPI vault, the rest to kratos.toml,
-    /// then hot-reload secrets, the brain chain and the voice engine.
-    SaveSettings(Box<SettingsUpdate>),
     /// Speak a short sample with the configured voice (Settings › Voice › Test voice).
     TestVoice,
     /// Voice lock enrollment sheet: begin, record, stop or cancel (audio stays on this PC).
     VoiceLockEnroll(kratos_core::voicelock::EnrollStep),
     /// Settings › Voice › Reset: delete the voiceprint and switch the voice lock off.
     VoiceLockReset,
-    /// Open the CONNECTORS sheet; the runtime answers with a fresh
-    /// [`KratosEvent::Connectors`] snapshot.
-    OpenConnectors,
     /// A CONNECTORS sheet action (connect, sign in, credentials, custom server).
     Connector(ConnectorRequest),
-    /// WAKE · STARTUP sheet: save wake word, speech-to-text, Start with Windows, briefing, animation.
-    SaveWake(Box<kratos_core::wakeprefs::WakePrefs>),
     /// Wake word enrollment sheet: begin (recording `phrase`), record, stop or cancel (audio stays on this PC).
     WakeEnroll { step: kratos_core::voicelock::EnrollStep, phrase: String },
     /// Delete the wake word templates and leave wake word mode.
@@ -58,8 +50,6 @@ pub enum HudCommand {
     Memory(kratos_core::memview::MemoryRequest),
     /// Settings › LEARNED: edit, delete or clear self-learn lessons.
     Learn(kratos_core::settings::LearnRequest),
-    /// Settings › INSTRUCTIONS: save the owner instructions (`[persona].instructions`).
-    SaveInstructions(String),
     /// Settings › ROUTINES & ALERTS.
     Routines(kratos_core::proactive::RoutinesCommand),
     /// The PHONE sheet: open, switches, pairing and paired phones.
@@ -67,6 +57,18 @@ pub enum HudCommand {
     Phone(kratos_core::phone::PhoneCommand),
     /// SETTINGS: the Full access switch (true = run as administrator, false = normally).
     FullAccess(bool),
+    /// One Settings row: write this key to kratos.toml (read fresh, so nothing
+    /// changed elsewhere is lost) and apply it.
+    SetSetting { key: String, value: kratos_core::settings::SettingValue },
+    /// Store (`Some`) or remove (`None`) one credential in the Windows vault.
+    Secret { name: String, value: Option<kratos_core::SecretValue> },
+    /// Autopilot or "Ask before risky changes". Lowering either one files the
+    /// usual hold-to-approve card; this command never approves anything.
+    SafetySwitch { key: String, on: bool },
+    /// Settings › About: run the health checks, or copy the last report.
+    Diagnostics { copy: bool },
+    /// Open the settings folder, the log folder or Windows sound settings.
+    OpenPlace(kratos_core::settings::Place),
     /// The HUD window is closing.
     Quit,
 }

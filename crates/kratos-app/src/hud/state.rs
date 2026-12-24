@@ -17,7 +17,7 @@
 
 use super::frame::{CORE_CPU_SLOTS, CORE_HISTORY, CORE_SPECTRUM_BINS};
 use super::input::CommandLine;
-use super::settings::{SettingsHit, SettingsPanel};
+use super::settings::{About, PanelAction, SettingsHit, SettingsPanel};
 use super::theme::{Rgb, Theme};
 use crate::hud::presence::Presence;
 use crate::hud::ui::Density;
@@ -503,8 +503,6 @@ pub enum Hit {
     Gear,
     /// Something on the SETTINGS sheet.
     Settings(SettingsHit),
-    /// Something on the CONNECTORS sheet.
-    Connectors(super::connectors::ConnectorsHit),
     /// Send what is in the field.
     Send,
     /// The bar's menu button.
@@ -533,11 +531,10 @@ impl Hit {
             Hit::Core => 11,
             Hit::Gear => 12,
             Hit::Settings(_) => 13,
-            Hit::Connectors(_) => 14,
-            Hit::Send => 15,
-            Hit::More => 16,
-            Hit::Lock => 17,
-            Hit::Detail => 18,
+            Hit::Send => 14,
+            Hit::More => 15,
+            Hit::Lock => 16,
+            Hit::Detail => 17,
         }
     }
 
@@ -767,8 +764,6 @@ pub struct HudState {
     pub context_switched_at: Option<f64>,
     /// The SETTINGS panel.
     pub settings: SettingsPanel,
-    /// The CONNECTORS sheet.
-    pub connectors: super::connectors::ConnectorsPanel,
     effects: Vec<Effect>,
 }
 
@@ -782,7 +777,9 @@ impl HudState {
         weights[mode_index(AssistantMode::Halted)] = Spring::omega(0.0, 28.0, 1.0);
         weights[mode_index(initial_mode)].snap(1.0);
         let brain = info.brain.clone();
-        let settings = SettingsPanel::new(info.settings.clone());
+        let mut settings = SettingsPanel::new(info.settings.clone());
+        settings.about =
+            About { version: info.version.clone(), abilities: info.capabilities, plugins: info.plugins, host: info.host.clone() };
         let voice_route = info.voice_route.clone();
         let mut boot = Spring::omega(0.0, 5.2, MECHANICAL_ZETA);
         boot.set(1.0);
@@ -856,7 +853,6 @@ impl HudState {
             level_sampled_at: 0.0,
             context_switched_at: None,
             settings,
-            connectors: super::connectors::ConnectorsPanel::default(),
             effects: Vec::new(),
         };
         state.core_scale.snap(state.core_scale_target());
@@ -1233,9 +1229,9 @@ impl HudState {
                 }
             }
             KratosEvent::Connectors { snapshot, open } => {
-                self.connectors.apply_snapshot(*snapshot);
+                self.settings.apply_connectors(*snapshot, open);
                 if open {
-                    self.open_connectors();
+                    self.open_settings();
                     self.push_effect(Effect::Summon);
                 }
             }
@@ -1253,19 +1249,20 @@ impl HudState {
             KratosEvent::Wake { .. } => {}
             KratosEvent::Sense { note } => self.presence.sense(note, now, kratos_core::unix_ms()),
             KratosEvent::Memory { view } => {
-                if self.settings.memory.apply(*view) {
-                    self.unlock();
-                    self.line.focused = false;
+                if self.settings.apply_memory(*view) {
+                    self.open_settings();
                     self.push_effect(Effect::Summon);
                 }
             }
-            // drawn once the PHONE sheet lands
-            KratosEvent::Phone { .. } => {}
+            KratosEvent::Phone { view, open } => {
+                if self.settings.apply_phone(*view, open) {
+                    self.open_settings();
+                    self.push_effect(Effect::Summon);
+                }
+            }
             KratosEvent::Routines { view } => {
-                if self.settings.routines.apply(*view) {
-                    if !self.settings.open {
-                        self.open_settings();
-                    }
+                if self.settings.apply_routines(*view) {
+                    self.open_settings();
                     self.push_effect(Effect::Summon);
                 }
             }
@@ -1273,26 +1270,45 @@ impl HudState {
         }
     }
 
-    /// Show the SETTINGS panel (the command line lets go of the keyboard).
+    /// Show Settings (the command line lets go of the keyboard).
     pub fn open_settings(&mut self) {
         self.unlock();
         self.line.focused = false;
-        self.connectors.hide();
         self.settings.show();
+        self.drain_settings();
     }
 
-    /// Show the CONNECTORS sheet (replaces SETTINGS while open).
-    pub fn open_connectors(&mut self) {
-        self.unlock();
-        self.line.focused = false;
-        self.settings.hide();
-        self.connectors.show();
+    /// Show Settings on `section` (`None` = where it was left) and refresh it.
+    pub fn open_settings_at(&mut self, section: Option<super::settings::Section>) {
+        self.open_settings();
+        if let Some(section) = section {
+            self.settings.go(section);
+            self.drain_settings();
+        }
+        self.push_effect(Effect::Command(HudCommand::OpenSettings));
+    }
+
+    /// Turn what Settings asked for into effects.
+    pub fn drain_settings(&mut self) {
+        for action in self.settings.take() {
+            match action {
+                PanelAction::Command(command) => self.push_effect(Effect::Command(command)),
+                PanelAction::OrbColor(hex) => self.push_effect(Effect::OrbColor(hex)),
+                PanelAction::Fill(text) => {
+                    self.line.clear();
+                    let now = self.now;
+                    self.line.insert(&text, now);
+                    self.line.focused = true;
+                }
+                PanelAction::Close => {}
+            }
+        }
     }
 
     /// Drop every press and hold in progress (focus lost, HUD hidden, injected input refused).
     pub fn release_input(&mut self) {
         self.pressed = None;
-        self.settings.memory.hold_release();
+        self.settings.hold_release();
         if let Some(card) = self.confirm.as_mut() {
             card.hold_mouse = false;
             card.hold_key = false;
@@ -1452,17 +1468,9 @@ impl HudState {
         let open_target = if self.confirm_pending() { 1.0 } else { 0.0 };
         self.confirm_open.set(open_target);
         self.confirm_open.step(dt, motion);
-        self.settings.appear.step(dt, motion);
-        self.settings.enroll.appear.step(dt, motion);
-        self.connectors.appear.step(dt, motion);
-        self.settings.wake.appear.step(dt, motion);
-        self.settings.memory.appear.step(dt, motion);
-        if let Some(command) = self.settings.memory.tick(self.now) {
-            self.push_effect(Effect::Command(command));
-        }
-        self.settings.routines.appear.step(dt, motion);
-        self.settings.instructions.appear.step(dt, motion);
-        self.settings.learned.appear.step(dt, motion);
+        self.settings.autopilot = self.autopilot;
+        self.settings.tick(self.now, dt, motion);
+        self.drain_settings();
         for (i, spring) in self.hover_springs.iter_mut().enumerate() {
             let hovered = self.hover.is_some_and(|h| h.slot() == i);
             let pressed = self.pressed.is_some_and(|h| h.slot() == i);
@@ -1589,16 +1597,8 @@ impl HudState {
             || !self.core_scale.settled()
             || self.parallax.iter().any(|s| !s.settled())
             || !self.confirm_open.settled()
-            || !self.settings.appear.settled()
-            || (self.settings.open && self.settings.focus.is_some())
+            || self.settings.animating()
             || self.settings.enroll.animating(self.now)
-            || !self.connectors.appear.settled()
-            || (self.connectors.open && (self.connectors.focus.is_some() || self.connectors.busy))
-            || self.settings.wake.animating()
-            || self.settings.memory.animating()
-            || self.settings.routines.animating()
-            || self.settings.instructions.animating()
-            || self.settings.learned.animating()
             || !self.spectrum_mix.settled()
             || self.level > 0.002
             || self.cadence > 0.002

@@ -37,6 +37,7 @@ url.workspace = true
 uuid.workspace = true
 wgpu.workspace = true
 winit.workspace = true
+qrcodegen = "1.8.0"
 
 [dev-dependencies]
 kratos-phone = { path = "../kratos-phone", features = ["client"] }

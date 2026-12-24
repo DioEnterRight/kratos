@@ -16,7 +16,6 @@
 //! The HUD never calls the brain directly: it renders [`KratosEvent`]s from the
 //! runtime and sends [`HudCommand`]s back.
 
-mod connectors;
 mod core;
 pub mod cursor;
 mod frame;
@@ -24,22 +23,17 @@ mod fx;
 mod ghost;
 mod gpu;
 mod input;
-mod instructions;
-mod learned;
-mod memory;
 mod moments;
 pub mod orb;
 mod presence;
 #[cfg(test)]
 mod render_tests;
-mod routines;
 mod settings;
 mod state;
 pub mod text;
 mod theme;
 mod ui;
 mod voicelock;
-mod wake;
 mod wakefx;
 mod words;
 
@@ -676,19 +670,9 @@ impl App {
                     if let Some(text) = clipboard_get() {
                         let now = self.state.now;
                         let single_line: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
-                        if self.state.settings.learned.open {
-                            self.state.settings.learned.insert(&single_line);
-                        } else if self.state.settings.instructions.open {
-                            // multi-line paste keeps its line breaks
-                            self.state.settings.instructions.insert(&text);
-                        } else if self.state.connectors.open {
-                            // pasted credentials go to the focused CONNECTORS field
-                            self.state.connectors.insert(&single_line);
-                        } else if self.state.settings.wake.open {
-                            self.state.settings.wake.insert(&single_line);
-                        } else if self.state.settings.open {
-                            // a pasted key goes into the focused SETTINGS field, never the command line
-                            self.state.settings.insert(&single_line);
+                        if self.state.settings.open || self.state.settings.enroll.open {
+                            // a pasted key goes into the field, never the command line
+                            self.state.settings.insert(&text);
                         } else {
                             self.state.line.insert(&single_line, now);
                         }
@@ -826,9 +810,8 @@ impl App {
         let choice = match self.cursor {
             None => None,
             Some((x, y)) => match (self.state.hover, self.edge_at(x, y)) {
-                (Some(Hit::Field), _)
-                | (Some(Hit::Settings(settings::SettingsHit::Field(_))), _)
-                | (Some(Hit::Connectors(connectors::ConnectorsHit::Field(_))), _) => Some(CursorChoice::Custom(CursorKind::Text)),
+                (Some(Hit::Field), _) => Some(CursorChoice::Custom(CursorKind::Text)),
+                (Some(Hit::Settings(h)), _) if self.state.settings.is_text(h) => Some(CursorChoice::Custom(CursorKind::Text)),
                 (Some(Hit::Feed), _) => Some(CursorChoice::Custom(CursorKind::Arrow)),
                 (Some(_), _) => Some(CursorChoice::Custom(CursorKind::Hand)),
                 (None, Some(dir)) => Some(CursorChoice::Resize(dir)),
@@ -1113,7 +1096,7 @@ impl App {
 
     fn guard_hold(&mut self) {
         let holding = self.state.confirm.as_ref().is_some_and(|c| c.holding())
-            || self.state.settings.memory.holding()
+            || self.state.settings.holding()
             || self.orb.as_ref().is_some_and(OrbOverlay::confirm_holding);
         if holding && crate::platform::last_press_injected() {
             self.reject_injected_confirm();
@@ -1173,6 +1156,15 @@ impl App {
                 self.state.set_pointer(Some([position.x as f32, position.y as f32]), size);
                 let before = self.state.hover;
                 self.update_hover();
+                // dragging the Settings column, or sliding along a slider
+                if matches!(self.state.pressed, Some(Hit::Settings(_))) || self.state.settings.dragging() {
+                    let over = match self.state.hover {
+                        Some(Hit::Settings(h)) => Some(h),
+                        _ => None,
+                    };
+                    self.state.settings.drag_to(position.y as f32, over, self.state.now);
+                    self.request_redraw();
+                }
                 if before != self.state.hover || self.state.parallax_enabled() {
                     self.request_redraw();
                 }
@@ -1188,13 +1180,18 @@ impl App {
                 let hit = self.hit_under_cursor();
                 match button_state {
                     ElementState::Pressed => {
-                        let wipe = Some(Hit::Settings(settings::SettingsHit::Memory(memory::MemHit::Wipe)));
-                        if (hit == Some(Hit::ConfirmHold) || hit == wipe) && press_injected() {
+                        // anything that must be held refuses injected presses
+                        let held = matches!(hit, Some(Hit::Settings(h)) if self.state.settings.is_hold(h));
+                        if (hit == Some(Hit::ConfirmHold) || held) && press_injected() {
                             self.reject_injected_confirm();
                             return;
                         }
                         let edge = self.cursor.and_then(|(x, y)| self.edge_at(x, y));
                         input::pointer_down(&mut self.state, hit);
+                        if let Some(Hit::Settings(h)) = hit {
+                            let (y, now) = (self.cursor.map_or(0.0, |c| c.1), self.state.now);
+                            self.state.settings.press(h, y, now);
+                        }
                         if hit.is_none() {
                             if let Some(gfx) = &self.gfx {
                                 match edge {
@@ -1238,6 +1235,14 @@ impl App {
                 let pressed = event.state == ElementState::Pressed;
                 let confirm_key =
                     matches!(event.logical_key, Key::Named(NamedKey::Enter)) && self.mods.control_key() && self.state.confirm_pending();
+                if pressed
+                    && matches!(event.logical_key, Key::Named(NamedKey::Enter | NamedKey::Space))
+                    && self.state.settings.focus_is_hold()
+                    && press_injected()
+                {
+                    self.reject_injected_confirm();
+                    return;
+                }
                 if confirm_key && pressed && press_injected() {
                     self.reject_injected_confirm();
                     return;
@@ -1486,7 +1491,8 @@ pub struct SnapshotStyle {
     pub unlock_after: Option<f32>,
     /// Capture with the SETTINGS panel open.
     pub settings: bool,
-    /// Also open one sheet over it: wake, routines, connectors, memory, instructions or learned.
+    /// Open Settings on one section: general, voice, brain, accounts, connectors,
+    /// memory, routines, phone, privacy, appearance or about.
     pub sheet: Option<String>,
 }
 
@@ -1538,22 +1544,13 @@ pub fn snapshot_with(
         state.open_settings();
         step(&mut state, &mut t, 1.2);
     }
-    match style.sheet.as_deref() {
-        Some("wake") => {
-            let prefs = state.settings.snapshot.wake.clone();
-            let _ = state.settings.wake.show(&prefs);
-        }
-        Some("routines") => state.settings.routines.show(),
-        Some("connectors") => state.open_connectors(),
-        Some("memory") => {
-            let _ = state.settings.memory.show();
-        }
-        Some("instructions") => state.settings.instructions.show(),
-        Some("learned") => state.settings.learned.show(),
-        Some(other) => anyhow::bail!("unknown sheet `{other}`"),
-        None => {}
-    }
-    if style.sheet.is_some() {
+    if let Some(name) = style.sheet.as_deref() {
+        let Some(section) = settings::Section::from_id(name) else {
+            let names: Vec<&str> = settings::Section::ALL.iter().map(|s| s.id()).collect();
+            anyhow::bail!("unknown sheet `{name}`; one of {}", names.join(", "));
+        };
+        state.open_settings();
+        state.settings.go(section);
         step(&mut state, &mut t, 1.2);
     }
 
@@ -1572,6 +1569,22 @@ fn render_png(
     transparent_preview: bool,
     (device, queue): (wgpu::Device, wgpu::Queue),
 ) -> anyhow::Result<()> {
+    let scale = snapshot_scale(width, height);
+    render_scaled(out, width, height, state, particles, orb_srgb, transparent_preview, (device, queue, scale))
+}
+
+/// [`render_png`] at an explicit display scale (1.5 = 150 %).
+#[allow(clippy::too_many_arguments)]
+fn render_scaled(
+    out: &Path,
+    width: u32,
+    height: u32,
+    state: &mut HudState,
+    particles: u32,
+    orb_srgb: [f32; 3],
+    transparent_preview: bool,
+    (device, queue, scale): (wgpu::Device, wgpu::Queue, f32),
+) -> anyhow::Result<()> {
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("kratos-hud-snapshot"),
@@ -1586,7 +1599,7 @@ fn render_png(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut renderer = Renderer::new(&device, format, width, height, particles);
     let mut text = TextRenderer::new(&device, &queue, format, 1);
-    let mut layout = Layout::compute(width as f32, height as f32, snapshot_scale(width, height));
+    let mut layout = Layout::compute(width as f32, height as f32, scale);
     layout.detail.density = state.density();
     renderer.set_wing_size(&device, layout.wings[0].tex);
     let clock = ClockText::now();
@@ -1595,10 +1608,19 @@ fn render_png(
     let mut build_out = BuildOutput::default();
     let look = Look { transparent: transparent_preview, encode_srgb: false, orb_srgb, frame_index: 1, dt: 1.0 / 60.0 };
     // Two passes: the first lays out text and warms the caches; the second is the frame we keep.
-    for _ in 0..2 {
+    let mut passes = 2;
+    let fonts_by = Instant::now() + Duration::from_secs(5);
+    while passes > 0 {
         text.clear();
         ui::build(state, &layout, &mut text, &mut cache, &mut frame, &clock, &look, &mut build_out);
         state.take_effects();
+        passes -= 1;
+        // a picture has no next frame: wait for the font of a script like Devanagari
+        if text.fonts_loading() && Instant::now() < fonts_by {
+            std::thread::sleep(Duration::from_millis(20));
+            cache = TextCache::default();
+            passes = 2;
+        }
     }
     renderer.render(&device, &queue, &view, &frame, &mut text);
     let mut pixels = gpu::read_rgba(&device, &queue, &texture, width, height)?;
@@ -1864,6 +1886,120 @@ mod tests {
             let path = dir.join(format!("hud-{name}.png"));
             snapshot_with(&path, 1600, 900, mode, &cfg, &config_path, &style).unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert!(std::fs::metadata(&path).map(|m| m.len() > 10_000).unwrap_or(false), "{name} snapshot is empty");
+        }
+    }
+
+    /// Settings with fixture data, for review: `KRATOS_HUD_SNAPSHOT_DIR=... cargo
+    /// test -p kratos-app render_settings -- --ignored`.
+    #[test]
+    #[ignore = "needs a GPU or software adapter (lavapipe/WARP)"]
+    fn render_settings() {
+        use kratos_core::voicelock::{EnrollPhase, VoiceLockView};
+        use settings::rows::{id, Target};
+        use settings::{tests as fx, Section, SettingsHit, SettingsPanel};
+        type Then = fn(&mut HudState);
+        let dir = snap_dir();
+        let violet = "#A66BFF";
+        let orb = kratos_core::config::parse_hex_color(violet).unwrap_or(theme::DEFAULT_ORB_SRGB);
+        let particles = KratosConfig::default().orb.particles;
+        let settle = |state: &mut HudState, from: u32| {
+            for i in from..from + 90 {
+                state.tick(f64::from(i) / 60.0, &AudioFrame::SILENT);
+            }
+        };
+        let shot = |name: &str, size: (u32, u32, f32), mut panel: SettingsPanel, section: Section, more: bool, then: Then| {
+            let (device, queue, _) = gpu::headless_device().expect("adapter");
+            let (theme, _) = Theme::resolve("", orb);
+            let mut state = HudState::new(crate::link::HudInfo::default(), theme, true, AssistantMode::Idle);
+            panel.more = [more; 11];
+            panel.open = false;
+            panel.snapshot.values.insert("orb.color".into(), kratos_core::settings::SettingValue::text(violet));
+            state.settings = panel;
+            settle(&mut state, 0);
+            state.open_settings();
+            state.settings.go(section);
+            settle(&mut state, 90);
+            // one frame to learn the geometry, then the scenario
+            let path = dir.join(format!("{name}.png"));
+            then(&mut state);
+            render_scaled(&path, size.0, size.1, &mut state, particles, orb, false, (device, queue, size.2))
+                .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        };
+        let none: Then = |_| {};
+        let normal = (1600, 900, 1.0);
+        let small = (1280, 720, 1.0);
+        let big = (2560, 1440, 1.0);
+        for section in Section::ALL {
+            shot(&format!("settings-{}", section.id()), normal, fx::typical(), section, false, none);
+        }
+        for section in [Section::Brain, Section::Accounts, Section::Connectors, Section::Memory, Section::Routines, Section::Phone] {
+            shot(&format!("empty-{}", section.id()), normal, fx::empty(), section, false, none);
+        }
+        for section in [Section::General, Section::Voice, Section::Connectors] {
+            shot(&format!("720-{}", section.id()), small, fx::typical(), section, false, none);
+            shot(&format!("stress-{}", section.id()), small, fx::stressed(), section, true, none);
+        }
+        for section in [Section::Voice, Section::Privacy, Section::Appearance] {
+            shot(&format!("1440-{}", section.id()), big, fx::typical(), section, true, none);
+        }
+        shot("150-voice", (1920, 1080, 1.5), fx::typical(), Section::Voice, false, none);
+        shot("200-general", (2560, 1440, 2.0), fx::typical(), Section::General, false, none);
+        shot("search", normal, fx::typical(), Section::General, false, |s| s.settings.insert("key"));
+        shot("search-none", normal, fx::typical(), Section::General, false, |s| s.settings.insert("zzzz"));
+        let mut mute = fx::typical();
+        mute.snapshot.input_devices.clear();
+        shot("no-microphone", normal, mute, Section::Voice, false, none);
+        shot("error", normal, fx::typical(), Section::Brain, true, |s| {
+            s.settings.snapshot.values.insert("brain.local_model".into(), kratos_core::settings::SettingValue::Bool(true));
+            s.settings.start_edit(id("brain.ollama_url"), Target::Key("brain.ollama_url"));
+            if let Some(edit) = s.settings.edit.as_mut() {
+                edit.text = "localhost".into();
+            }
+            s.settings.commit();
+            s.settings.jump(Section::Brain, id("brain.ollama_url"));
+        });
+        shot("focus-ring", normal, fx::typical(), Section::General, false, |s| {
+            s.settings.focus = Some((id("general.startup_briefing"), 0));
+        });
+        shot("key-capture", normal, fx::typical(), Section::General, false, |s| {
+            s.settings.start_edit(id("general.hotkey"), Target::Hotkey("general.hotkey"));
+        });
+        shot("hold", normal, fx::typical(), Section::Phone, false, |s| {
+            let now = s.now;
+            s.settings.press(SettingsHit::Row(id("phone.a"), 0), 0.0, now);
+            s.now = now + 0.6;
+        });
+        shot("instructions", normal, fx::typical(), Section::Brain, false, |s| {
+            let row = id(kratos_core::settings::INSTRUCTIONS_KEY);
+            s.settings.start_edit(row, Target::Instructions);
+            for n in 1..=14 {
+                s.settings.insert(&format!("Rule {n}: keep answers short.\n"));
+            }
+        });
+        let mut hindi = fx::typical();
+        if let Some(m) = hindi.memory.as_mut() {
+            m.items[0].content = "\u{938}\u{941}\u{92c}\u{939} \u{91b}\u{94b}\u{91f}\u{947} \u{91c}\u{935}\u{93e}\u{92c} \u{92a}\u{938}\u{902}\u{926} \u{939}\u{948}\u{902}".into();
+        }
+        let mut pairing = fx::empty();
+        if let Some(view) = pairing.phone.as_mut() {
+            view.pairing = Some(fx::code(290));
+        }
+        shot("pairing", normal, pairing, Section::Phone, false, none);
+        for (name, phase) in
+            [("enroll-ready", EnrollPhase::Ready), ("enroll-recording", EnrollPhase::Recording), ("enroll-done", EnrollPhase::Done)]
+        {
+            let mut enrolling = fx::typical();
+            enrolling.enroll.begin();
+            enrolling.apply_voice_lock(VoiceLockView::at(phase, 2, "", true));
+            shot(name, normal, enrolling, Section::Voice, false, none);
+        }
+        shot("devanagari", normal, hindi, Section::Memory, false, none);
+        // the far end of the long sections, where the More rows are
+        for section in [Section::General, Section::Voice, Section::Routines, Section::Appearance, Section::Accounts] {
+            shot(&format!("end-{}", section.id()), normal, fx::typical(), section, true, |s| {
+                s.settings.scroll.set(f32::MAX);
+                s.settings.scroll_to.set(f32::MAX);
+            });
         }
     }
 }

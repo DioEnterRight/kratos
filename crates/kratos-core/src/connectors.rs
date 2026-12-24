@@ -290,7 +290,7 @@ pub struct ConnectorStatus {
     pub state: ConnState,
     /// Short detail ("12 tools", "token expired", the error).
     pub detail: String,
-    /// What it needs ("OAuth sign-in", "token GITHUB_TOKEN", "Node.js (npx)").
+    /// What it needs, after the word "Needs" ("a GitHub token", "Node.js installed").
     pub needs: String,
     pub tools: usize,
 }

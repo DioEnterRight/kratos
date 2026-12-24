@@ -15,7 +15,7 @@
 use crate::platform;
 use crate::runtime::KratosRuntime;
 use kratos_core::wakeprefs::WakePrefs;
-use kratos_core::{FeedKind, HealthCheck, KratosConfig, KratosEvent, Speaker, ToastLevel, WakeSource};
+use kratos_core::{FeedKind, HealthCheck, KratosConfig, KratosEvent, Speaker, WakeSource};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -134,46 +134,23 @@ pub fn set_wake_mode(rt: &KratosRuntime, phrase: Option<&str>) -> Result<(), Str
     if prefs.stt_provider == "whisper" && prefs.whisper_url.trim().is_empty() {
         prefs.stt_provider = "gemini_live".into();
     }
-    rt.save_config_with(|existing| kratos_core::wakeprefs::apply_to_toml(existing, &prefs))
+    rt.save_config_with(|existing| kratos_core::wakeprefs::apply_to_toml(existing, &prefs))?;
+    // new recordings live outside kratos.toml: load them even if no key moved
+    rt.rebuild_engine();
+    Ok(())
 }
 
-/// The WAKE · STARTUP sheet's SAVE: kratos.toml, the Run entry, hot reload.
-pub fn save(rt: &Arc<KratosRuntime>, mut prefs: WakePrefs) {
-    let rt = rt.clone();
-    let spawned = std::thread::Builder::new().name("kratos-wake-save".into()).spawn(move || {
-        let outcome = (|| -> Result<String, String> {
-            prefs.validate()?;
-            if prefs.wake_word && !crate::wakeword::exists() {
-                return Err("enroll the wake word first (ENROLL)".into());
-            }
-            rt.save_config_with(|existing| kratos_core::wakeprefs::apply_to_toml(existing, &prefs))?;
-            let mut notes = Vec::new();
-            let state = platform::startup_state();
-            if prefs.start_with_windows != state.command.is_some() {
-                match platform::set_startup(prefs.start_with_windows) {
-                    Ok(m) => notes.push(m),
-                    Err(e) => notes.push(format!("Start with Windows: {e}")),
-                }
-            }
-            if prefs.start_with_windows && state.approved == Some(false) {
-                notes.push("Start with Windows is disabled in Task Manager › Startup apps; enable it there too.".into());
-            }
-            Ok(notes.join(" "))
-        })();
-        match outcome {
-            Ok(notes) => {
-                rt.bus.toast(ToastLevel::Info, if notes.is_empty() { "Saved.".to_string() } else { format!("Saved. {notes}") });
-            }
-            Err(e) => {
-                tracing::warn!("wake & startup not saved: {e}");
-                rt.bus.toast(ToastLevel::Warning, format!("Not saved: {e}"));
-            }
+/// Make the Run entry follow `[general].startup` (per user, no admin). Returns
+/// what the user should know: a failure, or that Windows has it switched off.
+/// Nothing else (a missing wake recording, say) can block this switch.
+pub fn register(on: bool) -> Option<String> {
+    let state = platform::startup_state();
+    if on != state.command.is_some() {
+        if let Err(e) = platform::set_startup(on) {
+            return Some(format!("Start with Windows could not be changed: {e}"));
         }
-        rt.publish_settings(false);
-    });
-    if let Err(e) = spawned {
-        tracing::error!("cannot save wake & startup settings: {e}");
     }
+    (on && state.approved == Some(false)).then(|| "Windows has this turned off. Enable it in Task Manager, Startup apps.".into())
 }
 
 /// Doctor lines: speech-to-text route, wake word, Start with Windows, activity log.
@@ -210,7 +187,7 @@ pub fn doctor_checks(cfg: &KratosConfig, voice_route: &str) -> Vec<HealthCheck> 
             "general.startup = true but no Run entry yet (opens with the HUD)",
         ),
         (_, Some(cmd), _) => HealthCheck::ok("start_with_windows", "Start with Windows", format!("registered: {cmd}")),
-        (_, None, _) => HealthCheck::ok("start_with_windows", "Start with Windows", "off (Settings › Wake & startup)"),
+        (_, None, _) => HealthCheck::ok("start_with_windows", "Start with Windows", "off (Settings › General)"),
     });
     out.push(HealthCheck::ok(
         "activity_log",
