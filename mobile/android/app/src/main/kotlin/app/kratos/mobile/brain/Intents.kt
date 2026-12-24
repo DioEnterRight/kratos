@@ -1,5 +1,14 @@
 package app.kratos.mobile.brain
 
+import java.text.Normalizer
+
+/** Digits of any script as 0-9: a pattern may accept "५" where turning it into a number fails. */
+internal fun asciiDigits(s: String): String =
+    if (s.all { it < '\u0080' }) s else s.map { if (it.isDigit()) '0' + Character.digit(it, 10) else it }.joinToString("")
+
+/** One spelling for letters that can be written in two ways, such as "फ़". */
+private fun nfc(s: String): String = Normalizer.normalize(s, Normalizer.Form.NFC)
+
 /** Local, offline intent table (English + Hinglish). Pure: text in, action data out. */
 sealed interface LocalAction {
     data class OpenApp(val name: String) : LocalAction
@@ -35,13 +44,34 @@ object Intents {
         "क्रोम" to "chrome", "यूट्यूब" to "youtube", "व्हाट्सएप" to "whatsapp", "कैमरा" to "camera",
         "कितने बजे" to "kitne baje", "बजे" to "baje", "कितनी" to "kitni", "समय क्या" to "samay kya", "तारीख" to "tareekh",
         "सुबह" to "subah", "शाम" to "shaam", "रात" to "raat", "को" to "ko", "का" to "ka", "की" to "ki", "है" to "hai", "आज" to "aaj",
-    ).sortedByDescending { it.first.length }
+    ).map { nfc(it.first) to it.second }.sortedByDescending { it.first.length }
 
     private val lead = Regex("^(?:(?:hey|hi|hello|ok|okay|please|kratos|zara|jara|mujhe|ek baar|can you|could you|will you)\\b[ ,]*)+")
-    private val offWords = Regex("\\b(off|band|bandh|bujha|bujhao|bujha do|disable|stop|close|khatam)\\b")
+    private val please = Regex("(?:\\s+(?:please|plz|pls))+$")
+    private fun vocabulary(vararg lines: String): Set<String> = lines.flatMap { nfc(it).split(' ') }.toSet()
+
+    /** What surrounds a switch in a sentence that asks for nothing else. */
+    private val around = vocabulary("the my it now abhi zara ki ka ke ko phone phone's mobile meri mera mere फ़ोन फोन मोबाइल मेरी मेरा मेरे कृपया")
+    private val plain = around + vocabulary("turn switch set put make to all way a karo kar do kardo de dena kijiye dijiye rakho na दो दे")
+    private val offWords = vocabulary("off band bandh bujha bujhao disable stop close khatam ऑफ ऑफ़ बुझा बुझाओ")
+    private val torchWords = plain + offWords + vocabulary(
+        "torch torchlight tourch flash light flashlight on chalu chalao chala jalao jala enable start open kholo khol lagao laga activate ऑन जला",
+    )
+    private val upWords = vocabulary("up unmute badhao badha badhado increase raise zyada jyada louder tez high higher बढ़ा ज़्यादा")
+    private val downWords = vocabulary("down kam ghatao ghata decrease reduce lower dhima dheema dheere quiet quieter low softer घटाओ घटा धीमी")
+    private val muteWords = vocabulary("mute zero silent off band bandh ऑफ ऑफ़")
+    private val maxWords = vocabulary("max maximum full")
+    private val volumeAsk = around + vocabulary("volume awaaz awaz awaj level current media music what what's is kitna kitni hai he h kya check show tell me batao")
+    private val volumeWords = plain + volumeAsk + upWords + downWords + muteWords + maxWords +
+        vocabulary("sound change adjust at by percent tak pe par se bit little thoda thodi sa si more aur तक पर थोड़ा थोड़ी और")
+    private val lengthWords = plain + vocabulary("start laga lagao an and aur for of me")
+    private val levelAfter = vocabulary("tak pe par तक पर")
+    /** Sentences about something else that happens to have a timer in it. */
+    private val otherBusiness = Regex("\\b(remind|reminder|buy|meeting|yaad|kharid\\w*)\\b")
+    private val opens = Regex("\\s(?:kholo|khol do|kholdo|khol|open karo|open kar do|open kar)$")
     private val cancelWords = Regex("\\b(cancel|delete|remove|hatao|hata do|band|off|stop|mat)\\b")
-    private val durationUnit =
-        Regex("(\\d+(?:\\.\\d+)?)\\s*(hours?|hrs?|ghante|ghanta|minutes?|minat|mins?|seconds?|secs?|sekand)\\b")
+    private const val UNIT = "(?:hours?|hrs?|ghante|ghanta|minutes?|minat|mins?|seconds?|secs?|sekand)"
+    private val durationUnit = Regex("(\\d+(?:\\.\\d+)?)[\\s-]*($UNIT)\\b")
     private val question = Regex(
         "^(?:who|why|how|explain|which|should|would|is|are|was|does|when|where|write|tell me (?:about|a|an|why|how)|" +
             "what(?:'s| is| are)? (?:a|an)\\b|what (?:is|are) the (?:best|difference)|what should|what happens|can i|can a)\\b" +
@@ -51,16 +81,32 @@ object Intents {
         "one" to 1, "ek" to 1, "a" to 1, "an" to 1, "two" to 2, "do" to 2, "three" to 3, "teen" to 3, "four" to 4, "char" to 4, "chaar" to 4,
         "five" to 5, "paanch" to 5, "panch" to 5, "six" to 6, "chhe" to 6, "seven" to 7, "saat" to 7, "eight" to 8, "aath" to 8,
         "nine" to 9, "nau" to 9, "ten" to 10, "das" to 10, "fifteen" to 15, "pandrah" to 15, "twenty" to 20, "bees" to 20,
-        "thirty" to 30, "tees" to 30, "forty" to 40, "chalis" to 40,
+        "thirty" to 30, "tees" to 30, "forty" to 40, "chalis" to 40, "fifty" to 50, "sixty" to 60, "seventy" to 70, "eighty" to 80, "ninety" to 90,
+        "eleven" to 11, "gyarah" to 11, "twelve" to 12, "barah" to 12, "thirteen" to 13, "fourteen" to 14, "sixteen" to 16, "seventeen" to 17,
+        "eighteen" to 18, "nineteen" to 19,
     )
-    private val wordBeforeUnit = Regex("\\b(${numberWords.keys.joinToString("|")})\\s+(?=(?:hours?|ghante|ghanta|minutes?|minat|mins?|seconds?|sekand)\\b)")
+    private val tensAndOnes = Regex("\\b(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\\s-]+(one|two|three|four|five|six|seven|eight|nine)\\b")
+    private val wordBeforeUnit = Regex("\\b(${numberWords.keys.joinToString("|")})(?=(?:\\s+and\\s+(?:a\\s+)?half)?[\\s-]+$UNIT\\b)")
+    private val halfOfOne = Regex("\\bhalf an? (hour|minute)\\b")
+    private val bareHalf = Regex("\\b(?:half|aadha|aadhe|adha|adhe)[\\s-]+(hour|ghanta|ghante|minute|minat)\\b")
+    private val oddQuarters = Regex("\\b(saade|sade|saadhe|sava|paune)\\s+(\\d{1,2})(?=[\\s-]+$UNIT\\b)")
+    private val oneOrTwoAndAHalf = Regex("\\b(dedh|dhai|adhai|dhaai)(?=\\s+$UNIT\\b)")
+    private val halfThenUnit = Regex("\\b(\\d+) and (?:a )?half(?=[\\s-]+$UNIT\\b)")
+    private val unitThenHalf = Regex("\\b(\\d+)[\\s-]*($UNIT) (?:and |aur )?(?:a )?half\\b(?! (?:an? )?$UNIT\\b)")
+    /** Part of an amount that no rule took: what is left of the sentence would name a wrong one. */
+    private val unread = Regex(
+        "\\d|\\b(?:half|quarters?|aadha|aadhe|adha|adhe|saade|sade|saadhe|sava|paune|dedh|dhai|hundred|thousand|point|" +
+            (numberWords.keys - setOf("a", "an", "one", "ek", "do")).joinToString("|") + ")\\b",
+    )
+    private val quarterHour = Regex("\\b(half past|quarter past|quarter after|quarter to|quarter till|saade|sade|saadhe|sava|paune)\\s+(\\d{1,2}|[a-z]+)\\b")
+    private val clock = Regex("(?<!\\d)(\\d{1,2})(?!\\d)(?:[:. ](\\d{2})(?!\\d))?\\s*(am|pm|a\\.m|p\\.m|a m|p m)?\\b")
 
     fun normalize(raw: String): String {
-        var t = raw.trim()
+        var t = asciiDigits(nfc(raw)).trim()
         for ((from, to) in devanagari) t = t.replace(from, " $to ")
         t = t.lowercase().replace('’', '\'')
             .replace(Regex("[\\p{Punct}&&[^:+./@'\\-]]"), " ").replace(Regex("\\s+"), " ").trim().trimEnd('.', '-', ' ')
-        return lead.replace(t, "").trim()
+        return please.replace(lead.replace(t, "").trim(), "")
     }
 
     fun parse(raw: String): LocalAction? {
@@ -81,16 +127,17 @@ object Intents {
 
         if (words <= 12) {
             if (Regex("\\b(torch|torchlight|tourch|flash ?light)\\b|\\bflash (?:on|off|chalu|band|jalao)\\b|\\b(?:on|off) (?:the )?flash\\b").containsMatchIn(t)) {
-                return LocalAction.Torch(!offWords.containsMatchIn(t))
+                return torch(t)
             }
             if (Regex("\\b(volume|awaaz|awaz|awaj)\\b|\\bsound (?:up|down|badhao|kam)\\b|^(?:mute|unmute)(?: (?:the )?phone)?$").containsMatchIn(t)) {
                 return volume(t)
             }
             if (Regex("\\balarm\\b|\\bwake me\\b|\\bjaga(o| do| dena)\\b").containsMatchIn(t)) return alarm(t)
-            if (Regex("\\b(timer|countdown)\\b").containsMatchIn(t) ||
-                Regex("^(?:set|start|laga|lagao)\\b.*(?:hours?|mins?|minutes?|secs?|seconds?|ghante|ghanta)\\b").containsMatchIn(t)
-            ) {
-                return timer(t)
+            if (Regex("\\b(timer|countdown)\\b").containsMatchIn(t)) return if (otherBusiness.containsMatchIn(t)) null else timer(t)
+            // without the word "timer" the length has to be all there is: "set a meeting in 30 minutes" is something else
+            if (Regex("^(?:set|start|laga|lagao)\\b.*$UNIT\\b").containsMatchIn(t)) {
+                val rest = durationUnit.replace(spelledOut(t), " ").trim().split(Regex("\\s+"))
+                return if (rest.all { it in lengthWords }) timer(t) else null
             }
         }
 
@@ -128,6 +175,8 @@ object Intents {
 
     /** Sentences that name their own verb, checked before the keyword switches. */
     private fun explicit(t: String): LocalAction? {
+        // "play store kholo", "google maps kholo": the verb is at the end, the first word is part of a name
+        if (opens.containsMatchIn(t)) return null
         Regex("^(?:play)\\s+(.+?)(?:\\s+on youtube)?$").find(t)?.let { return LocalAction.Play(it.groupValues[1]) }
         Regex("^(?:youtube (?:pe|par) )?(.+?)\\s+(?:youtube (?:pe|par) )?(?:bajao|baja do|play karo|play kar do)$").find(t)?.let {
             return LocalAction.Play(it.groupValues[1])
@@ -152,25 +201,59 @@ object Intents {
         else -> "general"
     }
 
-    private fun volume(t: String): LocalAction {
-        Regex("(\\d{1,3})").find(t)?.let { return LocalAction.Volume(it.groupValues[1].toInt().coerceIn(0, 100), 0) }
+    /** Every word has to be one that belongs to the switch: "buy a torch on the way" is not about this one. */
+    private fun torch(t: String): LocalAction? {
+        val w = t.split(' ')
+        return if (w.all { it in torchWords }) LocalAction.Torch(w.none { it in offWords }) else null
+    }
+
+    private fun volume(t: String): LocalAction? {
+        val w = t.split(' ')
+        val at = w.indexOfFirst { it.matches(Regex("\\d{1,3}")) }
+        if (w.filterIndexed { i, it -> i != at && it !in volumeWords }.isNotEmpty()) return null
+        val up = w.any { it in upWords }
+        val down = w.any { it in downWords }
+        val mute = w.any { it in muteWords }
+        if (up && down) return null
+        if (at >= 0) {
+            if (mute) return null
+            val n = w[at].toInt().coerceIn(0, 100)
+            // "up to 40" and "40 tak" name the level; "up by 10" and "10 badhao" name the step
+            val level = w.getOrNull(at - 1) in setOf("to", "at") || w.drop(at + 1).firstOrNull { it != "percent" } in levelAfter
+            return if ((up || down) && !level) LocalAction.Volume(null, if (up) n else -n) else LocalAction.Volume(n, 0)
+        }
         return when {
-            Regex("\\b(mute|zero|silent)\\b").containsMatchIn(t) -> LocalAction.Volume(0, 0)
-            Regex("\\b(max|maximum|full)\\b").containsMatchIn(t) -> LocalAction.Volume(100, 0)
-            Regex("\\b(up|unmute|badhao|badha|increase|zyada|louder|tez|high)\\b").containsMatchIn(t) -> LocalAction.Volume(null, 15)
-            Regex("\\b(down|kam|ghatao|ghata|decrease|lower|dhima|quiet|low)\\b").containsMatchIn(t) -> LocalAction.Volume(null, -15)
-            else -> LocalAction.Volume(null, 0)
+            mute -> LocalAction.Volume(0, 0)
+            w.any { it in maxWords } -> LocalAction.Volume(100, 0)
+            up -> LocalAction.Volume(null, 15)
+            down -> LocalAction.Volume(null, -15)
+            w.all { it in volumeAsk } -> LocalAction.Volume(null, 0)
+            else -> null
         }
     }
 
+    /** Amounts in one form, a number and its unit: "an hour and a half" is "1.5 hour". */
     private fun spelledOut(t: String): String {
-        val halves = t.replace(Regex("\\b(?:half an|half|aadha|adha) (?:hour|ghanta|ghante)\\b"), "30 minute")
-        return wordBeforeUnit.replace(halves) { "${numberWords.getValue(it.groupValues[1])} " }
+        fun half(unit: String) = if (unit.startsWith("min")) "30 second" else "30 minute"
+        var s = tensAndOnes.replace(t) { "${numberWords.getValue(it.groupValues[1]) + numberWords.getValue(it.groupValues[2])}" }
+        s = halfOfOne.replace(s) { half(it.groupValues[1]) }
+        s = wordBeforeUnit.replace(s) { "${numberWords.getValue(it.groupValues[1])}" }
+        s = oddQuarters.replace(s) {
+            "${it.groupValues[2].toInt() + when (it.groupValues[1]) { "sava" -> 0.25; "paune" -> -0.25; else -> 0.5 }}"
+        }
+        s = oneOrTwoAndAHalf.replace(s) { if (it.value == "dedh") "1.5" else "2.5" }
+        s = halfThenUnit.replace(s) { "${it.groupValues[1]}.5" }
+        s = unitThenHalf.replace(s) { "${it.groupValues[1]}.5 ${it.groupValues[2]}" }
+        return bareHalf.replace(s) { half(it.groupValues[1]) }
     }
 
-    private fun seconds(t: String): Int {
+    /** The length named in [t]: 0 when it names none, null when only a part of it is understood. */
+    private fun seconds(t: String): Int? {
+        val s = spelledOut(t)
+        if (!durationUnit.containsMatchIn(s)) return 0
+        if (unread.containsMatchIn(durationUnit.replace(s, " "))) return null
         var secs = 0.0
-        for (m in durationUnit.findAll(spelledOut(t))) {
+        for (m in durationUnit.findAll(s)) {
             val n = m.groupValues[1].toDouble()
             secs += when (m.groupValues[2].first()) {
                 'h', 'g' -> n * 3600
@@ -183,23 +266,30 @@ object Intents {
 
     private fun timer(t: String): LocalAction? {
         if (cancelWords.containsMatchIn(t)) return null
-        val s = seconds(t)
+        val s = seconds(t) ?: return null
         return if (s < 1) null else LocalAction.Timer(s)
     }
 
     private fun alarm(t: String): LocalAction? {
         if (cancelWords.containsMatchIn(t)) return null
         // "wake me in 20 minutes" is a countdown, not a clock time
-        val inTime = seconds(t)
+        val inTime = seconds(t) ?: return null
         if (inTime > 0) return LocalAction.Timer(inTime)
-        val spoken = t
-            .replace(Regex("\\b(?:saade|sade|saadhe) (\\d{1,2})\\b"), "$1:30")
-            .replace(Regex("\\bsava (\\d{1,2})\\b"), "$1:15")
-            .replace(Regex("\\bpaune (\\d{1,2})\\b")) { "${(it.groupValues[1].toInt() + 10) % 12 + 1}:45" }
-        val m = Regex("(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm|a\\.m|p\\.m|a m|p m)?").find(spoken) ?: return null
+        val spoken = quarterHour.replace(t) {
+            val h = it.groupValues[2].let { w -> w.toIntOrNull() ?: numberWords[w] }
+            val time = when (it.groupValues[1]) {
+                "half past", "saade", "sade", "saadhe" -> h?.let { "$h:30" }
+                "quarter past", "quarter after", "sava" -> h?.let { "$h:15" }
+                else -> h?.let { "${if (h in 1..12) (h + 10) % 12 + 1 else (h + 23) % 24}:45" }
+            }
+            time ?: it.value
+        }
+        val m = clock.find(spoken) ?: return null
+        val rest = spoken.removeRange(m.range)
+        if (unread.containsMatchIn(rest)) return null
         var h = m.groupValues[1].toInt()
         val min = m.groupValues[2].ifEmpty { "0" }.toInt()
-        val mer = m.groupValues[3].replace(" ", "").replace(".", "")
+        val mer = m.groupValues[3].replace(" ", "").replace(".", "").ifEmpty { Regex("\\b(?:am|pm)\\b").find(rest)?.value.orEmpty() }
         val morning = Regex("\\b(subah|morning|savere|sawere)\\b").containsMatchIn(t)
         val evening = Regex("\\b(shaam|sham|evening|dopahar|afternoon)\\b").containsMatchIn(t)
         val night = Regex("\\b(raat|night|tonight)\\b").containsMatchIn(t)
@@ -214,8 +304,16 @@ object Intents {
         return LocalAction.Alarm(h, min)
     }
 
+    /** "phone mom" is a call; "phone silent karo" and "phone pe kholo" (PhonePe) are about something else. */
+    private fun phoned(t: String): String? {
+        val who = Regex("^phone\\s+(?!(?:karo|lagao|kar do|number|ki|ka|ke|ko|pe|par|me|mein|se|is|silent)\\b)(.+)$").find(t)?.groupValues?.get(1) ?: return null
+        val hinglish = opens.containsMatchIn(t) || Regex("\\s(?:karo|kar do|kardo)$").containsMatchIn(t)
+        return if (hinglish && who.none { it.isDigit() }) null else who
+    }
+
     private fun call(t: String): LocalAction? {
-        val who = Regex("^(?:call|dial|phone)\\s+(?!karo\\b|lagao\\b|kar do\\b|number\\b|ki\\b|ka\\b|ke\\b)(.+)$").find(t)?.groupValues?.get(1)
+        val who = Regex("^(?:call|dial)\\s+(?!karo\\b|lagao\\b|kar do\\b|number\\b|ki\\b|ka\\b|ke\\b)(.+)$").find(t)?.groupValues?.get(1)
+            ?: phoned(t)
             ?: Regex("^(.+?)\\s+ko\\s+(?:call|phone|dial|fone)\\b.*$").find(t)?.groupValues?.get(1)
         if (who == null) {
             return if (t.matches(Regex("(?:call|dial)(?: karo| lagao| kar do)?|dialer(?: kholo)?|open dialer"))) LocalAction.Dial(null, null) else null
@@ -236,8 +334,20 @@ object Intents {
         return LocalAction.OpenApp(target.removeSuffix(" app").removeSuffix(" application").trim())
     }
 
+    /** Which of the app names on this phone is meant, or null. */
+    fun bestApp(labels: List<String>, name: String): Int? {
+        val want = name.lowercase().replace(" ", "")
+        if (want.isEmpty()) return null
+        val flat = labels.map { it.lowercase().replace(" ", "") }
+        flat.indices.filter { want in flat[it] }.minByOrNull { if (flat[it] == want) 0 else if (flat[it].startsWith(want)) 1 else 2 }?.let { return it }
+        // Google leaves its name out of its own: "Maps", "GPay"
+        val short = want.removePrefix("google")
+        if (short == want || short.isEmpty()) return null
+        return flat.indexOfFirst { it == short || it == "g$short" }.takeIf { it >= 0 }
+    }
+
     /** Digits and a leading plus only: * and # make dialer codes, which can act on the phone by themselves. */
-    fun dialable(number: String?): String = number.orEmpty().filter { it.isDigit() || it == '+' }
+    fun dialable(number: String?): String = asciiDigits(number.orEmpty()).filter { it in '0'..'9' || it == '+' }
 
     /** Only http(s), tel, mailto and geo may ever be opened. */
     fun safeUrl(url: String): Boolean {
