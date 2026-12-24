@@ -28,20 +28,26 @@ pub const MICROPHONE_HINT: &str =
 
 /// `SPERR_SPEECH_PRIVACY_POLICY_NOT_ACCEPTED`.
 pub const HR_PRIVACY: u32 = 0x8004_5509;
-/// `SPERR_UNSUPPORTED_LANG` / topic language not installed.
+/// `SPERR_NOT_FOUND`: no recognizer for the language is installed.
 pub const HR_LANGUAGE: u32 = 0x8004_503A;
+/// `SPERR_UNSUPPORTED_LANG`.
+pub const HR_LANGUAGE_UNSUPPORTED: u32 = 0x8004_5059;
 /// `E_ACCESSDENIED` (microphone blocked).
 pub const HR_ACCESS_DENIED: u32 = 0x8007_0005;
-/// `SPERR_AUDIO_*`: no capture device.
+/// Seen when no capture device is there (not listed in `sperror.h`).
 pub const HR_NO_AUDIO: u32 = 0x8004_5508;
+/// `SPERR_AUDIO_NOT_FOUND`.
+pub const HR_AUDIO_NOT_FOUND: u32 = 0x8004_5078;
 
 /// An actionable message for a WinRT failure code.
 pub fn hint_for(code: u32, message: &str) -> String {
     match code {
         HR_PRIVACY => format!("Windows speech needs online speech recognition — {PRIVACY_HINT}"),
-        HR_LANGUAGE => format!("no Windows speech language is installed — {LANGUAGE_HINT}"),
+        HR_LANGUAGE | HR_LANGUAGE_UNSUPPORTED => format!("no Windows speech language is installed — {LANGUAGE_HINT}"),
         HR_ACCESS_DENIED => format!("Windows blocked the microphone — {MICROPHONE_HINT}"),
-        HR_NO_AUDIO => "no microphone found — plug one in or pick it under Settings › System › Sound › Input".to_string(),
+        HR_NO_AUDIO | HR_AUDIO_NOT_FOUND => {
+            "no microphone found — plug one in or pick it under Settings › System › Sound › Input".to_string()
+        }
         _ => {
             let message = message.trim();
             if message.is_empty() {
@@ -53,6 +59,12 @@ pub fn hint_for(code: u32, message: &str) -> String {
     }
 }
 
+/// Both tags name the same language, whatever the country (`en` and `en-US`).
+pub fn same_language(a: &str, b: &str) -> bool {
+    let primary = |tag: &str| tag.trim().split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    !primary(a).is_empty() && primary(a) == primary(b)
+}
+
 /// `SpeechRecognitionResultStatus` of a compilation or a finished session, as text
 /// (`None` = success).
 pub fn status_problem(status: i32) -> Option<String> {
@@ -62,11 +74,12 @@ pub fn status_problem(status: i32) -> Option<String> {
         2 | 3 => "the dictation grammar failed to compile".to_string(),
         4 => "audio quality was too poor to recognize speech".to_string(),
         5 => "the session was cancelled".to_string(),
-        6 => "recognition timed out (nothing was heard)".to_string(),
-        7 => "the session stopped after a long pause".to_string(),
-        8 => "network trouble reached the speech service".to_string(),
-        9 => "the microphone is unavailable".to_string(),
-        10 => format!("Windows speech needs online speech recognition — {PRIVACY_HINT}"),
+        6 => "Windows speech stopped for an unknown reason".to_string(),
+        7 => "recognition timed out (nothing was heard)".to_string(),
+        8 => "the session stopped after a long pause".to_string(),
+        9 => "network trouble reached the speech service".to_string(),
+        // the privacy switch is no status: it arrives as [`HR_PRIVACY`]
+        10 => "the microphone is unavailable".to_string(),
         other => format!("recognition failed (status {other})"),
     })
 }
@@ -246,15 +259,25 @@ mod imp {
     }
 
     fn recognizer(language: &str) -> Result<SpeechRecognizer, String> {
-        let wanted = !language.is_empty() && !language.eq_ignore_ascii_case("auto");
-        if wanted {
-            if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(language)) {
-                if let Ok(r) = SpeechRecognizer::Create(&lang) {
-                    return Ok(r);
-                }
+        if language.is_empty() || language.eq_ignore_ascii_case("auto") {
+            return SpeechRecognizer::new().map_err(|e| describe(&e));
+        }
+        if let Ok(r) = Language::CreateLanguage(&HSTRING::from(language)).and_then(|lang| SpeechRecognizer::Create(&lang)) {
+            return Ok(r);
+        }
+        // "en" stands for whichever English is installed, but never for another
+        // language: that one would turn what was said into wrong commands
+        let system = SpeechRecognizer::SystemSpeechLanguage().ok();
+        let installed = SpeechRecognizer::SupportedTopicLanguages().ok().into_iter().flatten();
+        let fits = |l: &Language| l.LanguageTag().is_ok_and(|tag| same_language(&tag.to_string(), language));
+        for lang in system.into_iter().chain(installed).filter(fits) {
+            if let Ok(r) = SpeechRecognizer::Create(&lang) {
+                tracing::info!(configured = language, "Windows speech uses the installed variant of the configured language");
+                return Ok(r);
             }
         }
-        SpeechRecognizer::new().map_err(|e| describe(&e))
+        tracing::warn!(configured = language, "no Windows speech language is installed for [general].language");
+        Err(hint_for(HR_LANGUAGE, ""))
     }
 
     fn run(language: &str, events: Arc<SystemSttSink>, stop: mpsc::Receiver<()>) -> Result<(), String> {
@@ -312,12 +335,8 @@ mod imp {
             .Completed(&TypedEventHandler::<SpeechContinuousRecognitionSession, SpeechContinuousRecognitionCompletedEventArgs>::new(
                 move |_, args| {
                     let status = args.as_ref().and_then(|a| a.Status().ok()).map(|s| s.0).unwrap_or(0);
-                    // 5 = cancelled (our own stop); anything else unexpected ends listening with its reason
-                    if status != 5 {
-                        if let Some(problem) = status_problem(status) {
-                            done(ended(problem));
-                        }
-                    }
+                    // our own stop removes this handler first, so every end seen here is one nobody asked for
+                    done(ended(status_problem(status).unwrap_or_else(|| "the session ended by itself".to_string())));
                     Ok(())
                 },
             ))
@@ -360,14 +379,27 @@ mod tests {
         assert!(hint_for(HR_ACCESS_DENIED, "").contains("Microphone"));
         assert_eq!(hint_for(0x8000_4005, "Unspecified error"), "Unspecified error (0x80004005)");
         assert!(status_problem(0).is_none());
-        assert!(status_problem(10).unwrap().contains("Online speech recognition"));
+        // SpeechRecognitionResultStatus in windows.media.speechrecognition.idl
+        assert!(status_problem(7).unwrap().contains("timed out"));
+        assert!(status_problem(8).unwrap().contains("long pause"));
+        assert!(status_problem(9).unwrap().contains("network"));
+        assert!(status_problem(10).unwrap().contains("microphone is unavailable"));
+        assert_eq!(hint_for(HR_LANGUAGE_UNSUPPORTED, ""), hint_for(HR_LANGUAGE, ""));
+        assert_eq!(hint_for(HR_AUDIO_NOT_FOUND, ""), hint_for(HR_NO_AUDIO, ""));
         assert!(status_problem(1).unwrap().contains("speech language"));
-        for passing in [4, 6, 7, 8, 9] {
+        for passing in [4, 5, 6, 7, 8, 9, 10] {
             assert!(is_temporary(&status_problem(passing).unwrap()), "status {passing}");
         }
-        for lasting in [hint_for(HR_PRIVACY, ""), hint_for(HR_LANGUAGE, ""), hint_for(HR_ACCESS_DENIED, ""), status_problem(10).unwrap()] {
+        for lasting in [hint_for(HR_PRIVACY, ""), hint_for(HR_LANGUAGE, ""), hint_for(HR_ACCESS_DENIED, ""), status_problem(1).unwrap()] {
             assert!(!is_temporary(&lasting), "{lasting}");
         }
+    }
+
+    #[test]
+    fn a_configured_language_is_never_replaced_by_another_one() {
+        assert!(same_language("en", "en-US") && same_language("hi-IN", "hi"));
+        assert!(!same_language("hi-IN", "en-IN"));
+        assert!(!same_language("", ""));
     }
 
     #[test]
