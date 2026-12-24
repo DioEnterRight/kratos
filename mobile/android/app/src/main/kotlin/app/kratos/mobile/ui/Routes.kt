@@ -115,6 +115,9 @@ fun HomeRoute(app: KratosApp, hardStop: (() -> Unit)?, openPc: () -> Unit) {
     val ringing by app.device.ringing.collectAsState()
     val field = rememberTextFieldState()
     var micOff by remember { mutableStateOf(false) }
+    val life by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    // allowed in the system settings meanwhile: the notice, which hides other news, has done its work
+    LaunchedEffect(life) { if (granted(ctx, Manifest.permission.RECORD_AUDIO)) micOff = false }
     var why by remember { mutableStateOf(false) }
     /** The microphone was asked for by an intent, which any app can send, and not by a tap in here. */
     var outside by rememberSaveable { mutableStateOf(false) }
@@ -149,20 +152,20 @@ fun HomeRoute(app: KratosApp, hardStop: (() -> Unit)?, openPc: () -> Unit) {
 
     HomeScreen(
         HomeUi(
-            orb = homeOrb(listening, speaking, thinking, stopped, toPc, online || status == LinkStatus.Connecting, pc),
+            orb = homeOrb(listening, speaking, thinking, stopped, toPc, online, pc),
             needsOk = if (toPc && online && !listening) pc?.pending else null,
             level = if (listening) level else if (speaking) beat else 0f,
             partial = partial, messages = messages, pc = light(paired != null, status), toPc = toPc,
-            busy = thinking || speaking || (toPc && online && pc?.busy == true),
+            busy = homeBusy(thinking, speaking, toPc, online, pc),
             quote = quote, ringing = ringing, problem = problem, micOff = micOff, halted = toPc && pc?.halted == true,
         ),
         HomeActions(
             mic = { mic() }, send = { a.submit(it, toPc) }, stop = { a.stop() }, hardStop = hardStop,
             newChat = { a.newChat() }, openPc = openPc, target = { a.setTarget(it) }, quote = { a.quote.value = it },
             copyQuoteToPc = if (!online) null else ({
-                val text = quote?.text
-                if (text != null) app.scope.launch {
-                    val done = try { app.link.clipSet(text); a.quote.value = null; "Copied to the PC clipboard." } catch (e: LinkException) { e.message.orEmpty() }
+                val q = quote
+                if (q != null) app.scope.launch {
+                    val done = try { app.link.clipSet(q.text); a.quote.value = null; if (q.whole) "Copied to the PC clipboard." else "Sent the first %,d characters.".format(MAX_CLIP) } catch (e: LinkException) { e.message.orEmpty() }
                     Toast.makeText(app, done, Toast.LENGTH_SHORT).show()
                 }
             }),
@@ -182,6 +185,7 @@ fun HomeRoute(app: KratosApp, hardStop: (() -> Unit)?, openPc: () -> Unit) {
 @Composable
 fun PcRoute(app: KratosApp, stop: StopControl?, onLink: (String) -> Unit) {
     val ctx = LocalContext.current
+    val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
     val status by app.link.status.collectAsState()
     val pc by app.link.pc.collectAsState()
@@ -214,14 +218,19 @@ fun PcRoute(app: KratosApp, stop: StopControl?, onLink: (String) -> Unit) {
         }
     }
     // the PC's screen stays out of screenshots, screen recordings and the recent-apps preview
-    val window = LocalActivity.current?.window
+    val window = activity?.window
     val showing = shot != null
     DisposableEffect(showing) {
         if (showing) window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onDispose { if (showing) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
     }
     // never keep a picture of a PC this phone is no longer linked to
-    LaunchedEffect(paired?.id) { shot = null; viewing = false; live = false; note = "" }
+    LaunchedEffect(paired?.id) { shot = null; shotError = ""; viewing = false; live = false; note = "" }
+    // switched off at the PC: the last picture goes too. Either way an old problem with it is settled.
+    LaunchedEffect(pc?.screen) {
+        shotError = ""
+        if (pc?.screen == false) { shot = null; viewing = false; live = false }
+    }
     LaunchedEffect(live, viewing, online, life) {
         while (live && viewing && online && life.isAtLeast(Lifecycle.State.RESUMED)) {
             grab()
@@ -231,7 +240,10 @@ fun PcRoute(app: KratosApp, stop: StopControl?, onLink: (String) -> Unit) {
     LaunchedEffect(note) { if (note.isNotEmpty()) { delay(4_000); note = "" } }
 
     if (another && paired != null) {
-        DisposableEffect(Unit) { onDispose { app.assistant.pairAnother.value = false } }
+        DisposableEffect(Unit) {
+            // turning the phone also ends this composition, but not what the person came for
+            onDispose { if (activity?.isChangingConfigurations != true) app.assistant.pairAnother.value = false }
+        }
         PairAnother(paired?.pcName.orEmpty(), onLink) { app.assistant.pairAnother.value = false }
         return
     }
@@ -282,7 +294,7 @@ fun SettingsRoute(app: KratosApp, askNotifications: () -> Unit, onPair: () -> Un
     val life by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     // read again on every return: the person may have changed them in the system settings
     val mic = remember(life) { granted(ctx, Manifest.permission.RECORD_AUDIO) }
-    val notifications = remember(life) { Build.VERSION.SDK_INT < 33 || granted(ctx, Manifest.permission.POST_NOTIFICATIONS) }
+    val notifications = remember(life) { app.device.canNotify() }
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         // refused for good: Android no longer asks, so only its settings can change it
         if (!ok && activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)) openAppSettings(ctx)

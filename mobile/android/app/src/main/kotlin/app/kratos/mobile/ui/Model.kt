@@ -53,9 +53,14 @@ fun homeOrb(listening: Boolean, speaking: Boolean, thinking: Boolean, stopped: B
     thinking -> if (toPc && pc?.mode == "executing") OrbState.Working else OrbState.Thinking
     toPc && !online -> OrbState.Offline
     stopped -> OrbState.Stopped
-    toPc && pc != null -> orbOf(pc)
+    // the PC's microphone is not this phone's: here "Listening" would say that this one is open
+    toPc && pc != null -> orbOf(pc).let { if (it == OrbState.Listening) OrbState.Ready else it }
     else -> OrbState.Ready
 }
+
+/** Whether Home shows Stop in place of its microphone. Work of the PC counts only while Home talks to it. */
+fun homeBusy(thinking: Boolean, speaking: Boolean, toPc: Boolean, online: Boolean, pc: PcState?): Boolean =
+    thinking || speaking || (toPc && online && pc?.busy == true)
 
 const val NEEDS_OK = "Needs your OK"
 const val STOP_UNHEARD = "Stopped here, but the PC did not confirm the stop. Check the PC."
@@ -64,7 +69,8 @@ private val STOPPED = Reply("Stopped.")
 /** The ears, the mouth and the brake, kept behind an interface so the rules below run in a plain test. */
 interface Body {
     val readAloud: Boolean
-    fun speak(text: String, onDone: (() -> Unit)?)
+    /** False when this phone has no working voice. */
+    fun speak(text: String, onDone: (() -> Unit)?): Boolean
     fun hush()
     fun canListen(): Boolean
     fun listen(onPartial: (String) -> Unit, onLevel: (Float) -> Unit, onFinal: (String) -> Unit, onError: (String) -> Unit)
@@ -126,6 +132,7 @@ class Assistant(
 
     /** A clean page: whatever was running for the old conversation ends with it. */
     fun newChat() {
+        if (_listening.value) stopVoice()
         val told = if (_thinking.value) stop() else { body.hush(); true }
         forget()
         _messages.value = emptyList()
@@ -142,6 +149,8 @@ class Assistant(
         val about = quote.value
         val t = text.trim().ifEmpty { if (about != null) Quote.QUESTION else return }
         if (_thinking.value) return
+        // sent by hand while the microphone was open: what it still hears is not another question
+        if (_listening.value) stopVoice()
         quote.value = null
         _problem.value = null
         unstop()
@@ -190,6 +199,7 @@ class Assistant(
     fun stop(): Boolean {
         // always: with no key, "This phone" hands the question to the PC. First, while the question still counts as open.
         val told = body.cancelPc()
+        if (_listening.value) stopVoice()
         val line = if (told) STOPPED else Reply(STOP_UNHEARD, false)
         job?.cancel(); job = null
         pcJob?.cancel(); pcJob = null
@@ -222,11 +232,20 @@ class Assistant(
         stopLine = 0
     }
 
-    /** Words the PC wants spoken. False while the microphone is open: they would come back as the person's own. */
+    /** Another PC, or none: what the last one said, or still owes, is not this one's. */
+    fun pcChanged() {
+        pcJob?.cancel(); pcJob = null
+        _pcBusy.value = false
+        _pcReply.value = null
+    }
+
+    /**
+     * Words the PC wants spoken. False without a working voice, and while the microphone is open: they
+     * would come back as the person's own.
+     */
     fun say(text: String): Boolean {
         if (_listening.value) return false
-        body.speak(text, null)
-        return true
+        return body.speak(text, null)
     }
 
     private fun unstop() { stoppedJob?.cancel(); _stopped.value = false }

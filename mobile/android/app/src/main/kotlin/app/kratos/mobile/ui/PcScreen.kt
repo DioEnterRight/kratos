@@ -111,7 +111,7 @@ fun PcScreen(ui: PcUi, act: PcActions, field: TextFieldState, scroll: ScrollStat
                 // such as "Answered on this phone": on this screen everyone would think it was the PC
                 if (ui.reply.note != null) Text(ui.reply.note, color = K.sub, style = T.small)
             }
-        } else if (s?.halted != true) Chips(listOf("What is on my screen?", "Open Chrome", "Mute the volume"), act.ask)
+        } else if (s?.halted != true && ui.quote == null) Chips(listOf("What is on my screen?", "Open Chrome", "Mute the volume"), act.ask)
 
         Section("Clipboard") {
             LinkRow("Send to PC", act.clipSend, glyph = Glyph.Copy)
@@ -156,7 +156,7 @@ fun PairAnother(current: String, onLink: (String) -> Unit, onBack: () -> Unit) =
 @Composable
 private fun ScreenCard(ui: PcUi, act: PcActions) {
     val off = ui.state?.screen == false
-    if (ui.shot != null) {
+    if (ui.shot != null && !off) {
         Panel(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clickable(role = Role.Button, onClick = act.screen).semantics { contentDescription = "Open the PC screen full size" }) {
             Image(ui.shot.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             Box(Modifier.align(Alignment.BottomEnd).padding(8.dp).clip(CircleShape).background(K.bg.copy(alpha = 0.8f)).padding(8.dp)) { GlyphIcon(Glyph.Expand, K.text, 20.dp) }

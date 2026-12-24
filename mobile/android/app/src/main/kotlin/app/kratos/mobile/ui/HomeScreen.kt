@@ -104,19 +104,33 @@ fun homeIdeas(toPc: Boolean, oneLine: Boolean): List<String> = when {
     else -> listOf("Battery", "5 minute timer", "Torch on", "What can you do").take(if (oneLine) 2 else 4)
 }
 
+/** The state in a word or two. */
+fun homeWord(ui: HomeUi): String = when {
+    ui.needsOk != null -> NEEDS_OK
+    ui.orb == OrbState.Offline && ui.pc == PcLight.Linking -> "Linking"
+    else -> ui.orb.word
+}
+
+/** One line about the state, under the large core. */
+fun homeHint(ui: HomeUi): String = when {
+    // what to do comes first: a long command is cut off at its end
+    ui.needsOk != null -> "Approve on your PC\n${ui.needsOk}"
+    ui.orb == OrbState.Listening -> ui.partial.ifBlank { "Go ahead" }
+    ui.orb == OrbState.Offline && ui.pc == PcLight.Linking -> "Looking for your PC"
+    ui.orb == OrbState.Offline -> "Your PC is not reachable"
+    ui.orb == OrbState.Stopped && ui.halted -> "Hard stop is on. Only someone at the PC can release it."
+    ui.orb == OrbState.Thinking && ui.toPc -> "Asking your PC"
+    ui.orb == OrbState.Ready -> "Tap the core to talk"
+    else -> ""
+}
+
 @Composable
 fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
     val haptic = rememberHaptic()
-    val word = if (ui.needsOk != null) NEEDS_OK else ui.orb.word
-    val hint = when {
-        ui.needsOk != null -> "${ui.needsOk}\nApprove on your PC"
-        ui.orb == OrbState.Listening -> ui.partial.ifBlank { "Go ahead" }
-        ui.orb == OrbState.Offline -> "Your PC is not reachable"
-        ui.orb == OrbState.Stopped && ui.halted -> "Hard stop is on. Only someone at the PC can release it."
-        ui.orb == OrbState.Thinking && ui.toPc -> "Asking your PC"
-        ui.orb == OrbState.Ready -> "Tap the core to talk"
-        else -> ""
-    }
+    val word = homeWord(ui)
+    val hint = homeHint(ui)
+    // a try takes a few seconds and they alternate with waiting: only the words change, the core stays dark
+    val linking = ui.orb == OrbState.Offline && ui.pc == PcLight.Linking
     fun send(text: String) { act.send(text); field.clearText() }
 
     BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -159,7 +173,7 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
                 ) {
                     val lower: @Composable () -> Unit = {
                         val waiting = !ui.busy && ui.orb != OrbState.Listening && ui.orb != OrbState.Stopped && ui.quote == null && ui.needsOk == null
-                        if (ui.orb == OrbState.Offline) KButton("Try again", act.retry, Modifier.padding(vertical = 16.dp), tone = Tone.Tonal, glyph = Glyph.Refresh)
+                        if (ui.orb == OrbState.Offline) KButton("Try again", act.retry, Modifier.padding(vertical = 16.dp), tone = Tone.Tonal, glyph = Glyph.Refresh, enabled = !linking)
                         else if (waiting) Chips(ideas, { act.send(it) }, Modifier.padding(top = 20.dp, bottom = 12.dp), centred = true)
                         else Box(Modifier.size(20.dp))
                     }
@@ -181,7 +195,7 @@ fun HomeScreen(ui: HomeUi, act: HomeActions, field: TextFieldState) {
                 if (folded) when {
                     ui.needsOk != null -> Notice("Approve on your PC", K.warn, detail = ui.needsOk, detailLines = 3)
                     ui.halted -> Notice("Hard stop is on", K.bad, detail = "Only someone at the PC can release it.")
-                    chatting && ui.orb == OrbState.Offline -> KButton("Try again", act.retry, Modifier.align(Alignment.CenterHorizontally), tone = Tone.Tonal, glyph = Glyph.Refresh)
+                    chatting && ui.orb == OrbState.Offline -> KButton("Try again", act.retry, Modifier.align(Alignment.CenterHorizontally), tone = Tone.Tonal, glyph = Glyph.Refresh, enabled = !linking)
                 }
                 if (ui.micOff) Notice("The microphone is off", K.warn, detail = if (chatting) null else "Typing still works. You can allow it in the app settings.") {
                     KButton("Open app settings", act.appSettings, tone = Tone.Tonal, glyph = Glyph.External)

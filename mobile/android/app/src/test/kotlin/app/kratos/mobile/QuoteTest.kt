@@ -12,6 +12,7 @@ import app.kratos.mobile.link.MAX_CLIP
 import app.kratos.mobile.link.Msg
 import app.kratos.mobile.link.PcState
 import app.kratos.mobile.link.Reply
+import app.kratos.mobile.ui.quoteNote
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -110,6 +111,11 @@ class QuoteTest {
         assertEquals(MAX_CLIP, long.text.length)
         assertEquals(MAX_ASK, long.used.length)
         assertTrue(long.cut); assertFalse(foreign.cut)
+        assertTrue(foreign.whole); assertFalse(long.whole)
+        // "all of it" is only promised when nothing was left out
+        val all = Quote.of("a".repeat(MAX_CLIP))!!
+        assertTrue(quoteNote(all, toPc = true).endsWith("Send to PC takes all of it."))
+        assertFalse(quoteNote(long, toPc = true).contains("all of it"))
         assertEquals("ab", "ab\uD83D\uDE00".clipTo(3))
         assertEquals("ab\uD83D\uDE00", "ab\uD83D\uDE00c".clipTo(4))
     }

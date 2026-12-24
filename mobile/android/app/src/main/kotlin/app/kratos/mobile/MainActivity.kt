@@ -44,6 +44,8 @@ import app.kratos.mobile.ui.StopControl
 import app.kratos.mobile.ui.TAB_HOME
 import app.kratos.mobile.ui.TAB_PC
 import app.kratos.mobile.ui.TAB_SETTINGS
+import app.kratos.mobile.ui.Target
+import app.kratos.mobile.ui.homeBusy
 import app.kratos.mobile.ui.rememberHaptic
 import app.kratos.mobile.ui.rememberNotificationAsk
 
@@ -117,6 +119,7 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
     val pc by app.link.pc.collectAsState()
     val thinking by app.assistant.thinking.collectAsState()
     val pcBusy by app.assistant.pcBusy.collectAsState()
+    val target by app.assistant.target.collectAsState()
     val speaking by app.speaker.speaking.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(startTab) }
     val pairing by app.pairing.state.collectAsState()
@@ -167,7 +170,8 @@ private fun Root(app: KratosApp, startTab: Int, incoming: MutableState<String?>,
         val hold: (() -> Unit)? = if (online) ({ hardStop = true }) else null
         val running = thinking || pcBusy || speaking || (online && pc?.busy == true)
         val stop = if (running) StopControl({ app.assistant.stop() }, hold) else null
-        Shell(tab, { tab = it }, stop, { back }) { t ->
+        val homeStops = homeBusy(thinking, speaking, paired != null && target == Target.PC, online, pc)
+        Shell(tab, { tab = it }, stop, homeStops, { back }) { t ->
             when (t) {
                 TAB_HOME -> HomeRoute(app, hold) { tab = TAB_PC }
                 TAB_PC -> PcRoute(app, stop) { offer(it) }

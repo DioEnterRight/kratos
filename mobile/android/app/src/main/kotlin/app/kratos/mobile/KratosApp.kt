@@ -14,6 +14,7 @@ import app.kratos.mobile.svc.LinkService
 import app.kratos.mobile.ui.Assistant
 import app.kratos.mobile.ui.Body
 import app.kratos.mobile.ui.OrbField
+import app.kratos.mobile.ui.Target
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,15 +36,28 @@ class KratosApp : Application() {
         store = Store(this)
         speaker = Speaker(this) { store.settings.value.lang }
         listener = Listener(this) { store.settings.value.lang }
-        device = Device(this) { assistant.say(it) }
+        device = Device(this) {
+            when {
+                assistant.listening.value -> "The phone is listening right now."
+                assistant.say(it) -> null
+                else -> "This phone has no working voice."
+            }
+        }
         link = LinkManager(this, store, device, scope)
         pairing = Pairing(scope, link::askPairing, link::sealPairing, link::adoptPairing)
         mind = Gemini({ store.geminiKey() }, { n, a -> device.tool(n, a) }, { store.hasGeminiKey.value })
         val brain = Brain(device::run, mind, link) { store.paired.value != null }
         assistant = Assistant(scope, PhoneBody(), mind::forget) { text, toPc, quote -> brain.ask(text, toPc, quote) }
         scope.launch { link.events.collect { assistant.pcEvent(it.title, it.text) } }
-        // unpaired from either side: nothing left for the background link to do
-        scope.launch { store.paired.collect { if (it == null) LinkService.sync(this@KratosApp, false) } }
+        scope.launch {
+            var last = store.paired.value?.id
+            store.paired.collect {
+                if (it?.id != last) assistant.pcChanged()
+                last = it?.id
+                // unpaired from either side: nothing left for the background link to do, and nobody at the PC to ask
+                if (it == null) { assistant.setTarget(Target.PHONE); LinkService.sync(this@KratosApp, false) }
+            }
+        }
         link.start()
         // the finest layer of the core takes a moment to work out: begin before the first screen asks for it
         scope.launch(Dispatchers.Default) { OrbField.veils }
@@ -51,7 +65,7 @@ class KratosApp : Application() {
 
     private inner class PhoneBody : Body {
         override val readAloud get() = store.settings.value.spoken
-        override fun speak(text: String, onDone: (() -> Unit)?) = speaker.speak(text, onDone)
+        override fun speak(text: String, onDone: (() -> Unit)?): Boolean = speaker.speak(text, onDone)
         override fun hush() = speaker.stop()
         override fun canListen() = listener.available()
         override fun listen(onPartial: (String) -> Unit, onLevel: (Float) -> Unit, onFinal: (String) -> Unit, onError: (String) -> Unit) =
