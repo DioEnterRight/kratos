@@ -16,6 +16,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.app.ActivityCompat
@@ -104,6 +106,7 @@ fun HomeRoute(app: KratosApp, hardStop: (() -> Unit)?, openPc: () -> Unit) {
     val problem by a.problem.collectAsState()
     val talk by a.talkRequest.collectAsState()
     val quote by a.quote.collectAsState()
+    val heard by a.heard.collectAsState()
     val speaking by app.speaker.speaking.collectAsState()
     val beat by app.speaker.beat.collectAsState()
     val status by app.link.status.collectAsState()
@@ -113,17 +116,20 @@ fun HomeRoute(app: KratosApp, hardStop: (() -> Unit)?, openPc: () -> Unit) {
     val field = rememberTextFieldState()
     var micOff by remember { mutableStateOf(false) }
     var why by remember { mutableStateOf(false) }
+    /** The microphone was asked for by an intent, which any app can send, and not by a tap in here. */
+    var outside by rememberSaveable { mutableStateOf(false) }
 
     val online = status is LinkStatus.Online
     val toPc = paired != null && target == Target.PC
     val askMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         micOff = !ok
-        if (ok) a.startVoice()
+        if (ok) a.startVoice(review = outside)
     }
-    fun mic() {
+    fun mic(fromIntent: Boolean = false) {
+        outside = fromIntent
         when {
             listening -> a.stopVoice()
-            granted(ctx, Manifest.permission.RECORD_AUDIO) -> { micOff = false; a.startVoice() }
+            granted(ctx, Manifest.permission.RECORD_AUDIO) -> { micOff = false; a.startVoice(review = outside) }
             activity != null && ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO) -> why = true
             else -> askMic.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -131,7 +137,13 @@ fun HomeRoute(app: KratosApp, hardStop: (() -> Unit)?, openPc: () -> Unit) {
     LaunchedEffect(talk) {
         if (talk) {
             a.talkRequest.value = false
-            if (!listening) mic()
+            if (!listening) mic(fromIntent = true)
+        }
+    }
+    LaunchedEffect(heard) {
+        heard?.let {
+            a.heard.value = null
+            field.setTextAndPlaceCursorAtEnd("${field.text} $it".trim())
         }
     }
 
@@ -235,17 +247,18 @@ fun PcRoute(app: KratosApp, stop: StopControl?, onLink: (String) -> Unit) {
                 val cm = ctx.getSystemService(ClipboardManager::class.java)
                 val t = cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
                 if (t.isBlank()) note = "This phone's clipboard is empty." else scope.launch {
-                    note = try { app.link.clipSet(t.clipTo(MAX_CLIP)); "Sent to the PC clipboard." } catch (e: LinkException) { e.message.orEmpty() }
+                    note = try { app.link.clipSet(t.clipTo(MAX_CLIP)); if (t.length > MAX_CLIP) "Sent the first %,d characters.".format(MAX_CLIP) else "Sent to the PC clipboard." } catch (e: LinkException) { e.message.orEmpty() }
                 }
             },
             clipFetch = {
                 scope.launch {
                     note = try {
-                        val t = app.link.clipGet()
-                        if (t.isBlank()) "The PC clipboard is empty." else {
-                            ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(sensitiveClip(t))
-                            "Copied to this phone."
-                        }
+                        val all = app.link.clipGet()
+                        val t = all.clipTo(MAX_CLIP)
+                        if (t.isBlank()) "The PC clipboard is empty."
+                        // Android throws when another app's clipboard rules or its own limits say no
+                        else if (runCatching { ctx.getSystemService(ClipboardManager::class.java).setPrimaryClip(sensitiveClip(t)) }.isFailure) "This phone did not accept the text."
+                        else if (t.length < all.length) "Copied the first %,d characters.".format(MAX_CLIP) else "Copied to this phone."
                     } catch (e: LinkException) { e.message.orEmpty() }
                 }
             },
@@ -301,7 +314,7 @@ fun SettingsRoute(app: KratosApp, askNotifications: () -> Unit, onPair: () -> Un
                 val page = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
                 if (runCatching { ctx.startActivity(page) }.isFailure) openAppSettings(ctx)
             },
-            saveKey = { app.store.setGeminiKey(it) },
+            saveKey = { k -> app.store.setGeminiKey(k).also { if (it) app.mind.forget() } },
             getKey = { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey"))) } },
         ),
     )

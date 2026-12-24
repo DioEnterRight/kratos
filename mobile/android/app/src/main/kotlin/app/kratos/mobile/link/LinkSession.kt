@@ -1,5 +1,6 @@
 package app.kratos.mobile.link
 
+import app.kratos.mobile.brain.clipTo
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 import java.util.concurrent.atomic.AtomicLong
@@ -28,6 +29,9 @@ fun newLinkHttp(): OkHttpClient = OkHttpClient.Builder()
     .readTimeout(0, TimeUnit.MILLISECONDS)
     .writeTimeout(10, TimeUnit.SECONDS)
     .retryOnConnectionFailure(false)
+    // the address was checked and confirmed: nothing that answers there may send the phone elsewhere
+    .followRedirects(false)
+    .followSslRedirects(false)
     // no compression: a tiny compressed frame could unpack into far more than the limits allow
     .addInterceptor { chain ->
         val res = chain.proceed(chain.request().newBuilder().removeHeader(WS_EXTENSIONS).build())
@@ -119,7 +123,7 @@ class LinkSession(
                 // a handshake is a few hundred bytes: anything big is not one, and is not parsed
                 if (text.length > MAX_HELLO) return fail(LinkException("auth", linkErrorText("auth")))
                 try {
-                    val j = try { JSONObject(text) } catch (e: JSONException) { throw LinkException("version", linkErrorText("version")) }
+                    val j = try { readJson(text) } catch (e: JSONException) { throw LinkException("version", linkErrorText("version")) }
                     val c = hs.complete(j)
                     ch = c
                     budget.limit = SEALED_BYTES
@@ -139,7 +143,7 @@ class LinkSession(
                 val c = ch ?: return fail(LinkException("auth", linkErrorText("")))
                 if (bytes.size > MAX_FRAME) return fail(LinkException("auth", linkErrorText("")))
                 try {
-                    val j = JSONObject(c.recv.openText(bytes.toByteArray()))
+                    val j = readJson(c.recv.openText(bytes.toByteArray()))
                     if (j.optString("t") != "error") proven = true
                     handler(j)
                 } catch (e: LinkException) {
@@ -214,7 +218,7 @@ object LinkOps {
                 withTimeout(10_000) { s.ready.await() }
                 s.send(Msg.pair(deviceName, "android", appVersion))
                 val m = withTimeout(10_000) { got.await() }
-                if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").ifBlank { linkErrorText(m.optString("code", "error")) })
+                if (m.optString("t") == "error") throw LinkException(m.optString("code", "error"), m.optString("text").clipTo(MAX_ERROR).ifBlank { linkErrorText(m.optString("code", "error")) })
                 val key = try { B64.dec(m.optString("key")) } catch (e: IllegalArgumentException) { ByteArray(0) }
                 val id = m.optString("id")
                 if (key.size != 32 || id.isEmpty() || id.length > 64) throw LinkException("auth", linkErrorText("auth"))

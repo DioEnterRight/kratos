@@ -175,6 +175,38 @@ class ProtocolTest {
         assertEquals(setOf("clip_set", "clip_get", "open_url"), ALL_DO_OPS.toSet() - DEFAULT_DO_OPS)
     }
 
+    @Test fun onlyPlainShallowJsonIsRead() {
+        for (ok in listOf("""{"t":"state","cpu":-1.5e+3,"battery":null,"can":["quote"],"on":true}""", """{ "text" : "[[[[ {{ it's \" // # \\" }""", "{}",
+            "{\"text\":\"" + "[".repeat(100) + "\"}", "{\"a\":" + "[".repeat(31) + "]".repeat(31) + "}")) {
+            assertTrue(ok, plainJson(ok))
+            readJson(ok)
+        }
+        // the last ones are read by Android's lenient reader, and would hide a nested part from the check
+        for (bad in listOf("{\"a\":" + "[".repeat(32) + "]".repeat(32) + "}", "{\"a\":\"open", """{'"':[[1]]}""", "{\"a\":[a\",[1]]}", "{/*\"*/\"a\":1}", "{\"a\"=1}", "{\"a\":1;}"))
+            assertFalse(bad, plainJson(bad))
+    }
+
+    @Test fun longWordsFromThePcAreCut() {
+        val long = "x".repeat(1_000_000)
+        val reply = Reply.from(JSONObject().put("text", long))
+        assertEquals(MAX_REPLY, reply.text.length); assertNotNull(reply.note)
+        assertEquals(Reply("Done."), Reply.from(JSONObject().put("text", " ")))
+        assertEquals(Reply("no", false), Reply.from(JSONObject().put("text", "no").put("ok", false)))
+        val e = PcEvent.from(JSONObject().put("kind", long).put("title", long).put("text", long))
+        assertTrue(e.kind.length <= 200 && e.title.length <= 200 && e.text.length == MAX_EVENT)
+        val s = PcState.from(JSONObject().put("name", long).put("brain", long).put("mode", long).put("pending", long))
+        assertTrue(s.name.length <= 200 && s.brain.length <= 200 && s.mode.length <= 200 && s.pending!!.length == MAX_EVENT)
+        assertEquals(MAX_ERROR, errorFrom(JSONObject().put("text", long)).message!!.length)
+        assertEquals("The PC could not do that.", errorFrom(JSONObject()).message)
+    }
+
+    /** 0x00100000 is FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY: opened from the recent apps. */
+    @Test fun anOldRequestIsNotCarriedOutAgain() {
+        assertTrue(isNewRequest(restored = false, flags = 0x10000000))
+        assertFalse(isNewRequest(restored = false, flags = 0x10000000 or 0x00100000))
+        assertFalse(isNewRequest(restored = true, flags = 0))
+    }
+
     @Test fun pcStateParses() {
         val s = PcState.from(JSONObject("""{"t":"state","name":"PC","mode":"thinking","brain":"gemini","cpu":12,"ram":48,"battery":null,"halted":false,"pending":"delete files","screen":true}"""))
         assertEquals("thinking", s.mode); assertNull(s.battery); assertEquals("delete files", s.pending); assertTrue(s.screen)

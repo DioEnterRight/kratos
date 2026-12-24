@@ -32,6 +32,7 @@ class QuoteTest {
     private class Model(override val ready: Boolean) : Mind {
         val asked = mutableListOf<Pair<String, Boolean>>()
         override suspend fun ask(text: String, tools: Boolean): String { asked += text to tools; return "mind" }
+        override fun forget() {}
     }
 
     private val done = mutableListOf<LocalAction>()

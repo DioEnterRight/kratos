@@ -103,9 +103,11 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
         return try { box.open(Base64.decode(raw, Base64.NO_WRAP)) } catch (e: Exception) { null }
     }
 
+    private fun sealed(bytes: ByteArray): String = Base64.encodeToString(box.seal(bytes), Base64.NO_WRAP)
+
     private fun writeSecret(name: String, bytes: ByteArray?) {
         if (bytes == null) sp.edit().remove(name).apply()
-        else sp.edit().putString(name, Base64.encodeToString(box.seal(bytes), Base64.NO_WRAP)).apply()
+        else sp.edit().putString(name, sealed(bytes)).apply()
     }
 
     private fun loadPaired(): Paired? {
@@ -117,10 +119,16 @@ class Store(ctx: Context, private val box: SecureBox = KeystoreBox()) {
         } catch (e: Exception) { null }
     }
 
-    fun savePaired(p: Paired) {
+    /** The slow half of storing a pairing. It throws when the Keystore refuses; nothing is stored yet. */
+    fun sealPaired(p: Paired): String {
         val j = JSONObject().put("id", p.id).put("key", app.kratos.mobile.link.B64.enc(p.key))
             .put("hosts", JSONArray(p.hosts)).put("port", p.port).put("name", p.pcName)
-        writeSecret("paired", j.toString().toByteArray(Charsets.UTF_8))
+        return sealed(j.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    /** From here on the phone belongs to this PC. */
+    fun adoptPaired(p: Paired, sealed: String) {
+        sp.edit().putString("paired", sealed).apply()
         _paired.value = p
     }
 

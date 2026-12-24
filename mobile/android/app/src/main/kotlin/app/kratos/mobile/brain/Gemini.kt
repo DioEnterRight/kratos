@@ -31,6 +31,9 @@ class Gemini(
     /** Committed turns only. A turn works on a copy, so a stopped or failed one leaves no trace. */
     @Volatile private var history = JSONArray()
 
+    /** A new conversation, or a new key: nothing said before goes to Google again. */
+    override fun forget() = synchronized(this) { history = JSONArray() }
+
     /** The rolling Flash alias; a pinned GA model covers the day the alias is withdrawn. */
     private var models = listOf("gemini-flash-latest", "gemini-3.8-flash")
 
@@ -65,7 +68,8 @@ class Gemini(
 
     override suspend fun ask(text: String, tools: Boolean): String = withContext(Dispatchers.IO) {
         val key = keyProvider() ?: throw GeminiException("Add a Gemini key in Settings first.")
-        val turn = JSONArray(history.toString())
+        val before = history
+        val turn = JSONArray(before.toString())
         try {
             turn.put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", text))))
             var last = ""
@@ -78,7 +82,9 @@ class Gemini(
                 if (calls.isEmpty()) {
                     val out = all.filterNot { it.optBoolean("thought") }.mapNotNull { it.optString("text").ifBlank { null } }.joinToString(" ").trim()
                     if (out.isEmpty()) throw GeminiException("Gemini had no answer. Try saying it another way.")
-                    if (tools) history = trimmed(turn) // shared text does not stay in the conversation
+                    ensureActive() // stopped while Google was answering: as if it had not been asked
+                    // shared text does not stay in the conversation, and a turn that outlived its conversation does not come back
+                    if (tools) synchronized(this@Gemini) { if (history === before) history = trimmed(turn) }
                     return@withContext out
                 }
                 val replies = JSONArray()

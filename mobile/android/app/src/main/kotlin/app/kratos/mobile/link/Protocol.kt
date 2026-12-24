@@ -1,7 +1,9 @@
 package app.kratos.mobile.link
 
+import app.kratos.mobile.brain.clipTo
 import java.net.URLDecoder
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 const val DEFAULT_PORT = 47815
@@ -9,6 +11,47 @@ const val MAX_FRAME = 4 * 1024 * 1024
 /** What the PC accepts in one `ask`, and what the phone puts on its clipboard. */
 const val MAX_ASK = 4000
 const val MAX_CLIP = 20_000
+/** What the phone shows of the PC's words. A frame may hold far more than a screen can draw. */
+const val MAX_REPLY = 8_000
+const val MAX_EVENT = 2_000
+const val MAX_ERROR = 300
+private const val MAX_LINE = 200
+private const val MAX_DEPTH = 32
+
+/**
+ * Strict JSON that is not nested deeper than any message of the protocol. Android's reader calls itself
+ * for every level, so a deep one would end the app; it also takes single quotes, comments and bare
+ * words, which could hide the nesting from this check, so those are refused as well.
+ */
+internal fun plainJson(text: String): Boolean {
+    var depth = 0
+    var word = false
+    var i = 0
+    while (i < text.length) {
+        val c = text[i]
+        val part = c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '+' || c == '.'
+        when {
+            c == '"' -> {
+                if (word) return false
+                i++
+                while (i < text.length && text[i] != '"') i += if (text[i] == '\\') 2 else 1
+                if (i >= text.length) return false
+            }
+            c == '{' || c == '[' -> if (++depth > MAX_DEPTH) return false
+            c == '}' || c == ']' -> depth--
+            !(part || c == ':' || c == ',' || c == ' ' || c == '\n' || c == '\r' || c == '\t') -> return false
+        }
+        word = part
+        i++
+    }
+    return true
+}
+
+/** Every message from the PC goes through here. */
+internal fun readJson(text: String): JSONObject {
+    if (!plainJson(text)) throw JSONException("not a KRATOS message")
+    return JSONObject(text)
+}
 
 /** Every `do` op the phone can execute. Anything else is answered ok:false. */
 val ALL_DO_OPS = listOf(
@@ -96,7 +139,23 @@ object PairingLinks {
 }
 
 /** An answer to show in the transcript; `ok` false means it did not do what was asked, `note` is a quiet line under it. */
-data class Reply(val text: String, val ok: Boolean = true, val note: String? = null)
+data class Reply(val text: String, val ok: Boolean = true, val note: String? = null) {
+    companion object {
+        fun from(m: JSONObject): Reply {
+            val all = m.optString("text").ifBlank { "Done." }
+            return Reply(all.clipTo(MAX_REPLY), m.optBoolean("ok", true), if (all.length > MAX_REPLY) "The answer was longer. This is the first part." else null)
+        }
+    }
+}
+
+data class PcEvent(val kind: String, val title: String, val text: String) {
+    companion object {
+        fun from(m: JSONObject) = PcEvent(m.optString("kind", "info").clipTo(MAX_LINE), m.optString("title", "KRATOS").clipTo(MAX_LINE), m.optString("text").clipTo(MAX_EVENT))
+    }
+}
+
+/** What went wrong at the PC, in its own words. */
+fun errorFrom(m: JSONObject) = LinkException(m.optString("code", "error"), m.optString("text").clipTo(MAX_ERROR).ifBlank { "The PC could not do that." })
 
 /**
  * A handshake error is not authenticated, so anything on the network could have written it: only
@@ -172,16 +231,16 @@ data class PcState(
 
     companion object {
         fun from(j: JSONObject) = PcState(
-            name = j.optString("name"),
-            mode = j.optString("mode", "idle"),
-            brain = j.optString("brain"),
+            name = j.optString("name").clipTo(MAX_LINE),
+            mode = j.optString("mode", "idle").clipTo(MAX_LINE),
+            brain = j.optString("brain").clipTo(MAX_LINE),
             cpu = j.optInt("cpu"),
             ram = j.optInt("ram"),
             battery = if (j.isNull("battery") || !j.has("battery")) null else j.optInt("battery"),
             halted = j.optBoolean("halted"),
-            pending = if (j.isNull("pending") || !j.has("pending")) null else j.optString("pending").ifBlank { null },
+            pending = if (j.isNull("pending") || !j.has("pending")) null else j.optString("pending").clipTo(MAX_EVENT).ifBlank { null },
             screen = j.optBoolean("screen"),
-            can = j.optJSONArray("can")?.let { a -> (0 until minOf(a.length(), 32)).mapNotNull { a.opt(it) as? String }.toSet() } ?: emptySet(),
+            can = j.optJSONArray("can")?.let { a -> (0 until minOf(a.length(), 32)).mapNotNull { (a.opt(it) as? String)?.clipTo(MAX_LINE) }.toSet() } ?: emptySet(),
         )
     }
 }

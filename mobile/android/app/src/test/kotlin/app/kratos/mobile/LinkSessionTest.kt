@@ -111,6 +111,28 @@ class LinkSessionTest {
         s.close()
     }
 
+    /** The address was checked before the call; an answer must not move the phone to another one. */
+    @Test fun aRedirectIsRefused() = runBlocking {
+        MockWebServer().use { other ->
+            other.start()
+            server.enqueue(MockResponse.Builder().code(302).setHeader("Location", other.url("/link").toString()).build())
+            server.start()
+            hungUp.countDown()
+            try { withTimeout(10_000) { session().ready.await() }; fail("followed") } catch (e: LinkException) { assertEquals("net", e.code) }
+            assertEquals(1, server.requestCount)
+            assertEquals(0, other.requestCount)
+        }
+    }
+
+    /** Deep enough to overflow the stack of a reader that calls itself for every level. */
+    @Test fun aDeeplyNestedMessageEndsTheLinkNotTheApp() = runBlocking {
+        pc { send -> send(("{\"t\":" + "[".repeat(1_000_000)).toByteArray()) }
+        val seen = AtomicInteger()
+        val s = session { seen.incrementAndGet() }
+        assertEquals("auth", withTimeout(10_000) { s.closed.await() }?.code)
+        assertEquals(0, seen.get())
+    }
+
     @Test fun aBrokenPairingAnswerIsAProblemNotACrash() = runBlocking {
         pc(mode = "pair", id = "p1") { send -> send("""{"t":"paired","id":"d1","key":"%"}""".toByteArray()) }
         val url = server.url("/link")
