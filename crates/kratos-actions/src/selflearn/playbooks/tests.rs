@@ -125,6 +125,7 @@ fn a_wipe_takes_the_run_that_is_not_saved_yet() {
     next(&e, "z");
     assert!(books(&e).is_empty(), "{:?}", books(&e));
     // the same when it had been saved while nobody was talking
+    let (_d, e) = engine();
     ask(&e, "quiet mode and copy standup", 25);
     flush(&e);
     assert_eq!(books(&e).len(), 1);
