@@ -476,7 +476,11 @@ fn used_up_gemini_quota_moves_to_another_model_then_says_so_once() {
     assert_eq!((first.text.as_str(), first.provider.as_str()), ("Lite here.", "gemini · gemini-flash-lite-latest"));
 
     let second = chain.chat(&convo(), &tools()).unwrap();
-    assert!(second.text.starts_with("Today's Gemini limit is used up. Full answers are back in about "), "{}", second.text);
+    // the quota resets at midnight Pacific: in the hour before, "today's" is left out
+    let told = ["Today's Gemini limit is used up.", "The Gemini limit is used up for now."]
+        .iter()
+        .any(|l| second.text.starts_with(&format!("{l} Full answers are back in about ")));
+    assert!(told, "{}", second.text);
     let third = chain.chat(&convo(), &tools()).unwrap();
     assert!(!third.text.contains("limit"), "said once: {}", third.text);
 
