@@ -23,7 +23,7 @@ pub const KEY_PAGE: &str = "https://aistudio.google.com/apikey";
 pub const NO_KEY: &str = "I need a key to answer that. Type “free key” and I'll open the page, or try “open Notepad”.";
 /// What a key changes for privacy: what leaves the PC, and to whom.
 pub const WHAT_LEAVES: &str = "With a Gemini key, what you say and type, the title of the window in front, what I remember about you, \
-and the screen when you ask me to look go to Google. On the free plan Google may use it to improve its products: \
+what I read for a task (files, mail, web pages, the clipboard), and the screen when a task needs it go to Google. On the free plan Google may use it to improve its products: \
 ai.google.dev/gemini-api/terms";
 /// The only place the activity log is described.
 pub const ACTIVITY_LOG: &str = "the app and window title in front, once a minute, kept on this PC for 7 days, never uploaded";
@@ -236,13 +236,23 @@ pub enum KeyVerdict {
 /// Read the answer to a one-item model list request made with the key. 429
 /// proves the key is known: only its allowance is used up. Google answers a
 /// wrong key with 400, like other complaints, so the body has to name the key.
+/// 403 means the key was recognised but this request is not allowed: a
+/// restricted OpenAI key that may not list models still works for chat, so only
+/// a body that turns down the key itself (blocked, leaked, suspended) refuses it.
 pub fn key_verdict(status: u16, body: &str) -> KeyVerdict {
     match status {
         200..=299 | 429 => KeyVerdict::Works,
-        401 | 403 => KeyVerdict::Refused,
+        401 => KeyVerdict::Refused,
+        403 if turns_down_the_key(body) => KeyVerdict::Refused,
         400 if body.contains("API_KEY_INVALID") || body.contains("API key") => KeyVerdict::Refused,
         _ => KeyVerdict::Unchecked,
     }
+}
+
+/// A 403 body that is about the key, not about this one request.
+fn turns_down_the_key(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    ["api_key_", "invalid_api_key", "invalid api key", "api key not valid", "leaked", "suspended"].iter().any(|sign| body.contains(sign))
 }
 
 /// Who answers for a key slot, and where its key is copied from. `None` = a
@@ -261,7 +271,7 @@ pub fn key_line(slot: &str, verdict: KeyVerdict, hint: &str) -> String {
     match verdict {
         KeyVerdict::Works => format!("The key works. {hint}"),
         KeyVerdict::Refused => format!("{who} refused this key, so I haven't kept it. Copy it again from {page}."),
-        KeyVerdict::Unchecked => format!("Key saved, not checked yet: {who} didn't answer. I'll check it at the next start."),
+        KeyVerdict::Unchecked => format!("Key saved, not checked yet: {who} couldn't confirm it. I'll check it at the next start."),
     }
 }
 
@@ -274,10 +284,18 @@ pub fn saved_key_refused(slot: &str) -> String {
 /// A Gemini key inside a typed line ("AIza…" or "AQ.…"). Such a line is a key
 /// being handed over: it must never reach a model, a caption or the memory.
 pub fn pasted_key(text: &str) -> Option<&str> {
-    text.split_whitespace().map(|w| w.trim_matches(['"', '\'', '`', ',', ';'])).find(|w| {
-        let body = w.strip_prefix("AIza").filter(|b| (30..=60).contains(&b.len()));
-        let body = body.or_else(|| w.strip_prefix("AQ.").filter(|b| (30..=200).contains(&b.len())));
-        body.is_some_and(|b| b.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+    // only the newer form has a dot in it; at the end of a sentence it is a full stop
+    [("AIza", 60, false), ("AQ.", 200, true)].into_iter().find_map(|(prefix, longest, dots)| {
+        text.match_indices(prefix).find_map(|(at, _)| {
+            // "key=AIza…", "(AIza…)" and curly quotes count, the middle of a word does not
+            if text[..at].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let rest = &text[at + prefix.len()..];
+            let body = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') || (dots && *b == b'.')).count();
+            let body = rest[..body].trim_end_matches('.').len();
+            (30..=longest).contains(&body).then(|| &text[at..at + prefix.len() + body])
+        })
     })
 }
 
@@ -335,9 +353,10 @@ pub fn fresh_config() -> String {
     )
 }
 
-/// An installation from before [`SETUP`] keeps how it behaves: every default
-/// that changed since is written down with its old value unless the owner chose
-/// one. `Ok(None)` = nothing to do.
+/// An installation from before [`SETUP`] keeps how it behaves: the changed
+/// defaults listed here are written down with their old value unless the owner
+/// chose one. The model on this PC is asked only when switched on now; it stays
+/// on for an owner who had named one. `Ok(None)` = nothing to do.
 pub fn pin_old_defaults(existing: &str) -> Result<Option<String>, String> {
     use toml_edit::{value, DocumentMut, Item};
     let mut doc: DocumentMut = existing.parse().map_err(|e| format!("kratos.toml does not parse: {e}"))?;
@@ -362,9 +381,23 @@ pub fn pin_old_defaults(existing: &str) -> Result<Option<String>, String> {
             table.insert(key, item);
         }
     }
+    if let Some(brain) = doc.get_mut("brain").and_then(Item::as_table_like_mut) {
+        if named_a_local_model(brain) {
+            brain.insert("local_model", value(true));
+        }
+    }
     let text = doc.to_string();
     crate::KratosConfig::from_toml(&text).map_err(|e| e.to_string())?;
     Ok(Some(text))
+}
+
+/// Under the provider `auto`, `[brain].model` was only ever sent to the Ollama
+/// server, so a name of the owner's own there means that model was in use.
+fn named_a_local_model(brain: &dyn toml_edit::TableLike) -> bool {
+    let text = |key: &str| brain.get(key).and_then(toml_edit::Item::as_str).map(|s| s.trim().to_ascii_lowercase());
+    !brain.contains_key("local_model")
+        && text("provider").is_none_or(|p| p == "auto")
+        && text("model").is_some_and(|m| !m.is_empty() && m != "llama3.2" && !m.starts_with("gemini"))
 }
 
 #[cfg(test)]
@@ -421,6 +454,9 @@ mod tests {
         let w = welcome("Good evening", "KRATOS", "", &l, &talk_hint(&l, "Ctrl+Alt+Space", "Alt+Space"));
         assert!(w.caption.starts_with("Good evening. I'm KRATOS."), "{}", w.caption);
         assert!(w.caption.contains("Without a key I can already") && w.caption.contains("free key"));
+        for read in ["files", "mail", "web pages", "clipboard", "screen when a task needs it"] {
+            assert!(w.detail.contains(read), "does not say that {read} leaves: {}", w.detail);
+        }
         assert!(w.detail.contains("Google") && w.detail.contains("window in front") && w.detail.contains("terms"));
         assert_eq!(crate::persona::spoken(&w.spoken), w.spoken, "never cut mid-sentence: {}", w.spoken);
         let blocked = welcome("Good evening", "KRATOS", "sir", &Listening::Blocked(VoiceBlock::OnlineSpeech), "");
@@ -442,7 +478,12 @@ mod tests {
             (400, r#"{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}"#, KeyVerdict::Refused),
             (400, "User location is not supported", KeyVerdict::Unchecked),
             (401, "", KeyVerdict::Refused),
-            (403, "", KeyVerdict::Refused),
+            (403, "", KeyVerdict::Unchecked),
+            (403, "You have insufficient permissions for this operation. Missing scopes: api.model.read.", KeyVerdict::Unchecked),
+            (403, "Check that a restricted API key has the necessary scopes.", KeyVerdict::Unchecked),
+            (403, "Country, region, or territory not supported", KeyVerdict::Unchecked),
+            (403, "Your API key was reported as leaked. Please use another API key.", KeyVerdict::Refused),
+            (403, r#"{"error":{"details":[{"reason":"API_KEY_SERVICE_BLOCKED"}]}}"#, KeyVerdict::Refused),
             (404, "", KeyVerdict::Unchecked),
             (503, "", KeyVerdict::Unchecked),
         ] {
@@ -453,6 +494,7 @@ mod tests {
         assert!(key_line("gemini", KeyVerdict::Refused, "").contains("Google refused"));
         assert!(key_line("openai", KeyVerdict::Refused, "").contains("OpenAI refused"));
         assert!(key_line("gemini", KeyVerdict::Unchecked, "").contains("not checked"));
+        assert!(!key_line("gemini", KeyVerdict::Unchecked, "").contains("answer"), "an answer that settles nothing is still an answer");
         assert_eq!(key_line("brave", KeyVerdict::Unchecked, ""), "Key saved.", "no promise of a check KRATOS cannot make");
     }
 
@@ -461,6 +503,15 @@ mod tests {
         let key = fake_key();
         assert_eq!(pasted_key(&key), Some(key.as_str()));
         assert_eq!(pasted_key(&format!("here is my key: \"{key}\"")), Some(key.as_str()));
+        for around in ["my key is {}.", "key:{}", "GEMINI_API_KEY={}", "({})", "“{}”", "‘{}’,", "here: {}...", "it's {}!", "मेरी key {}।"]
+        {
+            let line = around.replace("{}", &key);
+            assert_eq!(pasted_key(&line), Some(key.as_str()), "{line}");
+        }
+        let dotted = format!("AQ{}{}.{}", ".", "y".repeat(20), "z".repeat(20));
+        assert_eq!(pasted_key(&format!("use {dotted}.")), Some(dotted.as_str()));
+        assert_eq!(pasted_key(&format!("x{key}")), None, "the middle of a word");
+        assert_eq!(pasted_key(&format!("{key}{key}")), None, "too long for a key");
         for other in ["open notepad", "AIza", "what is an AIza key", "AQ.", "remind me at 5"] {
             assert_eq!(pasted_key(other), None, "{other}");
         }
@@ -480,6 +531,22 @@ mod tests {
         assert!(is_newer("1.0.0", "0.9.9"));
         for same_or_odd in ["0.2.6", "v0.2.5", "nightly", "0.3", "0.3.0-rc1"] {
             assert!(!is_newer(same_or_odd, "0.2.6"), "{same_or_odd}");
+        }
+    }
+
+    #[test]
+    fn a_local_model_the_owner_named_stays_in_use() {
+        let local = |own: &str| KratosConfig::from_toml(&pin_old_defaults(own).unwrap().unwrap()).unwrap().brain.local_model;
+        assert!(local("[brain]\nmodel = \"mistral\"\n"));
+        assert!(local("[brain]\nprovider = \"auto\"\nmodel = \"qwen2.5:7b\" # mine\n"));
+        for own in [
+            "",
+            "[brain]\nmodel = \"llama3.2\"\n",
+            "[brain]\nmodel = \"gemini-2.5-flash\"\n",
+            "[brain]\nprovider = \"openai\"\nmodel = \"gpt-4o\"\n",
+            "[brain]\nmodel = \"mistral\"\nlocal_model = false\n",
+        ] {
+            assert!(!local(own), "{own}");
         }
     }
 
