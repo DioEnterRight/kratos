@@ -72,6 +72,8 @@ pub struct AgentReply {
     pub halted: bool,
     /// The request was not carried out, whatever the text says.
     pub failed: bool,
+    /// A routine's or plan's request changed something before it ended.
+    pub acted: bool,
     pub elapsed_ms: f32,
 }
 
@@ -91,6 +93,35 @@ pub(crate) const NOTE_PREFIX: &str = "(KRATOS system note";
 const REROUTE_NOTE: &str = "(KRATOS system note: the last steps changed nothing. Do not repeat them. Try a different route: \
 another tool or another way to the goal; to wait for something to happen, make a plan with a watch_until step. If there is no \
 other route, say plainly what is blocking you.)";
+/// What a routine's or plan's request adds to the system prompt. Nobody reads
+/// the answer before the next step runs, so it has to say how the work ended.
+const UNATTENDED: &str = "This request comes from a routine or a long task, not from a person who is waiting. End your final answer \
+with a line of its own: `RESULT: DONE` when everything it asks for was really carried out (or answered), `RESULT: FAILED` when \
+any of it was not, whatever the reason.";
+const ASK_RESULT: &str = "(KRATOS system note: you did not say how it ended. If work is left, do it now. Otherwise answer with \
+one line: RESULT: DONE when everything asked was really carried out, RESULT: FAILED when any of it was not.)";
+
+/// Take the `RESULT:` line out of an unattended answer: whether the work was done.
+fn take_result(text: &mut String) -> Option<bool> {
+    const MARK: &str = "RESULT:";
+    let at = text.rfind(MARK)?;
+    let tail = &text[at + MARK.len()..];
+    let start = tail.find(|c: char| c.is_alphanumeric())?;
+    let word = tail[start..].split(|c: char| !c.is_alphanumeric()).next().unwrap_or("");
+    let done = match word.to_ascii_uppercase().as_str() {
+        "DONE" => true,
+        "FAILED" => false,
+        _ => return None,
+    };
+    let edge = |c: char| c.is_whitespace() || matches!(c, '*' | '`' | '_');
+    let rest = tail[start + word.len()..].trim_matches(|c: char| edge(c) || c == '.').to_string();
+    text.truncate(text[..at].trim_end_matches(edge).len());
+    if !rest.is_empty() {
+        text.push(' ');
+        text.push_str(&rest);
+    }
+    Some(done)
+}
 
 /// The task a directive is working on, and whether it reached the store.
 struct Job {
@@ -102,11 +133,15 @@ struct Job {
     failed: bool,
     /// Gave way to the owner between two rounds.
     yielded: bool,
+    /// What an unattended answer said about its own work.
+    result: Option<bool>,
+    /// Something that worked changed something.
+    acted: bool,
 }
 
 impl Job {
     fn new(task: ActiveTask, stored: bool, background: bool) -> Self {
-        Self { task, stored, background, failed: false, yielded: false }
+        Self { task, stored, background, failed: false, yielded: false, result: None, acted: false }
     }
 
     fn store(&mut self, engine: &CapabilityEngine) {
@@ -1180,7 +1215,16 @@ How you work:\n\
             bus.mode(if pending.is_some() { AssistantMode::Executing } else { AssistantMode::Idle });
         }
         kratos_core::latency::finish();
-        AgentReply { text, provider, actions, pending, halted, failed: false, elapsed_ms: started.elapsed().as_secs_f32() * 1000.0 }
+        AgentReply {
+            text,
+            provider,
+            actions,
+            pending,
+            halted,
+            failed: false,
+            acted: false,
+            elapsed_ms: started.elapsed().as_secs_f32() * 1000.0,
+        }
     }
 
     /// Handle one directive end to end.
@@ -1224,6 +1268,7 @@ How you work:\n\
             pending: None,
             halted: false,
             failed: true,
+            acted: false,
             elapsed_ms: 0.0,
         }
     }
@@ -1248,14 +1293,14 @@ How you work:\n\
         self.engine.guard.stop_generation().wrapping_sub(self.phone_drops.load(Ordering::SeqCst))
     }
 
-    /// `parked`: the background work to go on with, and where it is left again
+    /// `parked`: the background work to go on with (and whether it changed something), and where it is left again
     /// when it gives way to the owner.
     fn run_turn(
         &self,
         text: &str,
         source: Source,
         phone: Option<(&str, &dyn Fn() -> bool)>,
-        parked: &mut Option<ActiveTask>,
+        parked: &mut Option<(ActiveTask, bool)>,
     ) -> AgentReply {
         let background = source == Source::Routine;
         let started = Instant::now();
@@ -1289,7 +1334,8 @@ How you work:\n\
             self.owner_waiting.fetch_sub(waiting, Ordering::SeqCst);
             Some(turn)
         };
-        let _owner_turn = (_turn.is_some() && !background).then(|| self.engine.proactive.owner_turn());
+        let hub = &self.engine.proactive;
+        let _in_turn = _turn.is_some().then(|| if background { hub.background_turn() } else { hub.owner_turn() });
         // (this turn's own correction has done its work once it has the lock)
         if _turn.is_some() {
             self.corrected.store(false, Ordering::SeqCst);
@@ -1325,10 +1371,11 @@ How you work:\n\
             task.status = TaskStatus::Running;
             (format!("Carry on this unfinished task. Do what is left; do not repeat what is already done.\n{recap}"), task)
         };
-        if let Some(task) = parked.take() {
+        if let Some((task, acted)) = parked.take() {
             let (recap, task) = go_on(task);
             carry_on = Some(recap);
             job.task = task;
+            job.acted = acted;
         }
         if !background && kratos_core::task::is_drop_request(text) && crate::taskstore::load(&self.engine).is_some() {
             crate::taskstore::save(&self.engine, None);
@@ -1425,6 +1472,7 @@ How you work:\n\
                         ToolCall { id: synthetic_call_id(), name: "capability".into(), arguments: json!({ "id": id, "args": args }) };
                     let (result, out) = self.execute_tool_as(&call, false);
                     actions.push(json!({ "id": id, "ok": out.ok, "summary": out.summary }));
+                    job.acted |= self.changed_something(&call, out.ok, &out.summary);
                     if out.needs_confirmation {
                         pending = serde_json::from_value(out.data.clone()).ok();
                         self.phrase(&out)
@@ -1446,21 +1494,26 @@ How you work:\n\
         if job.yielded {
             crate::selflearn::playbooks::discard(&self.engine);
             gate.end_run();
-            *parked = Some(job.task);
+            *parked = Some((job.task, job.acted));
             return Self::background_end("Gave way to your request.");
         }
         let halted = gate.mode() == SafetyMode::Stopped;
         // Whether the request was carried out; a card is neither yet.
-        let last_failed = actions.last().is_some_and(|a| a["ok"] != true);
-        let no_brain = actions.is_empty() && provider.starts_with("offline");
+        let undone = match job.result {
+            // it says how it ended, but not against what the actions show
+            Some(done) => !done || (!actions.is_empty() && actions.iter().all(|a| a["ok"] != true)),
+            None => {
+                let last_failed = actions.last().is_some_and(|a| a["ok"] != true);
+                last_failed || (actions.is_empty() && provider.starts_with("offline"))
+            }
+        };
         let failed = pending.is_none()
             && (halted
                 || self.soft_stopped()
                 || !gate.run_allowed(epoch)
                 || job.failed
                 || job.task.status != TaskStatus::Running
-                || last_failed
-                || no_brain);
+                || undone);
         let corrected = self.corrected.swap(false, Ordering::SeqCst);
         let reply = if corrected {
             // goes into the history, so the corrected turn starts from here
@@ -1495,6 +1548,10 @@ How you work:\n\
                 crate::taskstore::save(&self.engine, unfinished.then_some(&job.task));
             }
         }
+        let mut reply = reply;
+        if background {
+            take_result(&mut reply);
+        }
         // before `speakable`: it strips the markdown the heading is recognised by
         let reply = speakable(&kratos_core::reasoning::clean(&reply));
         let reply = if reply.is_empty() { Self::fallback_summary(&actions, &address) } else { reply };
@@ -1507,7 +1564,7 @@ How you work:\n\
         } else {
             self.remember_turn(text, &reply);
         }
-        AgentReply { failed, ..self.finish(reply, provider, actions, pending, halted, started) }
+        AgentReply { failed, acted: job.acted, ..self.finish(reply, provider, actions, pending, halted, started) }
     }
 
     /// A reply assembled from what actually ran, for when the model gave none.
@@ -1542,7 +1599,12 @@ How you work:\n\
         let gate = &self.engine.ctx.gate;
         let cfg = self.engine.config();
         let address = cfg.address();
-        let mut messages = vec![ChatMessage::system(self.system_prompt(text))];
+        let mut system = self.system_prompt(text);
+        if job.background {
+            system.push('\n');
+            system.push_str(UNATTENDED);
+        }
+        let mut messages = vec![ChatMessage::system(system)];
         if let Some(h) = self.history.lock().ok().filter(|_| !job.background) {
             messages.extend(h.iter().cloned());
         }
@@ -1567,6 +1629,8 @@ How you work:\n\
         let mut stalls = 0u32;
         // announce-only replies ("on it", "I'll open YouTube") get pushed to act, twice at most
         let mut nudges = 0u32;
+        // an unattended answer that did not say how it ended, while it is asked once
+        let mut answer: Option<String> = None;
         // A limit the owner set is a limit. Only the default budget stretches, up
         // to a hard ceiling, while the task really moves: a new result each round.
         let default_rounds = kratos_core::config::BrainConfig::default().max_tool_rounds;
@@ -1616,6 +1680,7 @@ How you work:\n\
             let had_text = !reply.text.trim().is_empty();
             reply.text = kratos_core::reasoning::clean(&reply.text);
             let only_thought = had_text && reply.text.is_empty();
+            let result = if job.background { take_result(&mut reply.text) } else { None };
             if !reply.text.is_empty() {
                 last_text = reply.text.clone();
             }
@@ -1638,6 +1703,24 @@ How you work:\n\
                 if empty_handed {
                     job.failed = true;
                     return format!("I could not get that done, {address}: nothing ran.");
+                }
+                // the offline engine only says what ran: the actions tell
+                if job.background && !reply.provider.starts_with("offline") {
+                    if result.is_none() && answer.is_none() {
+                        messages.push(ChatMessage {
+                            role: Role::Assistant,
+                            content: reply.text.clone(),
+                            raw: reply.raw.clone(),
+                            ..Default::default()
+                        });
+                        messages.push(ChatMessage::user(ASK_RESULT));
+                        answer = Some(reply.text);
+                        continue;
+                    }
+                    job.result = Some(result == Some(true));
+                    if let Some(said) = answer.filter(|said| !said.is_empty()) {
+                        return said;
+                    }
                 }
                 return if reply.text.is_empty() { Self::fallback_summary(actions, &address) } else { reply.text };
             }
@@ -1662,7 +1745,15 @@ How you work:\n\
                 let did = action["arguments"]["id"].as_str().or_else(|| action["tool"].as_str()).unwrap_or("");
                 let what = format!("{did}: {}", action["summary"].as_str().unwrap_or(""));
                 job.task.record(&what, action["ok"] == true);
+                let call = ToolCall {
+                    id: String::new(),
+                    name: action["tool"].as_str().unwrap_or("").to_string(),
+                    arguments: action["arguments"].clone(),
+                };
+                job.acted |= self.changed_something(&call, action["ok"] == true, action["summary"].as_str().unwrap_or(""));
             }
+            // it went on working: what it said before is not its answer any more
+            answer = None;
             job.store(&self.engine);
             if let Some(out) = needs_confirmation {
                 job.task.status = TaskStatus::Waiting;
@@ -1724,6 +1815,13 @@ How you work:\n\
             return if tool.write { Lane::Effect } else { Lane::Read };
         }
         kratos_core::tool_lane::lane(&call.name, &call.arguments)
+    }
+
+    /// A call that worked and does more than read (cut-off input and a macro that
+    /// stopped half-way did part of it too).
+    fn changed_something(&self, call: &ToolCall, ok: bool, summary: &str) -> bool {
+        let read = matches!(call.name.as_str(), "ask_user" | "kratos_help") || self.lane_of(call) == kratos_core::tool_lane::Lane::Read;
+        !read && (ok || summary.contains("input cancelled") || summary.contains("stopped at step"))
     }
 
     /// Run one round of model tool calls (see [`crate::parallel`]): fresh
@@ -2274,7 +2372,7 @@ mod tests {
                 return reply("Hello.", vec![]);
             }
             if asked.contains("Carry on this unfinished task") {
-                return reply("Sorted.", vec![]);
+                return reply("Sorted.\nRESULT: DONE", vec![]);
             }
             let _ = self.started.send(());
             std::thread::sleep(std::time::Duration::from_millis(40));
@@ -2314,6 +2412,75 @@ mod tests {
         let (_d, agent) = agent_with(Arc::new(OfflineBrain::new(IntentContext::default())));
         assert!(agent.handle("sort the overnight mail pile", Source::Routine).failed, "no brain");
         assert!(!agent.handle("what time is it", Source::Routine).failed);
+    }
+
+    #[test]
+    fn an_unattended_answer_says_how_the_work_ended() {
+        /// Answers with the next line of its script; "act" remembers something first.
+        struct Lines(Mutex<Vec<&'static str>>);
+        impl Brain for Lines {
+            fn label(&self) -> String {
+                "lines".into()
+            }
+            fn chat(&self, _messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+                match self.0.lock().unwrap().remove(0) {
+                    "act" => reply("", vec![cap_call("cerebro_memory", json!({"op": "remember", "content": "Rahul has the report"}))]),
+                    "fail" => reply("", vec![cap_call("teleport", json!({"op": "go"}))]),
+                    line => reply(line, vec![]),
+                }
+            }
+        }
+        let run = |lines: &[&'static str]| {
+            let (_d, agent) = agent_with(Arc::new(Lines(Mutex::new(lines.to_vec()))));
+            let r = agent.handle("sort the overnight mail pile", Source::Routine);
+            (r.failed, r.acted, r.text)
+        };
+        assert_eq!(run(&["I can't access your mail.\nRESULT: FAILED"]), (true, false, "I can't access your mail.".into()));
+        assert_eq!(run(&["Three mails, all read.\n**RESULT: DONE**"]), (false, false, "Three mails, all read.".into()));
+        // It forgot: asked once, and its answer stays what it said first.
+        assert_eq!(run(&["I can't access your mail.", "RESULT: FAILED"]), (true, false, "I can't access your mail.".into()));
+        assert_eq!(run(&["Three mails.", "RESULT: DONE"]), (false, false, "Three mails.".into()));
+        assert!(run(&["I can't access your mail.", "Sorry about that."]).0, "no result is not a success");
+        // What it did is known apart from how it ended.
+        assert_eq!(run(&["act", "Saved, but not sent. RESULT: FAILED"]), (true, true, "Saved, but not sent.".into()));
+        assert_eq!(run(&["act", "fail", "Saved.\nRESULT: DONE"]), (false, true, "Saved.".into()));
+        let (failed, acted, _) = run(&["fail", "All done.\nRESULT: DONE"]);
+        assert!(failed && !acted, "nothing it tried worked");
+    }
+
+    #[test]
+    fn a_directive_that_starts_a_routine_does_not_wait_for_itself() {
+        use crate::routines::{hub::DirectiveReply, Routine, Step, Trigger};
+        let (_d, agent) = agent_with(Arc::new(OfflineBrain::new(IntentContext::default())));
+        let agent = Arc::new(agent);
+        let hub = &agent.engine.proactive;
+        hub.with_store(kratos_memory::RoutineStore::open_in_memory().unwrap());
+        hub.set_background(&agent.engine);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (weak, inner) = (Arc::downgrade(&agent), tx.clone());
+        hub.set_directive_runner(Some(Arc::new(move |text: &str| {
+            let said = weak.upgrade().map(|a| a.handle(text, Source::Routine).text).unwrap_or_default();
+            let _ = inner.send(said.clone());
+            DirectiveReply::done(said)
+        })));
+        hub.save(&Routine {
+            id: 0,
+            name: "Focus".into(),
+            trigger: Trigger::Login,
+            steps: vec![Step::Directive { text: "what time is it".into() }],
+            enabled: true,
+            cooldown_secs: 0,
+            source: String::new(),
+            last_run: None,
+            run_count: 0,
+        })
+        .unwrap();
+        let outer = agent.clone();
+        std::thread::spawn(move || tx.send(outer.handle("run routine focus", Source::Routine).text));
+        let wait = std::time::Duration::from_secs(20);
+        let said = [rx.recv_timeout(wait).expect("the first turn ends"), rx.recv_timeout(wait).expect("and the routine's runs")];
+        assert!(said.iter().any(|s| s.contains("started")), "{said:?}");
+        assert!(said.iter().any(|s| s.contains("It's")), "{said:?}");
     }
 
     #[test]

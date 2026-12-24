@@ -19,7 +19,7 @@
 
 use crate::platform;
 use crate::runtime::KratosRuntime;
-use kratos_actions::routines::hub::{DirectiveReply, SweepReadings};
+use kratos_actions::routines::hub::{DirectiveReply, ProactiveHub, RunReport, SweepReadings};
 use kratos_actions::routines::{Fire, SystemEvent};
 use kratos_actions::sentinel::{self, Alert, DiskReading};
 use kratos_actions::{Brain, CapabilityEngine, Source};
@@ -55,7 +55,7 @@ pub fn install_directive_runner(rt: &Arc<KratosRuntime>) {
             rt.engine.proactive.alert(&rt.engine, Alert::new(AlertKind::Routine, key, line.clone()), true);
         }
         let pending = reply.pending.is_some();
-        DirectiveReply { ok: !pending && !reply.failed && !reply.halted, pending, text: line }
+        DirectiveReply { ok: !pending && !reply.failed && !reply.halted, pending, acted: reply.acted, text: line }
     })));
 }
 
@@ -78,10 +78,14 @@ pub fn run_plans(rt: Arc<KratosRuntime>) {
     }
 }
 
-fn run_fire(engine: &Arc<CapabilityEngine>, fire: Fire, step: usize) {
+fn run_fire(engine: &Arc<CapabilityEngine>, fire: Fire) {
+    run_apart(engine, move |hub, engine| hub.execute_unattended(engine, &fire));
+}
+
+fn run_apart(engine: &Arc<CapabilityEngine>, work: impl FnOnce(&ProactiveHub, &CapabilityEngine) -> RunReport + Send + 'static) {
     let engine = engine.clone();
     let spawned = std::thread::Builder::new().name("kratos-routine".into()).spawn(move || {
-        let report = engine.proactive.execute_unattended(&engine, &fire, step);
+        let report = work(&engine.proactive, &engine);
         tracing::info!(routine = report.routine_id, ok = report.ok, "routine ran: {}", report.detail);
     });
     if let Err(e) = spawned {
@@ -294,12 +298,12 @@ pub fn run(rt: Arc<KratosRuntime>) {
                 if matches!(event, SystemEvent::Returned { .. } | SystemEvent::Unlock) {
                     // the owner is back: ask again what nobody answered
                     engine.plans.owner_back();
-                    for (fire, step) in engine.proactive.take_unanswered(&engine) {
-                        run_fire(&engine, fire, step);
+                    for paused in engine.proactive.take_unanswered(&engine) {
+                        run_apart(&engine, move |hub, engine| hub.ask_again(engine, paused));
                     }
                 }
                 for fire in engine.proactive.fires_for(&event) {
-                    run_fire(&engine, fire, 0);
+                    run_fire(&engine, fire);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}

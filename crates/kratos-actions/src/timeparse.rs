@@ -265,6 +265,27 @@ fn known_time_word(word: &str) -> bool {
     )
 }
 
+/// True for a word that counts time: "days", "min", "1h30m".
+fn is_unit(word: &str) -> bool {
+    unit_seconds(word).is_some()
+        || word.starts_with(|c: char| c.is_ascii_digit()) && tokenize(word).last().is_some_and(|t| unit_seconds(t).is_some())
+}
+
+/// The amount of time a phrase counts from now ("in 2 days", "after an hour",
+/// "a week from now"), and its other words.
+fn counted_from_now<'a>(words: &[&'a str]) -> Option<(Duration, Vec<&'a str>)> {
+    let but = |from: usize, to: usize| words[..from].iter().chain(&words[to..]).copied().collect();
+    if let Some(end) = words.windows(2).position(|w| w == ["from", "now"]) {
+        return (0..end).find_map(|start| Some((parse_duration(&words[start..end].join(" "))?, but(start, end + 2))));
+    }
+    let start = words.iter().position(|w| matches!(*w, "in" | "after"))?;
+    // the longest amount; a bare number after it belongs to something else
+    (start + 2..=words.len())
+        .rev()
+        .filter(|end| words[end - 1].parse::<f64>().is_err())
+        .find_map(|end| Some((parse_duration(&words[start + 1..end].join(" "))?, but(start, end))))
+}
+
 /// Find a clock time anywhere in the words ("at 5pm", "9 am", "17:30", "7 baje"),
 /// and whether it says its half of the day.
 fn find_clock(words: &[&str]) -> Option<(NaiveTime, bool)> {
@@ -317,23 +338,51 @@ pub fn parse_when(text: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
         return None;
     }
 
-    // "in 10 minutes", "10 minutes from now", "after 2 hours"
-    if let Some(pos) = words.iter().position(|w| matches!(*w, "in" | "after")) {
-        if let Some(d) = parse_duration(&words[pos + 1..].join(" ")) {
-            return Some(now + CDuration::milliseconds(d.as_millis() as i64));
-        }
+    // A phrase cut off in the middle ("at 5pm in 2") is not a moment.
+    let cut_off = words.last().is_some_and(|w| matches!(*w, "in" | "at" | "on" | "after" | "from" | "by" | "this" | "next" | "and" | "of"));
+    if cut_off {
+        return None;
     }
-    if lower.contains("from now") {
-        if let Some(d) = parse_duration(&lower.replace("from now", "")) {
-            return Some(now + CDuration::milliseconds(d.as_millis() as i64));
+
+    // "in 10 minutes", "10 minutes from now", "after 2 hours", "in 2 days at 5pm"
+    let mut words = words;
+    let mut in_days = None;
+    if let Some((amount, rest)) = counted_from_now(&words) {
+        let secs = amount.as_secs();
+        if secs > 100 * 366 * 86_400 {
+            return None;
         }
+        let other_day = |w: &&str| weekday(w).is_some() || is_unit(w) || matches!(*w, "tomorrow" | "kal" | "parso" | "next");
+        let other_day = rest.iter().any(other_day);
+        let clocked = find_clock(&rest).is_some() || rest.iter().any(|w| day_part(w).is_some());
+        if !clocked && !other_day {
+            return Some(now + CDuration::milliseconds(amount.as_millis() as i64));
+        }
+        // "in 2 hours at 5pm" says two things: not guessed.
+        if other_day || secs % 86_400 != 0 {
+            return None;
+        }
+        in_days = Some((secs / 86_400) as i64);
+        words = rest;
+    } else if words.windows(2).any(|w| w[0] == "in" && (w[1].parse::<f64>().is_ok() || number_word(w[1]).is_some())) {
+        return None;
+    }
+    // "next week at 5pm" names no day, "monday next week" does. An amount of
+    // time nobody used means the phrase was not understood.
+    let of_week = |i: usize, which: &str| i > 0 && words[i] == "week" && words[i - 1] == which;
+    let next_week = (0..words.len()).any(|i| of_week(i, "next"));
+    let on_weekday = words.iter().any(|w| weekday(w).is_some());
+    if (0..words.len()).any(|i| is_unit(words[i]) && !(on_weekday && (of_week(i, "next") || of_week(i, "this")))) {
+        return None;
     }
 
     let clock = find_clock(&words);
     let part = words.iter().find_map(|w| day_part(w));
     let today = now.date();
     let named_today = words.iter().any(|w| matches!(*w, "today" | "aaj"));
-    let days_ahead = if words.iter().any(|w| matches!(*w, "tomorrow" | "kal")) {
+    let days_ahead = if in_days.is_some() {
+        in_days
+    } else if words.iter().any(|w| matches!(*w, "tomorrow" | "kal")) {
         Some(1)
     } else if words.contains(&"parso") {
         Some(2)
@@ -369,6 +418,9 @@ pub fn parse_when(text: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
 
     if let Some(wd) = words.iter().find_map(|w| weekday(w)) {
         let from = now.weekday().num_days_from_monday() as i64;
+        if next_week {
+            return Some(later_day(wd.num_days_from_monday() as i64 - from + 7));
+        }
         let delta = (wd.num_days_from_monday() as i64 - from + 7) % 7;
         if delta > 0 {
             return Some(later_day(delta));
@@ -393,6 +445,21 @@ pub fn parse_when(text: &str, now: NaiveDateTime) -> Option<NaiveDateTime> {
     }
     // "at 9" in the evening means tomorrow morning.
     still_today().or_else(|| Some(today.and_time(time) + CDuration::days(1)))
+}
+
+/// Words next to a moment that count days or name a week ("next week" before
+/// "at 5pm"): the moment is not the whole answer.
+fn counts_days(run: &[&str], before: Option<&&str>) -> bool {
+    let day = |w: &str| unit_seconds(w).is_some_and(|s| s >= 86_400.0) && w.len() > 1;
+    let several = |w: &str| {
+        w.parse::<f64>().is_ok() || matches!(w, "next" | "in" | "after") || !matches!(w, "a" | "an" | "one") && number_word(w).is_some()
+    };
+    // "a hotel for 3 days" is what the reminder is about
+    if before.is_some_and(|w| w.eq_ignore_ascii_case("for")) {
+        return false;
+    }
+    run.last() == Some(&"from")
+        || run.windows(2).any(|w| if day(w[0]) { matches!(w[1], "from" | "after") } else { day(w[1]) && several(w[0]) })
 }
 
 /// Split "remind me to call mom in 10 minutes" into ("call mom", moment).
@@ -449,6 +516,15 @@ pub fn split_reminder(text: &str, now: NaiveDateTime) -> (String, Option<NaiveDa
     }
     match best {
         Some((start, end, dt)) => {
+            // Time words left over around it that say something else: ask, never guess.
+            let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+            let lower: Vec<&str> = lower.iter().map(|w| w.trim_end_matches([',', '!'])).collect();
+            let from = lower[..start].iter().rposition(|w| !known_time_word(w)).map_or(0, |i| i + 1);
+            let to = lower[end..].iter().position(|w| !known_time_word(w)).map_or(lower.len(), |i| end + i);
+            let unsure = counts_days(&lower[from..start], from.checked_sub(1).and_then(|i| lower.get(i)))
+                || counts_days(&lower[end..to], None)
+                || find_clock(&lower[end..to]).is_some();
+            let (start, end, dt) = if unsure { (from, to, None) } else { (start, end, Some(dt)) };
             let mut task: Vec<&str> = words[..start].to_vec();
             task.extend_from_slice(&words[end..]);
             let mut task = task.join(" ");
@@ -457,7 +533,7 @@ pub fn split_reminder(text: &str, now: NaiveDateTime) -> (String, Option<NaiveDa
                     task = task[lead.len()..].to_string();
                 }
             }
-            (task.trim().trim_end_matches(['.', '!']).to_string(), Some(dt))
+            (task.trim().trim_end_matches(['.', '!']).to_string(), dt)
         }
         None => (t.trim().trim_end_matches(['.', '!']).to_string(), None),
     }
@@ -615,6 +691,45 @@ mod tests {
         assert_eq!(parse_when("on friday at 5pm", at(18, 0)), Some(at(17, 0) + CDuration::days(7)));
         assert_eq!(parse_when("next friday at 5pm", at(9, 0)), Some(at(17, 0) + CDuration::days(7)));
         assert_eq!(parse_when("on friday", at(8, 0)), Some(at(9, 0) + CDuration::days(7)));
+    }
+
+    #[test]
+    fn days_from_now_keep_their_clock_time() {
+        let now = at(9, 0);
+        let days = |n: i64| CDuration::days(n);
+        assert_eq!(parse_when("in 2 days at 5pm", now), Some(at(17, 0) + days(2)));
+        assert_eq!(parse_when("at 5pm in 2 days", now), Some(at(17, 0) + days(2)));
+        assert_eq!(parse_when("2 days from now at 5pm", now), Some(at(17, 0) + days(2)));
+        assert_eq!(parse_when("in 3 days at 9", at(14, 0)), Some(at(9, 0) + days(3)));
+        assert_eq!(parse_when("in 3 days 9 am", at(14, 0)), Some(at(9, 0) + days(3)));
+        assert_eq!(parse_when("in a week at noon", now), Some(at(12, 0) + days(7)));
+        assert_eq!(parse_when("in 2 days in the evening", now), Some(at(18, 0) + days(2)));
+        assert_eq!(parse_when("in 2 days", now), Some(now + days(2)));
+        assert_eq!(parse_when("in an hour and a half", now), Some(at(10, 30)));
+        assert_eq!(parse_when("10 minutes from now", now), Some(at(9, 10)));
+        // 2026-12-18 is a Friday
+        assert_eq!(parse_when("monday next week at 10am", now), Some(at(10, 0) + days(3)));
+        assert_eq!(parse_when("friday next week at 10am", now), Some(at(10, 0) + days(7)));
+        for unclear in ["next week at 5pm", "in 2 hours at 5pm", "in 1.5 days at 5pm", "in 2 days on monday", "at 5pm in 2", "at 5pm in"] {
+            assert_eq!(parse_when(unclear, now), None, "{unclear}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_never_drops_part_of_the_time() {
+        let now = at(9, 0);
+        let split = |text: &str| split_reminder(text, now);
+        let (rent, days) = ("pay rent".to_string(), |n: i64| CDuration::days(n));
+        assert_eq!(split("remind me in 2 days at 5pm to pay rent"), (rent.clone(), Some(at(17, 0) + days(2))));
+        assert_eq!(split("remind me to pay rent in 3 days at 9"), (rent.clone(), Some(at(9, 0) + days(3))));
+        // not clear: the caller asks when
+        for unclear in ["next week at 5pm", "in 1.5 days at 5pm", "in 2 hours at 5pm", "a week from tomorrow at 5pm"] {
+            assert_eq!(split(&format!("remind me {unclear} to pay rent")), (rent.clone(), None), "{unclear}");
+        }
+        // a time or a number of days can be what it is about
+        assert_eq!(split("remind me to meet Bob at 5pm in 2 hours"), ("meet Bob at 5pm".into(), Some(at(11, 0))));
+        assert_eq!(split("remind me to book a hotel for 3 days at 5pm"), ("book a hotel for 3 days".into(), Some(at(17, 0))));
+        assert_eq!(split("remind me to review my day at 9pm"), ("review my day".into(), Some(at(21, 0))));
     }
 
     #[test]

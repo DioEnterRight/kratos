@@ -13,18 +13,19 @@
 
 use super::nl;
 use super::{Fire, Limits, Routine, Scheduler, Skip, Step, SystemEvent};
-use crate::engine::{is_probe_pending, outcome, probe, probing, unknown_op, Args, CapabilityEngine};
+use crate::engine::{is_probe_pending, outcome, probe, probing, unknown_op, Args, Ask, CapabilityEngine};
 use crate::sentinel::{
     self, Alert, AlertPolicy, BatterySentinel, CalendarSource, Delivery, DiskReading, DiskSentinel, HeadsetSentinel, MeetingSentinel,
     Moment, NetworkSentinel, ThermalSentinel, WatchedProcess,
 };
+use kratos_core::autopilot::{self, Origin};
 use kratos_core::proactive::AlertKind;
 use kratos_core::sense::pause::{Notice, Urgency};
 use kratos_core::{CapabilityOutcome, FeedKind, KratosError, Result};
 use kratos_memory::RoutineStore;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -41,15 +42,17 @@ pub struct DirectiveReply {
     pub ok: bool,
     /// Its last action waits for the owner's confirmation.
     pub pending: bool,
+    /// Something it did worked and changed something: again would be twice.
+    pub acted: bool,
 }
 
 impl DirectiveReply {
     pub fn done(text: impl Into<String>) -> Self {
-        Self { text: text.into(), ok: true, pending: false }
+        Self { text: text.into(), ok: true, pending: false, acted: true }
     }
 
     pub fn failed(text: impl Into<String>) -> Self {
-        Self { text: text.into(), ok: false, pending: false }
+        Self { text: text.into(), ok: false, pending: false, acted: false }
     }
 }
 
@@ -100,22 +103,39 @@ struct Held {
     card: Option<String>,
     /// The stop generation it ran under: a Stop drops it.
     stops: u64,
+    /// The routine's steps when it paused.
+    digest: String,
+    /// What the hold runs, and the name its card knows it by.
+    ask: Ask,
+    token: String,
+    /// It ran as a step of something else, which files the card and asks again.
+    nested: bool,
+}
+
+/// A paused run whose card went away unanswered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unanswered {
+    pub fire: Fire,
+    pub step: usize,
+    ask: Ask,
 }
 
 /// Where a run starts, and how it may ask.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Start {
     step: usize,
-    /// The owner held CONFIRM for exactly this step.
-    approved: bool,
+    /// The owner held CONFIRM for exactly this call of the first step.
+    approved: Option<Ask>,
+    /// The first step was already asked about: only its card is filed again.
+    again: Option<Ask>,
     /// Nobody asked for this run just now: it waits its turn to file a card.
     unattended: bool,
 }
 
-/// Counts an owner's turn until dropped.
-pub struct OwnerTurn<'a>(&'a AtomicUsize);
+/// Counts a running agent turn until dropped.
+pub struct TurnGuard<'a>(&'a AtomicUsize);
 
-impl Drop for OwnerTurn<'_> {
+impl Drop for TurnGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
@@ -146,9 +166,12 @@ pub struct ProactiveHub {
     sentinels: Mutex<Sentinels>,
     procs: Mutex<ProcTable>,
     watched: Mutex<Vec<WatchedProcess>>,
-    running: Mutex<HashSet<i64>>,
+    /// Routines at work, with how many started each other before them.
+    running: Mutex<HashMap<i64, u32>>,
     held: Mutex<HashMap<i64, Held>>,
+    asked: AtomicUsize,
     owner_turns: AtomicUsize,
+    background_turns: AtomicUsize,
     signed_in: AtomicBool,
     background: RwLock<Option<Weak<CapabilityEngine>>>,
     dnd: AtomicBool,
@@ -186,9 +209,11 @@ impl ProactiveHub {
             sentinels: Mutex::new(Sentinels::default()),
             procs: Mutex::new(ProcTable::default()),
             watched: Mutex::new(Vec::new()),
-            running: Mutex::new(HashSet::new()),
+            running: Mutex::new(HashMap::new()),
             held: Mutex::new(HashMap::new()),
+            asked: AtomicUsize::new(0),
             owner_turns: AtomicUsize::new(0),
+            background_turns: AtomicUsize::new(0),
             signed_in: AtomicBool::new(false),
             background: RwLock::new(None),
             dnd: AtomicBool::new(cfg.proactive.dnd),
@@ -250,9 +275,20 @@ impl ProactiveHub {
 
     /// The owner's own request runs until the guard drops: background work
     /// files no card and starts no plan step meanwhile.
-    pub fn owner_turn(&self) -> OwnerTurn<'_> {
+    pub fn owner_turn(&self) -> TurnGuard<'_> {
         self.owner_turns.fetch_add(1, Ordering::SeqCst);
-        OwnerTurn(&self.owner_turns)
+        TurnGuard(&self.owner_turns)
+    }
+
+    /// The agent works on a routine's or plan's directive until the guard drops.
+    pub fn background_turn(&self) -> TurnGuard<'_> {
+        self.background_turns.fetch_add(1, Ordering::SeqCst);
+        TurnGuard(&self.background_turns)
+    }
+
+    /// The agent works on something: a directive started now waits for its end.
+    fn agent_busy(&self) -> bool {
+        self.owner_busy() || self.background_turns.load(Ordering::SeqCst) > 0
     }
 
     pub fn owner_busy(&self) -> bool {
@@ -311,7 +347,7 @@ impl ProactiveHub {
         let routines: Vec<Routine> = rows.iter().filter_map(Routine::from_row).collect();
         {
             let mut s = lock(&self.scheduler);
-            s.created = rows.iter().map(|r| (r.id, r.created_at)).collect();
+            s.since = rows.iter().map(|r| (r.id, r.updated_at)).collect();
             s.set_routines(routines.clone());
         }
         self.loaded.store(true, Ordering::SeqCst);
@@ -478,20 +514,32 @@ impl ProactiveHub {
 
     /// [`Self::execute`] for a run nobody asked for just now: it files a card
     /// only while no other card is open and no owner request runs.
-    pub fn execute_unattended(&self, e: &CapabilityEngine, fire: &Fire, step: usize) -> RunReport {
-        self.run(e, fire, Start { step, approved: false, unattended: true })
+    pub fn execute_unattended(&self, e: &CapabilityEngine, fire: &Fire) -> RunReport {
+        self.run(e, fire, Start { unattended: true, ..Start::default() })
     }
 
-    /// Paused runs whose card went away unanswered, with the step each paused
-    /// at: ask again now that the owner is back.
-    pub fn take_unanswered(&self, e: &CapabilityEngine) -> Vec<(Fire, usize)> {
+    /// Ask again for the step a run paused at. Nothing before the held call
+    /// runs a second time, not even inside a macro.
+    pub fn ask_again(&self, e: &CapabilityEngine, paused: Unanswered) -> RunReport {
+        self.run(e, &paused.fire, Start { step: paused.step, again: Some(paused.ask), unattended: true, approved: None })
+    }
+
+    /// Paused runs whose card went away unanswered: ask again now that the
+    /// owner is back. A routine paused, changed or deleted meanwhile does not.
+    pub fn take_unanswered(&self, e: &CapabilityEngine) -> Vec<Unanswered> {
+        let live: HashMap<i64, String> = self.routines().iter().filter(|r| r.enabled).map(|r| (r.id, r.digest())).collect();
         let open = e.ctx.gate.pending().map(|p| p.id);
         let stops = e.guard.stop_generation();
         let mut held = lock(&self.held);
-        held.retain(|_, h| h.stops == stops && !h.card.as_deref().is_some_and(|c| e.ctx.gate.declined(c)));
-        let ids: Vec<i64> = held.iter().filter(|(_, h)| open.is_none() || h.card != open).map(|(id, _)| *id).collect();
+        let waits = |h: &Held| open.is_some() && h.card == open;
+        held.retain(|id, h| {
+            let declined = h.card.as_deref().is_some_and(|c| e.ctx.gate.declined(c));
+            h.nested || (h.stops == stops && !declined && (waits(h) || live.get(id) == Some(&h.digest)))
+        });
+        let ids: Vec<i64> = held.iter().filter(|(_, h)| !h.nested && !waits(h)).map(|(id, _)| *id).collect();
         ids.into_iter()
-            .filter_map(|id| held.remove(&id).map(|h| (Fire { routine_id: id, event: h.event, depth: h.depth }, h.step)))
+            .filter_map(|id| held.remove(&id).map(|h| (id, h)))
+            .map(|(id, h)| Unanswered { fire: Fire { routine_id: id, event: h.event, depth: h.depth }, step: h.step, ask: h.ask })
             .collect()
     }
 
@@ -499,8 +547,12 @@ impl ProactiveHub {
         let Some(routine) = self.routines().into_iter().find(|r| r.id == fire.routine_id) else {
             return RunReport::refused(fire.routine_id, String::new(), "routine is gone");
         };
-        if !lock(&self.running).insert(routine.id) {
-            return RunReport::refused(routine.id, routine.name, "already running");
+        {
+            let mut running = lock(&self.running);
+            if running.contains_key(&routine.id) {
+                return RunReport::refused(routine.id, routine.name, "already running");
+            }
+            running.insert(routine.id, fire.depth);
         }
         lock(&self.held).remove(&routine.id);
         let report = self.execute_steps(e, &routine, fire, start);
@@ -531,25 +583,50 @@ impl ProactiveHub {
         true
     }
 
-    /// File the card for step `i`: confirming it runs that step and goes on.
-    fn hold_step(&self, e: &CapabilityEngine, routine: &Routine, fire: &Fire, i: usize, asked: &CapabilityOutcome) -> Option<Value> {
-        let what = asked.data.get("summary").and_then(Value::as_str).unwrap_or(&asked.summary);
-        let why = asked.data.get("reason").and_then(Value::as_str).unwrap_or("This step changes your system.");
-        let pinned = json!({ "op": "routine_run", "id": routine.id.to_string(), "resume_at": i, "digest": routine.digest() });
+    /// File the card for step `i`: confirming it runs exactly `ask` and goes on.
+    fn hold_step(&self, e: &CapabilityEngine, routine: &Routine, fire: &Fire, i: usize, ask: Ask) -> Option<Value> {
+        let why = if ask.reason.is_empty() { "This step changes your system.".to_string() } else { ask.reason.clone() };
+        // The card only names the call; the call itself stays here, out of reach of a made-up card.
+        let token = format!("{:x}-{}", kratos_core::unix_ms(), self.asked.fetch_add(1, Ordering::SeqCst));
+        let digest = routine.digest();
+        let pinned = json!({ "op": "routine_run", "id": routine.id.to_string(), "resume_at": i, "digest": digest, "ask": token });
         let name = crate::host::truncate(&routine.name, 60);
-        let summary = format!("Routine \"{name}\", step {} of {}: {what}", i + 1, routine.steps.len());
-        let card = e.confirm_always(false, "macro_protocol", &pinned, summary, why.to_string())?;
-        if !probing() {
-            let held = Held {
-                step: i,
-                event: fire.event.clone(),
-                depth: fire.depth,
-                card: card.data.get("id").and_then(Value::as_str).map(str::to_string),
-                stops: e.guard.stop_generation(),
-            };
-            lock(&self.held).insert(routine.id, held);
-        }
+        let summary = format!("Routine \"{name}\", step {} of {}: {}", i + 1, routine.steps.len(), ask.summary);
+        let card = e.confirm_always(false, "macro_protocol", &pinned, summary, why)?;
+        let nested = probing();
+        let held = Held {
+            step: i,
+            event: fire.event.clone(),
+            depth: fire.depth,
+            card: card.data.get("id").and_then(Value::as_str).filter(|_| !nested).map(str::to_string),
+            stops: e.guard.stop_generation(),
+            digest,
+            ask,
+            token,
+            nested,
+        };
+        lock(&self.held).insert(routine.id, held);
         Some(card.data)
+    }
+
+    /// The run a confirmed card belongs to: what set it off, and the call the
+    /// owner approved.
+    fn take_held(&self, r: &Routine, step: usize, token: Option<&str>) -> Result<(Fire, Ask)> {
+        let mut held = lock(&self.held);
+        if held.get(&r.id).is_some_and(|h| h.step == step && Some(h.token.as_str()) == token) {
+            if let Some(h) = held.remove(&r.id) {
+                return Ok((Fire { routine_id: r.id, event: h.event, depth: h.depth }, h.ask));
+            }
+        }
+        // Forgotten since (a restart, a newer run). A plain step says it all
+        // itself; where a macro or skill was to go on is lost.
+        match r.steps.get(step) {
+            Some(Step::Capability { id, args }) if id != "macro_protocol" => {
+                let ask = Ask { id: id.clone(), args: args.clone(), summary: String::new(), reason: String::new() };
+                Ok((Fire { routine_id: r.id, event: None, depth: 0 }, ask))
+            }
+            _ => Err(KratosError::Denied(format!("routine \"{}\" has moved on since this card was filed; run it again", r.name))),
+        }
     }
 
     fn execute_steps(&self, e: &CapabilityEngine, routine: &Routine, fire: &Fire, start: Start) -> RunReport {
@@ -573,15 +650,18 @@ impl ProactiveHub {
             steps_run += 1;
             match step {
                 Step::Capability { id, args } => {
-                    let out = if start.approved && i == start.step {
-                        e.invoke_confirmed(id, args)
-                    } else {
-                        let probed = probe(|| e.invoke(id, args));
-                        // Autopilot: a run you started goes on past steps it may approve
-                        if e.autopilot_approves_step(&probed) {
-                            e.invoke_confirmed(id, args)
-                        } else {
-                            probed
+                    let first = i == start.step;
+                    let out = match (&start.approved, &start.again) {
+                        (Some(ask), _) if first => ask.run(e),
+                        (None, Some(ask)) if first => ask.outcome(),
+                        _ => {
+                            let probed = probe(|| e.invoke(id, args));
+                            // Autopilot: a run you started goes on past steps it may approve
+                            if e.autopilot_approves_step(&probed) {
+                                e.invoke_confirmed(id, args)
+                            } else {
+                                probed
+                            }
                         }
                     };
                     if is_probe_pending(&out) {
@@ -591,7 +671,7 @@ impl ProactiveHub {
                             ok = false;
                             break;
                         }
-                        card = self.hold_step(e, routine, fire, i, &out);
+                        card = self.hold_step(e, routine, fire, i, Ask::of(&out, id, args));
                         awaiting = true;
                         break;
                     }
@@ -911,20 +991,34 @@ pub fn macro_routines(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
                 if a.str("digest").as_deref() != Some(r.digest().as_str()) {
                     return Err(KratosError::Denied(format!("routine \"{}\" changed after this card was filed; run it again", r.name)));
                 }
-                let (event, depth) = lock(&hub.held).remove(&r.id).map(|h| (h.event, h.depth)).unwrap_or_default();
-                let fire = Fire { routine_id: r.id, event, depth };
-                return Ok(run_outcome(hub.run(e, &fire, Start { step: step as usize, approved: true, unattended: false })));
+                let (fire, ask) = hub.take_held(&r, step as usize, a.str("ask").as_deref())?;
+                let start = Start { step: step as usize, approved: Some(ask), again: None, unattended: false };
+                return Ok(run_outcome(hub.run(e, &fire, start)));
             }
-            let fire = lock(&hub.scheduler).manual(r.id, Instant::now()).map_err(|s| match s {
+            // A directive may start a routine whose directive starts another: only so many in a row.
+            let origin = autopilot::current();
+            let depth = match origin {
+                Origin::Routine => lock(&hub.running).values().max().map_or(0, |d| d + 1),
+                _ => 0,
+            };
+            if depth > lock(&hub.scheduler).limits.max_chain_depth {
+                return Err(KratosError::Denied(format!("routine \"{}\" does not run: too many routines started each other", r.name)));
+            }
+            let mut fire = lock(&hub.scheduler).manual(r.id, Instant::now()).map_err(|s| match s {
                 Skip::Budget => KratosError::Denied("routine budget reached for this minute; try again shortly".into()),
                 other => KratosError::Denied(format!("{other:?}")),
             })?;
-            // Asked for inside the owner's turn, a directive step would wait for that very turn.
-            let own_thread = hub.owner_busy() && r.steps.iter().any(|s| matches!(s, Step::Directive { .. }));
+            fire.depth = depth;
+            // Asked for inside an agent turn, a directive step would wait for that very turn.
+            let own_thread = hub.agent_busy() && r.steps.iter().any(|s| matches!(s, Step::Directive { .. }));
             if let Some(engine) = hub.background().filter(|_| own_thread) {
+                if lock(&hub.running).contains_key(&r.id) {
+                    return Err(KratosError::Denied(format!("routine \"{}\" is already running", r.name)));
+                }
                 let (id, name) = (r.id, r.name.clone());
                 let spawned = std::thread::Builder::new().name("kratos-routine".into()).spawn(move || {
-                    let report = engine.proactive.execute_unattended(&engine, &fire, 0);
+                    let _origin = autopilot::enter(origin);
+                    let report = engine.proactive.execute_unattended(&engine, &fire);
                     tracing::info!(routine = report.routine_id, ok = report.ok, "routine ran: {}", report.detail);
                 });
                 return match spawned {
@@ -1193,7 +1287,7 @@ mod tests {
         let mine = e.confirm_always(false, "system_command", &json!({"command": "echo mine"}), "mine".into(), "test".into()).unwrap();
         let mine = mine.data["id"].as_str().unwrap().to_string();
         std::thread::scope(|s| {
-            let run = s.spawn(|| e.proactive.execute_unattended(&e, &fire, 0));
+            let run = s.spawn(|| e.proactive.execute_unattended(&e, &fire));
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(e.ctx.gate.pending_view().unwrap().id, mine, "the owner's card stays");
             assert!(e.ctx.gate.cancel_local(Some(&mine)));
@@ -1203,11 +1297,120 @@ mod tests {
         // Another card took its place and nobody answered the routine's.
         e.confirm_always(false, "system_command", &json!({"command": "echo x"}), "x".into(), "test".into());
         let again = e.proactive.take_unanswered(&e);
-        assert_eq!(again, vec![(fire.clone(), 1)], "it asks again from the step it paused at");
+        let at: Vec<_> = again.iter().map(|u| (u.fire.clone(), u.step)).collect();
+        assert_eq!(at, vec![(fire.clone(), 1)], "it asks again from the step it paused at");
         e.ctx.gate.cancel_local(None);
-        assert!(e.proactive.execute_unattended(&e, &again[0].0, again[0].1).awaiting_confirmation);
+        assert!(e.proactive.ask_again(&e, again[0].clone()).awaiting_confirmation);
         e.ctx.gate.cancel_local(None);
         assert!(e.proactive.take_unanswered(&e).is_empty(), "a declined step is not asked again");
+    }
+
+    /// A routine that runs a macro with two held steps, then says "after".
+    fn macro_routine(e: &CapabilityEngine) -> i64 {
+        let id = held_routine(e);
+        let steps = json!([
+            {"id": "media_controller", "args": {"op": "next"}},
+            {"id": "system_command", "args": {"command": "echo one"}},
+            {"id": "system_command", "args": {"command": "echo two"}},
+        ]);
+        assert!(e.invoke("macro_protocol", &json!({"op": "record", "name": "deploy", "steps": steps})).ok);
+        let r = Routine {
+            name: "Ship".into(),
+            steps: vec![
+                Step::Capability { id: "macro_protocol".into(), args: json!({"op": "run", "name": "deploy"}) },
+                Step::Say { text: "after".into() },
+            ],
+            ..e.proactive.find(&id.to_string()).unwrap()
+        };
+        e.proactive.save(&r).unwrap()
+    }
+
+    fn hold(e: &CapabilityEngine, card: &str) -> CapabilityOutcome {
+        let view = e.ctx.gate.pending_view().unwrap();
+        assert!(view.summary.contains(card), "{}", view.summary);
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        e.execute_ticket_action(ticket.action()).unwrap()
+    }
+
+    #[test]
+    fn a_macro_step_goes_on_where_it_was_held_and_the_routine_finishes() {
+        let (_d, e, m) = crate::engine::test_support::mock_engine();
+        let id = macro_routine(&e);
+        assert!(e.invoke("macro_protocol", &json!({"op": "routine_run", "id": id.to_string()})).needs_confirmation);
+        assert!(!m.called("run_shell"));
+        let second = hold(&e, "echo one");
+        assert!(second.needs_confirmation, "{}", second.summary);
+        let done = hold(&e, "echo two");
+        assert!(done.ok && done.summary.contains("after"), "{}", done.summary);
+        let ran: Vec<Value> = m.calls_of("run_shell").iter().map(|c| c["command"].clone()).collect();
+        assert_eq!(ran, ["echo one", "echo two"]);
+        assert_eq!(m.calls_of("media").len(), 1, "the step before the hold ran once");
+        assert!(e.ctx.gate.pending_view().is_none());
+    }
+
+    #[test]
+    fn asking_again_repeats_nothing_and_a_paused_routine_does_not_ask() {
+        let (_d, e, m) = crate::engine::test_support::mock_engine();
+        let id = macro_routine(&e);
+        let fire = Fire { routine_id: id, event: None, depth: 0 };
+        let replace = || {
+            e.confirm_always(false, "system_command", &json!({"command": "echo x"}), "x".into(), "test".into());
+            e.ctx.gate.cancel_local(None);
+        };
+        assert!(e.proactive.execute_unattended(&e, &fire).awaiting_confirmation);
+        replace();
+        let again = e.proactive.take_unanswered(&e);
+        assert!(e.proactive.ask_again(&e, again[0].clone()).awaiting_confirmation);
+        assert_eq!(m.calls_of("media").len(), 1, "only the card came back");
+        hold(&e, "echo one");
+        assert_eq!(m.calls_of("run_shell").len(), 1);
+        assert_eq!(m.calls_of("media").len(), 1);
+        // The card for the second step is not answered, and the owner pauses the routine.
+        replace();
+        assert!(e.proactive.set_enabled(id, false).unwrap());
+        assert!(e.proactive.take_unanswered(&e).is_empty());
+    }
+
+    #[test]
+    fn a_resumed_routine_waits_for_its_next_time() {
+        let (_d, e) = engine();
+        e.proactive.with_store(RoutineStore::open_in_memory().unwrap());
+        let missed = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let at = missed.with_timezone(&chrono::Local).format("%H:%M").to_string();
+        let day = |name: &str| Routine {
+            id: 0,
+            name: name.into(),
+            trigger: Trigger::Schedule { schedule: Schedule::Day { at: at.clone() } },
+            steps: vec![Step::Say { text: "hi".into() }],
+            enabled: true,
+            cooldown_secs: 0,
+            source: String::new(),
+            last_run: None,
+            run_count: 0,
+        };
+        let hub = &e.proactive;
+        let (paused, other) = (hub.save(&day("paused")).unwrap(), hub.save(&day("other")).unwrap());
+        for id in [paused, other] {
+            lock(&hub.scheduler).next.insert(id, missed);
+        }
+        hub.set_enabled(paused, false).unwrap();
+        hub.set_enabled(paused, true).unwrap();
+        let ran: Vec<i64> = hub.due().iter().map(|f| f.routine_id).collect();
+        assert_eq!(ran, [other], "the time it was paused over is gone");
+    }
+
+    #[test]
+    fn routines_do_not_start_each_other_without_end() {
+        let (_d, e, _m) = crate::engine::test_support::mock_engine();
+        let id = held_routine(&e);
+        let run = || e.invoke("macro_protocol", &json!({"op": "routine_run", "id": id.to_string()}));
+        lock(&e.proactive.running).insert(99, 2);
+        {
+            let _origin = autopilot::enter(Origin::Routine);
+            let out = run();
+            assert!(!out.ok && out.summary.contains("started each other"), "{}", out.summary);
+        }
+        assert!(run().needs_confirmation, "the owner's own request is not a chain");
     }
 
     #[test]
