@@ -93,8 +93,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: release
-          cache-on-failure: true
+          # Saved only where it is reused every day; see branch-check.yml for the 10 GB budget.
+          shared-key: release-build
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/int' }}
 
       # build.rs (icon / version / manifest writers, shared by both binaries) carries its own
       # unit tests; cargo never compiles build scripts in test mode.
@@ -109,6 +110,8 @@ jobs:
         run: |
           cargo build --release -p kratos-app -p kratos-console --locked
           if ($LASTEXITCODE -ne 0) { throw "release build failed (exit $LASTEXITCODE)" }
+          # The build is complete, so rust-cache may save it even when a later step fails.
+          'CACHE_ON_FAILURE=true' | Add-Content -Path $env:GITHUB_ENV
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\kratos.exe dist\kratos.exe -Force
           # The launcher ships as kratos.com next to kratos.exe.
@@ -352,8 +355,9 @@ jobs:
           if ($code -ne 0) { Write-Host "::warning::kratos ask exited with $code" }
           exit 0
 
+      # Must work: the software renderer uses the same DX12 shader compiler as a real GPU, so a
+      # failure here is a HUD that cannot start on DX12 PCs.
       - name: Offscreen HUD snapshot (WARP)
-        continue-on-error: true
         timeout-minutes: 5
         env:
           KRATOS_CONFIG: ${{ runner.temp }}\kratos-ci\kratos.toml
@@ -363,7 +367,7 @@ jobs:
           if ($code -eq 0 -and (Test-Path dist\hud.png)) {
             Write-Host ("hud.png: {0:N0} bytes" -f (Get-Item dist\hud.png).Length)
           } else {
-            Write-Host "::warning::kratos snapshot did not produce dist\hud.png (exit $code)"
+            throw "kratos snapshot did not produce dist\hud.png (exit $code)"
           }
           exit 0
 
@@ -464,6 +468,17 @@ jobs:
           path: setup/kratos-setup.exe
           if-no-files-found: error
           retention-days: 90
+
+      # The lead runs this script on every published release: prove that it passes and fails rightly.
+      - name: check-release.ps1 against this build
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          Copy-Item setup/kratos-setup.exe dist/
+          ./scripts/test-check-release.ps1 -Assets dist -Version $env:VERSION
+          # The script must also work in the PowerShell that ships with Windows.
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-check-release.ps1 -Assets dist -Version $env:VERSION
+          if ($LASTEXITCODE -ne 0) { throw 'check-release.ps1 fails in Windows PowerShell 5.1' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

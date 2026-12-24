@@ -590,6 +590,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     ) {
         return Intent::Resume;
     }
+    // ---- rewind, desks, cloak, receipts, "this" and "there" (local) ----------
+    if let Some(intent) = crate::signature::nl::intent_for(&t) {
+        return intent;
+    }
     // ---- sounds, throwing a window, "what did I miss" ----
     if let Some(intent) = crate::sense::phrase(&t) {
         return intent;
@@ -1336,8 +1340,6 @@ fn draw_intent(t: &str) -> Option<Intent> {
     Some(cap("desktop_control", args))
 }
 
-/// True when the intent is a direct, low-ambiguity command that is safe to
-/// run as a reflex before (or instead of) asking the language model.
 /// "Do it" after a step was marked on screen (show-then-do). Exact short
 /// phrases only: "do it faster next time" stays feedback.
 pub fn is_go_ahead(text: &str) -> bool {
@@ -1348,6 +1350,101 @@ pub fn is_go_ahead(text: &str) -> bool {
     matches!(t, "do it" | "do that" | "go ahead" | "go" | "proceed" | "yes" | "click it" | "press it" | "kar do" | "haan kar do")
 }
 
+/// "No, use Edge instead": the owner changes the target of what was just asked.
+/// A bare "no" (which answers a confirmation), "nahi, theek hai" (it is fine
+/// as it is) and a question that ends in "instead?" are not.
+pub fn is_correction(text: &str) -> bool {
+    const OPENINGS: &[&str] =
+        &["no use ", "no open ", "no do ", "no i meant ", "i meant ", "no not ", "not that ", "actually use ", "actually open ", "nahi "];
+    const FINE: &[&str] = &["nahi theek", "nahi thik", "nahi rehne do", "nahi chhodo", "nahi shukriya"];
+    let t: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let t = t.strip_prefix("kratos ").unwrap_or(&t);
+    let words = t.split(' ').count();
+    let asks = text.trim_end().ends_with('?');
+    words >= 2
+        && !FINE.iter().any(|f| t.starts_with(f))
+        && (OPENINGS.iter().any(|o| t.starts_with(o)) || (words <= 12 && !asks && t.ends_with(" instead")))
+}
+
+/// "Show me how", "guide me": the owner wants to do it with their own hands.
+pub fn is_guide_request(text: &str) -> bool {
+    // Whole words only: "open the guide menu" and "show me how much" ask for
+    // something else, and a wrong match would hold all input for minutes.
+    const PHRASES: &[&str] = &[
+        " show me how to ",
+        " show me how i ",
+        " show me how you ",
+        " show me how it is done ",
+        " show me how it s done ",
+        " show me where to ",
+        " show me what to ",
+        " guide me ",
+        " walk me through ",
+        " teach me how ",
+        " dikhao kaise ",
+        " karke dikhao ",
+    ];
+    const ENDINGS: &[&str] = &[" show me how ", " show me where ", " show me which one ", " show me first ", " just show me "];
+    const PARTS: &[&str] = &["button", "menu", "option", "setting", "tab", "icon", "field"];
+    let raw: String = text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    let raw = format!(" {} ", raw.split_whitespace().collect::<Vec<_>>().join(" "));
+    let t = clean(text);
+    t == "show me"
+        || PHRASES.iter().any(|p| raw.contains(p))
+        || ENDINGS.iter().any(|p| raw.ends_with(p))
+        || (t.starts_with("show me ") && t.split(' ').any(|word| PARTS.contains(&word)))
+}
+
+/// Words that hand a shown task back to KRATOS: "do it", "you do it", or any
+/// new command. A question, "next", "done" or "point at it" keeps the guide on.
+pub fn ends_guide(text: &str) -> bool {
+    if is_guide_request(text) {
+        return false;
+    }
+    if is_go_ahead(text) {
+        return true;
+    }
+    const VERBS: &[&str] = &[
+        "open", "launch", "close", "click", "type", "press", "play", "write", "send", "create", "scroll", "save", "select", "start", "run",
+        "search", "go", "switch", "turn", "set", "mute", "unmute", "pause", "minimize", "maximize", "move", "copy", "paste", "delete",
+        "download", "call", "add", "remove", "rename", "remind", "lock", "shut", "restart", "book", "order",
+    ];
+    const ABOUT_THE_GUIDE: &[&str] = &[
+        "what", "what's", "where", "where's", "which", "how", "why", "who", "when", "is", "are", "am", "does", "did", "should", "will",
+        "i", "i'm", "it", "that", "this", "ok", "okay", "yes", "no", "next", "done", "wait", "don't",
+    ];
+    let t = clean(text);
+    if matches!(t.as_str(), "do it" | "do it for me" | "do it now" | "you do it" | "do it yourself" | "tum kar do" | "kar do") {
+        return true;
+    }
+    // "go to the next step", "move on", "start from the beginning": still the guide
+    let about_steps = ["go on", "go slower", "go again", "go back", "move on", "start over", "start again", "start from", "run me through"]
+        .iter()
+        .any(|p| t.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')))
+        || t.split(' ').any(|word| matches!(word, "step" | "steps"));
+    if about_steps {
+        return false;
+    }
+    let first = t.split(' ').next().unwrap_or("");
+    if ABOUT_THE_GUIDE.contains(&first) {
+        return false;
+    }
+    if VERBS.contains(&first) {
+        return true;
+    }
+    // "volume up", "youtube kholo": commands without a leading verb. Looking at
+    // the screen and drawing on it are what a guide does.
+    match parse(text, &IntentContext::default()) {
+        Intent::Capability { id: "screen_processor", .. } => false,
+        Intent::Capability { ref args, .. } if matches!(args["op"].as_str(), Some("draw" | "clear_drawing" | "ui_show")) => false,
+        intent @ Intent::Capability { .. } => is_reflex(&intent),
+        _ => false,
+    }
+}
+
+/// True when the intent is a direct, low-ambiguity command that is safe to
+/// run as a reflex before (or instead of) asking the language model.
 pub fn is_reflex(intent: &Intent) -> bool {
     match intent {
         Intent::Halt | Intent::Stop | Intent::Feedback | Intent::Resume | Intent::Reply(_) => true,
@@ -1368,6 +1465,64 @@ mod tests {
 
     fn p(text: &str) -> Intent {
         parse(text, &IntentContext::default())
+    }
+
+    #[test]
+    fn guide_requests_and_their_end_are_told_apart() {
+        for ask in [
+            "Show me how to export",
+            "hey kratos, guide me",
+            "show me the save button",
+            "show me where the save button is",
+            "show me where to click",
+            "walk me through it",
+            "just show me",
+        ] {
+            assert!(is_guide_request(ask), "{ask}");
+            assert!(!ends_guide(ask), "{ask}");
+        }
+        for other in [
+            "show me my downloads",
+            "show me where my downloads are",
+            "show me how much space is left",
+            "just show me the weather",
+            "open the guide menu",
+            "what is the next step",
+            "open notepad",
+        ] {
+            assert!(!is_guide_request(other), "{other}");
+        }
+        for release in [
+            "do it",
+            "can you do it",
+            "you do it",
+            "open notepad",
+            "can you open notepad?",
+            "click save",
+            "write hello there",
+            "set a timer for 5 minutes",
+            "volume up",
+            "youtube kholo",
+        ] {
+            assert!(ends_guide(release), "{release}");
+        }
+        for held in [
+            "what is the next step",
+            "where is it?",
+            "next",
+            "ok done",
+            "go on",
+            "go to the next step",
+            "go back",
+            "move on",
+            "start from the beginning",
+            "I clicked save",
+            "circle the save button",
+            "point at the file menu",
+            "what's on my screen",
+        ] {
+            assert!(!ends_guide(held), "{held}");
+        }
     }
 
     #[test]
@@ -1686,5 +1841,29 @@ mod tests {
         assert_eq!(id_op(&p("open visual studio code")), ("open_app", "open".into()));
         assert!(!is_reflex(&p("start as many timers as you like")));
         assert!(!is_reflex(&p("run echo hi and then note it down")));
+    }
+}
+
+#[cfg(test)]
+mod correction_tests {
+    #[test]
+    fn corrections_are_told_apart_from_answers() {
+        for yes in [
+            "No, use Edge instead",
+            "actually use notepad",
+            "KRATOS, open the other one instead.",
+            "I meant the second file",
+            "nahi, Edge kholo",
+        ] {
+            assert!(super::is_correction(yes), "{yes}");
+        }
+        for no in
+            ["no", "no thanks", "instead", "use edge", "what did you do instead of the thing I asked you about earlier this morning then"]
+        {
+            assert!(!super::is_correction(no), "{no}");
+        }
+        for no in ["nahi, theek hai", "nahi rehne do", "why did you use Edge instead?"] {
+            assert!(!super::is_correction(no), "{no}");
+        }
     }
 }

@@ -7,6 +7,10 @@
 // (dispersion); the quarter-res blurred copy frosts the body; a Fresnel rim is
 // lit from `rim.z` with a slowly travelling glint, plus an inner shadow on the
 // far side, a top sheen, a tint and a soft contact shadow outside.
+//
+// The shape functions and `glass` have a single exit on purpose. With early returns the
+// Direct3D 12 shader compiler (FXC) rejects its own output ("temp r13 not initialized") and the
+// HUD cannot start on any PC that draws it with DX12.
 
 @group(0) @binding(2) var base_tex: texture_2d<f32>;
 @group(0) @binding(3) var frost_tex: texture_2d<f32>;
@@ -30,17 +34,18 @@ fn sd_glass(g: GlassShape, p: vec2<f32>) -> f32 {
   let q = p - (g.rect.xy + hs);
   let rmin = min(hs.x, hs.y);
   let kind = i32(round(g.shape.x));
+  var d = 0.0;
   if (kind == 1) {
-    return length(q) - rmin;
-  }
-  if (kind == 2) {
+    d = length(q) - rmin;
+  } else if (kind == 2) {
     let th = clamp(g.shape.y, 1.0, rmin);
-    return abs(length(q) - (rmin - th * 0.5)) - th * 0.5;
+    d = abs(length(q) - (rmin - th * 0.5)) - th * 0.5;
+  } else if (kind == 3) {
+    d = sd_hexagon(q, min(hs.y, hs.x * 0.8660254));
+  } else {
+    d = sd_round_box(q, hs, clamp(g.shape.y, 0.0, rmin));
   }
-  if (kind == 3) {
-    return sd_hexagon(q, min(hs.y, hs.x * 0.8660254));
-  }
-  return sd_round_box(q, hs, clamp(g.shape.y, 0.0, rmin));
+  return d;
 }
 
 // Depth over which the slab's surface curves down to the rim (px).
@@ -48,16 +53,15 @@ fn bevel_of(g: GlassShape) -> f32 {
   let hs = g.rect.zw * 0.5;
   let rmin = min(hs.x, hs.y);
   let kind = i32(round(g.shape.x));
+  var bevel = rmin * 0.85;
   if (kind == 2) {
-    return max(clamp(g.shape.y, 1.0, rmin) * 0.5, 1.0);
+    bevel = clamp(g.shape.y, 1.0, rmin) * 0.5;
+  } else if (kind == 1) {
+    bevel = rmin * 0.42;
+  } else if (kind == 3) {
+    bevel = min(hs.y, hs.x * 0.8660254) * 0.34;
   }
-  if (kind == 1) {
-    return max(rmin * 0.42, 1.0);
-  }
-  if (kind == 3) {
-    return max(min(hs.y, hs.x * 0.8660254) * 0.34, 1.0);
-  }
-  return max(rmin * 0.85, 1.0);
+  return max(bevel, 1.0);
 }
 
 // How far outside the rect a shape still paints (shadow + rim spill), px.
@@ -66,25 +70,16 @@ fn reach(g: GlassShape) -> f32 {
   return max(max(g.rim.x, 0.5) * 14.0, rmin * 0.45) + 2.0;
 }
 
-fn glass(g: GlassShape, p: vec2<f32>, under: vec4<f32>) -> vec4<f32> {
+fn rim_light(g: GlassShape) -> vec3<f32> {
+  return mix(vec3<f32>(1.0), fx.accent.rgb, 0.5) * max(g.rim.y, 0.0);
+}
+
+// The slab itself at signed distance `d` (at most 1 px outside), over `out`.
+fn slab(g: GlassShape, p: vec2<f32>, d: f32, out: vec4<f32>) -> vec4<f32> {
   let hs = g.rect.zw * 0.5;
   let cen = g.rect.xy + hs;
-  let rmin = min(hs.x, hs.y);
   let rim_w = max(g.rim.x, 0.5);
-  let soft = max(rim_w * 5.0, rmin * 0.2);
-  let light = mix(vec3<f32>(1.0), fx.accent.rgb, 0.5) * max(g.rim.y, 0.0);
-  let d = sd_glass(g, p);
-  var out = under;
-  if (d > 0.0) {
-    // contact shadow below the slab and a whisper of rim light spilling out
-    let ds = sd_glass(g, p - vec2<f32>(0.0, soft * 0.45));
-    let shadow = (1.0 - smoothstep(-soft * 0.4, soft * 1.3, ds)) * 0.3;
-    out = vec4<f32>(out.rgb * (1.0 - shadow), out.a + shadow * 0.5 * (1.0 - out.a));
-    out = vec4<f32>(out.rgb + light * fx.accent.w * exp(-d / (rim_w * 3.0)) * 0.07, out.a);
-    if (d > 1.0) {
-      return out;
-    }
-  }
+  let light = rim_light(g);
   let e = 0.75;
   let gx = sd_glass(g, p + vec2<f32>(e, 0.0)) - sd_glass(g, p - vec2<f32>(e, 0.0));
   let gy = sd_glass(g, p + vec2<f32>(0.0, e)) - sd_glass(g, p - vec2<f32>(0.0, e));
@@ -121,6 +116,24 @@ fn glass(g: GlassShape, p: vec2<f32>, under: vec4<f32>) -> vec4<f32> {
   let ty = clamp((p.y - cen.y) / max(hs.y, 1.0), -1.0, 1.0);
   body = vec4<f32>(body.rgb + light * pow(clamp(0.5 - 0.5 * ty, 0.0, 1.0), 4.0) * 0.035, body.a);
   return mix(out, body, cov);
+}
+
+fn glass(g: GlassShape, p: vec2<f32>, under: vec4<f32>) -> vec4<f32> {
+  let rim_w = max(g.rim.x, 0.5);
+  let soft = max(rim_w * 5.0, min(g.rect.z, g.rect.w) * 0.1);
+  let d = sd_glass(g, p);
+  var out = under;
+  if (d > 0.0) {
+    // contact shadow below the slab and a whisper of rim light spilling out
+    let ds = sd_glass(g, p - vec2<f32>(0.0, soft * 0.45));
+    let shadow = (1.0 - smoothstep(-soft * 0.4, soft * 1.3, ds)) * 0.3;
+    out = vec4<f32>(out.rgb * (1.0 - shadow), out.a + shadow * 0.5 * (1.0 - out.a));
+    out = vec4<f32>(out.rgb + rim_light(g) * fx.accent.w * exp(-d / (rim_w * 3.0)) * 0.07, out.a);
+  }
+  if (d <= 1.0) {
+    out = slab(g, p, d, out);
+  }
+  return out;
 }
 
 @fragment

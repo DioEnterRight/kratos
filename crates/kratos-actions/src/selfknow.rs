@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 pub const ABOUT_BUDGET_CHARS: usize = 5600;
 
 /// The non-capability topics `kratos_help` knows.
-pub const TOPICS: [&str; 6] = ["settings", "hotkeys", "voice", "memory", "safety", "instructions"];
+pub const TOPICS: [&str; 7] = ["settings", "hotkeys", "voice", "memory", "safety", "instructions", "history"];
 
 fn on(flag: bool) -> &'static str {
     if flag {
@@ -191,6 +191,15 @@ fn memory_help(cfg: &KratosConfig, mode: MemoryMode) -> String {
     )
 }
 
+fn history_help(cfg: &KratosConfig) -> String {
+    format!(
+        "Rewind: \"undo that\", \"undo the last five minutes\", \"what did you change\" (wapas karo, undo karo). It reverses what KRATOS changed only while things are still as it left them, deletes nothing for good, and says what cannot be undone.\nThis and there: \"close this\", \"what's this\", \"open that\", \"move this over there\" mean what the pointer was on as the word was said; password fields are never read.\nDesks: \"save this desk as physics\", \"open physics desk\", \"list desks\", \"delete physics desk\", \"take me back\". Nothing is closed.\nCloak: \"cloak\" puts windows away, mutes, pauses media and holds alerts; \"uncloak\" restores exactly that. A convenience, not a security feature.\nReceipts: \"prove it\" or \"what did you do\" lists the steps of the last task, how each was checked and what is unverified.\nSwitches: rewind history {}, receipts {}, pointer trail {} (say \"turn off receipts\", or set rewind_history, receipts, pointer_trail); \"clear history\" forgets all of it.",
+        on(cfg.history.rewind),
+        on(cfg.history.receipts),
+        on(cfg.history.pointer),
+    )
+}
+
 fn safety_help(cfg: &KratosConfig) -> String {
     format!(
         "Safety: {SAFETY_LINE}\nConfirmation expires after {} s. Destructive confirmation is {}. Pause on physical input is {}. Owner instructions are placed after these rules and can never override them or the HUD confirmation.",
@@ -234,6 +243,7 @@ pub fn help(topic: Option<&str>, cfg: &KratosConfig, mode: MemoryMode) -> (bool,
         "voice" | "speech" | "microphone" | "mic" => voice_help(cfg),
         "memory" | "cerebro" | "memories" => memory_help(cfg, mode),
         "safety" | "security" | "confirmation" | "confirm" => safety_help(cfg),
+        "history" | "rewind" | "undo" | "desks" | "desk" | "cloak" | "receipts" | "this_and_there" | "pointing" => history_help(cfg),
         "instructions" | "owner_instructions" | "persona" | "custom_instructions" => instructions_help(cfg),
         other => match capability_help(other)
             .or_else(|| registry::all().iter().find(|c| c.name.eq_ignore_ascii_case(raw)).and_then(|c| capability_help(c.id)))

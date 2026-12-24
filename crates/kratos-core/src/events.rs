@@ -192,6 +192,10 @@ pub enum KratosEvent {
     Routines {
         view: Box<crate::proactive::RoutinesView>,
     },
+    /// The record of the task just run (updated as steps finish; same `id`).
+    Receipt {
+        receipt: Box<crate::history::Receipt>,
+    },
     /// The PHONE sheet's state; `open` asks the HUD to show the sheet.
     Phone {
         view: Box<crate::phone::PhoneView>,
@@ -300,8 +304,8 @@ impl LiveLevels {
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
-/// Sees every event as it is emitted ([`EventBus::set_tap`]): the sound cues
-/// and the phone link. Must return at once and must not emit.
+/// Sees every event as it is emitted ([`EventBus::set_tap`]): the sound cues,
+/// the pointer trail and the phone link. Must return at once and must not emit.
 pub type Tap = Arc<dyn Fn(&KratosEvent) + Send + Sync>;
 type Taps = Vec<(&'static str, Tap)>;
 

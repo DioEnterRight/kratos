@@ -398,6 +398,7 @@ pub fn event_code(event: &KratosEvent) -> u16 {
         | KratosEvent::Connectors { .. }
         | KratosEvent::Memory { .. }
         | KratosEvent::Routines { .. }
+        | KratosEvent::Receipt { .. }
         | KratosEvent::Phone { .. }
         | KratosEvent::Wake { .. }
         | KratosEvent::Sense { .. } => 0xF,
@@ -1297,6 +1298,8 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
+            // drawn by the receipt card; nothing in the core state changes
+            KratosEvent::Receipt { .. } => {}
         }
     }
 

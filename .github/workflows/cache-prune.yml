@@ -1,0 +1,38 @@
+name: Cache prune
+
+# Deletes Actions caches nobody can use any more, so the live branches stay under GitHub's 10 GB
+# (scripts/prune-caches.sh). The daily run works once this file is on the default branch.
+
+on:
+  push:
+    branches: ["feat/**"]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "scripts/prune-caches.sh"
+      - ".github/workflows/cache-prune.yml"
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: write # delete caches
+
+concurrency:
+  group: cache-prune
+
+jobs:
+  prune:
+    name: Prune caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/prune-caches.sh | tee -a "$GITHUB_STEP_SUMMARY"

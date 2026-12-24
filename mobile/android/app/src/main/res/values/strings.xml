@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">KRATOS</string>
+    <string name="ch_alerts">Alerts from your PC</string>
+    <string name="ch_link">PC link</string>
+    <string name="svc_title">Linked to your PC</string>
+    <string name="svc_text">It can ring or notify this phone.</string>
+    <string name="svc_stop">Turn off</string>
+    <string name="shortcut_talk">Talk</string>
+    <string name="shortcut_pc">Your PC</string>
+    <string name="ask_kratos">Ask KRATOS</string>
+</resources>

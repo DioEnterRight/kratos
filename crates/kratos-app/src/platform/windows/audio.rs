@@ -65,7 +65,7 @@ pub(crate) mod portable {
 }
 
 #[cfg(windows)]
-pub use imp::{default_device_name, endpoints, set_capture_mute, set_mute, set_volume, volume};
+pub use imp::{capture_muted, default_device_name, endpoints, set_capture_mute, set_mute, set_volume, volume};
 
 #[cfg(windows)]
 mod imp {
@@ -166,6 +166,19 @@ mod imp {
             // SAFETY: as in `set_volume`.
             unsafe { endpoint.SetMute(target, std::ptr::null()) }
                 .map_err(|err| KratosError::Backend(format!("could not change the microphone mute: {err}")))?;
+            Ok(read_state(&endpoint)?.1)
+        })
+    }
+
+    /// Whether the default communications microphone is muted (changes nothing).
+    pub fn capture_muted() -> Result<bool> {
+        run("microphone state", |enumerator| {
+            // SAFETY: the enumerator was created on this worker thread.
+            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }
+                .map_err(|_| KratosError::NotConfigured("no microphone is active".into()))?;
+            // SAFETY: activation of a documented interface on a live device object.
+            let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
+                .map_err(|err| KratosError::Backend(format!("could not open the microphone volume control: {err}")))?;
             Ok(read_state(&endpoint)?.1)
         })
     }

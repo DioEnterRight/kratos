@@ -12,6 +12,7 @@
 //! - **Stop generation:** a counter bumped by every soft or hard stop, so
 //!   work queued before a stop can tell it is stale.
 
+use kratos_core::{KratosError, Result};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +47,12 @@ struct State {
     calls: VecDeque<(Instant, String)>,
     /// Extra launches the current utterance explicitly asked for.
     allowance: u32,
+    /// The owner asked to be shown: no input until then (or "do it").
+    guide_until: Option<Instant>,
 }
+
+/// A "show me" lasts this long without a "do it".
+const GUIDE_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub struct ActionGuard {
@@ -118,12 +124,36 @@ impl ActionGuard {
         }
     }
 
+    /// The owner's own words (voice or HUD, never a model, a phone or MCP):
+    /// "show me how" holds input until "do it" or a plain command.
+    pub fn owner_said(&self, utterance: &str) {
+        if let Ok(mut s) = self.state.lock() {
+            if crate::intent::is_guide_request(utterance) {
+                s.guide_until = Some(Instant::now() + GUIDE_TTL);
+            } else if crate::intent::ends_guide(utterance) {
+                s.guide_until = None;
+            }
+        }
+    }
+
+    /// Refuses synthetic input while the owner only wants to be shown.
+    pub fn check_guide(&self) -> Result<()> {
+        let held = self.state.lock().map(|s| s.guide_until.is_some_and(|t| Instant::now() < t)).unwrap_or(false);
+        if held {
+            return Err(KratosError::Denied(
+                "you asked to be shown, so nothing is clicked or typed until you say \"do it\" (point with desktop_control ui_show or draw, one step at a time)".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Bump the stop generation and forget the call history (a stop is a
     /// fresh start). Returns the new generation.
     pub fn stopped(&self) -> u64 {
         if let Ok(mut s) = self.state.lock() {
             s.calls.clear();
             s.allowance = 0;
+            s.guide_until = None;
         }
         self.stops.fetch_add(1, Ordering::SeqCst) + 1
     }

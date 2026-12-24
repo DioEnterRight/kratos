@@ -300,6 +300,12 @@ pub fn organize(dir: &Path, journal: &Path, dry_run: bool, max_files: usize) -> 
     Ok(serde_json::json!({"dry_run": false, "moves": moved, "count": moved.len(), "journal": journal.to_string_lossy()}))
 }
 
+/// The moves the organise file records (`(from, to)`); empty without one.
+pub(crate) fn organize_moves(journal: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let record: Option<UndoJournal> = fs::read(journal).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    record.map(|r| r.moves.iter().map(|m| (PathBuf::from(&m.from), PathBuf::from(&m.to))).collect()).unwrap_or_default()
+}
+
 pub fn undo_organize(journal: &Path) -> Result<serde_json::Value> {
     if !journal.is_file() {
         return Ok(serde_json::json!({"restored": 0, "message": "No organize journal to undo."}));
