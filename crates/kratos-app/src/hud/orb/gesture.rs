@@ -8,7 +8,7 @@
 pub struct GestureConfig {
     /// Movement (px) after which a press becomes a drag.
     pub drag_threshold: f32,
-    /// Maximum time between the two presses of a double click (s).
+    /// Maximum time from the first release to the second press of a double click (s).
     pub double_click: f64,
     /// Maximum distance between the two presses of a double click (px).
     pub double_click_slop: f32,

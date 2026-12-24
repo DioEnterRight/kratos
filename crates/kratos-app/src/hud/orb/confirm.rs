@@ -15,7 +15,8 @@
 //! * a withdrawn / expired / replaced card drops any hold in progress.
 
 /// Hold time that approves the pending action from the orb.
-pub const ORB_HOLD_SECS: f64 = 0.9;
+/// The same full second as the HUD card: a safety invariant (`AGENTS.md`).
+pub const ORB_HOLD_SECS: f64 = 1.0;
 /// A press-move-release faster than this (and far enough) is a flick: deny.
 pub const FLICK_SECS: f64 = 0.35;
 /// Fade rate of the pending ring (per second, both ways).
@@ -84,6 +85,14 @@ pub struct OrbConfirm {
 
 fn distance(a: [f32; 2], b: [f32; 2]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// The owner's finger is really on a mouse button. Another window or desktop
+/// (a UAC prompt, Win+L) can take the mouse mid-hold, and then the orb window
+/// never hears about the release. Only Windows can tell; tests drive the hold
+/// by hand through [`OrbConfirm::tick_with`].
+fn button_down() -> bool {
+    cfg!(test) || !cfg!(target_os = "windows") || crate::platform::mouse_button_down()
 }
 
 impl OrbConfirm {
@@ -167,7 +176,8 @@ impl OrbConfirm {
         None
     }
 
-    /// Drop the hold in progress without a verdict (injected input seen mid-hold, focus loss).
+    /// Drop the hold in progress without a verdict (injected input seen
+    /// mid-hold, the button no longer down, the orb hidden or rescaled).
     pub fn abort_hold(&mut self) {
         self.hold = None;
     }
@@ -181,7 +191,16 @@ impl OrbConfirm {
     }
 
     /// Advance to `now`: a hold that reached [`ORB_HOLD_SECS`] approves its id.
+    /// A hold whose button is no longer physically down is dropped first.
     pub fn tick(&mut self, now: f64, dt: f32) -> Option<ConfirmVerdict> {
+        let down = !self.holding() || button_down();
+        self.tick_with(now, dt, down)
+    }
+
+    fn tick_with(&mut self, now: f64, dt: f32, button_down: bool) -> Option<ConfirmVerdict> {
+        if self.holding() && !button_down {
+            self.abort_hold();
+        }
         let target = if self.active() { 1.0 } else { 0.0 };
         let step = if dt.is_finite() { dt.max(0.0) * WEIGHT_RATE } else { 0.0 };
         self.weight = if target > self.weight { (self.weight + step).min(1.0) } else { (self.weight - step).max(0.0) };
@@ -246,12 +265,12 @@ mod tests {
     }
 
     #[test]
-    fn a_full_hold_approves_once_after_point_nine_seconds() {
+    fn a_full_hold_approves_once_after_one_second() {
         let mut c = armed("c1");
         assert_eq!(c.press([50.0, 50.0], 10.0, false), None);
         assert!(c.holding());
         assert_eq!(c.tick(10.5, 0.016), None, "half way");
-        assert!((c.progress(10.45) - 0.5).abs() < 1e-3);
+        assert!((c.progress(10.5) - 0.5).abs() < 1e-3);
         assert_eq!(c.tick(10.0 + ORB_HOLD_SECS - 0.01, 0.016), None);
         assert_eq!(c.tick(10.0 + ORB_HOLD_SECS, 0.016), Some(ConfirmVerdict::Approve("c1".into())));
         assert!(!c.active(), "settled: the orb sends nothing more for c1");
@@ -272,7 +291,7 @@ mod tests {
         // a fresh hold starts from zero
         c.press([50.0, 50.0], 6.0, false);
         assert_eq!(c.tick(6.5, 0.016), None);
-        assert_eq!(c.tick(6.95, 0.016), Some(ConfirmVerdict::Approve("c1".into())));
+        assert_eq!(c.tick(7.0, 0.016), Some(ConfirmVerdict::Approve("c1".into())));
     }
 
     #[test]
@@ -326,6 +345,22 @@ mod tests {
     }
 
     #[test]
+    fn a_release_nobody_reported_drops_the_hold() {
+        let mut c = armed("c1");
+        c.press([50.0, 50.0], 1.0, false);
+        assert_eq!(c.tick_with(1.4, 0.016, true), None);
+        assert!(c.holding());
+        // a UAC prompt took the mouse and the owner let go there
+        assert_eq!(c.tick_with(1.5, 0.016, false), None);
+        assert!(!c.holding() && c.active(), "the request stays, the hold does not");
+        assert_eq!(c.tick_with(3.0, 0.016, true), None, "it never completes");
+        // even when the first frame after the release comes late
+        c.press([50.0, 50.0], 4.0, false);
+        assert_eq!(c.tick_with(6.0, 0.016, false), None);
+        assert!(c.active());
+    }
+
+    #[test]
     fn an_unarmed_card_ignores_the_press() {
         let mut c = OrbConfirm::new(ConfirmConfig::for_scale(1.0));
         c.sync(pending("c1", false));
@@ -335,7 +370,8 @@ mod tests {
         assert_eq!(c.tick(3.0, 0.016), None);
         c.sync(pending("c1", true));
         c.press([50.0, 50.0], 3.0, false);
-        assert_eq!(c.tick(3.95, 0.016), Some(ConfirmVerdict::Approve("c1".into())));
+        assert_eq!(c.tick(3.95, 0.016), None, "not a full second yet");
+        assert_eq!(c.tick(4.0, 0.016), Some(ConfirmVerdict::Approve("c1".into())));
     }
 
     #[test]
@@ -358,7 +394,7 @@ mod tests {
         assert!(!c.holding(), "the hold for c1 does not carry over");
         assert_eq!(c.tick(2.5, 0.016), None, "c2 is never approved by c1's hold");
         c.press([50.0, 50.0], 3.0, false);
-        assert_eq!(c.tick(3.95, 0.016), Some(ConfirmVerdict::Approve("c2".into())));
+        assert_eq!(c.tick(4.0, 0.016), Some(ConfirmVerdict::Approve("c2".into())));
         // a settled request re-opens only for a new id
         c.sync(pending("c2", true));
         assert!(!c.active());
