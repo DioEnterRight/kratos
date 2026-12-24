@@ -155,7 +155,9 @@ pub(super) fn now(c: &Ctx, p: &mut Painter, ink: &mut Ink, size: [f32; 2]) {
     let quiet = c.st.confirm_pending();
     let mut shown = false;
     if let Some(note) = presence.card.as_ref().filter(|_| !quiet) {
-        y = card(c, p, ink, &note.text, x, y, w, limit) + 14.0 * s;
+        // with work in hand the card keeps to the upper half
+        let room = if task.is_some() { y + (limit - y) * 0.5 } else { limit };
+        y = card(c, p, ink, &note.text, x, y, w, room) + 14.0 * s;
         shown = true;
     } else if let Some(receipt) = presence.finished(c.st.now).filter(|_| !quiet) {
         // the receipt says what the finished task's steps would say, and how sure
@@ -165,7 +167,7 @@ pub(super) fn now(c: &Ctx, p: &mut Painter, ink: &mut Ink, size: [f32; 2]) {
     }
     let end = match task {
         Some(task) => task_block(c, p, ink, task, x, y, w, limit),
-        None if shown && presence.up_next.is_empty() => y - 14.0 * s,
+        None if shown && (presence.up_next.is_empty() || y + 80.0 * s > limit) => y - 14.0 * s,
         None => up_next(c, p, ink, x, y, w, limit),
     };
     machine_line(c, p, ink, x, end.min(limit) + 16.0 * s, w);
