@@ -184,6 +184,19 @@ const EXAMPLES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Marks a plugin folder that was given its examples.
+const SEEDED: &str = ".examples-seeded";
+
+/// `value` as a whole number of the range a plugin parameter takes. Rounding
+/// or cutting it would compute with another number than the answer names.
+fn integer(value: f64, min: f64, end: f64) -> Result<i64> {
+    if value.fract() == 0.0 && value >= min && value < end {
+        Ok(value as i64)
+    } else {
+        Err(KratosError::Denied(format!("{value} does not fit this parameter: it takes whole numbers from {min} to below {end}")))
+    }
+}
+
 fn wasm_err(e: impl std::fmt::Display) -> KratosError {
     KratosError::Backend(format!("plugin error: {e}"))
 }
@@ -199,10 +212,16 @@ impl Prometheus {
         &self.dir
     }
 
-    /// Write the bundled example plugins when the folder has no plugins yet.
+    /// Write the bundled example plugins once, into a folder that has no
+    /// plugins yet. Examples the owner deleted stay deleted.
     pub fn seed_examples(&self) -> Result<usize> {
         std::fs::create_dir_all(&self.dir)?;
+        let seeded = self.dir.join(SEEDED);
+        if seeded.exists() {
+            return Ok(0);
+        }
         if !self.list().is_empty() {
+            std::fs::write(&seeded, "")?;
             return Ok(0);
         }
         let mut n = 0;
@@ -213,6 +232,7 @@ impl Prometheus {
                 n += 1;
             }
         }
+        std::fs::write(&seeded, "")?;
         Ok(n)
     }
 
@@ -225,7 +245,18 @@ impl Prometheus {
         Ok(clean)
     }
 
+    /// The plugin file called `name`. The names of the files in the folder are
+    /// compared as they are, so everything `list` shows can be run and deleted.
     fn locate(&self, name: &str) -> Result<PathBuf> {
+        let wanted = name.trim();
+        for ext in ["wasm", "wat"] {
+            let mut files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path());
+            let is = |part: Option<&std::ffi::OsStr>| part.is_some_and(|s| s.to_string_lossy() == wanted);
+            let same = |p: &PathBuf| p.extension().is_some_and(|e| e == ext) && (is(p.file_stem()) || is(p.file_name())) && p.is_file();
+            if let Some(found) = files.find(same) {
+                return Ok(found);
+            }
+        }
         let stem = Self::sanitize(name)?;
         for ext in ["wasm", "wat"] {
             let p = self.dir.join(format!("{stem}.{ext}"));
@@ -387,8 +418,9 @@ impl Prometheus {
             .iter()
             .zip(args)
             .map(|(t, a)| match t {
-                ValType::I32 => Ok(Val::I32(*a as i32)),
-                ValType::I64 => Ok(Val::I64(*a as i64)),
+                // up to 2^32: an unsigned number travels in the same 32 bits
+                ValType::I32 => integer(*a, -2_147_483_648.0, 4_294_967_296.0).map(|n| Val::I32(n as i32)),
+                ValType::I64 => integer(*a, -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0).map(Val::I64),
                 ValType::F32 => Ok(Val::F32(wasmi::F32::from_float(*a as f32))),
                 ValType::F64 => Ok(Val::F64(wasmi::F64::from_float(*a))),
                 other => Err(KratosError::Denied(format!("unsupported parameter type {other:?}"))),
@@ -419,6 +451,13 @@ impl Prometheus {
     /// Compile, validate and save a new WAT plugin (self-evolution).
     pub fn create(&self, name: &str, wat_source: &str) -> Result<PluginInfo> {
         let stem = Self::sanitize(name)?;
+        // never over the owner's own source, and a .wasm of this name would run instead of the new one
+        if let Ok(old) = self.locate(&stem) {
+            return Err(KratosError::Denied(format!(
+                "a plugin called `{stem}` already exists ({}); delete it first or pick another name",
+                old.display()
+            )));
+        }
         if wat_source.len() > 256 * 1024 {
             return Err(KratosError::Denied("plugin source exceeds 256 KB".into()));
         }
@@ -459,6 +498,11 @@ mod tests {
         let fib = list.iter().find(|i| i.name == "fib").unwrap();
         assert!(!fib.string_abi);
         assert_eq!(p.seed_examples().unwrap(), 0, "seeding is idempotent");
+        for name in ["rot13", "wordcount", "fib"] {
+            p.delete(name).unwrap();
+        }
+        assert_eq!(p.seed_examples().unwrap(), 0, "deleted examples stay deleted");
+        assert!(p.list().is_empty());
     }
 
     #[test]
@@ -478,6 +522,31 @@ mod tests {
         assert_eq!(p.call("fib", "fib", &[30.0]).unwrap().output, json!(832040));
         assert!(p.call("fib", "fib", &[]).is_err());
         assert!(p.call("fib", "nope", &[1.0]).is_err());
+        assert!(p.call("fib", "fib", &[2.9]).is_err(), "not computed with 2");
+        p.create("same", "(module (func (export \"same\") (param i32) (result i32) local.get 0))").unwrap();
+        assert_eq!(p.call("same", "same", &[-5.0]).unwrap().output, json!(-5));
+        assert!(p.call("same", "same", &[5_000_000_000.0]).is_err());
+        assert!(p.call("same", "same", &[f64::NAN]).is_err());
+    }
+
+    #[test]
+    fn every_listed_plugin_answers_to_its_name_and_none_is_overwritten() {
+        let (_d, p) = runtime();
+        let source = "(module (func (export \"one\") (result i32) i32.const 1))";
+        for file in ["hash.v2.wat", "word tool.wat"] {
+            std::fs::write(p.dir().join(file), source).unwrap();
+        }
+        for name in ["hash.v2", "word tool"] {
+            assert!(p.list().iter().any(|i| i.name == name));
+            assert_eq!(p.call(name, "one", &[]).unwrap().output, json!(1), "{name}");
+            p.delete(name).unwrap();
+        }
+        p.create("mine", source).unwrap();
+        for again in ["mine", "mi.ne"] {
+            let err = p.create(again, "(module)").unwrap_err().to_string();
+            assert!(err.contains("already exists"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(p.dir().join("mine.wat")).unwrap(), source);
     }
 
     #[test]

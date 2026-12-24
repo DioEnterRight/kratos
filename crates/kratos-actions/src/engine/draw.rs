@@ -4,7 +4,8 @@
 
 use super::{outcome, Args, CapabilityEngine};
 use kratos_core::ink::{clamp_hold, color_ok, DRAW_HOLD_SECS, MAX_INK, MAX_STROKE_POINTS, MAX_TEXT_CHARS};
-use kratos_core::{Action, CapabilityOutcome, KratosError, KratosEvent, OverlayShape, Result};
+use kratos_core::types::MonitorInfo;
+use kratos_core::{Action, CapabilityOutcome, KratosError, KratosEvent, OverlayShape, Rect, Result};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -65,8 +66,38 @@ fn has_coords(kind: &str, spec: &Value) -> bool {
     }
 }
 
+/// `text` for a mark or a spoken line: at most `max` characters, then "…".
+fn short(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{}…", head.trim_end())
+}
+
+/// How far to the side of an element its arrow starts.
+const ARROW_REACH: i32 = 150;
+
+/// Whether an arrow to `rect` has to come from the right: there is no room
+/// for it on the left of the element's monitor, but there is on the right.
+fn from_the_right(rect: [i32; 4], monitors: &[MonitorInfo]) -> bool {
+    let (cx, cy) = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+    let inside = |b: &Rect| cx >= b.x && cy >= b.y && cx < b.x + b.width as i32 && cy < b.y + b.height as i32;
+    monitors
+        .iter()
+        .map(|m| &m.bounds)
+        .find(|b| inside(b))
+        .is_some_and(|b| cx - ARROW_REACH < b.x && cx + ARROW_REACH < b.x + b.width as i32)
+}
+
 /// Shapes for `kind` around the element rectangle `[x, y, w, h]`.
-pub(crate) fn shape_around(kind: &str, rect: [i32; 4], spec: &Value, color: Option<String>) -> Result<OverlayShape> {
+fn shape_around(kind: &str, rect: [i32; 4], spec: &Value, color: Option<String>) -> Result<OverlayShape> {
+    shape_beside(kind, rect, spec, color, false)
+}
+
+/// [`shape_around`]; `right` lets an arrow come from the right side.
+fn shape_beside(kind: &str, rect: [i32; 4], spec: &Value, color: Option<String>, right: bool) -> Result<OverlayShape> {
     let [x, y, w, h] = rect;
     let (cx, cy) = (x + w / 2, y + h / 2);
     let label = spec.get("label").and_then(Value::as_str).map(str::to_string).filter(|l| !l.trim().is_empty());
@@ -78,7 +109,8 @@ pub(crate) fn shape_around(kind: &str, rect: [i32; 4], spec: &Value, color: Opti
         "highlight" => OverlayShape::Highlight { x: x - 3, y: y - 2, width: w + 6, height: h + 4, label, color },
         "arrow" => {
             // from up-left (or below when the element hugs the top), stopping just short of it
-            let from = if y < 150 { [cx - 150, y + h + 110] } else { [cx - 150, y - 110] };
+            let side = if right { cx + ARROW_REACH } else { cx - ARROW_REACH };
+            let from = if y < 150 { [side, y + h + 110] } else { [side, y - 110] };
             let d = [(from[0] - cx) as f32, (from[1] - cy) as f32];
             let reach_x = (w as f32 * 0.5 + 8.0) / d[0].abs().max(1e-3);
             let reach_y = (h as f32 * 0.5 + 8.0) / d[1].abs().max(1e-3);
@@ -151,7 +183,8 @@ fn spec_shape(e: &CapabilityEngine, spec: &Value, fallback_color: Option<&str>) 
     if !has_coords(kind, spec) {
         if let Some(name) = target_name(spec) {
             let (found, rect) = super::uia::locate(e, &name)?;
-            return Ok((shape_around(kind, rect, spec, color)?, Some(found)));
+            let right = kind == "arrow" && from_the_right(rect, &e.ctx.hooks.monitors().unwrap_or_default());
+            return Ok((checked(shape_beside(kind, rect, spec, color, right)?)?, Some(found)));
         }
     }
     let mut obj = spec.as_object().cloned().unwrap_or_default();
@@ -170,16 +203,17 @@ fn spec_shape(e: &CapabilityEngine, spec: &Value, fallback_color: Option<&str>) 
     Ok((checked(shape)?, None))
 }
 
+/// The shape as it is spoken, article included.
 fn kind_word(shape: &OverlayShape) -> &'static str {
     match shape {
-        OverlayShape::Box { .. } => "box",
-        OverlayShape::Circle { .. } => "circle",
-        OverlayShape::Arrow { .. } => "arrow",
-        OverlayShape::Stroke { .. } => "stroke",
-        OverlayShape::Text { .. } => "note",
-        OverlayShape::Highlight { .. } => "highlight",
-        OverlayShape::Underline { .. } => "underline",
-        OverlayShape::Clear => "clear",
+        OverlayShape::Box { .. } => "a box",
+        OverlayShape::Circle { .. } => "a circle",
+        OverlayShape::Arrow { .. } => "an arrow",
+        OverlayShape::Stroke { .. } => "a stroke",
+        OverlayShape::Text { .. } => "a note",
+        OverlayShape::Highlight { .. } => "a highlight",
+        OverlayShape::Underline { .. } => "an underline",
+        OverlayShape::Clear => "nothing",
     }
 }
 
@@ -220,8 +254,8 @@ pub(crate) fn draw(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> 
     let drawn: Vec<&OverlayShape> = shapes.iter().filter(|s| !matches!(s, OverlayShape::Clear)).collect();
     let summary = match (drawn.as_slice(), around.as_slice()) {
         ([], _) => "Cleared the drawing.".to_string(),
-        ([one], [name]) => format!("Drew a {} on \"{}\".", kind_word(one), crate::host::truncate(name, 40)),
-        ([one], _) => format!("Drew a {}.", kind_word(one)),
+        ([one], [name]) => format!("Drew {} on \"{}\".", kind_word(one), short(name, 40)),
+        ([one], _) => format!("Drew {}.", kind_word(one)),
         (many, _) => format!("Drew {} marks.", many.len()),
     };
     let count = drawn.len();
@@ -261,7 +295,7 @@ impl CapabilityEngine {
         if !self.auto_draw() || rect[2] <= 0 || rect[3] <= 0 {
             return;
         }
-        let label = Some(crate::host::truncate(label.trim(), 28)).filter(|l| !l.is_empty());
+        let label = Some(short(label, 28)).filter(|l| !l.is_empty());
         let spec = json!({ "label": label });
         if let Ok(shape) = shape_around("circle", rect, &spec, None) {
             self.emit_auto(shape, rect);
@@ -291,7 +325,7 @@ impl CapabilityEngine {
             return;
         }
         let label = match target.map(str::trim).filter(|t| !t.is_empty()) {
-            Some(t) => format!("{verb} {}", crate::host::truncate(t, 24)),
+            Some(t) => format!("{verb} {}", short(t, 24)),
             None => verb.to_string(),
         };
         let shape = OverlayShape::Circle { x, y, radius: 22, ry: None, label: Some(label), color: None };
@@ -397,6 +431,37 @@ mod tests {
         assert!(matches!(shape_around("underline", rect, &spec, None).unwrap(), OverlayShape::Underline { y: 328, width: 80, .. }));
         assert!(shape_around("text", rect, &spec, None).is_err(), "writing needs text");
         assert!(shape_around("stroke", rect, &spec, None).is_err());
+    }
+
+    #[test]
+    fn an_arrow_near_the_left_edge_comes_from_the_right() {
+        let screen = |x, width| MonitorInfo {
+            index: 0,
+            bounds: Rect { x, y: 0, width, height: 1080 },
+            work: Rect { x, y: 0, width, height: 1040 },
+            primary: x == 0,
+            scale: 1.0,
+        };
+        let menu = [0, 30, 45, 30];
+        assert!(from_the_right(menu, &[screen(0, 1920)]));
+        assert!(!from_the_right([400, 300, 80, 24], &[screen(0, 1920)]), "room on the left");
+        assert!(from_the_right([-1900, 300, 40, 20], &[screen(0, 1920), screen(-1920, 1920)]), "its own monitor counts");
+        assert!(!from_the_right(menu, &[]), "unknown screens change nothing");
+        match shape_beside("arrow", menu, &json!({}), None, true).unwrap() {
+            OverlayShape::Arrow { from_x, from_y, to_x, to_y, .. } => {
+                assert!(from_x > to_x && to_x >= 45 && from_y > to_y && to_y > 0, "{from_x},{from_y} to {to_x},{to_y}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn labels_and_spoken_lines_read_like_words() {
+        assert_eq!(short(" Save all open documents now ", 24), "Save all open documents…");
+        assert_eq!(short("Save", 24), "Save");
+        assert_eq!(kind_word(&OverlayShape::Underline { x: 0, y: 0, width: 9, label: None, color: None }), "an underline");
+        let big = checked(shape_around("text", [400, 300, 80, 24], &json!({"text": "here", "size": 2000}), None).unwrap()).unwrap();
+        assert!(matches!(big, OverlayShape::Text { size: Some(s), .. } if s == 120.0), "{big:?}");
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //!    the target process fired focus / value / structure WinEvents.
 //! 2. **Pixels** — a luma grid of the screen around the action point (or of
 //!    the window that took the keys) changed.
-//! 3. **OCR** — for typing only: the typed text is now readable on screen.
+//! 3. **OCR** — for typing into an app without UI Automation only: the typed
+//!    text is on screen more often than before it was typed.
 //!
 //! When every available probe saw nothing, the result is *uncertain*: the
 //! action ran, but nothing shows it worked. KRATOS then refuses to send the
@@ -142,21 +143,38 @@ fn words(text: &str) -> String {
     text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2).collect::<Vec<_>>().join(" ")
 }
 
-/// Whether OCR text shows what was typed (its last few words, which are the
-/// ones still on screen after a long text scrolled).
-pub fn ocr_shows(typed: &str, ocr: &str) -> bool {
+/// How often OCR text shows what was typed, in whole words (its last few
+/// words, which are the ones still on screen after a long text scrolled).
+fn ocr_count(typed: &str, ocr: &str) -> usize {
     let typed = words(typed);
     if typed.chars().count() < 3 {
-        return false;
+        return 0;
     }
-    let tail: Vec<&str> = typed.split(' ').rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
-    words(ocr).contains(&tail.join(" "))
+    let typed: Vec<&str> = typed.split(' ').collect();
+    let tail = &typed[typed.len().saturating_sub(3)..];
+    let ocr = words(ocr);
+    let read: Vec<&str> = ocr.split(' ').collect();
+    read.windows(tail.len()).filter(|w| *w == tail).count()
+}
+
+/// Whether OCR text shows what was typed.
+pub fn ocr_shows(typed: &str, ocr: &str) -> bool {
+    ocr_count(typed, ocr) > 0
+}
+
+fn ocr_text(hooks: &dyn PlatformHooks) -> Option<String> {
+    let v = hooks.ocr_screen().ok()?;
+    Some(v.get("text").and_then(Value::as_str).unwrap_or("").to_string())
 }
 
 /// State taken right before the input.
 pub struct Before {
     ui: Option<UiTarget>,
     grid: Option<Grid>,
+    /// How often the text to type was already readable. Read only for an app
+    /// without UI Automation: reading the whole screen before every word
+    /// typed would cost more than it proves.
+    readable: Option<usize>,
 }
 
 /// Read the counters and the pixels of the region the action will touch.
@@ -168,7 +186,11 @@ pub fn before(hooks: &dyn PlatformHooks, action: &Action) -> Before {
         .filter(|r| r[2] > 0 && r[3] > 0)
         .or_else(|| hooks.active_window().ok().flatten().map(|w| [w.rect.x, w.rect.y, w.rect.width as i32, w.rect.height as i32]));
     let grid = region(action, window).and_then(|r| pixel_probe(hooks, r));
-    Before { ui, grid }
+    let readable = match action {
+        Action::Type { text } if ui.is_none() && grid.is_some() => ocr_text(hooks).map(|seen| ocr_count(text, &seen)),
+        _ => None,
+    };
+    Before { ui, grid, readable }
 }
 
 /// Look again after the input and say what changed. A backend that can
@@ -205,10 +227,19 @@ pub fn after(hooks: &dyn PlatformHooks, action: &Action, before: &Before) -> Evi
         }
     }
     if let Action::Type { text } = action {
-        if let Ok(v) = hooks.ocr_screen() {
+        if let Some(seen) = ocr_text(hooks) {
             probed = true;
-            if ocr_shows(text, v.get("text").and_then(Value::as_str).unwrap_or("")) {
-                return Evidence::Observed { via: "ocr", detail: "the typed text is readable on screen".into() };
+            let now = ocr_count(text, &seen);
+            match before.readable {
+                Some(already) if now > already => {
+                    return Evidence::Observed { via: "ocr", detail: "the typed text is readable on screen".into() };
+                }
+                // no reading from before: it may have been there all along
+                None if now > 0 => {
+                    let detail = "nothing reacted, and the text on screen may have been there before".into();
+                    return Evidence::Uncertain { detail };
+                }
+                _ => {}
             }
         }
     }
@@ -278,6 +309,8 @@ mod tests {
         pixel_shift: AtomicUsize,
         probes: AtomicUsize,
         ocr: Mutex<Option<String>>,
+        /// What OCR reads until something was done.
+        ocr_before: Mutex<Option<String>>,
         acted: AtomicUsize,
     }
 
@@ -315,10 +348,16 @@ mod tests {
                     }
                     Ok(json!({ "rect": [arg["x"], arg["y"], arg["w"], arg["h"]], "grid": grid }))
                 }
+                "ocr" if self.acted.load(Ordering::SeqCst) == 0 && self.ocr_before.lock().unwrap().is_some() => {
+                    Ok(json!({ "text": self.ocr_before.lock().unwrap().clone() }))
+                }
                 "ocr" => match self.ocr.lock().unwrap().clone() {
                     Some(text) => Ok(json!({ "text": text })),
                     None => Err(KratosError::NotConfigured("no ocr".into())),
                 },
+                "list_windows" => Ok(json!([
+                    { "title": "notes", "app": "notepad.exe", "focused": true, "rect": { "x": 0, "y": 0, "width": 800, "height": 600 } }
+                ])),
                 _ => Err(KratosError::NotConfigured(format!("no {op}"))),
             }
         }
@@ -354,10 +393,22 @@ mod tests {
 
     #[test]
     fn ocr_proves_typing_when_nothing_else_does() {
-        let h = Scripted { ui: true, ..Default::default() };
+        let h = Scripted::default();
+        *h.ocr_before.lock().unwrap() = Some("To: Pepper  Subject:".into());
         *h.ocr.lock().unwrap() = Some("To: Pepper  Subject: Dinner at eight tonight?".into());
         let ev = run(&h, &Action::Type { text: "dinner at eight tonight?".into() });
         assert!(matches!(ev, Evidence::Observed { via: "ocr", .. }), "{ev:?}");
+    }
+
+    #[test]
+    fn text_that_was_already_on_screen_proves_nothing() {
+        let typed = Action::Type { text: "dinner at eight tonight?".into() };
+        for ui in [true, false] {
+            let h = Scripted { ui, ..Default::default() };
+            *h.ocr.lock().unwrap() = Some("Pepper: dinner at eight tonight?".into());
+            let ev = run(&h, &typed);
+            assert!(matches!(ev, Evidence::Uncertain { .. }), "ui {ui}: {ev:?}");
+        }
     }
 
     #[test]
@@ -399,6 +450,7 @@ mod tests {
         assert!(ocr_shows("a long message whose start scrolled away and the end shows", "...the end shows"));
         assert!(!ocr_shows("ok", "ok"), "too short to prove anything");
         assert!(!ocr_shows("send the report", "nothing here"));
+        assert!(!ocr_shows("port", "contact support"), "part of a longer word is not the word");
     }
 
     #[test]

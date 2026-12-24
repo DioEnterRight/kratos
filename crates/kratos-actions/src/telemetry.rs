@@ -10,14 +10,18 @@ pub struct Telemetry {
     system: System,
     networks: Networks,
     disks: Disks,
-    last_rx: u64,
-    last_tx: u64,
     last_at: Instant,
-    primed: bool,
     processes_at: Option<Instant>,
+    /// Reads of the process table so far, up to the number that makes the CPU
+    /// column real.
+    process_reads: u8,
     disks_at: Instant,
     process_count: usize,
 }
+
+/// CPU use is the difference of two readings, and the first refresh of a new
+/// process takes none: the third one, each a little later, has real numbers.
+const READS_FOR_CPU: u8 = 3;
 
 impl Default for Telemetry {
     fn default() -> Self {
@@ -36,11 +40,9 @@ impl Telemetry {
             system,
             networks,
             disks,
-            last_rx: 0,
-            last_tx: 0,
             last_at: Instant::now(),
-            primed: false,
             processes_at: None,
+            process_reads: 0,
             disks_at: Instant::now(),
             process_count: 0,
         }
@@ -48,10 +50,15 @@ impl Telemetry {
 
     fn refresh_processes_if_stale(&mut self, max_age: Duration) {
         if self.processes_at.is_none_or(|t| t.elapsed() >= max_age) {
-            self.system.refresh_processes(ProcessesToUpdate::All, true);
-            self.process_count = self.system.processes().len();
-            self.processes_at = Some(Instant::now());
+            self.read_processes();
         }
+    }
+
+    fn read_processes(&mut self) {
+        self.system.refresh_processes(ProcessesToUpdate::All, true);
+        self.process_count = self.system.processes().len();
+        self.processes_at = Some(Instant::now());
+        self.process_reads = self.process_reads.saturating_add(1).min(READS_FOR_CPU);
     }
 
     pub fn snapshot(&mut self) -> SystemSnapshot {
@@ -64,23 +71,17 @@ impl Telemetry {
             self.disks_at = Instant::now();
         }
 
-        let mut rx = 0u64;
-        let mut tx = 0u64;
+        // per adapter since its last reading: one that just came back starts at zero, not at its lifetime total
+        let (mut rx, mut tx) = (0u64, 0u64);
         for data in self.networks.list().values() {
-            rx = rx.saturating_add(data.total_received());
-            tx = tx.saturating_add(data.total_transmitted());
+            rx = rx.saturating_add(data.received());
+            tx = tx.saturating_add(data.transmitted());
         }
         let now = Instant::now();
         let dt = now.duration_since(self.last_at).as_secs_f64().max(0.001);
-        let (download_kbps, upload_kbps) = if self.primed {
-            (((rx.saturating_sub(self.last_rx)) as f64 * 8.0 / 1000.0) / dt, ((tx.saturating_sub(self.last_tx)) as f64 * 8.0 / 1000.0) / dt)
-        } else {
-            (0.0, 0.0)
-        };
-        self.last_rx = rx;
-        self.last_tx = tx;
+        let kbps = |bytes: u64| bytes as f64 * 8.0 / 1000.0 / dt;
+        let (download_kbps, upload_kbps) = (kbps(rx), kbps(tx));
         self.last_at = now;
-        self.primed = true;
 
         let (mut used_gb, mut total_gb) = (0.0f64, 0.0f64);
         for d in self.disks.list() {
@@ -110,6 +111,11 @@ impl Telemetry {
 
     pub fn processes(&mut self) -> Vec<ProcessRow> {
         self.refresh_processes_if_stale(Duration::from_millis(900));
+        // only in a process that was not measuring already (a one-shot command)
+        while self.process_reads < READS_FOR_CPU {
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(10));
+            self.read_processes();
+        }
         let cores = self.system.cpus().len().max(1) as f32;
         let mut rows: Vec<ProcessRow> = self
             .system
@@ -142,13 +148,6 @@ impl Telemetry {
             self.processes_at = None;
         }
         killed
-    }
-
-    /// Whether `pid` is still alive (refreshes just that process).
-    pub fn is_running(&mut self, pid: u32) -> bool {
-        let target = sysinfo::Pid::from_u32(pid);
-        self.system.refresh_processes(ProcessesToUpdate::Some(&[target]), true);
-        self.system.process(target).is_some_and(|p| !matches!(p.status(), sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead))
     }
 
     /// Process rows read fresh from the OS (no staleness window).
@@ -188,6 +187,22 @@ fn round1(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_process_list_already_knows_who_is_busy() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let busy = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        });
+        let rows = Telemetry::new().processes();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        busy.join().unwrap();
+        let own = rows.iter().find(|p| p.pid == std::process::id()).unwrap();
+        assert!(own.cpu_percent > 0.0, "a spinning thread uses the CPU");
+    }
 
     #[test]
     fn snapshot_reports_real_counts() {
