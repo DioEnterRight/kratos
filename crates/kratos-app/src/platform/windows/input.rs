@@ -32,7 +32,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// Tag on every event Kratos injects (`dwExtraInfo`), for traceability in
 /// input logs and other hooks.
-const KRATOS_SIGNATURE: usize = 0x4B52_5453;
+pub(super) const KRATOS_SIGNATURE: usize = 0x4B52_5453;
 
 /// Longest text accepted by one `type` action.
 const MAX_TYPE_CHARS: usize = 20_000;
@@ -56,8 +56,10 @@ fn halted() -> KratosError {
 /// The motor's gate, checked before and between every injected step: the
 /// hard-stop / takeover latch, then the stop fence of the work in flight
 /// (soft Stop, a newer directive, a late callback). A cancelled step also
-/// lets go of every button KRATOS holds, so nothing stays pressed.
-fn check() -> Result<()> {
+/// lets go of every button KRATOS holds, so nothing stays pressed. Whatever
+/// works in another app's window without the mouse or keyboard asks here too:
+/// it is also how the takeover brake learns that this run is hands-on.
+pub(super) fn check() -> Result<()> {
     if hotkeys::input_blocked() {
         release_held();
         return Err(halted());

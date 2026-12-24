@@ -508,6 +508,49 @@ pub fn key(state: &mut HudState, key: &Key, text: Option<&str>, pressed: bool, r
 }
 
 /// Route a panel interaction's result to the shell.
+/// A sheet is open and owns the keyboard, so text never goes to the command
+/// line hidden behind it.
+pub fn sheet_takes_text(state: &HudState) -> bool {
+    let s = &state.settings;
+    s.memory.open
+        || s.learned.open
+        || s.instructions.open
+        || s.enroll.open
+        || state.connectors.open
+        || s.wake.open
+        || s.routines.open
+        || s.open
+}
+
+/// Text that arrives whole (the clipboard, an input method) goes to the field
+/// that has the keyboard. The order is the one [`key`] checks the sheets in.
+pub fn insert_text(state: &mut HudState, text: &str) {
+    let single_line: String = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    let line = single_line.as_str();
+    if state.settings.memory.open {
+        let action = state.settings.memory.key(&Key::Character(line.into()), Some(line), false);
+        panel_action(state, action);
+    } else if state.settings.learned.open {
+        state.settings.learned.insert(line);
+    } else if state.settings.instructions.open {
+        // several lines keep their breaks
+        state.settings.instructions.insert(text);
+    } else if state.settings.enroll.open {
+        // nothing to write there
+    } else if state.connectors.open {
+        // credentials go to the focused CONNECTORS field
+        state.connectors.insert(line);
+    } else if state.settings.wake.open {
+        state.settings.wake.insert(line);
+    } else if state.settings.open {
+        // a key goes into the focused SETTINGS field, never the command line
+        state.settings.insert(line);
+    } else {
+        let now = state.now;
+        state.line.insert(line, now);
+    }
+}
+
 pub fn panel_action(state: &mut HudState, action: Option<PanelAction>) {
     match action {
         Some(PanelAction::Command(HudCommand::OpenConnectors)) => {
@@ -830,6 +873,27 @@ mod tests {
 
     fn ch(s: &str) -> Key {
         Key::Character(s.into())
+    }
+
+    #[test]
+    fn an_input_method_writes_into_the_field_on_screen() {
+        let mut s = state();
+        insert_text(&mut s, "नमस्ते");
+        assert_eq!(s.line.text, "नमस्ते");
+        s.line.clear();
+
+        s.open_settings();
+        s.settings.focus = Some(crate::hud::settings::Field::Ollama);
+        let before = s.settings.field_text(crate::hud::settings::Field::Ollama);
+        insert_text(&mut s, "日本");
+        assert_eq!(s.settings.field_text(crate::hud::settings::Field::Ollama), format!("{before}日本"));
+
+        s.settings.instructions.show();
+        insert_text(&mut s, "மூன்று\nவரிகள்");
+        assert!(s.settings.instructions.text.ends_with("மூன்று\nவரிகள்"), "several lines keep their breaks");
+
+        assert!(sheet_takes_text(&s));
+        assert_eq!(s.line.text, "", "nothing piles up in the hidden command line");
     }
 
     fn type_text(state: &mut HudState, s: &str) {

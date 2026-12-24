@@ -336,6 +336,7 @@ pub fn input_target(arg: &Value) -> Result<Value> {
 
 /// Put one window in front, or the dialog it has open. The caller checks the result.
 pub fn focus_hwnd(hwnd: i64) -> Result<Value> {
+    super::input::check()?;
     let hwnd = hwnd as usize as HWND;
     // SAFETY: IsWindow accepts any value; the popup query needs a valid window.
     let popup = unsafe {
@@ -449,6 +450,7 @@ pub fn control_hwnd(hwnd: i64, title: &str, operation: &str, zone: Option<&str>)
 }
 
 fn operate(hwnd: HWND, title: &str, operation: &str, zone: Option<&str>) -> Result<String> {
+    super::input::check()?;
     let name = truncate(title, 60);
     // SAFETY: the handle came from EnumWindows moments ago; IsWindow guards
     // against it having closed since.
@@ -577,6 +579,7 @@ pub fn monitor_bounds(index: usize) -> Option<Area> {
 
 /// Tile every visible, non-minimized application window on its own monitor.
 pub fn tile_all(layout_name: &str) -> Result<Value> {
+    super::input::check()?;
     let layout = GridLayout::parse(layout_name)
         .ok_or_else(|| KratosError::Denied(format!("unknown layout `{layout_name}` (grid, columns, rows)")))?;
     let monitors = monitor_list();

@@ -97,6 +97,22 @@ pub fn position_visible(pos: [i32; 2], size: (u32, u32), monitors: &[[i32; 4]]) 
     monitors.iter().any(|m| cx >= m[0] && cx < m[2] && cy >= m[1] && cy < m[3])
 }
 
+/// Where the orb belongs after the monitors changed: the place the owner gave it as soon
+/// as that is on a screen again, else where it stands, else `corner` of the main screen.
+pub fn place_after_change(
+    current: [i32; 2],
+    chosen: Option<[i32; 2]>,
+    corner: [i32; 2],
+    size: (u32, u32),
+    monitors: &[[i32; 4]],
+) -> [i32; 2] {
+    match chosen {
+        Some(at) if position_visible(at, size, monitors) => at,
+        _ if position_visible(current, size, monitors) => current,
+        _ => corner,
+    }
+}
+
 /// `#RRGGBB` for an sRGB colour (components clamped to 0..1).
 pub fn hex_color(color: [f32; 3]) -> String {
     let c = color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -235,6 +251,14 @@ mod tests {
         assert!(!position_visible([5000, 100], (176, 176), &monitors), "a monitor that was unplugged");
         assert!(!position_visible([100, -400], (176, 176), &monitors));
         assert!(position_visible([5000, 100], (176, 176), &[]));
+
+        // the owner's place is on the second monitor; it is unplugged, then plugged in again
+        let (size, corner) = ((176, 176), [1720, 840]);
+        let chosen = Some([2500, 300]);
+        let one = [monitors[0]];
+        assert_eq!(place_after_change([2500, 300], chosen, corner, size, &one), corner);
+        assert_eq!(place_after_change(corner, chosen, corner, size, &[monitors[0], [1920, 0, 3840, 1080]]), [2500, 300]);
+        assert_eq!(place_after_change([400, 400], None, corner, size, &one), [400, 400], "still on screen: left alone");
     }
 
     #[test]

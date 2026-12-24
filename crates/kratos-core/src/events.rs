@@ -126,8 +126,14 @@ pub enum KratosEvent {
         reason: String,
     },
     Resumed,
-    /// Ask the HUD to come to the front (Alt+Space, remote relay, reminders).
+    /// Ask the HUD to come to the front and take the keyboard: only for something the owner
+    /// just asked for (Alt+Space, remote relay).
     Summon,
+    /// KRATOS speaks up by itself (a reminder came due, a CAPTCHA needs the owner). The words
+    /// show where the owner is looking; the focus stays in the app they are typing in.
+    Attention {
+        text: String,
+    },
     /// Live counters for the HUD (emitted by the runtime whenever they change).
     Stats {
         stats: LiveStats,

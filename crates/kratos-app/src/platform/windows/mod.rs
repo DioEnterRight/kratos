@@ -16,12 +16,14 @@
 //!
 //! [`system_control`] is the JSON dispatcher behind `NativeHooks`.
 
+pub mod access;
 mod appsfolder;
 mod audio;
 mod camera;
 mod capture;
 mod clipboard;
 pub mod console;
+pub mod crashdump;
 mod deskwin;
 pub mod hotkeys;
 mod input;
@@ -47,7 +49,7 @@ pub mod zorder;
 
 pub(crate) use crate::platform::logic::wide;
 pub use shell::shell_open;
-pub use system::{activate_existing_hud, claim_hud_instance, exclude_from_capture, message_box, set_startup};
+pub use system::{accept_requests, activate_existing_hud, claim_hud_instance, exclude_from_capture, message_box, set_startup};
 // test builds keep the stop latch per thread (platform::TEST_STOP)
 #[cfg(not(test))]
 pub use system::{global_stop_active, set_global_stop};
@@ -270,7 +272,10 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             };
             Ok(json!({ "summary": summary }))
         }
-        "close_app_windows" => Ok(json!({ "asked": windows_mgmt::close_app(require_str(arg, "image")?) })),
+        "close_app_windows" => {
+            input::check()?;
+            Ok(json!({ "asked": windows_mgmt::close_app(require_str(arg, "image")?) }))
+        }
         "input_target" => windows_mgmt::input_target(arg),
         "focus_hwnd" => windows_mgmt::focus_hwnd(arg.get("hwnd").and_then(Value::as_i64).unwrap_or(0)),
         "find_window" => windows_mgmt::find_window(arg.get("title").and_then(Value::as_str).unwrap_or("active")),
@@ -404,9 +409,19 @@ pub fn platform_checks() -> Vec<HealthCheck> {
     ));
 
     checks.push(match hotkeys::wake_status() {
+        Some(_) if !hotkeys::is_running() => HealthCheck::warn(
+            "hotkeys",
+            "Global hotkeys",
+            "the safety hooks are not installed: double Esc cannot stop KRATOS; use Stop in the HUD",
+        ),
         Some((label, true)) => {
-            HealthCheck::ok("hotkeys", "Global hotkeys", format!("{label} wake registered; double-Esc kill switch armed"))
+            let renewed = match hotkeys::times_renewed() {
+                0 => String::new(),
+                n => format!(" (Windows dropped the hooks {n} times; renewed)"),
+            };
+            HealthCheck::ok("hotkeys", "Global hotkeys", format!("{label} wake registered; double-Esc kill switch armed{renewed}"))
         }
+
         Some((label, false)) => HealthCheck::warn(
             "hotkeys",
             "Global hotkeys",

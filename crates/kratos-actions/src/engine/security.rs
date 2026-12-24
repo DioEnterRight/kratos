@@ -459,6 +459,7 @@ impl SentryPost {
     fn alert(&self, text: &str, only_here: Option<&str>, png: Option<Vec<u8>>) {
         let here = only_here.map_or_else(|| text.to_string(), |more| format!("{text} {more}"));
         self.bus.toast(ToastLevel::Critical, here.clone());
+        self.bus.emit(kratos_core::KratosEvent::Attention { text: here.clone() });
         self.bus.feed(FeedKind::Safety, "Sentry alert", here.clone(), Some(false), None);
         let _ = self.memory.remember(&here, "security", "sentry", 0.6);
         let Some((token, chat)) = &self.telegram else { return };

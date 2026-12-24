@@ -146,6 +146,7 @@ fn settled(done: impl Fn() -> bool, what: &str) -> Result<()> {
 }
 
 pub(super) fn place(arg: &Value) -> Result<Value> {
+    super::input::check()?;
     let hwnd = target(arg)?;
     let rect: Option<Rect> = arg.get("rect").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose()?;
     let state: Option<WinState> = arg.get("state").filter(|v| !v.is_null()).map(|v| serde_json::from_value(v.clone())).transpose()?;
@@ -195,11 +196,13 @@ pub(super) fn place(arg: &Value) -> Result<Value> {
 }
 
 pub(super) fn focus(arg: &Value) -> Result<Value> {
+    super::input::check()?;
     let hwnd = target(arg)?;
     Ok(json!({ "ok": windows_mgmt::force_foreground(hwnd) }))
 }
 
 pub(super) fn close(arg: &Value) -> Result<Value> {
+    super::input::check()?;
     let hwnd = target(arg)?;
     // SAFETY: WM_CLOSE asks the app to close; it may prompt to save.
     if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {

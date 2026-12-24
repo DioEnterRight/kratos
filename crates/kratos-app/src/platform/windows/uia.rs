@@ -291,7 +291,9 @@ fn foreign_window(hwnd: i64) -> Result<u32> {
         return Err(KratosError::Denied("that window has closed; take a new ui_snapshot".into()));
     }
     let pid = pid_of(hwnd as isize);
-    if pid == own {
+    // `kratos mcp` and the command line are processes of their own, but the HUD is no less ours
+    let class = super::windows_mgmt::window_class(hwnd as isize as _);
+    if pid == own || class == crate::platform::HUD_WINDOW_CLASS || class == crate::hud::orb::ORB_WINDOW_CLASS {
         return Err(KratosError::Denied("KRATOS does not operate its own windows through UI Automation".into()));
     }
     Ok(pid)
@@ -1031,6 +1033,7 @@ pub fn ui_snapshot(arg: &Value) -> Result<Value> {
 
 /// `ui_act`: perform an action through a control pattern (or name the fallback).
 pub fn ui_act(arg: &Value) -> Result<Value> {
+    super::input::check()?;
     let req: ElementRequest = parse(arg)?;
     foreign_window(req.hwnd)?;
     let phase = Arc::new(AtomicU8::new(QUEUED));
@@ -1093,5 +1096,25 @@ mod tests {
         assert_eq!(rect_of(RECT { left: 10, top: 20, right: 30, bottom: 25 }), [10, 20, 20, 5]);
         assert_eq!(rect_of(RECT { left: 10, top: 20, right: 5, bottom: 10 }), [10, 20, 0, 0]);
         assert_eq!(clip("abcdef".into(), 3), "abc");
+    }
+
+    #[test]
+    fn work_in_other_windows_asks_the_brakes_first() {
+        use super::super::{sense, windows_mgmt};
+        let gate = std::sync::Arc::new(kratos_core::SafetyGate::default());
+        let epoch = gate.begin_run().expect("a run starts");
+        let _fence = kratos_core::fence::arm(&gate, epoch);
+        assert!(gate.on_physical_activity(), "the user takes over");
+        let nowhere = serde_json::json!({});
+        let refused = [
+            ui_act(&nowhere).map(|_| ()),
+            windows_mgmt::control("no such window 7f3a", "focus", None).map(|_| ()),
+            windows_mgmt::tile_all("no such layout").map(|_| ()),
+            sense::place_window(&nowhere).map(|_| ()),
+        ];
+        for (i, r) in refused.into_iter().enumerate() {
+            let why = r.expect_err("nothing may go on").to_string();
+            assert!(why.contains("took over"), "{i}: {why}");
+        }
     }
 }

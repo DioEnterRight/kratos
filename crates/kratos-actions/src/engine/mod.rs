@@ -817,6 +817,7 @@ impl CapabilityEngine {
             };
             self.ctx.bus.toast(ToastLevel::Success, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Timer complete", text.clone(), Some(true), None);
+            self.ctx.bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });
             let _ = self.say(&text);
             said.push(text);
         }
@@ -836,7 +837,7 @@ impl CapabilityEngine {
             }
             self.ctx.bus.toast(ToastLevel::Warning, text.clone());
             self.ctx.bus.feed(FeedKind::Proactive, "Reminder", text.clone(), None, None);
-            self.ctx.bus.emit(kratos_core::KratosEvent::Summon);
+            self.ctx.bus.emit(kratos_core::KratosEvent::Attention { text: text.clone() });
             let _ = self.say(&text);
             said.push(text);
         }
@@ -928,7 +929,7 @@ impl CapabilityEngine {
         }
         bus.toast(ToastLevel::Warning, "CAPTCHA on screen — over to you.");
         bus.feed(FeedKind::Safety, "CAPTCHA", "Paused: I don't solve CAPTCHAs. Complete it, then tell me to continue.", None, None);
-        bus.emit(kratos_core::KratosEvent::Summon);
+        bus.emit(kratos_core::KratosEvent::Attention { text: "CAPTCHA on screen — over to you.".into() });
         let observed = std::mem::take(&mut out.data);
         out.data = json!({ "captcha": true, "paused": true, "observed": observed });
         out.summary = kratos_core::autopilot::CAPTCHA_PAUSE.to_string();

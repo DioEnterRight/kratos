@@ -276,7 +276,8 @@ impl Clocks {
     pub fn advance(&mut self, input: &OrbInput) {
         let dt = if input.dt.is_finite() { f64::from(input.dt.clamp(0.0, 0.1)) } else { 0.0 };
         let [idle, listen, think, exec, halt, speak] = mode_weights(input).map(f64::from);
-        let motion = if input.reduced_motion { 0.3 } else { 1.0 };
+        // reduced motion: the orb stands still; state shows in its colour and light
+        let motion = if input.reduced_motion { 0.0 } else { 1.0 };
         let e = f64::from(energy(input));
         let target = finite01(input.lock);
         if !self.started {
