@@ -395,7 +395,7 @@ fn a_stuck_run_is_told_to_reroute_and_then_ends_with_an_honest_sentence() {
 
 #[test]
 fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
-    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX });
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX, ops: &["start"] });
     let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = 2);
     agent.handle("start as many timers as you like", Source::Hud);
     let stored = kratos_actions::taskstore::load(&agent.engine).expect("an unfinished task is kept");
