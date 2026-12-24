@@ -464,6 +464,7 @@ const STOP_OBJECTS: &[&str] = &[
     "monitoring",
     "watching",
     "focus",
+    "pomodoro",
     "overdrive",
     "macro",
     "subscription",
@@ -598,12 +599,6 @@ fn stopped_thing<'a>(rest: &[&'a str]) -> Option<&'a str> {
 /// purpose: a sentence that may speak of what KRATOS is doing stays a stop.
 fn names_a_request(words: &[String]) -> bool {
     const FILLER: &[&str] = &["the", "my", "our", "this", "that", "a", "an", "all", "please", "now", "right", "sir", "kratos"];
-    // KRATOS's own work, the PC under its hands, or a protest
-    const OWN: &str =
-        "you you're your yourself it no not don't dont wrong wait doing task tasks mission action actions operation operations \
-                       work job step steps plan request command commands script everything anything automation agent autopilot process \
-                       processes program system computer pc screen mouse cursor keyboard hands window deletion delete copy move email mail \
-                       message send upload install installation run search scan click clicks";
     const PLAYERS: &[&str] = &["spotify", "youtube", "netflix", "vlc", "teams", "zoom", "discord", "steam"];
     const SECOND: &str = "what what's when where who how why is are open play show tell find search start set send call remind close";
     const HINGLISH_ENDS: &[&str] = &["do", "karo", "kholo", "chalao", "bajao", "batao", "dikhao", "lagao"];
@@ -720,7 +715,10 @@ fn classify_stop(words: &[String]) -> Option<StopWord> {
         const ABOUT_THIS: &str =
             "all this that the abort freeze what whatever you you're are doing task tasks mission mouse cursor keyboard hands";
         let about_this = |w: &String| BARE_TAIL.contains(&w.as_str()) || ABOUT_THIS.split(' ').any(|a| a == w);
-        if words[1..].iter().all(about_this) {
+        // money on its way out is worth the latch too ("abort the transfer")
+        const MONEY: &[&str] = &["payment", "payments", "transfer", "transfers", "transaction", "purchase", "checkout"];
+        let money = words[1..].iter().any(|w| MONEY.contains(&w.as_str()));
+        if words[1..].iter().all(about_this) || money || (first == "halt" && !object) {
             return Some(StopWord::Hard);
         }
         return (!object && (first != "freeze" || words[1..].iter().any(|w| is_own_work(w)))).then_some(StopWord::Soft);
