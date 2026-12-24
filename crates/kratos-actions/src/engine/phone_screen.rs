@@ -468,6 +468,24 @@ pub(super) fn control(e: &CapabilityEngine, op: &'static str, a: &Args, confirme
     step(e, port, &phone, op, a, &screen, aimed)
 }
 
+/// The reasons that say for sure that nothing was pressed. After a Stop or a
+/// lock in the middle of a step the message may have gone.
+const UNTOUCHED: &[&str] = &[
+    "stale",
+    "covered",
+    "greyed",
+    "which_field",
+    "not_field",
+    "password",
+    "no_text",
+    "no_enter",
+    "no_press",
+    "control_off",
+    "no_sign",
+    "private",
+    "own",
+];
+
 fn done(op: &str) -> &'static str {
     match op {
         "tap" => "Tapped it on the phone.",
@@ -589,7 +607,8 @@ fn step(
     spent.iter().for_each(|l| e.phone_words.spend(l));
     // an error leaves it spent: nobody knows whether the message went
     let answer = ask(e, port, phone, op, args)?;
-    if !answer.ok {
+    let why = answer.data.get("why").and_then(Value::as_str).unwrap_or("");
+    if !answer.ok && UNTOUCHED.contains(&why) {
         spent.iter().for_each(|l| e.phone_words.give_back(l));
     }
     Ok(report(e, phone, &answer, done(op)))

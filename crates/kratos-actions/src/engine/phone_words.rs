@@ -8,7 +8,7 @@
 
 use super::CapabilityEngine;
 use kratos_core::gate::label_words;
-use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 /// An answer to a question of KRATOS ("Ada Sharma") goes with the request before it.
@@ -394,14 +394,21 @@ pub(super) fn fits(asked: &str, kind: Kind, open: &Open) -> Option<Fits> {
     (app || here).then(|| Fits { whom: String::new(), standing: false })
 }
 
-/// The leaves that were used, per request.
+/// How many used leaves are remembered.
+const REMEMBERED: usize = 32;
+
+/// The leaves that were used.
 #[derive(Default)]
-pub(crate) struct Used(Mutex<HashSet<(u64, u8, String)>>);
+pub(crate) struct Used(Mutex<VecDeque<Leave>>);
 
 /// A leave that is there now, to be spent by the step that needs it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Leave {
-    key: (u64, u8, String),
+    task: u64,
+    /// The words that gave it.
+    request: String,
+    kind: Kind,
+    whom: String,
     standing: bool,
 }
 
@@ -409,33 +416,41 @@ impl Used {
     /// The leave the owner's words give for `kind`, unless it was used.
     pub(super) fn look(&self, e: &CapabilityEngine, kind: Kind, open: &Open) -> Option<Leave> {
         let (task, asked) = e.signature.task_now();
-        let fit = fits(&asked, kind, open).or_else(|| {
-            // a short answer that asks for nothing itself belongs to what was asked before it
-            let words = label_words(&asked);
-            if words.len() > ANSWER_WORDS || words.iter().any(|w| MESSAGE.contains(&w.as_str()) || CALL.contains(&w.as_str())) {
-                return None;
-            }
-            let stored = || crate::taskstore::load(e).map(|t| t.request);
-            [e.signature.said_before(ANSWER_WITHIN_MS), stored()]
-                .into_iter()
-                .flatten()
-                .find_map(|before| fits(&format!("{before} {asked}"), kind, open))
-        })?;
-        let leave = Leave { key: (task, kind as u8, fit.whom), standing: fit.standing };
-        let used = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        (leave.standing || !used.contains(&leave.key)).then_some(leave)
+        let used = |leave: &Leave, test: &dyn Fn(&Leave) -> bool| {
+            !leave.standing && self.0.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|u| u.kind == kind && test(u))
+        };
+        if let Some(fit) = fits(&asked, kind, open) {
+            let leave = Leave { task, request: asked, kind, whom: fit.whom, standing: fit.standing };
+            return (!used(&leave, &|u| u.task == task && u.whom == leave.whom)).then_some(leave);
+        }
+        // a short answer that asks for nothing itself belongs to what was asked before it
+        let words = label_words(&asked);
+        if words.len() > ANSWER_WORDS || words.iter().any(|w| MESSAGE.contains(&w.as_str()) || CALL.contains(&w.as_str())) {
+            return None;
+        }
+        let stored = || crate::taskstore::load(e).map(|t| t.request);
+        [e.signature.said_before(ANSWER_WITHIN_MS), stored()].into_iter().flatten().find_map(|before| {
+            let fit = fits(&format!("{before} {asked}"), kind, open)?;
+            let leave = Leave { task, request: before, kind, whom: fit.whom, standing: fit.standing };
+            // "thanks" after the message went is no second message
+            (!used(&leave, &|u| u.request == leave.request)).then_some(leave)
+        })
     }
 
     pub(super) fn spend(&self, leave: &Leave) {
         let mut used = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        // only the running request can still use one
-        used.retain(|(task, _, _)| *task == leave.key.0);
-        used.insert(leave.key.clone());
+        if used.len() == REMEMBERED {
+            used.pop_front();
+        }
+        used.push_back(leave.clone());
     }
 
     /// The phone did not do it after all.
     pub(super) fn give_back(&self, leave: &Leave) {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).remove(&leave.key);
+        let mut used = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(at) = used.iter().rposition(|u| u == leave) {
+            used.remove(at);
+        }
     }
 }
 

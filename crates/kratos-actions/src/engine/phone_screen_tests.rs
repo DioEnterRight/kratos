@@ -148,12 +148,22 @@ fn a_phone_message_goes_once_to_the_one_the_owner_named_and_again_only_when_he_s
     e.signature.begin_task("write to her on whatsapp on my phone");
     e.signature.begin_task("Ada Sharma");
     assert!(!send());
+    for later in ["thanks", "", "okay and now", "Ada Sharma"] {
+        e.signature.begin_task(later);
+        assert!(send(), "{later:?} is no second message");
+    }
     // the phone refused it, so nothing went and the leave is still there
     e.signature.begin_task("message Ada on my phone");
     *port.answers.lock().unwrap() = vec![answer(false, json!({ "why": "covered", "screen": chat() })), chat_open()];
     let covered = e.invoke("phone_link", &json!({ "op": "tap", "n": 4 }));
     assert!(!covered.ok && !covered.needs_confirmation, "{}", covered.summary);
     assert!(!send() && send());
+    // stopped in the middle: it may have gone, so there is no second one
+    e.signature.begin_task("message Ada on my phone");
+    *port.answers.lock().unwrap() = vec![answer(false, json!({ "why": "stopped" })), chat_open()];
+    assert!(!send());
+    look();
+    assert!(send());
     // Enter in the field is the same message
     e.signature.begin_task("message Ada on my phone");
     let enter_key = || e.invoke("phone_link", &json!({ "op": "type", "text": "hi", "enter": true })).needs_confirmation;
