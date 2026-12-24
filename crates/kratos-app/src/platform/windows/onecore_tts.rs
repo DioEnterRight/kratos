@@ -66,6 +66,26 @@ pub(crate) mod portable {
         voices.iter().enumerate().max_by_key(|(i, v)| (score(v), -(*i as i32))).map(|(i, _)| i)
     }
 
+    /// Most letters are Devanagari: an English voice cannot read this.
+    pub fn is_hindi(text: &str) -> bool {
+        let letters = text.chars().filter(|c| c.is_alphabetic()).count();
+        let hindi = text.chars().filter(|c| c.is_alphabetic() && ('\u{900}'..='\u{97f}').contains(c)).count();
+        hindi * 2 > letters
+    }
+
+    /// [`pick_voice`] for `text`: without a hint, Hindi goes to the best Hindi voice there is.
+    pub fn voice_for(voices: &[VoiceMeta], hint: &str, text: &str) -> Option<usize> {
+        let hindi = |v: &VoiceMeta| v.language.to_ascii_lowercase().starts_with("hi");
+        let best_hindi =
+            || voices.iter().enumerate().filter(|(_, v)| hindi(v)).max_by_key(|(i, v)| (score(v), -(*i as i32))).map(|(i, _)| i);
+        if hint.trim().is_empty() && is_hindi(text) {
+            if let Some(i) = best_hindi() {
+                return Some(i);
+            }
+        }
+        pick_voice(voices, hint)
+    }
+
     /// Voice names best first (what the SETTINGS panel offers).
     pub fn ranked_names(voices: &[VoiceMeta]) -> Vec<String> {
         let mut order: Vec<&VoiceMeta> = voices.iter().collect();
@@ -122,6 +142,17 @@ pub(crate) mod portable {
         }
 
         #[test]
+        fn hindi_text_goes_to_a_hindi_voice() {
+            let voices =
+                vec![v("Microsoft David", "en-US", true), v("Microsoft Kalpana", "hi-IN", false), v("Microsoft Hemant", "hi-IN", true)];
+            assert_eq!(voice_for(&voices, "", "आज मौसम साफ है, 24 degrees"), Some(2));
+            assert_eq!(voice_for(&voices, "", "Say नमस्ते to the team tomorrow"), Some(0));
+            assert_eq!(voice_for(&voices, "david", "आज मौसम साफ है"), Some(0), "a chosen voice stays");
+            assert_eq!(voice_for(&voices[..1], "", "आज मौसम साफ है"), Some(0), "no Hindi voice: the usual one");
+            assert_eq!(voice_for(&voices, "", "12:30"), Some(0));
+        }
+
+        #[test]
         fn edges_fade_without_touching_the_middle() {
             let mut s = vec![1.0f32; 1000];
             fade_edges(&mut s, 10_000, 5);
@@ -144,7 +175,7 @@ pub use imp::{synthesize, voices};
 #[cfg(windows)]
 mod imp {
     use super::super::ocr::{await_winrt, enter_mta, ComWorker};
-    use super::portable::{fade_edges, pick_voice, prosody, ranked_names, VoiceMeta};
+    use super::portable::{fade_edges, prosody, ranked_names, voice_for, VoiceMeta};
     use kratos_core::{KratosError, Result};
     use std::time::{Duration, Instant};
     use windows::core::HSTRING;
@@ -197,7 +228,7 @@ mod imp {
             let synth = SpeechSynthesizer::new().map_err(backend("creating the OneCore synthesizer"))?;
             let list = installed()?;
             let metas: Vec<VoiceMeta> = list.iter().map(|(_, m)| m.clone()).collect();
-            let Some(index) = pick_voice(&metas, &hint) else {
+            let Some(index) = voice_for(&metas, &hint, &text) else {
                 return Err(KratosError::NotConfigured(
                     "no Windows voice is installed: Settings › Time & language › Speech › Add voices".into(),
                 ));

@@ -7,7 +7,8 @@
 use crate::runtime::KratosRuntime;
 use kratos_core::sense::cue::{render, Cue, CueMapper, Heard, SAMPLE_RATE};
 use kratos_core::KratosEvent;
-use kratos_voice::{start_streaming_player, StreamingPlayer};
+use kratos_voice::audio::open_player;
+use kratos_voice::StreamingPlayer;
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
@@ -17,10 +18,7 @@ use std::time::{Duration, Instant};
 const LINGER: Duration = Duration::from_secs(4);
 
 /// The same cue is not repeated within this.
-fn min_gap(cue: Cue) -> Duration {
-    // a back-and-forth conversation reopens the microphone often
-    Duration::from_millis(if cue == Cue::Listen { 5_000 } else { 700 })
-}
+const MIN_GAP: Duration = Duration::from_millis(700);
 
 enum Msg {
     Event(Heard),
@@ -107,13 +105,14 @@ fn run(rx: &Receiver<Msg>, rt: &Weak<KratosRuntime>) {
         };
         let Some(cue) = due else { continue };
         let Some(rt) = rt.upgrade() else { return };
-        if last.get(&cue).is_some_and(|t| t.elapsed() < min_gap(cue)) {
+        if last.get(&cue).is_some_and(|t| t.elapsed() < MIN_GAP) {
             continue;
         }
         let cfg = rt.engine.sense.config();
         // Never over KRATOS's own voice, never where silence was asked for, and
         // never into an open microphone: the voice engine cannot yet be told
-        // that a cue is its own sound and not speech.
+        // that a cue is its own sound and not speech. `Cue::Listen` arrives with
+        // the microphone already open, so it is not heard.
         if !cfg.sounds || rt.speaking() || rt.mic_open() || !rt.engine.proactive.may_sound(&rt.engine) {
             continue;
         }
@@ -122,7 +121,8 @@ fn run(rx: &Receiver<Msg>, rt: &Weak<KratosRuntime>) {
             continue;
         }
         if player.as_ref().is_none_or(|p| p.has_failed()) {
-            match start_streaming_player(rt.live_config().voice.output_device.as_deref()) {
+            // like KRATOS's own voice: a configured speaker that is not connected falls back to the default one
+            match open_player(rt.live_config().voice.output_device.as_deref(), false) {
                 Ok(p) => player = Some(p),
                 Err(e) => {
                     tracing::debug!("cue not played: {e}");

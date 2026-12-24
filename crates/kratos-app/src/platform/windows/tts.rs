@@ -125,14 +125,17 @@ pub(crate) mod portable {
             return Some(found);
         }
 
+        let wanted = words(&hint);
+        // "us" is in "Australia" and "man" in "German": known words are matched as words below
+        let only_known = wanted.iter().all(|w| gender_word(w).is_some() || language_code(w).is_some());
         let containing: Vec<usize> = (0..voices.len())
+            .filter(|_| !only_known)
             .filter(|&i| voices[i].description.to_lowercase().contains(&hint) || voices[i].name.to_lowercase().contains(&hint))
             .collect();
         if let Some(found) = prefer(containing) {
             return Some(found);
         }
 
-        let wanted = words(&hint);
         let mut best: Option<(u32, usize)> = None;
         for (index, voice) in voices.iter().enumerate() {
             let text_words = words(&format!("{} {}", voice.description, voice.name));
@@ -234,6 +237,25 @@ pub(crate) mod portable {
             .join(" ")
     }
 
+    /// Operators that carry the meaning of a sentence, as words: `*` and `^`
+    /// between numbers, `<` and `>` between spaces. Elsewhere they are markup.
+    fn operator_word(chars: &[char], i: usize) -> Option<&'static str> {
+        let (before, after) = (chars.get(..i)?, chars.get(i + 1..)?);
+        let (space_before, space_after) = (before.last() == Some(&' '), after.first() == Some(&' '));
+        let digit = |c: Option<&char>| c.is_some_and(char::is_ascii_digit);
+        // "2*3" and "2 * 3", but not the closing star of "*2* 3"
+        let digits =
+            || space_before == space_after && digit(before.iter().rev().find(|c| **c != ' ')) && digit(after.iter().find(|c| **c != ' '));
+        let apart = || space_before && space_after;
+        match chars[i] {
+            '*' if digits() => Some(" times "),
+            '^' if digits() => Some(" to the power of "),
+            '<' if apart() => Some(" less than "),
+            '>' if apart() => Some(" greater than "),
+            _ => None,
+        }
+    }
+
     /// Clean one line of markdown-ish assistant text for speech.
     fn clean_line(raw: &str) -> String {
         let mut line = raw.trim();
@@ -276,7 +298,8 @@ pub(crate) mod portable {
                 '\0' => {}
                 c if c.is_control() => out.push(' '),
                 c if is_pictograph(c) => {}
-                '`' | '*' | '~' | '<' | '>' | '^' | '\\' => {}
+                '\\' => out.push(' '),
+                '`' | '*' | '~' | '<' | '>' | '^' => out.push_str(operator_word(&chars, i).unwrap_or_default()),
                 '|' => out.push_str(", "),
                 '_' => {
                     let prev = i.checked_sub(1).and_then(|p| chars.get(p)).is_some_and(|p| p.is_alphanumeric());
@@ -305,7 +328,9 @@ pub(crate) mod portable {
                 if !in_code {
                     sentences.push("The code is on screen.".to_string());
                 }
-                in_code = !in_code;
+                // "```dir```" opens and closes on one line
+                let closed_here = !in_code && trimmed.get(3..).is_some_and(|rest| rest.contains(&trimmed[..3]));
+                in_code = !in_code && !closed_here;
                 continue;
             }
             if in_code {
@@ -815,6 +840,36 @@ mod tests {
         assert_eq!(pick_voice(&voices, "george female"), None);
         assert_eq!(pick_voice(&voices, "klingon"), None);
         assert_eq!(pick_voice(&[], "david"), None);
+    }
+
+    #[test]
+    fn short_language_and_gender_hints_are_words_not_letters() {
+        let mut voices = vec![
+            voice("Microsoft Catherine - English (Australia)", "Microsoft Catherine", "Female", "c09", true),
+            voice("Microsoft Hedda Desktop - German", "Microsoft Hedda Desktop", "Female", "407", false),
+        ];
+        voices.extend(catalogue());
+        assert_eq!(pick_voice(&voices, "us"), Some(2));
+        assert_eq!(pick_voice(&voices, "man"), Some(2));
+        assert_eq!(pick_voice(&voices, "german"), Some(1));
+        assert_eq!(pick_voice(&voices, "australia"), Some(0));
+    }
+
+    #[test]
+    fn calculations_comparisons_and_paths_keep_their_meaning() {
+        assert_eq!(clean_for_speech("5*3 = 15"), "5 times 3 = 15");
+        assert_eq!(clean_for_speech("2 * 3 is **6**"), "2 times 3 is 6");
+        assert_eq!(clean_for_speech("*2* 3 apples"), "2 3 apples");
+        assert_eq!(clean_for_speech("2^10"), "2 to the power of 10");
+        assert_eq!(clean_for_speech("disk space < 5 GB"), "disk space less than 5 GB");
+        assert_eq!(clean_for_speech("7 > 5, says *he*"), "7 greater than 5, says he");
+        assert_eq!(clean_for_speech(r"C:\Users\me"), "C: Users me");
+    }
+
+    #[test]
+    fn a_fence_closed_on_its_own_line_does_not_swallow_the_rest() {
+        assert_eq!(clean_for_speech("```ipconfig /all```\nThen restart the router."), "The code is on screen. Then restart the router.");
+        assert_eq!(clean_for_speech("```\na\n```\nDone."), "The code is on screen. Done.");
     }
 
     #[test]

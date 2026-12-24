@@ -23,6 +23,11 @@ pub(crate) mod portable {
         f32::from(percent.min(100)) / 100.0
     }
 
+    /// The microphone is off only when no default microphone is live.
+    pub fn all_muted(microphones: &[bool]) -> bool {
+        !microphones.is_empty() && microphones.iter().all(|muted| *muted)
+    }
+
     /// The `{GUID}` part of an MMDevice endpoint id such as
     /// `{0.0.0.00000000}.{9a3f…}`.
     pub fn endpoint_guid(id: &str) -> Option<&str> {
@@ -123,18 +128,56 @@ mod imp {
         })
     }
 
+    /// The endpoint id Windows gives a device.
+    fn device_id(device: &IMMDevice) -> Result<String> {
+        // SAFETY: GetId returns a CoTaskMem string that we own and free.
+        unsafe {
+            let raw = device.GetId().map_err(|err| KratosError::Backend(format!("could not read the endpoint id: {err}")))?;
+            let text = raw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(raw.0 as *const _));
+            Ok(text)
+        }
+    }
+
+    /// Volume controls of the default microphones. Windows keeps two defaults,
+    /// one for apps in general (KRATOS records from it) and one for calls; when
+    /// both are the same device it is listed once.
+    fn default_microphones(enumerator: &IMMDeviceEnumerator) -> Result<Vec<IAudioEndpointVolume>> {
+        let mut ids: Vec<String> = Vec::new();
+        let mut found = Vec::new();
+        for role in [eConsole, eCommunications] {
+            // SAFETY: the enumerator was created on this worker thread.
+            let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) } {
+                Ok(device) => device,
+                Err(err) if err.code() == E_NOTFOUND => continue,
+                Err(err) => return Err(KratosError::Backend(format!("could not open the default microphone: {err}"))),
+            };
+            let id = device_id(&device)?;
+            if ids.contains(&id) {
+                continue;
+            }
+            ids.push(id);
+            // SAFETY: activation of a documented interface on a live device object.
+            let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
+                .map_err(|err| KratosError::Backend(format!("could not open the microphone volume control: {err}")))?;
+            found.push(endpoint);
+        }
+        if found.is_empty() {
+            return Err(KratosError::NotConfigured("no microphone is active".into()));
+        }
+        Ok(found)
+    }
+
+    fn mute_states(microphones: &[IAudioEndpointVolume]) -> Result<Vec<bool>> {
+        microphones.iter().map(|m| Ok(read_state(m)?.1)).collect()
+    }
+
     /// Friendly name of the default playback device, e.g.
     /// "Speakers (Realtek(R) Audio)".
     pub fn default_device_name() -> Result<String> {
         run("device query", |enumerator| {
             let device = default_device(enumerator)?;
-            // SAFETY: GetId returns a CoTaskMem string that we own and free.
-            let id = unsafe {
-                let raw = device.GetId().map_err(|err| KratosError::Backend(format!("could not read the endpoint id: {err}")))?;
-                let text = raw.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(raw.0 as *const _));
-                text
-            };
+            let id = device_id(&device)?;
             let name = portable::endpoint_guid(&id).and_then(|guid| {
                 let key = portable::render_properties_key(guid);
                 portable::friendly_name(
@@ -147,40 +190,26 @@ mod imp {
     }
 
     /// Mute (`Some(true)`), unmute (`Some(false)`) or toggle (`None`) the
-    /// default communications microphone; returns the state read back.
+    /// default microphones, the general one and the one for calls. Returns the
+    /// state read back: muted only when both are.
     pub fn set_capture_mute(mute: Option<bool>) -> Result<bool> {
         run("microphone mute", move |enumerator| {
-            // SAFETY: the enumerator was created on this worker thread.
-            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }.map_err(|err| {
-                if err.code() == E_NOTFOUND {
-                    KratosError::NotConfigured("no microphone is active".into())
-                } else {
-                    KratosError::Backend(format!("could not open the default microphone: {err}"))
-                }
-            })?;
-            // SAFETY: activation of a documented interface on a live device object.
-            let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
-                .map_err(|err| KratosError::Backend(format!("could not open the microphone volume control: {err}")))?;
-            let (_, muted) = read_state(&endpoint)?;
-            let target = mute.unwrap_or(!muted);
-            // SAFETY: as in `set_volume`.
-            unsafe { endpoint.SetMute(target, std::ptr::null()) }
-                .map_err(|err| KratosError::Backend(format!("could not change the microphone mute: {err}")))?;
-            Ok(read_state(&endpoint)?.1)
+            let microphones = default_microphones(enumerator)?;
+            let target = mute.unwrap_or(!portable::all_muted(&mute_states(&microphones)?));
+            for endpoint in &microphones {
+                // SAFETY: as in `set_volume`.
+                unsafe { endpoint.SetMute(target, std::ptr::null()) }
+                    .map_err(|err| KratosError::Backend(format!("could not change the microphone mute: {err}")))?;
+            }
+            let now = mute_states(&microphones)?;
+            // one that stayed muted after an unmute counts as muted, so the answer is never better than the truth
+            Ok(if target { portable::all_muted(&now) } else { now.contains(&true) })
         })
     }
 
-    /// Whether the default communications microphone is muted (changes nothing).
+    /// Whether the default microphones are all muted (changes nothing).
     pub fn capture_muted() -> Result<bool> {
-        run("microphone state", |enumerator| {
-            // SAFETY: the enumerator was created on this worker thread.
-            let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) }
-                .map_err(|_| KratosError::NotConfigured("no microphone is active".into()))?;
-            // SAFETY: activation of a documented interface on a live device object.
-            let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }
-                .map_err(|err| KratosError::Backend(format!("could not open the microphone volume control: {err}")))?;
-            Ok(read_state(&endpoint)?.1)
-        })
+        run("microphone state", |enumerator| Ok(portable::all_muted(&mute_states(&default_microphones(enumerator)?)?)))
     }
 
     /// Active audio endpoints: `(friendly name, is_output)`.

@@ -128,6 +128,24 @@ pub(super) struct Playback {
     pub end: Option<i64>,
 }
 
+/// Seconds between 1601 (Windows' own clock) and 1970.
+const WINDOWS_EPOCH_SECS: u64 = 11_644_473_600;
+
+/// Now in Windows ticks (100 ns since 1601).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn now_ticks() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    i64::try_from((since.as_nanos() + u128::from(WINDOWS_EPOCH_SECS) * 1_000_000_000) / 100).unwrap_or(i64::MAX)
+}
+
+/// Where a playing track is now. Players report the position only now and then:
+/// `position` was true at `updated`. A time that is missing or ahead of `now` is ignored.
+pub(super) fn running_position(position: i64, updated: Option<i64>, now: i64, rate: f64) -> i64 {
+    let since = updated.filter(|t| *t > 0 && *t <= now).map_or(0, |t| now - t);
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    position.saturating_add((since as f64 * rate) as i64)
+}
+
 /// Build the Contract G JSON (`None` = no media session at all).
 pub(super) fn shape_now_playing(playback: Option<&Playback>) -> Value {
     let Some(p) = playback else {
@@ -208,8 +226,12 @@ mod imp {
         let session = &sessions[index];
         let mut playback =
             Playback { app_id: app_id_of(session), status: Some(statuses[index]).filter(|s| *s >= 0), ..Playback::default() };
-        if let Ok(request) = session.TryGetMediaPropertiesAsync() {
-            if let Ok(properties) = await_winrt!(request, deadline, "the media properties") {
+        let properties = session
+            .TryGetMediaPropertiesAsync()
+            .map_err(|e| KratosError::Backend(format!("asking for the media properties: {e}")))
+            .and_then(|request| await_winrt!(request, deadline, "the media properties"));
+        match properties {
+            Ok(properties) => {
                 playback.title = properties.Title().map(|t| t.to_string_lossy()).unwrap_or_default();
                 playback.artist = properties.Artist().map(|t| t.to_string_lossy()).unwrap_or_default();
                 if playback.artist.trim().is_empty() {
@@ -217,9 +239,15 @@ mod imp {
                 }
                 playback.album = properties.AlbumTitle().map(|t| t.to_string_lossy()).unwrap_or_default();
             }
+            Err(e) => tracing::warn!("{} plays without a readable title: {e}", playback.app_id),
         }
         if let Ok(timeline) = session.GetTimelineProperties() {
             playback.position = timeline.Position().ok().map(|t| t.Duration);
+            if playback.status == Some(STATUS_PLAYING) {
+                let updated = timeline.LastUpdatedTime().ok().map(|t| t.UniversalTime);
+                let rate = session.GetPlaybackInfo().and_then(|i| i.PlaybackRate()).and_then(|r| r.Value()).unwrap_or(1.0);
+                playback.position = playback.position.map(|p| running_position(p, updated, now_ticks(), rate));
+            }
             playback.start = timeline.StartTime().ok().map(|t| t.Duration);
             playback.end = timeline.EndTime().ok().map(|t| t.Duration);
         }
@@ -320,6 +348,17 @@ mod tests {
         assert_eq!(v["playing"], true);
         assert_eq!(v["position_secs"], 65.0);
         assert_eq!(v["duration_secs"], 200.0);
+    }
+
+    #[test]
+    fn a_playing_track_moves_on_from_its_last_report() {
+        let (minute, now) = (600_000_000, now_ticks());
+        assert_eq!(running_position(minute, Some(now - 10 * minute), now, 1.0), 11 * minute);
+        assert_eq!(running_position(minute, Some(now - 10 * minute), now, 2.0), 21 * minute);
+        assert_eq!(running_position(minute, Some(now - minute), now, f64::NAN), 2 * minute);
+        for useless in [None, Some(0), Some(now + minute)] {
+            assert_eq!(running_position(minute, useless, now, 1.0), minute);
+        }
     }
 
     #[test]
