@@ -1,22 +1,41 @@
 # KRATOS
 
-KRATOS is an assistant for Windows 11 that looks after your PC: ask it out loud or type, and it opens apps, finds files, sets reminders and works the screen for you.
+KRATOS is an assistant for Windows 11 that looks after your PC. Ask it out loud or type, and it works your PC for you: it opens apps, clicks and types in them, finds files, sets reminders and checks the system. It is one native program written in Rust.
 
-**[Download for Windows 11](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe)** · free, no account, no administrator prompt
+**[Download for Windows 11](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe)** · x64 · free, no KRATOS account, no administrator prompt · [what changed](CHANGELOG.md)
 
-- **Works at once, without a key:** open and arrange apps, find files, volume, timers, reminders, system checks. Speech uses the recognizer built into Windows.
-- **With a free Gemini key:** natural conversation, questions of any kind, and longer tasks done step by step.
-- **You stay in charge:** press Esc twice to stop everything. Deleting, sending, paying and installing wait until you hold to approve.
+**What it can do now**
 
-**What leaves your PC.** Without a key: what you say, to Microsoft, if you turn on Windows' *Online speech recognition*; one request a day to GitHub to look for a new version (`[general] update_check`); and your city, to Open-Meteo, once you set one for the weather. With a Gemini key: what you say and type, the title of the window in front, what KRATOS remembers about you, and the screen when you ask it to look go to Google. On the free plan [Google may use it to improve its products](https://ai.google.dev/gemini-api/terms).
+- **At once, without a key:** open, close and arrange apps, find files, change volume and brightness, set timers and reminders, run routines ("every morning at 9 open GitHub") and check the system. Speech uses the recognizer built into Windows.
+- **With a free Gemini key, or a model on your own PC:** open questions and longer tasks done step by step. The Gemini key also adds natural two-way voice.
+- **With your own accounts:** Gmail, Google Calendar, Drive, GitHub, Spotify, Home Assistant, Telegram and any MCP server.
+- **You stay in charge:** press `Esc` twice to stop everything, or move the mouse to take over. Risky steps such as deleting, sending, paying, installing or running a command wait until you hold to approve. Autopilot, if you switch it on, skips some of those holds, but never for payments, permanent deletion, or sending and changing things in your name online.
 
-What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+**Install.** Run [`kratos-setup.exe`](https://github.com/DioEnterRight/kratos/releases/latest/download/kratos-setup.exe). It needs no administrator rights. Windows may warn you, because the file is not code-signed: [check it first](#check-the-file-first-optional). If no release is listed yet, [build it from source](#13-build-from-source).
 
-> `preview/` is a browser design showcase only. It never touches your desktop, microphone, network or files. The product is the `kratos` binary built from `crates/`.
+**First steps**
+
+1. Open KRATOS from the Start menu. It introduces itself and says what works right away. `Alt+Space` brings it back at any time.
+2. Type `volume 30` or `set a timer for 10 minutes`. Both work without a key.
+3. Hold `Ctrl+Alt+Space` and talk; let go to send. If Windows is keeping speech from working, type `fix voice`.
+4. For conversation, type `free key`, or see [Add your Gemini key](#add-your-gemini-key).
+
+**Privacy in plain words**
+
+- Memory, reminders, settings and logs are kept on your PC. Keys are encrypted by Windows. The KRATOS project runs no server and collects nothing.
+- **Weather:** nothing is looked up until you set a city; then the city goes to Open-Meteo. With `[weather] place = "auto"` your rough location is found from your internet address (ipwho.is).
+- **Speech without a key** uses Windows' *Online speech recognition* if you turn it on, so Microsoft processes it.
+- **With a cloud model**, that provider (Google, with a Gemini key) receives what you say and type, the title of the window in front, what KRATOS remembers about you, and whatever it needs for the task, such as text read from a window or the screen when you ask it to look. On the free plan [Google may use it to improve its products](https://ai.google.dev/gemini-api/terms).
+- **Remember my activity** is off until you turn it on. It notes the app and window title in front once a minute, for 7 days, on this PC, and never uploads them.
+- **The morning briefing** at sign-in is off until you turn on *Start with Windows*. A model sees only the time, the weather and today's agenda; yesterday's recap is added on your PC.
+- **Updates:** one request a day to GitHub looks for a new version (`[general] update_check`).
+- Searches, websites and connected accounts are contacted when you or a routine use them.
+
+An installation from before these defaults keeps the ones it had.
 
 ## Under the hood
 
-Written entirely in Rust and shipped as a single `kratos.exe`. One process holds:
+One process, shipped as a single `kratos.exe`, holds:
 
 - a native `wgpu` HUD (Stark-holographic reactor, Liquid Glass panels, command bar, live action feed, hold-to-confirm cards),
 - a tool-calling **brain** that chains local and cloud models and always ends with an offline intent engine,
@@ -27,7 +46,9 @@ Written entirely in Rust and shipped as a single `kratos.exe`. One process holds
 - an **MCP server** so other AI clients can use the same capabilities,
 - hardware-gated **safety brakes**: `Esc Esc` hard stop, physical-takeover pause, local press-and-hold confirmations.
 
-No Electron, no WebView, no Python or Node in the product.
+No Electron, no WebView, no Python or Node in the product. Developers: start with [docs/HANDOVER.md](docs/HANDOVER.md).
+
+> `preview/` is a browser design showcase only. It never touches your desktop, microphone, network or files. The product is the `kratos` binary built from `crates/`.
 
 ## Contents
 
@@ -722,7 +743,7 @@ What these checks cover: the portable crates and HUD logic run their tests on Li
 
 - **Start with `kratos doctor`.** It reports every subsystem with a level and a detail line (`--json`: `checks[].level` is `Ok`, `Warn` or `Fail`) and exits non-zero when any check fails.
 - **Logs.** `%APPDATA%\Kratos\logs\kratos.log`. A crash writes `crash-<unix-time>.log` there and, when no console is attached, shows a message box pointing to it.
-- **SmartScreen ("Windows protected your PC").** The files are unsigned. [Verify your download](#verify-your-download), then choose **More info → Run anyway**.
+- **SmartScreen ("Windows protected your PC").** The files are unsigned. [Verify your download](#check-the-file-first-optional), then choose **More info → Run anyway**.
 - **The HUD does not open or stays black.** Update GPU drivers. `kratos snapshot --out test.png` renders a frame offscreen (hardware adapter, then WARP); if that works, the window path is at fault — check the log. Remote Desktop sessions and VMs without GPU acceleration may only offer the software adapter.
 - **`Alt+Space` does nothing.** Another app owns the hotkey (PowerToys Run uses `Alt+Space` by default). KRATOS logs a warning and keeps running; use the mic button, or change the other app's shortcut.
 - **A console window flashes on double-click.** Expected on Windows builds older than 11 24H2; the console is released immediately.
@@ -749,9 +770,14 @@ crates/
   kratos-voice/    dsp (JarvisFx, VAD, resampler), audio (cpal capture, streaming player),
                    realtime (Gemini Live), speech (Whisper, OpenAI TTS, Gemini TTS), engine (VoiceEngine)
   kratos-mcp/      MCP stdio server and tool schemas
+  kratos-connectors/ MCP client, OAuth, built-in Google, GitHub and Spotify, custom API connectors
+  kratos-phone/    PC side of the phone link: pairing, encryption, WebSocket server
+  kratos-console/  the `kratos.com` console launcher
   kratos-app/      the `kratos` binary: CLI (main), runtime (wiring and worker threads), link (HUD <-> runtime),
                    bridge (MCP), doctor, bench, logging, crash, hud/ (wgpu renderer, text system, WGSL shaders),
                    platform/ (Windows backend), build.rs (icon, version, manifest), assets/ (icon, fonts)
+docs/              handover, design documents and roadmap
+mobile/protocol/   the contract between this PC and the phone apps
 preview/           browser design showcase (not the product)
 scripts/           build-windows.ps1 one-click build; release, installer-test and source-zip scripts
 packaging/windows/ kratos.iss (per-user installer)

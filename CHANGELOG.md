@@ -5,15 +5,29 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 ## Unreleased
 
 ### Added
+- KRATOS on the iPhone (`mobile/ios`): paired with your PC over your own network, or on its own; voice, typing and sharing into it, with the same rule that a phone can stop work but never approve it.
+- Long texts, pages and mails can be read to their end (`read_more`), and a question KRATOS asks, or a card you approve, carries the same task on.
+- The Kratos trash can be emptied (`file_controller empty_trash`, always with your hold).
+- Screen readers can read and use the HUD and the orb.
+- `docs/`: design, roadmap and handover.
 - The first start without a key greets you, says what works right away, and offers one free next step. Type `free key` to open the page and paste the key into the command line; `fix voice` opens the Windows page that is keeping speech from working.
 - A key is checked with Google (or OpenAI) before it is stored. A refused key changes nothing and is named as refused; without a connection it is saved and checked at the next start.
 - One look a day for a newer version (`[general] update_check`), and `check for updates`.
 
 ### Changed
+- One safety gate judges every key, click, web step and command by the window and control it lands in. The takeover brake acts while KRATOS works on the desktop, and typing into KRATOS itself no longer cancels its work.
+- A local command must be the whole sentence: "set the volume to 30 and play lofi" or "is the wifi on" is read as said, not by one word in it.
+- Routines and plans give way when you speak, go on afterwards, and stay out of your conversation.
+- Reminders and alerts show up without taking the keyboard from the app you are typing in.
 - New installations start unlocked, keep the Windows pointer, do not record activity, address nobody as "sir", reply in one or two short sentences, and use `Ctrl+Alt+Space` to talk, so code completion and input-method switching keep `Ctrl+Space`. Existing installations keep their behaviour: the old defaults are written into `kratos.toml` once.
 - One wording for the hard stop, approvals, identity and help, in plain words. Speech no longer reads out file paths, pixel sizes and shorthand, and no longer stops after "Dr." or "Rs.".
 
 ### Fixed
+- Hindi stop words work in Devanagari ("रुको", "बस करो"), "cancel the payment" always stops, and "stop the dev server" is a request.
+- A card filed after a hard stop can no longer lift it, a web page cannot make KRATOS click a "Pay" or "Send" without your hold, and secrets are masked in the forms people paste.
+- File work acts on the real path behind links and short names, copies completely or not at all, and obeys Stop at once. Credential files and other computers always ask in person.
+- A bare hour means the one that was meant ("tonight at 9", "shaam 7 baje", "at 5" in the afternoon), and a reminder that rings late says when it was due.
+- The safety hooks repair themselves after sleep, a crash brings KRATOS back with the hard stop kept, and only one KRATOS runs, also as administrator.
 - The morning briefing sent yesterday's apps, window titles, recent file names and requests to the configured model although the activity log was described as never uploaded. A model now sees only the time, the weather and today's agenda; the recap is added on the PC. Recent file names are read only while *Remember my activity* is on.
 - The weather looked up your location from your internet address before you asked, with a fallback over plain HTTP. Nothing is looked up until you set a city or `auto`, and the fallback is gone.
 - After a hard stop KRATOS said "Say resume", which could not work. Every surface now says how to resume, and the talk key brings the HUD forward with it.
