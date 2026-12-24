@@ -692,6 +692,7 @@ impl VaultBearer {
     fn do_refresh(&self, old: &TokenSet) -> CResult<TokenSet> {
         let mut tried = 1;
         loop {
+            crate::cancel::check()?;
             match refresh(&self.http, old) {
                 Ok(fresh) => {
                     if let Err(e) = fresh.save(self.host.as_ref(), &self.name) {
@@ -718,7 +719,7 @@ impl VaultBearer {
                 }
                 Err(ConnError::Transport(why)) if tried < REFRESH_TRIES => {
                     tracing::info!("token refresh failed, trying again: {why}");
-                    std::thread::sleep(Duration::from_millis(250 << tried));
+                    crate::cancel::pause(Duration::from_millis(250 << tried))?;
                     tried += 1;
                 }
                 Err(e) => return Err(e),
@@ -792,7 +793,7 @@ impl Bearer for StaticBearer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -967,7 +968,15 @@ mod tests {
     }
 
     /// Answers every request with the next of `answers` (the last one repeats).
-    fn token_server(answers: Vec<(&'static str, &'static str)>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    pub(crate) fn token_server(answers: Vec<(&'static str, &'static str)>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        slow_server(Duration::ZERO, answers)
+    }
+
+    /// [`token_server`] that thinks for `delay` before each answer.
+    pub(crate) fn slow_server(
+        delay: Duration,
+        answers: Vec<(&'static str, &'static str)>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://127.0.0.1:{}/token", listener.local_addr().unwrap().port());
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -992,6 +1001,7 @@ mod tests {
                     }
                 }
                 let i = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(delay);
                 let (status, body) = answers[i.min(answers.len() - 1)];
                 let _ = write!(
                     s,
@@ -1003,7 +1013,7 @@ mod tests {
         (url, hits)
     }
 
-    fn signed_in(name: &str, endpoint: &str) -> Arc<dyn ConnectorHost> {
+    pub(crate) fn signed_in(name: &str, endpoint: &str) -> Arc<dyn ConnectorHost> {
         let host: Arc<dyn ConnectorHost> = Arc::new(crate::MemoryHost::new());
         let old = TokenSet {
             access_token: "old".into(),

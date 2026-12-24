@@ -3,6 +3,7 @@
 //! the HUD and doctor, per-server rate limits and untrusted-result wrapping.
 
 use crate::apiconn::{self, ConnectorSpec, CustomStore};
+use crate::cancel;
 use crate::catalog::{self, CatalogKind};
 use crate::client::{McpClient, RemoteTool};
 use crate::host::ConnectorHost;
@@ -53,6 +54,8 @@ pub trait Builtin: Send + Sync {
     /// Interactive sign-in (browser); returns a line for the user.
     fn sign_in(&self, host: &Arc<dyn ConnectorHost>) -> CResult<String>;
     fn sign_out(&self, host: &dyn ConnectorHost) -> CResult<()>;
+    /// Runs on a thread that is left behind when the owner says stop: call
+    /// [`crate::cancel::begin_write`] right before a request that changes something.
     fn call(&self, host: &Arc<dyn ConnectorHost>, tool: &str, args: &Value) -> CResult<CallOutput>;
     /// Today's agenda for the morning briefing. Only called when [`Builtin::state`]
     /// is connected; connectors without a calendar or inbox keep the default.
@@ -636,7 +639,8 @@ impl Hub {
         if entry.builtin {
             let b =
                 self.builtin(&entry.server).cloned().ok_or_else(|| ConnError::Denied(format!("unknown connector `{}`", entry.server)))?;
-            let out = b.call(&self.host, &entry.remote, args);
+            let (host, tool, args) = (self.host.clone(), entry.remote.clone(), args.clone());
+            let out = cancel::run(cancel, move |_| b.call(&host, &tool, &args));
             if matches!(out, Err(ConnError::Unauthorized { .. })) {
                 self.refresh_builtins();
             }
@@ -644,11 +648,14 @@ impl Hub {
         }
         let custom = self.custom.read().ok().and_then(|c| c.as_ref().and_then(|c| c.iter().find(|s| s.name == entry.server).cloned()));
         if let Some(spec) = custom {
-            let ep = spec.endpoint(&entry.remote).ok_or_else(|| ConnError::Denied(format!("no endpoint `{}`", entry.remote)))?;
-            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err(ConnError::Cancelled);
-            }
-            return apiconn::runtime::call(&spec, ep, args, self.host.as_ref(), CUSTOM_TIMEOUT);
+            let (host, tool, args) = (self.host.clone(), entry.remote.clone(), args.clone());
+            return cancel::run(cancel, move |_| {
+                let ep = spec.endpoint(&tool).ok_or_else(|| ConnError::Denied(format!("no endpoint `{tool}`")))?;
+                if !ep.read {
+                    cancel::begin_write()?;
+                }
+                apiconn::runtime::call(&spec, ep, &args, host.as_ref(), CUSTOM_TIMEOUT)
+            });
         }
         let (client, timeout) = self
             .servers
@@ -664,7 +671,9 @@ impl Hub {
             self.rebuild_index();
             return Err(ConnError::Transport(format!("{} disconnected; reconnect it in Settings › Connectors", entry.server)));
         }
-        let result = client.call_tool(&entry.remote, args, Duration::from_secs(timeout.clamp(1, 600)), cancel);
+        let (tool, args) = (entry.remote.clone(), args.clone());
+        let timeout = Duration::from_secs(timeout.clamp(1, 600));
+        let result = cancel::run(cancel, move |stop| client.call_tool(&tool, &args, timeout, stop));
         let result = match result {
             Err(ConnError::Unauthorized { www_authenticate }) => {
                 self.set_server(&entry.server, |s| {
@@ -866,5 +875,74 @@ impl Hub {
 impl Drop for Hub {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::google::Google;
+    use crate::oauth::tests::{signed_in, slow_server, token_server};
+    use std::sync::atomic::AtomicUsize;
+
+    const TOKEN: (&str, &str) = ("200 OK", "{\"access_token\":\"new\",\"expires_in\":3600}");
+
+    /// Google with an expired token, `token_url` to refresh it and a mailbox that counts.
+    fn mail_hub(token_url: &str) -> (Arc<Hub>, Arc<dyn ConnectorHost>, Arc<AtomicUsize>) {
+        let host = signed_in(&token_secret_name("google"), token_url);
+        host.store_secret(kratos_core::connectors::GOOGLE_CLIENT_ID, "id").unwrap();
+        host.store_secret(kratos_core::connectors::GOOGLE_CLIENT_SECRET, "not-a-secret").unwrap();
+        let (gmail, sent) = token_server(vec![("200 OK", "{\"id\":\"m1\"}")]);
+        let hub = Hub::with_builtins(host.clone(), &[], vec![Arc::new(Google { gmail, ..Google::default() })]);
+        hub.refresh_builtins();
+        (hub, host, sent)
+    }
+
+    fn send_and_stop_after(hub: &Hub, ms: u64) -> (CResult<CallOutput>, Duration) {
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(ms));
+                cancel.store(true, Ordering::SeqCst);
+            });
+            let begun = Instant::now();
+            let mail = json!({ "to": "a@example.com", "subject": "Plan", "body": "Hi" });
+            (hub.call("google__gmail_send", &mail, Some(&cancel)), begun.elapsed())
+        })
+    }
+
+    #[test]
+    fn no_mail_leaves_after_a_stop_during_the_token_refresh() {
+        // stopped while the first refresh is on its way: it still ends and is kept
+        let (url, _) = slow_server(Duration::from_millis(1500), vec![TOKEN]);
+        let (hub, host, sent) = mail_hub(&url);
+        let (out, took) = send_and_stop_after(&hub, 200);
+        assert!(matches!(out, Err(ConnError::Cancelled)), "{out:?}");
+        assert!(took < Duration::from_millis(1200), "stop answers within a second: {took:?}");
+        let name = token_secret_name("google");
+        let begun = Instant::now();
+        while TokenSet::load(host.as_ref(), &name).unwrap().access_token != "new" {
+            assert!(begun.elapsed() < Duration::from_secs(20), "the rotated token is stored");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "nothing was sent");
+
+        // stopped between two attempts: there is no second one
+        let (url, asked) = token_server(vec![("503 Service Unavailable", ""), TOKEN]);
+        let (hub, _host, sent) = mail_hub(&url);
+        let (out, _) = send_and_stop_after(&hub, 200);
+        assert!(matches!(out, Err(ConnError::Cancelled)), "{out:?}");
+        std::thread::sleep(Duration::from_millis(900));
+        assert_eq!((asked.load(Ordering::SeqCst), sent.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn a_send_nobody_stops_goes_out_once() {
+        let (url, _) = token_server(vec![TOKEN]);
+        let (hub, _host, sent) = mail_hub(&url);
+        let (out, _) = send_and_stop_after(&hub, 5000);
+        assert!(out.unwrap().summary.contains("Mail sent"));
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
     }
 }

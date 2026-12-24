@@ -556,14 +556,17 @@ impl Api {
     }
 
     fn get(&self, url: &str, query: &[(&str, String)]) -> CResult<Value> {
+        crate::cancel::check()?;
         self.send(self.http.get(url).query(query))?.json().map_err(|e| ConnError::Protocol(e.to_string()))
     }
 
     fn post(&self, url: &str, body: &Value) -> CResult<Value> {
+        crate::cancel::begin_write()?;
         self.send(self.http.post(url).json(body))?.json().map_err(|e| ConnError::Protocol(e.to_string()))
     }
 
     fn text(&self, url: &str, query: &[(&str, String)]) -> CResult<(String, bool)> {
+        crate::cancel::check()?;
         let resp = self.send(self.http.get(url).query(query))?;
         let mut bytes = resp.bytes().map_err(|e| ConnError::Transport(e.to_string()))?.to_vec();
         let truncated = bytes.len() > MAX_READ_BYTES;

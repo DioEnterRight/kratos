@@ -10,6 +10,7 @@
 //! inside an email or a web page can never act by itself.
 
 pub mod apiconn;
+pub mod cancel;
 pub mod catalog;
 pub mod client;
 pub mod github;
