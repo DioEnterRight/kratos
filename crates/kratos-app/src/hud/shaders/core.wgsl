@@ -306,7 +306,10 @@ fn waves(c: Ctx, r: f32) -> vec3<f32> {
   let crest = max(level - level_at(x + 1.6), 0.0);
   // fine rings that only show where the voice has energy, plus its onsets
   let rings = line(abs(fract((r - lo) / (13.0 * c.s)) - 0.5) * 13.0 * c.s - 6.5 * c.s, 0.7 * c.s);
-  let col = c.acc * level * level * (rings * 0.20 + 0.012) + c.acc2 * crest * crest * 1.6;
+  // pulled toward the accent squared: a deeper tint, so a wide soft crest never washes out to grey
+  let tint = mix(c.acc, c.acc * c.acc / max(max(c.acc.r, max(c.acc.g, c.acc.b)), 1e-3), 0.6);
+  let onset = crest * crest;
+  let col = tint * (level * level * (rings * 0.24 + 0.012) + onset * (rings * 0.9 + 0.10));
   return col * window * voice * (1.0 - 0.6 * age);
 }
 
@@ -334,6 +337,18 @@ fn thought(c: Ctx, r: f32, a: f32) -> vec3<f32> {
 
 // ---------------------------------------------------------------- task flow ---
 
+// 1 where nothing is near, 0 within `lo` (fraction of R) of a satellite: the
+// beam parts around the tasks instead of running through them.
+fn clear_of_tasks(c: Ctx, q: vec2<f32>, lo: f32, hi: f32) -> f32 {
+  var clear = 1.0;
+  for (var i = 0; i < i32(m.aim.w + 0.5); i++) {
+    let sat = m.sat[i];
+    let away = length(q - orbit_pos(c, sat.x, sat.y).xy) / c.rr;
+    clear = min(clear, mix(1.0, smoothstep(lo, hi, away), clamp(sat.w, 0.0, 1.0)));
+  }
+  return clear;
+}
+
 // Executing: lanes of light leaving the core toward the task, ending in chevrons.
 fn flow(c: Ctx, q: vec2<f32>, r: f32, a: f32) -> vec3<f32> {
   let amount = c.exec * (1.0 - c.halt) * (1.0 - c.sealed);
@@ -354,15 +369,17 @@ fn flow(c: Ctx, q: vec2<f32>, r: f32, a: f32) -> vec3<f32> {
     let fade = 1.0 - abs(lane) / 4.5;
     col += c.acc2 * (line(d, 1.5 * c.s) + halo(d, 4.5 * c.s) * 0.3) * dash * fade * smoothstep(0.57, 0.72, x) * (1.0 - smoothstep(0.95, 1.10, x));
   }
-  // two chevrons pointing the way
+  col *= clear_of_tasks(c, q, 0.065, 0.15);
+  // two chevrons pointing the way; where a task sits, the task itself marks it
   let dir = polar_dir(m.aim.x);
+  let shown = clear_of_tasks(c, dir * 1.17 * c.rr, 0.15, 0.26);
   let along = dot(q, dir) / c.rr;
   let across = abs(dot(q, vec2<f32>(-dir.y, dir.x))) / c.rr;
   for (var i = 0; i < 2; i++) {
     let tip = 1.17 + 0.055 * f32(i);
     let d = (along - (tip - across * 0.8)) * c.rr;
     let wing = step(across, 0.055);
-    col += c.hot * (line(d, 1.8 * c.s) + halo(d, 5.0 * c.s) * 0.25) * wing * (1.2 - 0.45 * f32(i));
+    col += c.hot * (line(d, 1.8 * c.s) + halo(d, 5.0 * c.s) * 0.25) * wing * (1.2 - 0.45 * f32(i)) * shown;
   }
   return col * amount;
 }

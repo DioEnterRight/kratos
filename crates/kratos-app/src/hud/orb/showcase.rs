@@ -554,6 +554,31 @@ fn guide_shots(labels: &Labels, dir: &Path) {
     sheet(labels, &strip, 4).save(&dir.join("guide/glide.png"));
 }
 
+/// Green over red light of a halted core on an orb of `color`.
+fn halted_warmth(gpu: &Gpu, color: [f32; 3]) -> f32 {
+    let mut hud = Hud::new(gpu, 480, 270);
+    let mut s = Sim::new(OrbInput::HALTED);
+    (s.color, s.reduced) = (color, true);
+    hud.run(gpu, &mut s, 6);
+    let img = hud.core_crop(&hud.grab(gpu));
+    let (mut red, mut green) = (0.0f32, 0.0f32);
+    for p in img.px.chunks_exact(3).filter(|p| p[0].max(p[1]) > 60) {
+        red += f32::from(p[0]);
+        green += f32::from(p[1]);
+    }
+    assert!(red > 0.0, "a halted core still shows its alert light");
+    green / red
+}
+
+/// A red orb halts in the theme's yellow, not in the red it already has; any
+/// other orb halts in crimson.
+#[test]
+fn a_halted_core_shows_the_themes_alert_colour() {
+    let gpu = gpu();
+    let (on_red, on_cyan) = (halted_warmth(&gpu, RED), halted_warmth(&gpu, ACCENTS[1].1));
+    assert!(on_red > on_cyan + 0.25, "green/red {on_red} on a red orb, {on_cyan} on a cyan one ({})", gpu.label);
+}
+
 #[test]
 #[ignore = "needs a GPU; writes the review renders"]
 fn render_showcase() {
