@@ -26,8 +26,11 @@ const FADE_SECS: f32 = 0.3;
 const INK_FADE_SECS: f32 = 0.5;
 /// Shapes drawn together start one after another, like a hand moving on.
 const STAGGER_SECS: f32 = 0.14;
-/// Largest bitmap side (px): marks beyond it are clipped, never a giant render.
+/// Largest side (px) of one mark's bitmap when it is too big for [`MAX_PIXELS`].
 const MAX_SIDE: i32 = 4096;
+/// Largest bitmap: marks that would stretch it further are left out, the newest
+/// ones stay (a wide desktop is fine, several 4K screens covered at once are not).
+const MAX_PIXELS: i64 = MAX_SIDE as i64 * MAX_SIDE as i64;
 const FRAME: Duration = Duration::from_micros(16_667);
 
 /// Who put a mark up (decides what replaces and what clears it).
@@ -87,27 +90,65 @@ impl Item {
     }
 }
 
-/// The HUD look is kept for show-then-do frames, rings and arrows; ink for the rest.
+/// The HUD look is kept for show-then-do frames, rings and arrows; ink for the
+/// rest, ellipses included (the HUD ring is always round).
 fn hud_look(shape: &OverlayShape) -> bool {
-    matches!(shape, OverlayShape::Box { .. } | OverlayShape::Circle { .. } | OverlayShape::Arrow { .. })
+    match shape {
+        OverlayShape::Circle { radius, ry, .. } => ry.is_none_or(|ry| ry == *radius),
+        OverlayShape::Box { .. } | OverlayShape::Arrow { .. } => true,
+        _ => false,
+    }
 }
 
 /// Rough draw-in length of an ink shape without laying it out (px of pen travel → seconds).
 fn ink_secs(shape: &OverlayShape) -> f32 {
+    // in f32 throughout: coordinates come from outside and overflow i32 when squared
+    let dist = |a: [i32; 2], b: [i32; 2]| (b[0] as f32 - a[0] as f32).hypot(b[1] as f32 - a[1] as f32);
     let travel = match shape {
-        OverlayShape::Circle { radius, ry, .. } => std::f32::consts::PI * (*radius + ry.unwrap_or(*radius)) as f32 * 1.08,
-        OverlayShape::Box { width, height, .. } => 2.0 * (*width + *height) as f32,
-        OverlayShape::Arrow { from_x, from_y, to_x, to_y, .. } => (((to_x - from_x).pow(2) + (to_y - from_y).pow(2)) as f32).sqrt() + 40.0,
+        OverlayShape::Circle { radius, ry, .. } => std::f32::consts::PI * (*radius as f32 + ry.unwrap_or(*radius) as f32) * 1.08,
+        OverlayShape::Box { width, height, .. } => 2.0 * (*width as f32 + *height as f32),
+        OverlayShape::Arrow { from_x, from_y, to_x, to_y, .. } => dist([*from_x, *from_y], [*to_x, *to_y]) + 40.0,
         OverlayShape::Underline { width, .. } => *width as f32,
         OverlayShape::Highlight { width, height, .. } => *width as f32 * (*height as f32 / 34.0).ceil().max(1.0),
-        OverlayShape::Stroke { points, .. } => {
-            points.windows(2).map(|w| (((w[1][0] - w[0][0]).pow(2) + (w[1][1] - w[0][1]).pow(2)) as f32).sqrt()).sum()
-        }
+        OverlayShape::Stroke { points, .. } => points.windows(2).map(|w| dist(w[0], w[1])).sum(),
         OverlayShape::Text { text, .. } => text.chars().count() as f32 * 60.0,
         OverlayShape::Clear => 0.0,
     };
     let label = shape.label().map_or(0, |l| l.chars().count()) as f32;
     (0.4 + travel / 3000.0 + label * 0.025).clamp(0.4, 0.8)
+}
+
+/// The desktop pixels a mark covers, or `None` when it is off screen.
+fn on_desktop(b: [f32; 4], desk: [i32; 4]) -> Option<[i32; 4]> {
+    let r = [
+        (b[0].floor() - 2.0).max(desk[0] as f32) as i32,
+        (b[1].floor() - 2.0).max(desk[1] as f32) as i32,
+        (b[2].ceil() + 2.0).min(desk[2] as f32) as i32,
+        (b[3].ceil() + 2.0).min(desk[3] as f32) as i32,
+    ];
+    (r[2] > r[0] && r[3] > r[1]).then_some(r)
+}
+
+/// One bitmap rectangle around the marks (oldest first), at most [`MAX_PIXELS`]:
+/// the newest marks are kept when they lie too far apart for it.
+fn bitmap_rect(marks: impl DoubleEndedIterator<Item = [f32; 4]>, desk: [i32; 4]) -> Option<[i32; 4]> {
+    let pixels = |r: [i32; 4]| i64::from(r[2] - r[0]) * i64::from(r[3] - r[1]);
+    let mut rect: Option<[i32; 4]> = None;
+    for b in marks.rev().filter_map(|b| on_desktop(b, desk)) {
+        match rect {
+            None if pixels(b) > MAX_PIXELS => {
+                rect = intersect(b, [b[0], b[1], b[0].saturating_add(MAX_SIDE), b[1].saturating_add(MAX_SIDE)]);
+            }
+            None => rect = Some(b),
+            Some(r) => {
+                let grown = [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])];
+                if pixels(grown) <= MAX_PIXELS {
+                    rect = Some(grown);
+                }
+            }
+        }
+    }
+    rect
 }
 
 /// What is on screen and how far each mark's animation is.
@@ -203,6 +244,15 @@ impl Marks {
         self.items.retain(|i| i.fade_at.is_none_or(|f| now < f + i.fade_secs()));
     }
 
+    /// [`Self::step`], and whether the picture on screen is out of date: a mark
+    /// moved, or a static one left (its whole fade can pass in one long step,
+    /// for example while the PC slept).
+    fn advance(&mut self, dt: f32) -> bool {
+        let (was_moving, before) = (self.animating(), self.items.len());
+        self.step(dt);
+        was_moving || self.animating() || self.items.len() != before
+    }
+
     /// Paint every mark: the bitmap and its screen origin (`None` when nothing shows).
     pub fn paint(&self, painter: &Painter, accent: [f32; 3], monitors: &[Monitor]) -> Option<(Canvas, [i32; 2])> {
         let clock = self.clock;
@@ -234,12 +284,9 @@ impl Marks {
             Laying::Hud(l, _) => l.bounds,
             Laying::Ink(sk, _) => sk.bounds,
         };
-        let bbox = laid.iter().map(|(l, _, _)| bounds(l)).reduce(union)?;
         let first = self.items.first().map(|i| i.shape.anchor()).unwrap_or([0, 0]);
         let mon = monitor_for(monitors, first);
-        let want = [bbox[0].floor() as i32 - 2, bbox[1].floor() as i32 - 2, bbox[2].ceil() as i32 + 2, bbox[3].ceil() as i32 + 2];
-        let around = [want[0], want[1], want[0] + MAX_SIDE, want[1] + MAX_SIDE];
-        let rect = intersect(want, around).and_then(|r| intersect(r, desktop_bounds(monitors, mon.rect)))?;
+        let rect = bitmap_rect(laid.iter().map(|(l, _, _)| bounds(l)), desktop_bounds(monitors, mon.rect))?;
         let origin = [rect[0], rect[1]];
         let mut c = Canvas::new((rect[2] - rect[0]) as u32, (rect[3] - rect[1]) as u32);
         let o = [origin[0] as f32, origin[1] as f32];
@@ -284,25 +331,26 @@ struct Laid {
 fn lay(shape: &OverlayShape, painter: &Painter, mon: Monitor, ease: f32) -> Option<Laid> {
     let s = mon.scale;
     let grow = 1.0 + 0.18 * (1.0 - ease);
-    let (geom, label, near) = match shape {
+    // `near`: the label goes above this point; `under`: or below this line when there is no room
+    let (geom, label, near, under) = match shape {
         OverlayShape::Box { x, y, width, height, label, .. } => {
             let (w, h) = ((*width).max(4) as f32, (*height).max(4) as f32);
             let c = [*x as f32 + w * 0.5, *y as f32 + h * 0.5];
             let pad = 4.0 * s;
             let (hw, hh) = (w * 0.5 * grow + pad, h * 0.5 * grow + pad);
             let r = [c[0] - hw, c[1] - hh, c[0] + hw, c[1] + hh];
-            (Geom::Frame(r), label, [r[0], r[1]])
+            (Geom::Frame(r), label, [r[0], r[1]], r[3])
         }
         OverlayShape::Circle { x, y, radius, label, .. } => {
             let rad = ((*radius).max(6) as f32) * grow;
             let c = [*x as f32, *y as f32];
-            (Geom::Ring(c, rad), label, [c[0] + rad * 0.7, c[1] - rad * 0.7])
+            (Geom::Ring(c, rad), label, [c[0] + rad * 0.7, c[1] - rad * 0.7], c[1] + rad)
         }
         OverlayShape::Arrow { from_x, from_y, to_x, to_y, label, .. } => {
             let from = [*from_x as f32, *from_y as f32];
             let to = [*to_x as f32, *to_y as f32];
             let tip = [from[0] + (to[0] - from[0]) * ease, from[1] + (to[1] - from[1]) * ease];
-            (Geom::Arrow(from, tip), label, from)
+            (Geom::Arrow(from, tip), label, from, from[1])
         }
         _ => return None,
     };
@@ -321,7 +369,10 @@ fn lay(shape: &OverlayShape, painter: &Painter, mon: Monitor, ease: f32) -> Opti
         let x0 = near[0].clamp(mon.rect[0] as f32 + 4.0, (mon.rect[2] as f32 - w - 4.0).max(mon.rect[0] as f32 + 4.0));
         let mut y0 = near[1] - h - 8.0 * s;
         if y0 < mon.rect[1] as f32 + 4.0 {
-            y0 = near[1] + 8.0 * s;
+            // under the shape, so the chip never hides the control it points at;
+            // a shape as tall as the screen has room only inside
+            let below = under + 8.0 * s;
+            y0 = if below + h <= mon.rect[3] as f32 - 4.0 { below } else { near[1].max(mon.rect[1] as f32) + 8.0 * s };
         }
         ([x0, y0, x0 + w, y0 + h], text)
     });
@@ -473,9 +524,7 @@ impl MarksOverlay {
         }
         let dt = self.last.map(|l| now.duration_since(l).as_secs_f32()).unwrap_or(0.0);
         self.last = Some(now);
-        let was_animating = self.marks.animating();
-        self.marks.step(dt);
-        if was_animating || self.marks.animating() {
+        if self.marks.advance(dt) {
             self.painted = false;
         }
         if !self.painted {
@@ -548,6 +597,90 @@ mod tests {
         assert!(!m.visible());
         m.set(vec![]);
         assert!(!m.visible(), "clearing nothing stays nothing");
+        // new marks take the place of the ones still standing
+        m.set(vec![send()]);
+        m.step(1.0);
+        m.set(vec![ring(100, "this one")]);
+        assert_eq!(m.items.len(), 1);
+        assert!(matches!(m.items[0].shape, OverlayShape::Circle { x: 100, .. }));
+    }
+
+    #[test]
+    fn a_mark_that_ends_in_one_long_step_leaves_the_screen() {
+        let mut m = Marks::default();
+        m.set(vec![send()]);
+        assert!(m.advance(INTRO_SECS + 0.01), "drawing in");
+        assert!(!m.advance(1.0), "holding still: the picture stays");
+        assert!(m.advance(HOLD_SECS + 60.0), "the PC slept past the hold and the fade: repaint");
+        assert!(!m.visible());
+    }
+
+    #[test]
+    fn an_ellipse_is_drawn_as_an_ellipse() {
+        let oval = |ry| OverlayShape::Circle { x: 600, y: 500, radius: 120, ry, label: None, color: None };
+        assert!(hud_look(&oval(None)) && hud_look(&oval(Some(120))));
+        let mut m = Marks::default();
+        m.set(vec![oval(Some(20))]);
+        m.step(1.0);
+        let (canvas, _) = m.paint(&Painter::new(), [0.9, 0.1, 0.15], &mon()).expect("a frame");
+        assert!(canvas.height < 160, "as flat as asked, not a round ring: {}", canvas.height);
+    }
+
+    #[test]
+    fn far_coordinates_never_keep_a_mark_forever() {
+        let mut m = Marks::default();
+        let far = |points| OverlayShape::Stroke { points, width: None, color: None };
+        for shape in [
+            far(vec![[100, 100], [50_100, 100]]),
+            far(vec![[i32::MIN, 0], [i32::MAX, 0]]),
+            OverlayShape::Arrow { from_x: -90_000, from_y: 0, to_x: 90_000, to_y: 0, label: None, color: None },
+            OverlayShape::Box { x: 0, y: 0, width: i32::MAX, height: i32::MAX, label: None, color: None },
+        ] {
+            let secs = ink_secs(&shape);
+            assert!((0.4..=0.8).contains(&secs), "{shape:?}: {secs}");
+            m.draw(vec![shape], false, 5.0);
+        }
+        m.step(6.0);
+        m.step(1.0);
+        assert!(!m.visible());
+    }
+
+    #[test]
+    fn marks_far_apart_on_a_wide_desktop_all_show() {
+        let wide = [Monitor { rect: [0, 0, 2560, 1440], scale: 1.0 }, Monitor { rect: [2560, 0, 5120, 1440], scale: 1.0 }];
+        let circle = |x| OverlayShape::Circle { x, y: 500, radius: 30, ry: None, label: None, color: None };
+        let mut m = Marks::default();
+        // the mark with the bad coordinate hides nothing
+        m.set(vec![circle(-6000), circle(100), circle(4900)]);
+        m.step(1.0);
+        let (canvas, origin) = m.paint(&Painter::new(), [0.9, 0.1, 0.15], &wide).expect("a frame");
+        let lit = |x: i32| (-1..=1).any(|d| canvas.alpha_at((x + d - origin[0]) as u32, (500 - origin[1]) as u32) > 0.3);
+        assert!(lit(130), "left");
+        assert!(lit(4930), "right");
+    }
+
+    #[test]
+    fn a_bitmap_too_big_keeps_the_newest_marks() {
+        let desk = [0, 0, 11_520, 2160];
+        let (old, new) = ([100.0, 10.0, 200.0, 60.0], [11_000.0, 2000.0, 11_100.0, 2100.0]);
+        assert_eq!(bitmap_rect([old, new].into_iter(), desk), Some([10_998, 1998, 11_102, 2102]));
+        let whole = bitmap_rect([[0.0, 0.0, 11_520.0, 2160.0]].into_iter(), desk).unwrap();
+        assert!(whole[2] <= MAX_SIDE && whole[3] == 2160, "{whole:?}");
+        assert_eq!(bitmap_rect([[-900.0, 0.0, -100.0, 50.0]].into_iter(), desk), None);
+    }
+
+    #[test]
+    fn a_label_never_covers_the_control_it_points_at() {
+        let painter = Painter::new();
+        let m = mon()[0];
+        let boxed = |y, height| OverlayShape::Box { x: 300, y, width: 200, height, label: Some("Next: click the tab".into()), color: None };
+        let chip = |shape: &OverlayShape| lay(shape, &painter, m, 1.0).unwrap().chip.unwrap().0;
+        assert!(chip(&boxed(500, 30))[3] < 500.0, "normally above");
+        assert!(chip(&boxed(4, 30))[1] > 34.0, "a tab at the top edge: under it");
+        let ring = OverlayShape::Circle { x: 300, y: 20, radius: 18, ry: None, label: Some("here".into()), color: None };
+        assert!(chip(&ring)[1] > 38.0, "under the ring");
+        let c = chip(&boxed(0, 1080));
+        assert!(c[1] >= 0.0 && c[3] <= 1080.0, "a full-height frame keeps its label on screen: {c:?}");
     }
 
     #[test]
