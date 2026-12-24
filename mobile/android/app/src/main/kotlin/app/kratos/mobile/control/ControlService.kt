@@ -236,8 +236,8 @@ class ControlService : AccessibilityService() {
         val infos = around.sortedBy { if (near == null) -it.box.area else it.box.area }.map { it to it.ref as? AccessibilityNodeInfo }
         val wanted = when (direction) {
             "up" -> listOf(AccessibilityAction.ACTION_SCROLL_UP)
-            "left" -> listOf(AccessibilityAction.ACTION_SCROLL_LEFT, AccessibilityAction.ACTION_PAGE_LEFT)
-            "right" -> listOf(AccessibilityAction.ACTION_SCROLL_RIGHT, AccessibilityAction.ACTION_PAGE_RIGHT)
+            "left" -> listOfNotNull(AccessibilityAction.ACTION_SCROLL_LEFT, if (Build.VERSION.SDK_INT >= 29) AccessibilityAction.ACTION_PAGE_LEFT else null)
+            "right" -> listOfNotNull(AccessibilityAction.ACTION_SCROLL_RIGHT, if (Build.VERSION.SDK_INT >= 29) AccessibilityAction.ACTION_PAGE_RIGHT else null)
             else -> listOf(AccessibilityAction.ACTION_SCROLL_DOWN)
         }
         for ((node, info) in infos) {
