@@ -19,7 +19,7 @@ struct FakePc {
 }
 
 impl LinkHost for FakePc {
-    fn ask(&self, _: &Device, text: &str) -> AskReply {
+    fn ask(&self, _: &Device, text: &str, _: &dyn Fn() -> bool) -> AskReply {
         AskReply { text: format!("echo: {text}"), ok: true }
     }
     fn cancel(&self, _: &Device) {}

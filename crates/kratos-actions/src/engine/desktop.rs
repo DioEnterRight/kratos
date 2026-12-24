@@ -56,6 +56,7 @@ pub fn desktop_control(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
     let target = a.any_str(&["target", "element", "label"]);
     let target = target.as_deref();
     match op.as_str() {
+        "throw" | "throw_window" | "next_screen" | "move_to_screen" | "move_to_monitor" => e.throw_window(a),
         "act" => {
             let raw = match a.0.get("action") {
                 Some(Value::String(s)) => {
@@ -573,6 +574,15 @@ const PROTECTED_PROCESSES: &[&str] = &[
     "kratos",
 ];
 
+/// The process that owns the taskbar and the desktop. Its folder windows may
+/// be closed; the process itself is never ended.
+fn is_shell_process(image: &str) -> bool {
+    image_stem(image) == "explorer"
+}
+
+/// How long an app gets to close by itself (saving, syncing, asking).
+const CLOSE_GRACE: Duration = Duration::from_secs(4);
+
 fn image_stem(name: &str) -> String {
     let lower = name.trim().to_ascii_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
@@ -658,7 +668,8 @@ pub fn open_app(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capab
             };
             outcome(summary, json!(hits))
         }
-        "close" | "quit" | "kill" | "exit" => {
+        op @ ("close" | "quit" | "exit" | "kill" | "force_close" | "force_quit") => {
+            let force = matches!(op, "kill" | "force_close" | "force_quit");
             let name = a
                 .any_str(&["app", "name", "image"])
                 .or_else(|| a.query())
@@ -678,63 +689,109 @@ pub fn open_app(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capab
             if running.is_empty() {
                 return Err(KratosError::Denied(format!("{} isn't running (no {image} process)", apps::display_name(&name))));
             }
+            let count = format!("{} process{}", running.len(), if running.len() == 1 { "" } else { "es" });
+            if force {
+                if is_shell_process(&image) {
+                    return Err(KratosError::Denied(format!("{image} keeps the taskbar and desktop running; I won't end it")));
+                }
+                // Losing work is not reversible: Autopilot and relaxed settings do not cover it.
+                if !confirmed {
+                    let summary = format!("Force {} to end ({count})", apps::display_name(&name));
+                    return Ok(e.file_confirmation("open_app", a.0, summary, "Unsaved work in it is lost.".into()));
+                }
+                return force_close(e, &image, &name);
+            }
             if let Some(p) = e.confirm(
                 confirmed,
                 "open_app",
                 a.0,
-                format!("Close {} ({} process{})", apps::display_name(&name), running.len(), if running.len() == 1 { "" } else { "es" }),
-                "Closing an application may discard unsaved work.".into(),
+                format!("Close {} ({count})", apps::display_name(&name)),
+                "It is asked to close and may ask you about unsaved work.".into(),
             ) {
                 return Ok(p);
             }
             close_gracefully(e, &image, &name)
         }
-        other => Err(unknown_op("open_app", other, "open | list | close")),
+        other => Err(unknown_op("open_app", other, "open | list | close | force_close")),
     }
 }
 
-/// Ask the app's windows to close (so it can prompt to save), then end
-/// whatever is still running after a short grace period.
+fn pids_of(e: &CapabilityEngine, image: &str) -> Vec<u32> {
+    let rows = e.telemetry.lock().map(|mut t| t.processes_now()).unwrap_or_default();
+    rows.into_iter().filter(|r| same_image(&r.name, image) && r.pid != std::process::id()).map(|r| r.pid).collect()
+}
+
+fn end_all(e: &CapabilityEngine, pids: &[u32]) -> usize {
+    pids.iter().filter(|pid| e.telemetry.lock().map(|mut t| t.kill_process(**pid)).unwrap_or(false)).count()
+}
+
+/// Ask every window of the app to close and wait for it. An app that keeps a
+/// window open is asking about unsaved work or still saving: it is left alone
+/// and the owner is told. Only background leftovers without a window are ended.
 fn close_gracefully(e: &CapabilityEngine, image: &str, name: &str) -> Result<CapabilityOutcome> {
     let hooks = &e.ctx.hooks;
-    let windows: Vec<_> = hooks.list_windows().unwrap_or_default().into_iter().filter(|w| same_image(&w.app, image)).collect();
-    let mut asked = 0;
-    for w in &windows {
-        if hooks.window_control(&w.title, "close", None).is_ok() {
-            asked += 1;
+    let windows_of = || -> Vec<_> { hooks.list_windows().unwrap_or_default().into_iter().filter(|w| same_image(&w.app, image)).collect() };
+    let pretty = apps::display_name(name);
+    let windows = windows_of();
+    let asked = if windows.is_empty() {
+        0
+    } else {
+        // by window, not by title: two "Untitled" windows are two windows
+        match hooks.system_control("close_app_windows", &json!({ "image": image })) {
+            Ok(v) => v.get("asked").and_then(Value::as_u64).unwrap_or(0) as usize,
+            Err(KratosError::NotConfigured(_)) => windows.iter().filter(|w| hooks.window_control(&w.title, "close", None).is_ok()).count(),
+            Err(err) => return Err(err),
         }
+    };
+    if !windows.is_empty() && asked == 0 {
+        return Err(KratosError::Denied(format!("{pretty} did not accept the request to close (it may run as administrator)")));
     }
-    let deadline = Instant::now() + if asked > 0 { Duration::from_millis(1_500) } else { Duration::ZERO };
-    let mut remaining: Vec<u32>;
+    let deadline = Instant::now() + if asked > 0 { CLOSE_GRACE } else { Duration::ZERO };
+    let (mut remaining, mut open);
     loop {
-        remaining = e
-            .telemetry
-            .lock()
-            .map(|mut t| t.processes_now())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| same_image(&r.name, image) && r.pid != std::process::id())
-            .map(|r| r.pid)
-            .collect();
-        if remaining.is_empty() || Instant::now() >= deadline {
+        remaining = pids_of(e, image);
+        open = if remaining.is_empty() { Vec::new() } else { windows_of() };
+        let done = remaining.is_empty() || (is_shell_process(image) && open.is_empty());
+        if done || Instant::now() >= deadline || crate::host::stop_requested() {
             break;
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-    let mut forced = 0;
-    for pid in &remaining {
-        if e.telemetry.lock().map(|mut t| t.kill_process(*pid)).unwrap_or(false) {
-            forced += 1;
-        }
+    if let Some(waiting) = open.first() {
+        // bring its question forward; never answer it, never end the app
+        let _ = hooks.window_control(&waiting.title, "focus", None);
+        return Ok(CapabilityOutcome {
+            ok: false,
+            summary: format!("{pretty} is still open. It is probably asking about unsaved work, so I left it alone."),
+            data: json!({ "image": image, "windows_asked": asked, "still_open": open.len(), "forced": 0 }),
+            needs_confirmation: false,
+        });
     }
-    let pretty = apps::display_name(name);
+    if is_shell_process(image) {
+        return outcome("Folder windows closed.", json!({ "image": image, "windows_asked": asked, "forced": 0 }));
+    }
+    if crate::host::stop_requested() {
+        return Err(KratosError::Denied(format!("stopped; {pretty} was asked to close and nothing was ended")));
+    }
+    let forced = end_all(e, &remaining);
     let summary = match (asked, forced) {
         (0, 0) => format!("{pretty} has already closed."),
-        (_, 0) => format!("{pretty} closed cleanly."),
-        (0, n) => format!("{pretty} ended ({n} process{}).", if n == 1 { "" } else { "es" }),
-        (_, n) => format!("{pretty} closed; {n} lingering process{} ended.", if n == 1 { "" } else { "es" }),
+        (_, 0) => format!("{pretty} closed."),
+        (0, _) => format!("{pretty} was only running in the background; ended."),
+        (_, _) => format!("{pretty} closed, background part included."),
     };
-    outcome(summary, json!({ "image": image, "windows_closed": asked, "forced": forced }))
+    outcome(summary, json!({ "image": image, "windows_asked": asked, "still_open": 0, "forced": forced }))
+}
+
+/// End an app at once. Only after the owner's own hold on a card that says so.
+fn force_close(e: &CapabilityEngine, image: &str, name: &str) -> Result<CapabilityOutcome> {
+    let pretty = apps::display_name(name);
+    let forced = end_all(e, &pids_of(e, image));
+    let left = pids_of(e, image).len();
+    if left > 0 {
+        return Err(KratosError::Denied(format!("Windows would not let me end {pretty} ({left} left; it may run as administrator)")));
+    }
+    outcome(format!("{pretty} ended."), json!({ "image": image, "forced": forced }))
 }
 
 // ---------------------------------------------------------------------------
@@ -958,6 +1015,30 @@ pub fn system_command(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
 // Power, audio, media
 // ---------------------------------------------------------------------------
 
+/// Is this call the one that calls off a pending shutdown?
+pub(crate) fn cancels_power(id: &str, args: &Value) -> bool {
+    id.trim() == "power_controls"
+        && args.get("op").and_then(Value::as_str).is_some_and(|op| matches!(op, "cancel_shutdown" | "abort" | "cancel"))
+}
+
+impl CapabilityEngine {
+    /// Every Stop calls off a shutdown or restart that KRATOS has started and
+    /// that Windows has not begun yet. True when there was one.
+    pub fn stop_pending_power(&self) -> bool {
+        let due = self.power_due.lock().ok().and_then(|mut d| d.take());
+        if !due.is_some_and(|at| at > Instant::now()) {
+            return false;
+        }
+        match self.ctx.hooks.system_control("power_state", &json!({ "state": "abort" })) {
+            Ok(v) => v.get("aborted").and_then(Value::as_bool).unwrap_or(true),
+            Err(err) => {
+                tracing::warn!("could not call off the pending shutdown: {err}");
+                false
+            }
+        }
+    }
+}
+
 pub fn power(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
     let hooks = &e.ctx.hooks;
     let op = a.op("battery");
@@ -1024,11 +1105,17 @@ pub fn power(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabili
                 return Ok(p);
             }
             let v = hooks.system_control("power_state", &json!({ "state": state }))?;
+            if state != "sleep" {
+                let grace = v.get("grace_secs").and_then(Value::as_u64).unwrap_or(30);
+                if let Ok(mut due) = e.power_due.lock() {
+                    *due = Some(Instant::now() + Duration::from_secs(grace));
+                }
+            }
             let summary = if state == "sleep" {
                 "Going to sleep. Good night.".to_string()
             } else {
                 format!(
-                    "{} in 30 seconds. Say \"cancel shutdown\" to abort.",
+                    "{} in 30 seconds. Say \"stop\" or \"cancel shutdown\" to call it off.",
                     if state == "restart" { "Restarting" } else { "Shutting down" }
                 )
             };
@@ -1036,7 +1123,11 @@ pub fn power(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabili
         }
         "cancel_shutdown" | "abort" | "cancel" => {
             let v = hooks.system_control("power_state", &json!({ "state": "abort" }))?;
-            outcome("Pending shutdown cancelled.", v)
+            if let Ok(mut due) = e.power_due.lock() {
+                *due = None;
+            }
+            let was_pending = v.get("aborted").and_then(Value::as_bool).unwrap_or(true);
+            outcome(if was_pending { "Called off. The PC stays on." } else { "No shutdown was pending." }, v)
         }
         other => Err(unknown_op("power_controls", other, "plan | trim | battery | lock | sleep | restart | shutdown | cancel_shutdown")),
     }
@@ -1795,34 +1886,95 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some(), "the pinned process was ended");
     }
 
-    #[test]
-    fn closing_an_app_asks_its_windows_first_then_ends_stragglers() {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut child, name) = spawn_sleeper(dir.path());
-        std::thread::sleep(Duration::from_millis(200));
-        let (_d, e, m) = mock_engine();
-        m.windows.lock().unwrap().push(kratos_core::WindowInfo {
-            title: "Sleeper — untitled".into(),
-            app: name.clone(),
-            rect: kratos_core::Rect::default(),
-            focused: false,
-        });
-        assert!(!e.invoke("open_app", &json!({"op": "close", "app": "no-such-app-kratos"})).ok, "nothing running means nothing to confirm");
-        assert!(e.ctx.gate.pending_view().is_none());
-        let held = e.invoke("open_app", &json!({"op": "close", "app": name}));
-        assert!(held.needs_confirmation, "{}", held.summary);
+    fn sleeper_window(app: &str) -> kratos_core::WindowInfo {
+        kratos_core::WindowInfo {
+            title: "Sleeper — untitled".into(), app: app.into(), rect: kratos_core::Rect::default(), focused: false
+        }
+    }
+
+    fn hold(e: &CapabilityEngine) -> CapabilityOutcome {
         let view = e.ctx.gate.pending_view().unwrap();
         let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
-        let done = e.execute_ticket_action(ticket.action()).unwrap();
-        assert!(done.ok, "{}", done.summary);
-        assert!(m.calls_of("window_control").iter().any(|c| c["operation"] == "close" && c["title"] == "Sleeper — untitled"));
-        assert_eq!(done.data["forced"], 1, "{}", done.data);
+        e.execute_ticket_action(ticket.action()).unwrap()
+    }
+
+    fn ended(child: &mut std::process::Child) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
         while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(child.try_wait().unwrap().is_some());
+        child.try_wait().unwrap().is_some()
+    }
+
+    #[test]
+    fn an_app_that_still_shows_a_window_after_close_is_never_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, name) = spawn_sleeper(dir.path());
+        std::thread::sleep(Duration::from_millis(200));
+        let (_d, e, m) = mock_engine();
+        // the window stays: the app is asking whether to save
+        m.windows.lock().unwrap().push(sleeper_window(&name));
+        assert!(!e.invoke("open_app", &json!({"op": "close", "app": "no-such-app-kratos"})).ok, "nothing running means nothing to confirm");
+        assert!(e.ctx.gate.pending_view().is_none());
+        let held = e.invoke("open_app", &json!({"op": "close", "app": name}));
+        assert!(held.needs_confirmation, "{}", held.summary);
+        let done = hold(&e);
+        assert!(!done.ok && done.summary.contains("left it alone"), "{}", done.summary);
+        assert_eq!(done.data["forced"], 0, "{}", done.data);
+        assert!(child.try_wait().unwrap().is_none(), "the unsaved work is still there");
+        assert!(m.calls_of("window_control").iter().any(|c| c["operation"] == "focus"), "its question is brought forward");
+        child.kill().unwrap();
+        let _ = child.wait();
         assert!(!e.invoke("open_app", &json!({"op": "close", "app": "csrss"})).ok);
+    }
+
+    #[test]
+    fn a_background_leftover_is_ended_and_force_always_needs_the_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut child, name) = spawn_sleeper(dir.path());
+        std::thread::sleep(Duration::from_millis(200));
+        let (_d, e, _m) = mock_engine_with_relaxed_safety();
+        e.ctx.gate.set_autopilot(true);
+        let held = e.invoke("open_app", &json!({"op": "force_close", "app": name}));
+        assert!(held.needs_confirmation, "neither Autopilot nor relaxed settings cover lost work: {}", held.summary);
+        assert!(e.ctx.gate.pending_view().unwrap().reason.contains("Unsaved work"));
+        assert!(child.try_wait().unwrap().is_none());
+        let done = hold(&e);
+        assert!(done.ok && done.data["forced"] == 1, "{} {}", done.summary, done.data);
+        assert!(ended(&mut child));
+
+        let (mut child, name) = spawn_sleeper(dir.path());
+        std::thread::sleep(Duration::from_millis(200));
+        let done = e.invoke("open_app", &json!({"op": "close", "app": name}));
+        assert!(done.ok && done.data["forced"] == 1, "no window, nothing to lose: {} {}", done.summary, done.data);
+        assert!(ended(&mut child));
+    }
+
+    #[test]
+    fn the_windows_shell_is_never_ended() {
+        let (_d, e, _m) = mock_engine();
+        assert!(is_shell_process("Explorer.EXE") && !is_shell_process("explorer++"));
+        let forced = e.invoke("open_app", &json!({"op": "force_close", "app": "explorer.exe"}));
+        assert!(!forced.ok && !forced.needs_confirmation, "{}", forced.summary);
+    }
+
+    #[test]
+    fn every_stop_calls_off_a_pending_shutdown() {
+        let (_d, e, m) = mock_engine();
+        assert!(!e.stop_pending_power(), "nothing pending, nothing to call off");
+        assert!(!m.called("power_state"));
+        assert!(e.invoke("power_controls", &json!({"op": "shutdown"})).needs_confirmation);
+        assert!(hold(&e).ok);
+        e.ctx.gate.hard_stop();
+        assert!(!e.invoke("power_controls", &json!({"op": "battery"})).ok, "a hard stop still blocks everything else");
+        let off = e.invoke("power_controls", &json!({"op": "cancel_shutdown"}));
+        assert!(off.ok && off.summary.contains("stays on"), "{}", off.summary);
+        assert!(!e.stop_pending_power(), "called off once is enough");
+        e.ctx.gate.clear_stop_locally();
+        assert!(e.invoke("power_controls", &json!({"op": "restart"})).needs_confirmation);
+        assert!(hold(&e).ok);
+        assert!(e.stop_pending_power());
+        assert_eq!(m.calls_of("power_state").last().unwrap()["state"], "abort");
     }
 
     #[test]

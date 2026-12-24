@@ -15,6 +15,16 @@ use std::sync::Arc;
 
 /// What the app's phone link offers the engine.
 pub trait PhonePort: Send + Sync {
+    /// The "phone may see the screen" switch.
+    fn may_see_screen(&self) -> bool {
+        false
+    }
+
+    /// The "phone may use the clipboard" switch.
+    fn may_use_clipboard(&self) -> bool {
+        false
+    }
+
     /// Every paired phone.
     fn phones(&self) -> std::result::Result<Vec<PhoneRow>, String>;
     /// Ask a connected phone (by id, or the latest one that can) to do `op`.

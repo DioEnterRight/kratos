@@ -546,6 +546,24 @@ fn connector_intent(t: &str) -> Option<Value> {
     None
 }
 
+/// "Cancel the shutdown", "don't restart the PC", "shutdown mat karo": the
+/// whole sentence calls off a shutdown or restart and says nothing else.
+fn calls_off_power(t: &str) -> bool {
+    let t = t.replace("shutting down", "shutdown").replace("shut down", "shutdown").replace("do not", "dont").replace("don't", "dont");
+    let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let power = |w: &str| matches!(w, "shutdown" | "restart" | "restarting" | "reboot" | "rebooting");
+    let off = |w: &str| matches!(w, "cancel" | "stop" | "abort" | "dont" | "halt");
+    let off_after = |w: &str| matches!(w, "cancel" | "mat" | "nahi" | "nahin" | "roko" | "ruko" | "rok" | "stop" | "abort");
+    let filler = |w: &str| {
+        let object = matches!(w, "the" | "my" | "this" | "that" | "a" | "it" | "pc" | "computer" | "system" | "laptop" | "windows");
+        object || matches!(w, "pending" | "scheduled" | "kratos" | "please" | "now" | "karo" | "kar" | "kro" | "do" | "ko" | "no" | "wait")
+    };
+    let Some(at) = words.iter().position(|w| power(w)) else { return false };
+    // "stop and restart the PC" asks for a restart: "and" is no filler
+    let called_off = words[..at].iter().any(|w| off(w)) || words[at + 1..].iter().any(|w| off_after(w));
+    called_off && words.iter().all(|w| power(w) || off(w) || off_after(w) || filler(w))
+}
+
 pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     let t = clean(text);
     if t.is_empty() {
@@ -554,6 +572,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
     let a = &ctx.address;
 
     // ---- safety --------------------------------------------------------------
+    // before the stop words: "cancel the PC shutdown" must reach the shutdown
+    if calls_off_power(&t) {
+        return Intent::Capability { id: "power_controls", args: json!({ "op": "cancel_shutdown" }) };
+    }
     match kratos_core::stop_command(text) {
         Some(kratos_core::StopWord::Hard) => return Intent::Halt,
         Some(kratos_core::StopWord::Soft) => return Intent::Stop,
@@ -567,6 +589,10 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
         "resume" | "resume control" | "resume operations" | "release the brake" | "unlock controls" | "you may continue"
     ) {
         return Intent::Resume;
+    }
+    // ---- sounds, throwing a window, "what did I miss" ----
+    if let Some(intent) = crate::sense::phrase(&t) {
+        return intent;
     }
     // ---- screen drawing: "circle the send button in red", "clear the screen" ----
     if let Some(intent) = draw_intent(&t) {
@@ -1063,6 +1089,55 @@ pub fn parse(text: &str, ctx: &IntentContext) -> Intent {
 
 /// The paired phone, in English and Hinglish. Deliberately narrow: whole
 /// requests only, so "remind me to call from my phone" stays a reminder.
+/// The whole request is a "go ahead": yes, confirm, haan, do it, release the
+/// hard stop, turn on autopilot. Said from a phone it is always refused.
+pub fn is_consent(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let devanagari = |c: char| ('\u{900}'..='\u{97f}').contains(&c);
+    let words: Vec<&str> = lower.split(|c: char| !(c.is_alphanumeric() || devanagari(c))).filter(|w| !w.is_empty()).collect();
+    let Some(first) = words.first() else { return false };
+    let has = |w: &str| words.contains(&w);
+    // raising what I may do alone, however long the sentence
+    let raises = has("autopilot") || lower.contains("auto pilot") || lower.contains("full access");
+    if raises && !["off", "disable", "stop", "band", "what"].iter().any(|w| has(w)) {
+        return true;
+    }
+    if matches!(*first, "confirm" | "confirmed" | "approve" | "approved" | "authorize" | "authorise") {
+        return true;
+    }
+    const YES: &[&str] = &[
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "y",
+        "ok",
+        "okay",
+        "sure",
+        "proceed",
+        "allow",
+        "accept",
+        "haan",
+        "haa",
+        "ha",
+        "han",
+        "\u{939}\u{93e}\u{901}",
+        "\u{939}\u{93e}\u{902}",
+    ];
+    const FILLER: &[&str] = &[
+        "go", "ahead", "do", "it", "that", "this", "the", "them", "all", "please", "now", "kratos", "ji", "kar", "karo", "de", "dijiye",
+        "theek", "thik", "hai", "chalo", "hard", "stop", "resume", "release", "unlock", "controls", "confirm", "approve",
+    ];
+    let only_consent = words.len() <= 8 && words.iter().all(|w| YES.contains(w) || FILLER.contains(w));
+    let phrase = words.join(" ");
+    let asks = words.iter().any(|w| YES.contains(w))
+        || has("resume")
+        || has("release")
+        || has("unlock")
+        || ["do it", "do that", "go ahead", "kar do", "kar de", "kar dijiye", "theek hai", "thik hai"].iter().any(|p| phrase.contains(p));
+    only_consent && asks
+}
+
 fn phone_intent(t: &str) -> Option<Value> {
     let t = ["please ", "can you ", "could you ", "kratos ", "zara "]
         .iter()
@@ -1328,6 +1403,33 @@ mod tests {
 
     fn p(text: &str) -> Intent {
         parse(text, &IntentContext::default())
+    }
+
+    #[test]
+    fn calling_off_a_shutdown_is_local_and_never_starts_one() {
+        for said in [
+            "cancel shutdown",
+            "cancel the PC shutdown",
+            "stop the restart",
+            "don't shut down",
+            "abort the shutdown",
+            "shutdown mat karo",
+            "please do not restart the computer now",
+            "restart cancel karo",
+        ] {
+            assert!(calls_off_power(&clean(said)), "{said}");
+        }
+        for said in [
+            "shut down the pc",
+            "restart",
+            "stop and restart the computer",
+            "stop the music",
+            "cancel",
+            "don't restart the server when the build is done",
+            "how do I cancel a shutdown",
+        ] {
+            assert!(!calls_off_power(&clean(said)), "{said}");
+        }
     }
 
     #[test]

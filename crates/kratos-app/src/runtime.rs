@@ -38,6 +38,7 @@ use kratos_actions::timeparse::format_duration;
 use kratos_actions::{
     build_brain, truncate, Agent, AgentReply, CapabilityEngine, EngineContext, FallbackBrain, PlatformHooks, Source, CAPABILITIES,
 };
+use kratos_core::sense::pause::{Notice, Urgency};
 use kratos_core::settings::{
     account_env, apply_to_toml, engine_fingerprint, validate_key, validate_update, write_setting, Diagnostic, Place, SettingValue,
     ACCOUNT_SLOTS,
@@ -663,6 +664,7 @@ impl KratosRuntime {
         self.agent.set_style(&cfg.persona.style);
         self.agent.memory.configure(&cfg.memory);
         self.engine.proactive.reconfigure(&cfg);
+        self.engine.sense.set_config(cfg.sense.clone());
         self.engine.set_auto_draw(cfg.hud.auto_draw);
         let phone = cfg.phone.clone();
         self.speak_replies.store(cfg.voice.enabled && cfg.voice.speak_replies, Ordering::SeqCst);
@@ -776,6 +778,25 @@ impl KratosRuntime {
         self.announce(line, self.speak_replies());
     }
 
+    /// KRATOS's own voice is playing.
+    pub fn speaking(&self) -> bool {
+        self.voice().is_some_and(|v| v.status().speaking.load(Ordering::SeqCst))
+    }
+
+    /// The microphone is open (in continuous mode: all the time).
+    pub fn mic_open(&self) -> bool {
+        self.voice().is_some_and(|v| v.status().listening.load(Ordering::SeqCst))
+    }
+
+    /// A spoken answer is being worked out or played. An open microphone alone
+    /// does not count; the sense features hear speech through the mode.
+    pub fn voice_busy(&self) -> bool {
+        self.voice().is_some_and(|v| {
+            let status = v.status();
+            status.speaking.load(Ordering::SeqCst) || status.thinking.load(Ordering::SeqCst)
+        })
+    }
+
     /// Nothing is running, listening, speaking or awaiting a confirmation and
     /// no hard stop is latched: the only time the HUD may re-seal itself.
     fn quiet(&self) -> bool {
@@ -805,6 +826,7 @@ impl KratosRuntime {
     fn halted_events(&self, reason: &str) {
         self.bus.mode(AssistantMode::Halted);
         self.bus.emit(KratosEvent::Halted { reason: reason.to_string() });
+        self.engine.stop_pending_power();
         self.bus.confirm(None);
         self.bus.feed(
             FeedKind::Safety,
@@ -904,10 +926,24 @@ impl KratosRuntime {
 
     /// One typed directive from the HUD; the reply is spoken when enabled.
     pub fn run_directive(&self, text: &str) -> AgentReply {
+        if let Some(line) = crate::sense::claim(&self.engine, text, kratos_core::autopilot::Origin::Hud) {
+            self.announce(&line, self.speak_replies());
+            return AgentReply {
+                text: line,
+                provider: "local".into(),
+                actions: Vec::new(),
+                pending: self.gate.pending_view(),
+                halted: false,
+                elapsed_ms: 0.0,
+            };
+        }
+        let turn = kratos_actions::sense::Turn::begin();
         let reply = self.agent.handle(text, Source::Hud);
+        let calls = turn.end();
         if self.speak_replies() && !reply.text.trim().is_empty() {
             self.speak(&reply.text);
         }
+        crate::sense::done(&self.engine, text, calls);
         reply
     }
 
@@ -932,6 +968,7 @@ impl KratosRuntime {
         self.spawn("relay", |rt| rt.relay_loop());
         self.spawn("proactive", crate::proactive::run);
         self.spawn("plans", crate::proactive::run_plans);
+        self.spawn("sense", crate::sense::run);
         self.start_safety_listener(true);
         self.boot(opts);
         self.phone.activate();
@@ -1013,6 +1050,15 @@ impl KratosRuntime {
                 self.voice_command(VoiceCommand::Listen, true);
             }
             _ => {}
+        }
+        // an unfinished task is announced, never run on its own
+        if let Some(task) = kratos_actions::taskstore::load(&self.engine) {
+            let line = kratos_actions::taskstore::announcement(&task);
+            self.bus.feed(FeedKind::Proactive, "Unfinished task", line.clone(), None, None);
+            self.bus.toast(ToastLevel::Info, line.clone());
+            if self.config.general.speak_on_start && !opts.minimized {
+                self.speak(&line);
+            }
         }
         if opts.greet {
             let speak = self.config.general.speak_on_start && !opts.minimized && self.voice().is_some();
@@ -1309,8 +1355,9 @@ impl KratosRuntime {
             Chore::Telemetry => {
                 let snapshot = self.engine.snapshot();
                 if let Some(alert) = vitals.observe(&snapshot, Instant::now()) {
-                    self.bus.toast(ToastLevel::Warning, alert.clone());
-                    self.bus.feed(FeedKind::Proactive, "Vitals", alert, Some(false), None);
+                    self.bus.feed(FeedKind::Proactive, "Vitals", alert.clone(), Some(false), None);
+                    let notice = Notice { text: alert, urgency: Urgency::Normal, speak: false };
+                    self.engine.sense.notify(&self.engine, notice);
                 }
                 self.bus.emit(KratosEvent::Telemetry { snapshot });
             }
@@ -1619,6 +1666,7 @@ pub fn execute_action(engine: &CapabilityEngine, action: &Action) -> CapabilityO
     let result = match action {
         Action::OpenApp { app, args } => hooks.open_target(app, args),
         Action::Shell { command, cwd } => {
+            let _stop = kratos_actions::host::stop_scope(engine.stop_signal());
             return match hooks.run_shell_timeout(command, cwd.as_deref(), Duration::from_secs(120)) {
                 Ok(out) => CapabilityOutcome::with_data(
                     if out.trim().is_empty() {
@@ -1748,8 +1796,14 @@ impl VoiceHost for AppVoiceHost {
             return line;
         }
         self.lock.set(false);
+        if let Some(line) = crate::sense::claim(&self.agent.engine, text, kratos_core::autopilot::Origin::Voice) {
+            return line;
+        }
+        let turn = kratos_actions::sense::Turn::begin();
         crate::speculate::commit_final(&self.agent, text);
-        self.agent.handle(text, Source::Voice).text
+        let line = self.agent.handle(text, Source::Voice).text;
+        crate::sense::done(&self.agent.engine, text, turn.end());
+        line
     }
 
     fn tool_call(&self, name: &str, args: &Value) -> Value {
@@ -1771,7 +1825,10 @@ impl VoiceHost for AppVoiceHost {
         // the realtime voice model acts on what the user just said
         let (result, out) = {
             let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
-            self.agent.execute_tool(&call)
+            let turn = kratos_actions::sense::Turn::begin();
+            let done = self.agent.execute_tool(&call);
+            engine.sense.live_calls(turn.end());
+            done
         };
         if traced {
             kratos_core::latency::finish();
@@ -1850,7 +1907,9 @@ impl VoiceHost for AppVoiceHost {
             Intent::Feedback => Some(FastClaim { id: "feedback".into(), target: String::new() }),
             Intent::Capability { id, args }
                 if intent::is_reflex(&parsed)
-                    && (FAST_PATH_IDS.contains(id) || kratos_actions::apppack::router::is_pack_intent(id, args)) =>
+                    && (FAST_PATH_IDS.contains(id)
+                        || kratos_actions::apppack::router::is_pack_intent(id, args)
+                        || kratos_actions::sense::is_fast(id, args)) =>
             {
                 Some(FastClaim { id: id.to_string(), target: args.to_string().to_lowercase() })
             }
@@ -1882,9 +1941,25 @@ impl VoiceHost for AppVoiceHost {
     /// Live answers never pass through the agent: log them so Cerebro's turn
     /// log (and the HUD's turn counter) include voice exchanges. Credentials
     /// spoken aloud never reach the log.
+    fn task_changed(&self, task: Option<&kratos_core::task::ActiveTask>) {
+        kratos_actions::taskstore::save(&self.agent.engine, task);
+    }
+
+    fn stored_task(&self) -> Option<kratos_core::task::ActiveTask> {
+        kratos_actions::taskstore::load(&self.agent.engine)
+    }
+
+    fn drop_task(&self) {
+        kratos_actions::taskstore::save(&self.agent.engine, None);
+    }
+
     fn on_live_turn(&self, user: &str, reply: &str) {
         // logged by memory mode, then the memory pipeline learns from it
         crate::memory::on_live_turn(&self.agent, user, reply);
+        match crate::sense::claim(&self.agent.engine, user, kratos_core::autopilot::Origin::Voice) {
+            Some(line) => self.agent.engine.ctx.bus.toast(kratos_core::ToastLevel::Info, line),
+            None => crate::sense::live_done(&self.agent.engine, user),
+        }
         // A live exchange is user activity; a spoken lock phrase still seals
         // or unseals the HUD (the Live model answered it in its own words).
         let cfg = self.agent.engine.config();

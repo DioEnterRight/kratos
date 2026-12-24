@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -124,16 +124,21 @@ fn unread(bytes: &[u8], messages: usize) -> Option<&[u8]> {
 }
 
 impl AsyncRead for Wire {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = Pin::new(&mut self.tcp).poll_read(cx, buf);
-        if let Some(early) = &mut self.early {
-            early.extend_from_slice(&buf.filled()[before..]);
-            if early.len() > PRE_AUTH_BYTES {
-                return Poll::Ready(Err(io::Error::other("too much before authentication")));
-            }
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let Self { tcp, early } = self.get_mut();
+        let Some(early) = early else { return Pin::new(tcp).poll_read(cx, buf) };
+        // never take more than the handshake may need: whatever a phone sends
+        // right behind it stays in the socket until the key is proven
+        let room = PRE_AUTH_BYTES.saturating_sub(early.len()).min(buf.remaining());
+        if room == 0 {
+            return Poll::Ready(Err(io::Error::other("too much before authentication")));
         }
-        polled
+        let mut piece = ReadBuf::new(buf.initialize_unfilled_to(room));
+        ready!(Pin::new(tcp).poll_read(cx, &mut piece))?;
+        let read = piece.filled().len();
+        early.extend_from_slice(piece.filled());
+        buf.advance(read);
+        Poll::Ready(Ok(()))
     }
 }
 

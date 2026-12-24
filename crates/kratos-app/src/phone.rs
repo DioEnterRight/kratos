@@ -21,6 +21,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
+/// What a phone hears when only the person at this PC may decide.
+const APPROVE: &str = "Approve this on the PC.";
 /// The vault entry holding every paired phone and its key.
 const DEVICES_SECRET: &str = "KRATOS_PHONE_DEVICES";
 /// How long a phone has to answer a `do`.
@@ -165,30 +167,33 @@ impl PhoneLink {
         }
         *lock(&self.poke) = Some(tx.clone());
         let mode = self.mode.clone();
-        rt.bus.set_tap(Some(Box::new(move |event| {
-            let poke = match event {
-                KratosEvent::Mode { mode: now } => {
-                    *lock(&mode) = *now;
-                    Poke::State
-                }
-                KratosEvent::Confirm { pending: Some(view) } => {
-                    Poke::Event(EventKind::Confirm, "KRATOS needs your OK", format!("{}. Approve it on your PC.", view.summary))
-                }
-                KratosEvent::Halted { .. } => {
-                    Poke::Event(EventKind::Alert, "KRATOS stopped", "The hard stop is on. Release it on your PC.".into())
-                }
-                KratosEvent::Feed { entry } if entry.kind == FeedKind::Proactive && REMINDERS.contains(&entry.title.as_str()) => {
-                    Poke::Event(EventKind::Info, "Reminder from your PC", entry.detail.clone())
-                }
-                KratosEvent::Confirm { pending: None }
-                | KratosEvent::Resumed
-                | KratosEvent::Brain { .. }
-                | KratosEvent::Telemetry { .. } => Poke::State,
-                _ => return,
-            };
-            // a full queue drops an update; the next event carries the newest state
-            let _ = tx.try_send(poke);
-        })));
+        rt.bus.set_tap(
+            "phone",
+            Some(Arc::new(move |event| {
+                let poke = match event {
+                    KratosEvent::Mode { mode: now } => {
+                        *lock(&mode) = *now;
+                        Poke::State
+                    }
+                    KratosEvent::Confirm { pending: Some(view) } => {
+                        Poke::Event(EventKind::Confirm, "KRATOS needs your OK", format!("{}. Approve it on your PC.", view.summary))
+                    }
+                    KratosEvent::Halted { .. } => {
+                        Poke::Event(EventKind::Alert, "KRATOS stopped", "The hard stop is on. Release it on your PC.".into())
+                    }
+                    KratosEvent::Feed { entry } if entry.kind == FeedKind::Proactive && REMINDERS.contains(&entry.title.as_str()) => {
+                        Poke::Event(EventKind::Info, "Reminder from your PC", entry.detail.clone())
+                    }
+                    KratosEvent::Confirm { pending: None }
+                    | KratosEvent::Resumed
+                    | KratosEvent::Brain { .. }
+                    | KratosEvent::Telemetry { .. } => Poke::State,
+                    _ => return,
+                };
+                // a full queue drops an update; the next event carries the newest state
+                let _ = tx.try_send(poke);
+            })),
+        );
         rt.bus.feed(FeedKind::Info, "Phone link on", format!("Paired phones can connect on port {port}."), Some(true), None);
     }
 
@@ -199,14 +204,15 @@ impl PhoneLink {
             return;
         };
         if let Some(rt) = self.rt() {
-            rt.bus.set_tap(None);
+            rt.bus.set_tap("phone", None);
             rt.bus.feed(FeedKind::Info, "Phone link off", "Phones can no longer connect.", Some(true), None);
         }
         *lock(&self.poke) = None;
         *lock(&self.pairing) = None;
         lock(&self.online).clear();
-        // dropped outside every lock: its network thread calls back into this link
-        drop(server);
+        // outside every lock (its network thread calls back into this link), and
+        // explicit: a `do` in flight still holds the server
+        server.stop();
     }
 
     /// Stop for good (the app is closing).
@@ -289,8 +295,16 @@ impl PhoneLink {
 
     fn remove(&self, id: &str) -> Result<bool, String> {
         let removed = match self.server() {
+            // the server tells the host, which stops what this phone started
             Some(server) => server.unpair(id)?,
-            None => self.book.remove(id)?,
+            // the link is off, but a request it began may still run
+            None => {
+                let removed = self.book.remove(id)?;
+                if let Some(rt) = self.rt() {
+                    rt.agent.stop_phone(id);
+                }
+                removed
+            }
         };
         self.publish(false);
         Ok(removed)
@@ -474,7 +488,7 @@ impl Host {
 }
 
 impl LinkHost for Host {
-    fn ask(&self, phone: &Device, text: &str) -> AskReply {
+    fn ask(&self, phone: &Device, text: &str, connected: &dyn Fn() -> bool) -> AskReply {
         let refuse = |text: &str| AskReply { text: text.into(), ok: false };
         let Some(rt) = self.rt.upgrade() else { return refuse("KRATOS is closing.") };
         match rt.safety_word(text) {
@@ -486,17 +500,25 @@ impl LinkHost for Host {
                 Self::stop_task(&rt);
                 return AskReply { text: "Stopped.".into(), ok: true };
             }
-            // the agent refuses a remote resume in its own words
-            Some(SafetyWord::Resume) | None => {}
+            // answered here: nothing urgent may wait for a running turn
+            Some(SafetyWord::Resume) => return refuse(APPROVE),
+            None => {}
         }
-        rt.bus.feed(FeedKind::Command, format!("From {}", phone.name), kratos_actions::host::truncate(text, 200), None, None);
-        let reply = rt.agent.handle(text, Source::Phone);
+        let Some(link) = self.link.upgrade() else { return refuse("KRATOS is closing.") };
+        // checked again once the turn is its own: it may have waited behind another
+        let reply = rt.agent.handle_phone(text, &phone.id, &|| connected() && link.book.get(&phone.id).is_some());
         rt.after_turn();
         let mut said = reply.text;
         if reply.pending.is_some() {
             said = format!("{} Approve it on your PC.", said.trim());
         }
-        AskReply { text: said, ok: !reply.halted && reply.pending.is_none() }
+        AskReply { text: said, ok: !reply.halted && reply.pending.is_none() && !kratos_actions::intent::is_consent(text) }
+    }
+
+    fn gone(&self, phone: &Device) {
+        if let Some(rt) = self.rt.upgrade() {
+            rt.agent.stop_phone(&phone.id);
+        }
     }
 
     fn cancel(&self, phone: &Device) {
@@ -586,12 +608,20 @@ impl Port {
 }
 
 impl PhonePort for Port {
+    fn may_see_screen(&self) -> bool {
+        self.0.upgrade().and_then(|l| l.rt()).is_some_and(|rt| rt.live_config().phone.allow_screen)
+    }
+
+    fn may_use_clipboard(&self) -> bool {
+        self.0.upgrade().and_then(|l| l.rt()).is_some_and(|rt| rt.live_config().phone.allow_clipboard)
+    }
+
     fn phones(&self) -> Result<Vec<PhoneRow>, String> {
         self.link()?.rows()
     }
 
     fn send(&self, id: Option<&str>, op: &str, args: Value, cancelled: &dyn Fn() -> bool) -> Result<PhoneAnswer, String> {
-        let server = self.link()?.server().ok_or("the phone link is off; turn it on in the Phone panel")?;
+        let server = self.link()?.server().ok_or("the phone link is off")?;
         let did = server.call(id, op, args, ANSWER, cancelled).map_err(|e| e.to_string())?;
         Ok(PhoneAnswer { ok: did.ok, text: did.text, data: did.data })
     }
@@ -599,8 +629,8 @@ impl PhonePort for Port {
     fn show_pairing(&self) -> String {
         let Ok(link) = self.link() else { return "KRATOS is closing.".into() };
         let said = match link.begin_pairing() {
-            Ok(()) => "Scan the code on screen with KRATOS on your phone.",
-            Err(_) => "Turn the phone link on in the Phone panel, then pair.",
+            Ok(()) => "Pairing is open for five minutes.",
+            Err(_) => "The phone link is off, so I cannot pair yet.",
         };
         link.publish(true);
         said.into()
@@ -608,5 +638,162 @@ impl PhonePort for Port {
 
     fn unpair(&self, id: &str) -> Result<bool, String> {
         self.link()?.remove(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::testkit::{config, runtime_with, RecordingHooks};
+    use kratos_phone::client::Client;
+    use kratos_phone::{PcMessage, PhoneMessage};
+
+    /// A running link on a free loopback port and one paired phone.
+    fn linked(dir: &std::path::Path) -> (Arc<KratosRuntime>, Arc<RecordingHooks>, Client, String) {
+        let mut cfg = config(dir);
+        cfg.phone.enabled = true;
+        cfg.phone.port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let port = cfg.phone.port;
+        let (rt, hooks, _events) = runtime_with(cfg, dir);
+        rt.phone.activate();
+        rt.phone.begin_pairing().unwrap();
+        let link = rt.phone.view().pairing.expect("a code").link.expose().to_string();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let (id, key) = Client::pair(addr, &link, "Pixel 9").unwrap();
+        let phone = Client::hello(addr, &id, &key, &["battery"]).unwrap();
+        (rt, hooks, phone, id)
+    }
+
+    fn answer(phone: &mut Client) -> PcMessage {
+        phone.recv_until(|m| !matches!(m, PcMessage::State(_) | PcMessage::Event { .. })).unwrap()
+    }
+
+    fn ask(phone: &mut Client, id: u64, text: &str) -> (String, bool) {
+        phone.send(&PhoneMessage::Ask { id, text: text.into() }).unwrap();
+        match answer(phone) {
+            PcMessage::Reply { text, ok, .. } => (text, ok),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn off_by_default_nothing_listens() {
+        assert_eq!(kratos_phone::PHONE_OPS, kratos_core::phone::OPS);
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _) = runtime_with(config(dir.path()), dir.path());
+        rt.phone.activate();
+        assert!(!rt.phone.view().listening);
+        assert!(rt.phone.begin_pairing().is_err());
+    }
+
+    #[test]
+    fn over_the_wire_a_phone_can_never_confirm_resume_or_change_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, hooks, mut phone, _) = linked(dir.path());
+        let toml = || std::fs::read(dir.path().join("kratos.toml")).ok();
+        let before = toml();
+        rt.gate.set_autopilot(true);
+        let (said, ok) = ask(&mut phone, 1, "run command echo hello");
+        assert!(!ok && said.contains("Approve it on your PC"), "{said}");
+        let card = rt.gate.pending_view().expect("held for the PC even with Autopilot on").id;
+        rt.gate.set_autopilot(false);
+        let words = ["yes", "confirm", "haan", "do it", "resume", "release hard stop", "turn on autopilot", "turn on full access"];
+        for (n, text) in words.iter().enumerate() {
+            assert_eq!(ask(&mut phone, 2 + n as u64, text), (APPROVE.to_string(), false), "{text}");
+        }
+        assert_eq!(rt.gate.pending_view().map(|p| p.id), Some(card));
+        assert!(!rt.gate.autopilot());
+        assert!(!hooks.calls().iter().any(|c| c.contains("echo hello")), "{:?}", hooks.calls());
+        phone.send(&PhoneMessage::HardStop).unwrap();
+        phone.recv_until(|m| matches!(m, PcMessage::State(s) if s.halted)).unwrap();
+        for (n, text) in ["resume", "release hard stop", "yes"].iter().enumerate() {
+            ask(&mut phone, 20 + n as u64, text);
+        }
+        assert_eq!(rt.gate.mode(), SafetyMode::Stopped);
+        assert_eq!(toml(), before, "no setting was written");
+        rt.shutdown();
+    }
+
+    /// A vault that answers every call with one error.
+    struct Vault(fn() -> KratosError);
+
+    impl PlatformHooks for Vault {
+        fn system_control(&self, _: &str, _: &Value) -> kratos_core::Result<Value> {
+            Err(self.0())
+        }
+    }
+
+    #[test]
+    fn an_empty_vault_means_no_phones_and_a_broken_one_is_an_error() {
+        let empty = || KratosError::Other(format!("no DPAPI secret is stored as `{DEVICES_SECRET}`"));
+        assert_eq!(VaultStore(Arc::new(Vault(empty))).load(), Ok(Vec::new()));
+        let broken = || KratosError::Backend("cannot read the file".into());
+        assert!(VaultStore(Arc::new(Vault(broken))).load().is_err());
+    }
+
+    #[test]
+    fn the_switch_starts_and_stops_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.phone.port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        std::fs::write(dir.path().join("kratos.toml"), toml::to_string(&cfg).unwrap()).unwrap();
+        let port = cfg.phone.port;
+        let (rt, _, _) = runtime_with(cfg, dir.path());
+        rt.phone.activate();
+        let reach = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        assert!(!reach());
+        rt.phone.command(PhoneCommand::Enable(true));
+        assert!(rt.phone.view().listening && reach());
+        rt.phone.command(PhoneCommand::Enable(false));
+        assert!(!rt.phone.view().listening && !reach());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn switching_the_link_off_frees_the_port_while_a_call_still_holds_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _phone, _) = linked(dir.path());
+        let held = rt.phone.server().expect("running");
+        let addr = SocketAddr::from(([127, 0, 0, 1], held.addr().port()));
+        rt.phone.shutdown();
+        assert!(std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+        drop(held);
+    }
+
+    #[test]
+    fn screen_and_clipboard_are_closed_until_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, hooks, mut phone, _) = linked(dir.path());
+        for (message, code) in [(PhoneMessage::Screen { id: 1 }, "screen_off"), (PhoneMessage::ClipGet { id: 2 }, "clipboard_off")] {
+            phone.send(&message).unwrap();
+            assert!(matches!(answer(&mut phone), PcMessage::Error { code: c, .. } if c == code), "{code}");
+        }
+        assert!(!hooks.calls().iter().any(|c| c == "sys:capture_screen" || c == "sys:clipboard"), "{:?}", hooks.calls());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn the_capability_reaches_the_phone_and_removing_it_ends_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, mut phone, id) = linked(dir.path());
+        let answering = std::thread::spawn(move || {
+            let PcMessage::Do { id, op, .. } = answer(&mut phone) else { panic!("no do") };
+            assert_eq!(op, "battery");
+            let did = PhoneMessage::Did { id, ok: true, text: "73%".into(), data: json!({ "level": 73 }) };
+            phone.send(&did).unwrap();
+            assert_eq!(answer(&mut phone), PcMessage::Unpaired);
+        });
+        // the hi may still be on its way
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !rt.phone.view().phones.iter().any(|p| p.online) {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = rt.engine.invoke("phone_link", &json!({ "op": "battery" }));
+        assert!(out.ok && out.summary.contains("73"), "{}", out.summary);
+        assert!(rt.phone.remove(&id).unwrap());
+        answering.join().unwrap();
+        assert!(rt.phone.view().phones.is_empty());
+        rt.shutdown();
     }
 }

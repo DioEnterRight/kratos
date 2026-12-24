@@ -23,6 +23,7 @@ mod desktop;
 mod draw;
 mod knowledge;
 mod phone;
+mod phone_gate;
 mod pointer;
 mod security;
 mod settings;
@@ -50,6 +51,7 @@ pub use autonomy::ChronosState;
 pub use connectors::{connector_host, CREDENTIAL_NAMES};
 pub(crate) use desktop::run_action_for;
 pub use phone::{PhoneAnswer, PhonePort};
+pub(crate) use phone_gate::APPROVE_ON_PC;
 pub use security::SentryHandle;
 pub use settings::{colour_hex, colour_names, SettingsPort, SETTABLE};
 
@@ -122,6 +124,8 @@ pub struct CapabilityEngine {
     pub(crate) effects: crate::effect::EffectState,
     /// Routines, proactive alerts, sentinels and KRATOS do-not-disturb.
     pub proactive: crate::routines::ProactiveHub,
+    /// Natural pause, sounds, estimates, habits and friends.
+    pub sense: crate::sense::Sense,
     /// The app's SETTINGS save path for the `kratos_settings` tool.
     pub(crate) settings_port: RwLock<Option<Arc<dyn settings::SettingsPort>>>,
     /// The app's paired-phone link for `phone_link`.
@@ -132,6 +136,8 @@ pub struct CapabilityEngine {
     pub plans: crate::plans::PlanHub,
     /// Screen drawing: `[hud] auto_draw` and the last automatic mark.
     pub(crate) draw: draw::DrawState,
+    /// Until when a shutdown or restart that KRATOS started can still be called off.
+    pub(crate) power_due: Mutex<Option<Instant>>,
 }
 
 /// Typed access to a JSON argument object.
@@ -296,6 +302,16 @@ impl<T: Copy + 'static> Drop for Restore<T> {
     }
 }
 
+/// Only asking what a call would do: nothing runs.
+pub(crate) fn probing() -> bool {
+    PROBE.with(Cell::get)
+}
+
+/// How many capability calls this thread is inside of.
+pub(crate) fn depth() -> u32 {
+    DEPTH.with(Cell::get)
+}
+
 /// Run `f` in probe mode: capabilities that would file a confirmation return
 /// a `needs_confirmation` outcome describing it instead of filing it. Used to
 /// pause macros at a destructive step with one macro-level confirmation.
@@ -336,12 +352,14 @@ impl CapabilityEngine {
         let proactive = crate::routines::ProactiveHub::new(&ctx.config, ctx.config.resolved_memory_db(&ctx.config_path));
         let plans = crate::plans::PlanHub::new(ctx.config.resolved_memory_db(&ctx.config_path));
         let draw = draw::DrawState::new(&ctx.config.hud);
+        let sense = crate::sense::Sense::new(ctx.config.sense.clone());
         Self {
             mind,
             plans,
             ctx,
             connectors,
             proactive,
+            sense,
             telemetry: Mutex::new(Telemetry::new()),
             timers: Mutex::new(Vec::new()),
             next_timer: AtomicU64::new(1),
@@ -356,6 +374,7 @@ impl CapabilityEngine {
             data_dir,
             paths,
             guard: crate::guard::ActionGuard::new(),
+            power_due: Mutex::new(None),
             uia: uia::UiaState::default(),
             effects: crate::effect::EffectState::default(),
             settings_port: RwLock::new(None),
@@ -425,7 +444,9 @@ impl CapabilityEngine {
     /// unless this call already carries one. Honours
     /// `[safety].confirm_destructive`.
     pub(crate) fn confirm(&self, confirmed: bool, id: &str, args: &Value, summary: String, reason: String) -> Option<CapabilityOutcome> {
-        if confirmed || !self.confirm_destructive() || self.autopilot_approves(id, args, &summary, &reason) {
+        // "stop asking before reversible actions" is for the person at this PC, never for a phone
+        let relaxed = !self.confirm_destructive() && kratos_core::autopilot::current() != kratos_core::autopilot::Origin::Phone;
+        if confirmed || relaxed || self.autopilot_approves(id, args, &summary, &reason) {
             return None;
         }
         Some(self.file_confirmation(id, args, summary, reason))
@@ -489,6 +510,11 @@ impl CapabilityEngine {
         // Head *and* tail survive (a padded payload cannot hide past a cut),
         // and bidi / zero-width tricks are stripped before the card renders.
         let summary = kratos_core::safety::display_for_confirmation(&summary, 600);
+        let reason = if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
+            format!("Asked from your phone. {reason}")
+        } else {
+            reason
+        };
         if PROBE.with(Cell::get) {
             return CapabilityOutcome {
                 ok: false,
@@ -506,18 +532,35 @@ impl CapabilityEngine {
 
     /// Invoke a capability. Destructive operations return a pending confirmation.
     pub fn invoke(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.invoke_inner(id, args, false)
+        self.sense.around(self, id, args, false, || self.invoke_inner(id, args, false))
     }
 
     /// Invoke after the local, hardware-gated confirmation.
     pub fn invoke_confirmed(&self, id: &str, args: &Value) -> CapabilityOutcome {
-        self.invoke_inner(id, args, true)
+        self.sense.around(self, id, args, true, || self.invoke_inner(id, args, true))
+    }
+
+    /// Turns true when the owner says stop (soft or hard) after this call.
+    pub fn stop_signal(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let (gate, stops) = (self.ctx.gate.clone(), self.guard.stop_counter());
+        let begun = stops.load(std::sync::atomic::Ordering::SeqCst);
+        move || stops.load(std::sync::atomic::Ordering::SeqCst) != begun || gate.mode() == kratos_core::SafetyMode::Stopped
     }
 
     fn invoke_inner(&self, id: &str, args: &Value, confirmed: bool) -> CapabilityOutcome {
         let args = normalize_args(args);
-        if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped {
+        // Calling off a shutdown is never an action to hold back: it works under a hard stop too.
+        if self.ctx.gate.mode() == kratos_core::SafetyMode::Stopped && !desktop::cancels_power(id, &args) {
             return CapabilityOutcome::error("Hard stop is latched. Resume from the HUD before I act again.");
+        }
+        // every call a phone's task makes, however it was phrased or whichever tool made it
+        if kratos_core::autopilot::current() == kratos_core::autopilot::Origin::Phone {
+            let port = self.phone_port.read().ok().and_then(|p| p.clone());
+            let (screen, clipboard) = port.map_or((false, false), |p| (p.may_see_screen(), p.may_use_clipboard()));
+            if let Some(why) = phone_gate::refusal(id, &args, screen, clipboard) {
+                self.ctx.bus.feed(FeedKind::Safety, "Refused for a phone", why, Some(false), None);
+                return CapabilityOutcome::error(why);
+            }
         }
         if id.trim() == kratos_core::autopilot::SETTINGS_TOOL {
             return self.kratos_settings(&args, confirmed);
@@ -555,6 +598,8 @@ impl CapabilityEngine {
         });
         kratos_core::latency::mark(kratos_core::latency::Stage::ActionStart);
         let started = std::time::Instant::now();
+        // "Stop" also ends a command, build or copy that is already running
+        let _stop = (!desktop::cancels_power(id, &args)).then(|| crate::host::stop_scope(self.stop_signal()));
         let mut out = match self.dispatch(cap.id, &args, confirmed) {
             Ok(outcome) => outcome,
             Err(KratosError::NotConfigured(msg)) => CapabilityOutcome {

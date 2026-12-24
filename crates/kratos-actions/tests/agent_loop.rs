@@ -7,6 +7,7 @@ use common::{MockServer, Reply};
 use kratos_actions::brain::{Brain, BrainReply, ChatMessage, FallbackBrain, GeminiRest, OpenAiCompatible, Role, ToolCall, ToolSpec};
 use kratos_actions::{Agent, Source};
 use kratos_core::config::BrainConfig;
+use kratos_core::task::TaskStatus;
 use kratos_core::{KratosConfig, Result, SafetyGate, SafetyMode};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -313,4 +314,43 @@ fn a_stuck_run_is_told_to_reroute_and_then_ends_with_an_honest_sentence() {
     assert!(seen.len() < 10, "a repeating model is cut off early: {}", seen.len());
     assert_eq!(agent.engine.timers().len(), 1);
     assert!(reply.text.starts_with("I could not finish that"), "{}", reply.text);
+}
+
+#[test]
+fn an_unfinished_typed_task_survives_and_carry_on_picks_it_up() {
+    let brain = Arc::new(Worker { rounds: Mutex::new(0), stop_after: u32::MAX });
+    let (_d, agent) = agent_over(brain, Arc::new(SafetyGate::default()), |cfg| cfg.brain.max_tool_rounds = 2);
+    agent.handle("start as many timers as you like", Source::Hud);
+    let stored = kratos_actions::taskstore::load(&agent.engine).expect("an unfinished task is kept");
+    assert_eq!((stored.status, stored.steps.len()), (TaskStatus::Stuck, 2));
+    // a restart: a new agent over the same Cerebro
+    let chatty = Arc::new(Chatty(Mutex::new(Vec::new())));
+    let second = Agent::new(agent.engine.clone(), Arc::new(FallbackBrain::new(vec![chatty.clone()])));
+    second.handle("carry on", Source::Hud);
+    let asked = chatty.0.lock().unwrap();
+    let recap = asked.iter().flatten().find(|m| m.content.contains("do not repeat what is already done")).expect("the task is sent");
+    assert!(recap.content.contains("start as many timers") && recap.content.contains("quick_timer: Timer for t1"), "{}", recap.content);
+    assert!(kratos_actions::taskstore::load(&second.engine).is_none(), "finished: cleared");
+}
+
+/// Answers with a thought summary and nothing else.
+struct Thinker(Mutex<u32>);
+
+impl Brain for Thinker {
+    fn label(&self) -> String {
+        "thinker".into()
+    }
+    fn chat(&self, _messages: &[ChatMessage], _tools: &[ToolSpec]) -> Result<BrainReply> {
+        *self.0.lock().unwrap() += 1;
+        text("**Verifying app launch status**\n\nSince my last attempt yielded a null trace, I will check.")
+    }
+}
+
+#[test]
+fn a_typed_reply_that_is_only_reasoning_is_not_shown_logged_or_called_done() {
+    let (_d, agent) = agent_over(Arc::new(Thinker(Mutex::new(0))), Arc::new(SafetyGate::default()), |_| {});
+    let reply = agent.handle("please sort out my downloads eventually", Source::Hud);
+    assert!(reply.text.starts_with("I could not get that done"), "{}", reply.text);
+    let turns = agent.engine.ctx.memory.recent_turns(4).unwrap();
+    assert!(turns.iter().all(|t| !t.content.contains("Verifying") && !t.content.contains("null trace")), "{turns:?}");
 }

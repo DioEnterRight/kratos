@@ -43,16 +43,24 @@ impl Client {
     /// Connect in mode `device` and say hi, both in one packet as a real
     /// phone may.
     pub fn hello(addr: SocketAddr, id: &str, key: &Secret, can: &[&str]) -> Outcome<Self> {
+        Self::connect_saying(addr, "device", id, key, &[Self::hi(can)])
+    }
+
+    /// [`Self::hello`] with `more` in the same flush, not waiting for anything.
+    pub fn hello_with(addr: SocketAddr, id: &str, key: &Secret, more: PhoneMessage) -> Outcome<Self> {
+        Self::connect_saying(addr, "device", id, key, &[Self::hi(&[]), more])
+    }
+
+    fn hi(can: &[&str]) -> PhoneMessage {
         let can = can.iter().map(|s| s.to_string()).collect();
-        let hi = PhoneMessage::Hi { name: "Pixel 9".into(), platform: "android".into(), app: "test".into(), can };
-        Self::connect_saying(addr, "device", id, key, Some(&hi))
+        PhoneMessage::Hi { name: "Pixel 9".into(), platform: "android".into(), app: "test".into(), can }
     }
 
     pub fn connect(addr: SocketAddr, mode: &str, id: &str, psk: &Secret) -> Outcome<Self> {
-        Self::connect_saying(addr, mode, id, psk, None)
+        Self::connect_saying(addr, mode, id, psk, &[])
     }
 
-    fn connect_saying(addr: SocketAddr, mode: &str, id: &str, psk: &Secret, first: Option<&PhoneMessage>) -> Outcome<Self> {
+    fn connect_saying(addr: SocketAddr, mode: &str, id: &str, psk: &Secret, first: &[PhoneMessage]) -> Outcome<Self> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
         let (ws, seal, open) = rt.block_on(async {
             let tcp = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
@@ -73,7 +81,7 @@ impl Client {
             let mut seal = FrameKey::new(&keys.phone_to_pc).map_err(bad)?;
             let auth = serde_json::to_string(&PhoneHandshake::Auth { mac: keys.phone_mac() }).map_err(|e| e.to_string())?;
             ws.feed(Message::Text(auth.into())).await.map_err(|_| "closed")?;
-            if let Some(first) = first {
+            for first in first {
                 let plain = serde_json::to_vec(first).map_err(|e| e.to_string())?;
                 ws.feed(Message::Binary(seal.seal(&plain).map_err(bad)?.into())).await.map_err(|_| "closed")?;
             }

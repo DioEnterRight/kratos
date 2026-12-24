@@ -19,11 +19,20 @@ struct Pc {
     wake: Condvar,
     changes: AtomicUsize,
     no_clipboard: AtomicBool,
-    removed: Mutex<Vec<String>>,
+    gone: Mutex<Vec<String>>,
+    still: Mutex<Vec<bool>>,
 }
 
 impl LinkHost for Pc {
-    fn ask(&self, phone: &Device, text: &str) -> AskReply {
+    fn ask(&self, phone: &Device, text: &str, connected: &dyn Fn() -> bool) -> AskReply {
+        if text == "am I there" {
+            let mut stopped = self.cancelled.lock().unwrap();
+            while !*stopped {
+                stopped = self.wake.wait(stopped).unwrap();
+            }
+            drop(stopped);
+            self.still.lock().unwrap().push(connected());
+        }
         if text == "long task" {
             let stopped = self.cancelled.lock().unwrap();
             drop(self.wake.wait_timeout_while(stopped, Duration::from_secs(20), |s| !*s).unwrap());
@@ -57,8 +66,8 @@ impl LinkHost for Pc {
     fn urgent(&self, text: &str) -> bool {
         text == "stop"
     }
-    fn removed(&self, phone: &Device) {
-        self.removed.lock().unwrap().push(phone.id.clone());
+    fn gone(&self, phone: &Device) {
+        self.gone.lock().unwrap().push(phone.id.clone());
     }
     fn phones_changed(&self) {
         self.changes.fetch_add(1, Ordering::SeqCst);
@@ -404,6 +413,15 @@ fn full_size_frames_work_after_authentication() {
 }
 
 #[test]
+fn a_big_message_sent_with_the_handshake_arrives() {
+    let (_, _, server) = start(Limits::default());
+    let (id, key) = paired(&server);
+    let big = PhoneMessage::ClipSet { id: 1, text: "y".repeat(100_000) };
+    let mut phone = Client::hello_with(server.addr(), &id, &key, big).unwrap();
+    assert_eq!(phone.recv_until(|m| !is_state(m)).unwrap(), PcMessage::Ok { id: 1 });
+}
+
+#[test]
 fn a_closed_clipboard_says_why() {
     let (pc, _, server) = start(Limits::default());
     pc.no_clipboard.store(true, Ordering::SeqCst);
@@ -443,6 +461,53 @@ fn removing_a_phone_tells_the_pc_to_stop_its_work() {
     let (pc, _, server) = start(Limits::default());
     let (id, _) = paired(&server);
     assert!(server.unpair(&id).unwrap());
-    wait("the PC was not told", || *pc.removed.lock().unwrap() == [id.clone()]);
+    wait("the PC was not told", || *pc.gone.lock().unwrap() == [id.clone()]);
     assert!(!server.unpair(&id).unwrap());
+}
+
+#[test]
+fn protocol_limits_hold_and_a_code_never_outlives_five_minutes() {
+    let (_, _, server) = start(Limits::default());
+    let offer = server.begin_pairing(&["127.0.0.1".into()], Duration::from_secs(3600)).unwrap();
+    assert!(offer.expires <= Instant::now() + PAIRING_TTL);
+    let (id, key) = paired(&server);
+    assert_eq!(Client::connect(server.addr(), "device", &"d".repeat(65), &key).err().unwrap(), "unknown");
+    let mut phone = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    phone.send(&PhoneMessage::Ask { id: 1, text: "a".repeat(4001) }).unwrap();
+    assert!(matches!(phone.recv_until(|m| !is_state(m)).unwrap(), PcMessage::Error { code, .. } if code == "too_large"));
+}
+
+#[test]
+fn leaving_is_reported_but_reconnecting_is_not() {
+    let (pc, _, server) = start(Limits::default());
+    let (id, key) = paired(&server);
+    let mut first = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    first.recv_until(is_state).unwrap();
+    first.send(&PhoneMessage::Ask { id: 1, text: "am I there".into() }).unwrap();
+    let mut second = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    second.recv_until(is_state).unwrap();
+    assert!(pc.gone.lock().unwrap().is_empty(), "a reconnect is not leaving");
+    drop((first, second));
+    wait("leaving was not reported", || *pc.gone.lock().unwrap() == [id.clone()]);
+    // the request that was still waiting learns it must not start
+    *pc.cancelled.lock().unwrap() = true;
+    pc.wake.notify_all();
+    wait("the request never woke", || *pc.still.lock().unwrap() == [false]);
+}
+
+#[test]
+fn closing_the_link_reports_every_phone_and_a_second_hi_is_ignored() {
+    let (pc, _, server) = start(Limits::default());
+    let (id, key) = paired(&server);
+    let mut phone = Client::hello(server.addr(), &id, &key, &[]).unwrap();
+    phone.recv_until(is_state).unwrap();
+    wait("hi", || pc.changes.load(Ordering::SeqCst) >= 2);
+    let before = pc.changes.load(Ordering::SeqCst);
+    let again = PhoneMessage::Hi { name: "New name".into(), platform: "android".into(), app: "test".into(), can: Vec::new() };
+    phone.send(&again).unwrap();
+    phone.send(&PhoneMessage::Ping).unwrap();
+    assert_eq!(phone.recv_until(|m| !is_state(m)).unwrap(), PcMessage::Pong);
+    assert_eq!(pc.changes.load(Ordering::SeqCst), before);
+    server.stop();
+    wait("the PC was not told", || *pc.gone.lock().unwrap() == [id.clone()]);
 }

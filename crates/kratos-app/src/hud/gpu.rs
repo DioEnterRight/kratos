@@ -21,6 +21,9 @@ use super::orb::{OrbExtras, OrbInput, OrbRenderer};
 use super::text::TextRenderer;
 use anyhow::{anyhow, Context};
 use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub const UI_WGSL: &str = include_str!("shaders/ui.wgsl");
 
@@ -75,6 +78,9 @@ pub struct FrameData {
     pub fx: FxParams,
     pub heart: Heart,
     pub layers: [Layer; LAYERS],
+    /// Tasks in orbit around the core (empty: nothing extra is drawn).
+    #[allow(dead_code)] // contract: the wings layer fills these in
+    pub tasks: crate::hud::frame::OrbitTasks,
 }
 
 impl FrameData {
@@ -84,6 +90,7 @@ impl FrameData {
             fx: FxParams::default(),
             heart: Heart { center: [0.0; 2], radius: 0.0, color: [1.0; 3], input: OrbInput::default() },
             layers: std::array::from_fn(|_| Layer::default()),
+            tasks: Default::default(),
         }
     }
 }
@@ -103,6 +110,88 @@ pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
 }
 
+/// Devices lost since the process started (driver reset, TDR, adapter
+/// removal). Renderers built before the latest loss cannot draw again.
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+pub fn lost_devices() -> u64 {
+    LOST.load(Ordering::Relaxed)
+}
+
+/// Counts a loss of `device`, and logs its errors instead of letting the
+/// default handler panic: calls on a lost device report errors every frame.
+fn watch(device: &wgpu::Device) {
+    device.set_device_lost_callback(|reason, message| {
+        // `Destroyed` is our own shutdown
+        if reason != wgpu::DeviceLostReason::Destroyed {
+            tracing::warn!(?reason, "GPU device lost: {message}");
+            LOST.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let reported = AtomicBool::new(false);
+    device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+        // tests keep failing loudly on a validation error
+        if cfg!(test) {
+            panic!("GPU error: {error}");
+        }
+        if !reported.swap(true, Ordering::Relaxed) {
+            tracing::error!("GPU error: {error}");
+        }
+    }));
+}
+
+/// Decides when to rebuild the renderers after a lost device: at once, then
+/// backing off while rebuilding fails (the driver may still be restarting).
+#[derive(Debug)]
+pub struct Recovery<W = Arc<winit::window::Window>> {
+    /// The window being rebuilt and whether it composes alpha; held across
+    /// failed attempts, when no renderer owns it.
+    window: Option<(W, bool)>,
+    seen: u64,
+    pending: bool,
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+impl<W> Default for Recovery<W> {
+    fn default() -> Self {
+        Self { window: None, seen: 0, pending: false, failures: 0, not_before: None }
+    }
+}
+
+impl<W: Clone> Recovery<W> {
+    /// The window to rebuild on: the one `open` now, else the one held from a
+    /// failed attempt. It is never closed, shown, moved or focused, so it
+    /// stays as hidden, minimized, placed and stacked as it was.
+    pub fn window(&mut self, open: Option<(W, bool)>) -> Option<(W, bool)> {
+        if open.is_some() {
+            self.window = open;
+        }
+        self.window.clone()
+    }
+
+    /// Call every tick with [`lost_devices`]; `true` means rebuild now, then
+    /// report with [`Recovery::done`].
+    pub fn due(&mut self, lost: u64, now: Instant) -> bool {
+        if lost != self.seen {
+            self.seen = lost;
+            self.pending = true;
+        }
+        self.pending && self.not_before.is_none_or(|at| now >= at)
+    }
+
+    pub fn done(&mut self, rebuilt: bool, now: Instant) {
+        self.pending = !rebuilt;
+        if rebuilt {
+            self.window = None;
+        }
+        self.failures = if rebuilt { 0 } else { self.failures.saturating_add(1) };
+        // at least a second apart, so a device that dies at once cannot spin
+        let wait = Duration::from_millis(1000u64 << self.failures.min(5)).min(Duration::from_secs(30));
+        self.not_before = Some(now + wait);
+    }
+}
+
 pub fn request_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, wgpu::Queue)> {
     let descriptor = wgpu::DeviceDescriptor {
         label: Some("kratos-hud"),
@@ -110,7 +199,9 @@ pub fn request_device(adapter: &wgpu::Adapter) -> anyhow::Result<(wgpu::Device, 
         memory_hints: wgpu::MemoryHints::MemoryUsage,
         ..Default::default()
     };
-    pollster::block_on(adapter.request_device(&descriptor)).context("cannot open the GPU device")
+    let opened = pollster::block_on(adapter.request_device(&descriptor)).context("cannot open the GPU device")?;
+    watch(&opened.0);
+    Ok(opened)
 }
 
 /// "NVIDIA GeForce RTX 4070 · Dx12"
@@ -279,7 +370,7 @@ impl Renderer {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kratos-hud-ui"),
-            source: wgpu::ShaderSource::Wgsl(UI_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::hud::frame::wgsl(&["ui.wgsl"], UI_WGSL)),
         });
         let ui_wing = ui_pipeline(device, &module, &layout, WING_FORMAT);
         let ui_out = ui_pipeline(device, &module, &layout, output_format);
@@ -383,11 +474,13 @@ impl Renderer {
         text.prepare(device, queue, [w as f32, h as f32]);
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("kratos-hud-frame") });
-        self.core.render(queue, &mut encoder, &self.scene.view, &frame.core);
+        self.core.render(queue, &mut encoder, &self.scene.view, &frame.core, &frame.tasks);
         let heart = &frame.heart;
         if heart.radius > 1.0 {
             self.heart.render(queue, &mut encoder, &self.scene.view, (w, h), heart.center, heart.radius, heart.color, &heart.input);
         }
+        // the aperture closes over the heart
+        self.core.render_front(&mut encoder, &self.scene.view);
         for (i, wing) in self.wings.iter().enumerate() {
             let layer = LAYER_WING_L + i;
             let mut pass = begin(&mut encoder, "kratos-hud-wing", &wing.view, true);
@@ -442,6 +535,49 @@ fn begin<'e>(encoder: &'e mut wgpu::CommandEncoder, label: &str, view: &wgpu::Te
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rebuild_reuses_the_same_window_until_it_succeeds() {
+        let now = std::time::Instant::now();
+        let mut r = super::Recovery::<u32>::default();
+        assert_eq!(r.window(None), None, "never opened");
+        assert_eq!(r.window(Some((7, true))), Some((7, true)));
+        r.done(false, now);
+        assert_eq!(r.window(None), Some((7, true)), "kept after a failed attempt");
+        r.done(true, now);
+        assert_eq!(r.window(None), None, "released once rebuilt");
+    }
+
+    #[test]
+    fn closing_our_own_device_is_not_a_loss() {
+        let before = super::lost_devices();
+        for destroy in [false, true] {
+            let (device, queue, _) = super::headless_device().expect("adapter");
+            if destroy {
+                device.destroy();
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            drop((device, queue));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(super::lost_devices(), before);
+    }
+
+    #[test]
+    fn a_lost_device_rebuilds_at_once_and_backs_off_while_that_fails() {
+        let mut r = super::Recovery::<u32>::default();
+        let t0 = std::time::Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        assert!(!r.due(0, t0), "nothing lost");
+        assert!(r.due(1, t0), "rebuild at once");
+        r.done(false, t0);
+        assert!(!r.due(1, at(500)) && r.due(1, at(2100)), "waits, then retries");
+        r.done(false, at(2100));
+        assert!(!r.due(1, at(4000)) && r.due(1, at(6200)), "waits longer");
+        r.done(true, at(6200));
+        assert!(!r.due(1, at(60_000)), "rebuilt: nothing more to do");
+        assert!(!r.due(2, at(6300)) && r.due(2, at(7300)), "a new loss right away waits a second");
+    }
+
     use super::*;
     use naga::valid::{Capabilities, ValidationFlags, Validator};
 

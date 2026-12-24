@@ -14,6 +14,8 @@ use super::confirm::{ConfirmConfig, ConfirmVerdict, OrbConfirm};
 use super::gesture::{Gesture, GestureConfig, GestureEvent};
 use super::paint::{Painter, PanelContent};
 use super::panel::{self, CaptionGeom, MenuShape, PanelAnim, PanelItem, PanelLayout, WindowShape, PETALS};
+use super::pill::PillInfo;
+use super::pill_view;
 use super::render::OrbExtras;
 use super::stage::{OrbStage, OutputMode, PanelView, StageFrame, ORB_FRACTION};
 use super::store::{self, Corner, OrbStore};
@@ -94,6 +96,16 @@ pub struct OrbOverlay {
     _guard: InstanceGuard,
     /// The last frame's drive (geometry changes re-render with it at once).
     last_input: OrbInput,
+    /// What the live pill says and the tasks in orbit (both set by the HUD).
+    pill: PillInfo,
+    tasks: crate::hud::frame::OrbitTasks,
+    orbit: crate::hud::core::Orbit,
+    /// The pill on screen (kept while it fades out), what it was measured
+    /// from, whether it should show and its 0..1 presence.
+    pill_set: Option<pill_view::Set>,
+    pill_from: Option<(pill_view::Capsule, f32)>,
+    pill_want: bool,
+    pill_p: f32,
     /// Screen origin of the window as last placed (physical px).
     origin: [i32; 2],
     /// The window has keyboard focus.
@@ -596,6 +608,8 @@ impl OrbOverlay {
             last_debug: None,
             _guard: guard,
             last_input: OrbInput::default(),
+            pill: PillInfo::default(),
+            tasks: Default::default(),
             origin,
             focused: false,
             prev_foreground: None,
@@ -643,6 +657,11 @@ impl OrbOverlay {
             hover_amt: [0.0; PETALS],
             quit_hold: None,
             quit_fired: false,
+            orbit: crate::hud::core::Orbit::default(),
+            pill_set: None,
+            pill_from: None,
+            pill_want: false,
+            pill_p: 0.0,
             caption: None,
             caption_seen: String::new(),
             cap_geom: None,
@@ -723,6 +742,21 @@ impl OrbOverlay {
         if self.settings.system_cursor {
             self.theme_applied = crate::platform::apply_system_cursor_theme(color, self.scale as f32) || self.theme_applied;
         }
+    }
+
+    /// The live pill's content (state, current step, the control to stay away
+    /// from). Cheap to call every frame.
+    #[allow(dead_code)] // contract: called by the wings layer
+    pub fn set_pill(&mut self, pill: PillInfo) {
+        if self.pill != pill {
+            self.pill = pill;
+        }
+    }
+
+    /// The tasks drawn in orbit around the desktop orb.
+    #[allow(dead_code)] // contract: called by the wings layer
+    pub fn set_tasks(&mut self, tasks: crate::hud::frame::OrbitTasks) {
+        self.tasks = tasks;
     }
 
     /// Live caption / status for the glass panel (repainted only on change).
@@ -812,6 +846,8 @@ impl OrbOverlay {
             || self.layout.is_some()
             || self.confirm.showing()
             || self.caption.is_some()
+            || (self.pill_p - f32::from(u8::from(self.pill_want))).abs() > EPS
+            || self.orbit.settling
             || !self.queued.is_empty()
             || self.lean.iter().chain(self.trail.iter()).any(|v| v.abs() > EPS)
             || self.hover_amt.iter().any(|v| *v > EPS)
@@ -847,7 +883,12 @@ impl OrbOverlay {
         match (&self.layout, &self.cap_geom) {
             (Some(l), _) if self.stage.mode() == OutputMode::Opaque => l.opaque_region(&self.menu_shape()),
             (Some(l), _) => l.region(),
-            (None, Some(g)) => g.region(self.side),
+            (None, Some(g)) => {
+                // the pill's shadow is part of the window, except on an opaque surface
+                let opaque = self.stage.mode() == OutputMode::Opaque;
+                let margin = if opaque { 0.0 } else { pill_view::SHADOW * self.scale as f32 };
+                g.region(self.side, margin.round() as i32)
+            }
             (None, None) => WindowShape::orb(self.config.width, self.config.height),
         }
     }
@@ -1488,25 +1529,32 @@ impl OrbOverlay {
         self.quit_hold.map(|at| (at.elapsed().as_secs_f32() / panel::QUIT_HOLD_SECS).min(1.0)).unwrap_or(0.0)
     }
 
-    /// Grows the collapsed window for the caption, re-fits it when its text
-    /// changes and shrinks it back once the caption has faded out.
+    /// Composes the live pill, grows the collapsed window around it and
+    /// shrinks it back once the pill has faded out.
     fn update_caption(&mut self, now: Instant) {
-        if !self.confirm_caption
-            && self
-                .caption
-                .as_ref()
-                .is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > panel::CAPTION_SECS + panel::CAPTION_FADE_OUT)
+        if !self.confirm_caption && self.caption.as_ref().is_some_and(|(_, at)| now.duration_since(*at).as_secs_f32() > panel::CAPTION_SECS)
         {
             self.caption = None;
         }
-        let want = self.layout.is_none() && self.drag_grab.is_none() && self.snap.is_none() && self.caption.is_some();
-        if want {
-            let Some((text, _)) = &self.caption else { return };
+        let free = self.layout.is_none() && self.drag_grab.is_none() && self.snap.is_none();
+        let caption = self.caption.as_ref().map(|(text, _)| text.as_str());
+        let capsule = free.then(|| pill_view::Capsule::compose(&self.pill, caption, self.hover_target > 0.0)).flatten();
+        self.pill_want = capsule.is_some();
+        if let Some(capsule) = capsule {
+            let scale = self.scale as f32;
+            if self.pill_from.as_ref().is_none_or(|(c, s)| *c != capsule || *s != scale) {
+                self.pill_set = Some(pill_view::set(&self.painter, &capsule, scale));
+                self.pill_from = Some((capsule, scale));
+            }
+        } else if !free || self.pill_p < 0.01 {
+            self.pill_set = None;
+            self.pill_from = None;
+        }
+        if let Some(size) = self.pill_set.as_ref().map(|set| set.size) {
             let square = self.collapsed_origin();
             let half = self.side as i32 / 2;
             let work = crate::platform::work_area_at(square[0] + half, square[1] + half).unwrap_or_else(|| self.work_area_at_window());
-            let width = self.painter.caption_width(text, self.scale as f32);
-            let geom = CaptionGeom::compute(work, square, self.side, self.scale as f32, width);
+            let geom = CaptionGeom::place(work, square, self.side, self.scale as f32, size, self.pill.avoid);
             if self.cap_geom != Some(geom) {
                 self.cap_geom = Some(geom);
                 self.set_window_rect(geom.window);
@@ -1524,8 +1572,8 @@ impl OrbOverlay {
             return;
         }
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
-        let caption = match (&self.cap_geom, &self.caption) {
-            (Some(g), Some((text, _))) if self.layout.is_none() => Some((text.clone(), g.pill)),
+        let caption = match (&self.cap_geom, &self.pill_set) {
+            (Some(g), Some(set)) if self.layout.is_none() => Some((set.clone(), g.pill)),
             _ => None,
         };
         let content = PanelContent {
@@ -1564,6 +1612,9 @@ impl OrbOverlay {
         approach(&mut self.lean[0], lean_target[0], 9.0);
         approach(&mut self.lean[1], lean_target[1], 9.0);
         self.press *= (-dt * 5.5).exp();
+        self.orbit.step(&self.tasks, dt, self.last_input.reduced_motion);
+        // the pill arrives a touch faster than it leaves
+        self.pill_p = if self.pill_want { (self.pill_p + dt / 0.16).min(1.0) } else { (self.pill_p - dt / 0.22).max(0.0) };
         self.appear = (self.appear + dt / APPEAR_SECS).min(1.0);
         if self.last_move.is_none_or(|(_, at)| now.duration_since(at) > Duration::from_millis(60)) {
             self.trail = self.trail.map(|v| v * (-dt * 7.0).exp());
@@ -1660,13 +1711,8 @@ impl OrbOverlay {
             selected,
             hold,
         });
-        let caption = match (&self.cap_geom, &self.caption) {
-            (Some(g), Some((_, at))) if self.layout.is_none() => {
-                let age = at.elapsed().as_secs_f32();
-                // the "Hold: …" label stays until the confirmation is decided
-                let age = if self.confirm_caption { age.min(panel::CAPTION_SECS) } else { age };
-                Some((g.pill, panel::caption_alpha(age)))
-            }
+        let caption = match (&self.cap_geom, &self.pill_set) {
+            (Some(g), Some(_)) if self.layout.is_none() => Some((g.pill, ease_out_cubic(self.pill_p))),
             _ => None,
         };
         let mut input = self.last_input;
@@ -1684,6 +1730,7 @@ impl OrbOverlay {
             panel,
             caption,
             press: self.press,
+            satellites: super::stage::satellite_marks(&self.orbit, self.center(), orb_r, rho, self.scale as f32),
         };
         self.stage.render(&self.gpu.device, &self.gpu.queue, &view, &frame);
         Some(texture)

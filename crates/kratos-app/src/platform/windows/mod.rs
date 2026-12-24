@@ -29,6 +29,8 @@ mod ocr;
 pub mod onecore_tts;
 mod power;
 pub(crate) mod secrets;
+mod sense;
+pub use sense::{watch_clipboard, ClipboardWatch};
 mod shell;
 pub mod speech_rec;
 mod sysctl;
@@ -258,6 +260,7 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             let zone = arg.get("zone").and_then(Value::as_str);
             Ok(json!({ "summary": windows_mgmt::control(title, operation, zone)? }))
         }
+        "close_app_windows" => Ok(json!({ "asked": windows_mgmt::close_app(require_str(arg, "image")?) })),
         "monitors" => Ok(json!(windows_mgmt::monitors())),
         "tile_all" => windows_mgmt::tile_all(arg.get("layout").and_then(Value::as_str).unwrap_or("grid")),
         "act" => act(base, arg),
@@ -319,6 +322,9 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
             Ok(json!({ "muted": muted, "summary": if muted { "microphone muted" } else { "microphone live" } }))
         }
         "notification_state" => sysctl::notification_state(),
+        "input_idle" => sense::input_idle(),
+        "active_app_window" => sense::active_app_window(),
+        "place_window" => sense::place_window(arg),
         "audio_devices" => {
             let list = audio::endpoints()?;
             Ok(json!(list.iter().map(|(name, output)| json!({ "name": name, "output": output })).collect::<Vec<_>>()))
