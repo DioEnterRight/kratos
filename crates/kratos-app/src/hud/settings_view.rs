@@ -61,7 +61,8 @@ impl Measure for InkMeasure<'_, '_> {
 }
 
 pub(super) fn glass(c: &Ctx, glass: &mut GlassList) {
-    let a = alpha(c);
+    // an empty pane behind the recording sheet would only be in the way
+    let a = alpha(c) * (1.0 - c.st.settings.enroll.appear.value.clamp(0.0, 1.0));
     if a < 0.01 || c.gate > 0.01 {
         return;
     }

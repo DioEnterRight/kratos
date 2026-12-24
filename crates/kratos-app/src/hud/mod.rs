@@ -1522,10 +1522,19 @@ fn render_scaled(
     let mut build_out = BuildOutput::default();
     let look = Look { transparent: transparent_preview, encode_srgb: false, orb_srgb, frame_index: 1, dt: 1.0 / 60.0 };
     // Two passes: the first lays out text and warms the caches; the second is the frame we keep.
-    for _ in 0..2 {
+    let mut passes = 2;
+    let fonts_by = Instant::now() + Duration::from_secs(5);
+    while passes > 0 {
         text.clear();
         ui::build(state, &layout, &mut text, &mut cache, &mut frame, &clock, &look, &mut build_out);
         state.take_effects();
+        passes -= 1;
+        // a picture has no next frame: wait for the font of a script like Devanagari
+        if text.fonts_loading() && Instant::now() < fonts_by {
+            std::thread::sleep(Duration::from_millis(20));
+            cache = TextCache::default();
+            passes = 2;
+        }
     }
     renderer.render(&device, &queue, &view, &frame, &mut text);
     let mut pixels = gpu::read_rgba(&device, &queue, &texture, width, height)?;
