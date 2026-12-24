@@ -316,7 +316,8 @@ impl Drop for SentryHandle {
     }
 }
 
-/// Failed looks in a row before the owner is told that nobody is watching.
+/// Failed looks in a row before the owner is told that nobody is watching, and
+/// good ones in a row before it counts as watching again (a loose cable flaps).
 const BLIND_AFTER: u32 = 3;
 
 #[derive(Debug, PartialEq)]
@@ -336,6 +337,8 @@ struct SentryWatch {
     last_alert: Option<Instant>,
     misses: u32,
     blind_since: Option<Instant>,
+    /// Good looks since the last failed one, while blind.
+    good: u32,
 }
 
 impl SentryWatch {
@@ -347,6 +350,7 @@ impl SentryWatch {
         };
         if let Some(why) = why {
             self.misses += 1;
+            self.good = 0;
             if self.misses >= BLIND_AFTER && self.blind_since.is_none() {
                 self.blind_since = Some(now);
                 return Some(SentryNews::Blind(why));
@@ -354,8 +358,12 @@ impl SentryWatch {
             return None;
         }
         self.misses = 0;
-        if let Some(since) = self.blind_since.take() {
-            return Some(SentryNews::SeesAgain(now.duration_since(since)));
+        if let Some(since) = self.blind_since {
+            self.good += 1;
+            if self.good >= BLIND_AFTER {
+                self.blind_since = None;
+                return Some(SentryNews::SeesAgain(now.duration_since(since)));
+            }
         }
         if self.last_alert.is_some_and(|t| now.duration_since(t) < self.cooldown) {
             return None;
@@ -512,7 +520,7 @@ pub fn sentry(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabil
                 telegram,
             };
             let cooldown = Duration::from_secs(cfg.cooldown_secs.max(5));
-            let watch = SentryWatch { threshold, cooldown, last_alert: None, misses: 0, blind_since: None };
+            let watch = SentryWatch { threshold, cooldown, last_alert: None, misses: 0, blind_since: None, good: 0 };
             std::thread::Builder::new()
                 .name("kratos-sentry".into())
                 .spawn(move || post.run(watch, Duration::from_secs(2)))
@@ -860,7 +868,8 @@ mod tests {
 
     #[test]
     fn a_dead_camera_is_reported_once_and_so_is_its_return() {
-        let mut watch = SentryWatch { threshold: 0.05, cooldown: Duration::from_secs(45), last_alert: None, misses: 0, blind_since: None };
+        let mut watch =
+            SentryWatch { threshold: 0.05, cooldown: Duration::from_secs(45), last_alert: None, misses: 0, blind_since: None, good: 0 };
         let start = Instant::now();
         let at = |s: u64| start + Duration::from_secs(s);
         let dead = || Err(KratosError::Backend("camera busy".into()));
@@ -869,6 +878,10 @@ mod tests {
         assert_eq!(watch.look(&Ok(Vec::new()), at(2)), None, "no pictures is a miss too");
         assert!(matches!(watch.look(&dead(), at(3)), Some(SentryNews::Blind(why)) if why.contains("camera busy")));
         assert_eq!(watch.look(&dead(), at(5)), None, "said once");
+        assert_eq!(watch.look(&Ok(still_frames(4)), at(6)), None);
+        assert_eq!(watch.look(&dead(), at(7)), None, "a flapping camera is still blind and stays quiet");
+        assert_eq!(watch.look(&Ok(still_frames(4)), at(61)), None);
+        assert_eq!(watch.look(&Ok(still_frames(4)), at(62)), None);
         assert_eq!(watch.look(&Ok(still_frames(4)), at(63)), Some(SentryNews::SeesAgain(Duration::from_secs(60))));
         let moving = Ok(super::super::test_support::moving_frames(4));
         assert!(matches!(watch.look(&moving, at(64)), Some(SentryNews::Motion(_, 1))));

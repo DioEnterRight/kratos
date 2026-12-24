@@ -182,6 +182,9 @@ struct Reasons {
     /// Needs the hold whatever `[safety].confirm_destructive` says.
     grave: Vec<String>,
     mild: Vec<String>,
+    /// Data leaves this PC or a credential is handed over: Autopilot may not
+    /// answer for the owner here.
+    ask_in_person: bool,
 }
 
 impl Reasons {
@@ -210,6 +213,10 @@ impl Reasons {
             args[*key] = json!(place.path.to_string_lossy());
         }
         args["resolved"] = json!(true);
+        if self.ask_in_person && !confirmed {
+            let reason = self.grave.into_iter().chain(self.mild).collect::<Vec<_>>().join(" ");
+            return Some(e.file_confirmation(id, &args, summary, reason));
+        }
         let grave = !self.grave.is_empty();
         let reason = self.grave.into_iter().chain(self.mild).collect::<Vec<_>>().join(" ");
         if grave {
@@ -754,12 +761,14 @@ pub fn file_controller(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
             }
             why.grave.extend(risky_destination(&to.path));
             why.grave.extend(credential_store(&from.path));
+            why.ask_in_person = to.network || credential_store(&from.path).is_some();
             if !moving && !confirmed && !from.network && from.path.is_dir() {
                 let tree = files::scan_tree(&from.path, files::COPY_LIMITS, &stop_watch(e))?;
                 let secret: Vec<String> =
                     tree.entries().filter(|p| credential_store(p).is_some()).map(|p| p.display().to_string()).collect();
                 if !secret.is_empty() {
                     why.grave.push(format!("The folder holds files that look like credentials: {}.", first_names(&secret, 3)));
+                    why.ask_in_person = true;
                 }
             }
             if moving {
@@ -804,11 +813,14 @@ pub fn file_processor(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result
         why.network(&place);
         if key == "out" {
             why.grave.extend(risky_destination(&place.path));
+            why.ask_in_person |= place.network;
         } else {
             if confirmed || !place.network {
                 deny_kratos_secrets(e, &place.path)?;
             }
-            why.grave.extend(credential_store(&place.path));
+            let secret = credential_store(&place.path);
+            why.ask_in_person |= secret.is_some();
+            why.grave.extend(secret);
         }
         places.push((key, place));
     }
@@ -970,7 +982,16 @@ pub fn meeting(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             file_recording(e, &notes_dir, &samples, rate, stop())
         }
         "transcribe" => {
-            let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            let raw = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
+            if files::is_network(&raw) {
+                return Err(KratosError::Denied("copy the recording to this PC first".into()));
+            }
+            // The file is sent to the Whisper server: only sound goes there.
+            let path = files::real_path(&raw)?;
+            let kind = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !["wav", "mp3", "m4a", "mp4", "ogg", "oga", "opus", "flac", "webm", "aac", "wma", "mpeg", "mpga"].contains(&kind.as_str()) {
+                return Err(KratosError::Denied(format!("{} is not a sound or video file", path.display())));
+            }
             let text = transcribe(e, &path)?;
             if let Some(m) = e.meeting.lock().ok().and_then(|g| g.as_ref().map(|m| m.path.clone())) {
                 let _ = append_line(&m, &format!("\n## Transcript ({})\n\n{text}\n", path.display()));
@@ -1031,19 +1052,23 @@ fn transcribe(e: &CapabilityEngine, path: &Path) -> Result<String> {
 /// The project a code capability should look at: an explicit `path`, the
 /// working directory when it is a repository, the configured workspace when
 /// it exists, or the most recently touched repository in the project roots.
-fn project_root(a: &Args, e: &CapabilityEngine) -> PathBuf {
+/// A folder on another computer is refused: opening it would sign in there.
+fn project_root(a: &Args, e: &CapabilityEngine) -> Result<PathBuf> {
     if let Some(p) = a.path("path").or_else(|| a.path("repo")).or_else(|| a.path("project")) {
-        return p;
+        if files::is_network(&p) {
+            return Err(KratosError::Denied(format!("{} is on another computer; copy the project to this PC first", p.display())));
+        }
+        return Ok(p);
     }
     let cwd = crate::host::current_dir_or_home();
     if cwd.join(".git").exists() {
-        return cwd;
+        return Ok(cwd);
     }
     let ws = e.ctx.config.resolved_workspace(&e.ctx.config_path);
     if ws.is_dir() {
-        return ws;
+        return Ok(ws);
     }
-    recent_repos(e, 1).into_iter().next().map(|(_, p)| p).unwrap_or(ws)
+    Ok(recent_repos(e, 1).into_iter().next().map(|(_, p)| p).unwrap_or(ws))
 }
 
 const CODE_EXTS: &[&str] = &[
@@ -1096,7 +1121,7 @@ pub(crate) fn secret_kind(line: &str) -> Option<&'static str> {
 }
 
 pub fn code_helper(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
-    let root = project_root(a, e);
+    let root = project_root(a, e)?;
     if !root.is_dir() {
         return Err(KratosError::Denied(format!("{} is not a folder; pass `path` to a project", root.display())));
     }
@@ -1262,7 +1287,7 @@ fn trust_key(root: &Path) -> String {
 }
 
 pub fn dev_agent(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<CapabilityOutcome> {
-    let root = project_root(a, e);
+    let root = project_root(a, e)?;
     let (kind, cmds) = detect_project(&root)
         .ok_or_else(|| KratosError::Denied(format!("I don't recognise a project at {}; pass `path` to its folder", root.display())))?;
     let op = a.op("detect");
@@ -1539,7 +1564,7 @@ fn repo_statuses(repos: &[PathBuf]) -> Vec<Value> {
 pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
     match a.op("status").as_str() {
         "status" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let v = repo_status(&root)?;
             let dirty = v["dirty"].as_u64().unwrap_or(0);
@@ -1557,7 +1582,7 @@ pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "log" | "history" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let n = a.u64("n").or_else(|| a.u64("limit")).unwrap_or(10).clamp(1, 50).to_string();
             let out = git_run(&root, &["log", "-n", &n, "--pretty=format:%h %an %ar %s"])?;
@@ -1571,7 +1596,7 @@ pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "diff" | "changes" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let stat = git_run(&root, &["diff", "--stat", "--no-ext-diff", "--no-textconv"])?;
             outcome(
@@ -1584,7 +1609,7 @@ pub fn git_cap(e: &CapabilityEngine, a: &Args) -> Result<CapabilityOutcome> {
             )
         }
         "branches" => {
-            let root = project_root(a, e);
+            let root = project_root(a, e)?;
             require_repo(&root)?;
             let out = git_run(&root, &["branch", "--sort=-committerdate", "--format=%(refname:short)"])?;
             let list: Vec<&str> = out.lines().collect();
@@ -2671,5 +2696,39 @@ mod tests {
         assert!(m.calls_of("open_target")[0]["args"][0].as_str().unwrap().ends_with("app"));
         let gone = e.invoke("workspace_recall", &json!({"op": "remember", "path": dir.path().join("nope").to_string_lossy()}));
         assert!(!gone.ok, "{}", gone.summary);
+    }
+
+    #[test]
+    fn autopilot_never_answers_for_data_that_leaves_or_for_credentials() {
+        use kratos_core::autopilot::{self, Origin};
+        let (dir, e, _m) = mock_engine();
+        e.ctx.gate.set_autopilot(true);
+        let _local = autopilot::enter(Origin::Hud);
+        let key = dir.path().join("server.pem");
+        std::fs::write(&key, "key").unwrap();
+        let read = e.invoke("file_processor", &json!({"op": "preview", "path": key.to_string_lossy()}));
+        assert!(read.needs_confirmation, "{}", read.summary);
+        let copy = e.invoke(
+            "file_controller",
+            &json!({"op": "copy", "from": key.to_string_lossy(), "to": dir.path().join("a.txt").to_string_lossy()}),
+        );
+        assert!(copy.needs_confirmation, "{}", copy.summary);
+        // an ordinary move goes ahead: that is what Autopilot is for
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "x").unwrap();
+        let moved = e.invoke(
+            "file_controller",
+            &json!({"op": "move", "from": note.to_string_lossy(), "to": dir.path().join("b.txt").to_string_lossy()}),
+        );
+        assert!(moved.ok, "{}", moved.summary);
+    }
+
+    #[test]
+    fn only_sound_goes_to_the_transcription_server() {
+        let (dir, e, _m) = mock_engine();
+        let env = dir.path().join("notes.txt");
+        std::fs::write(&env, "x").unwrap();
+        let out = e.invoke("meeting_scribe", &json!({"op": "transcribe", "path": env.to_string_lossy()}));
+        assert!(!out.ok && out.summary.contains("not a sound"), "{}", out.summary);
     }
 }
