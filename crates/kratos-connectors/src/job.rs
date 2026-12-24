@@ -107,10 +107,15 @@ impl RunJob {
     /// Put `child` (and so everything it starts from now on) into the job.
     pub fn adopt(&self, child: &std::process::Child) -> bool {
         use std::os::windows::io::AsRawHandle;
-        // SAFETY: `handle` is our live job handle; the child's process handle stays valid while `child` is borrowed.
-        let ok = unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle() as HANDLE) } != 0;
+        self.adopt_handle(child.as_raw_handle() as HANDLE)
+    }
+
+    /// [`RunJob::adopt`] for a process handle; it must be live during the call.
+    pub(crate) fn adopt_handle(&self, process: HANDLE) -> bool {
+        // SAFETY: `handle` is our live job handle; a stale process handle only makes the call fail.
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process) } != 0;
         if !ok {
-            tracing::warn!("could not add pid {} to its run job", child.id());
+            tracing::warn!("could not add a process to its run job: {}", std::io::Error::last_os_error());
         }
         ok
     }

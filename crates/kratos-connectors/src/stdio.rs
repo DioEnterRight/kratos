@@ -9,7 +9,7 @@ use crate::{CResult, ConnError};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ impl StdioTransport {
         let path_var = std::env::var("PATH").unwrap_or_default();
         let program = resolve_command(command, &path_var, exts, |p| p.is_file())
             .ok_or_else(|| ConnError::NotConfigured(format!("`{command}` was not found on PATH; install it or use a full path")))?;
-        let mut cmd = Command::new(&program);
+        let mut cmd = crate::rights::command(&program);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, v) in env {
             cmd.env(k, v);

@@ -735,12 +735,23 @@ pub fn exclude_window_from_capture(hwnd: isize) -> bool {
     }
 }
 
+/// Be the helper an elevated KRATOS opens things with. `None` = a normal start.
+pub fn open_if_asked() -> Option<i32> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::shell::open_if_asked()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
 /// Register or remove the per-user sign-in entry (`kratos run --minimized`).
 pub fn set_startup(enabled: bool) -> Result<String> {
     #[cfg(target_os = "windows")]
     {
-        let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "kratos.exe".into());
-        windows::set_startup(&exe, enabled)
+        windows::set_startup(&crate::fullaccess::home_exe().display().to_string(), enabled)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -808,6 +819,27 @@ pub fn global_stop_active() -> bool {
     #[cfg(not(target_os = "windows"))]
     {
         false
+    }
+}
+
+/// Whether the hard stop is shared between the KRATOS processes of this
+/// session: one line for `kratos doctor`.
+pub fn stop_check() -> kratos_core::HealthCheck {
+    #[cfg(all(not(test), target_os = "windows"))]
+    let shared = windows::stop_is_shared().map_err(|e| e.to_string());
+    #[cfg(any(test, not(target_os = "windows")))]
+    let shared = Ok(());
+    describe_stop(shared)
+}
+
+fn describe_stop(shared: std::result::Result<(), String>) -> kratos_core::HealthCheck {
+    match shared {
+        Ok(()) => kratos_core::HealthCheck::ok("stop_link", "Hard stop", "reaches every KRATOS process"),
+        Err(e) => kratos_core::HealthCheck::warn(
+            "stop_link",
+            "Hard stop",
+            format!("does not reach the other KRATOS processes ({e}). Quit every KRATOS and start it again."),
+        ),
     }
 }
 
@@ -1192,6 +1224,14 @@ mod tests {
         let info = hooks.system_control("host_info", &Value::Null).unwrap();
         assert_eq!(info["os"], std::env::consts::OS);
         assert!(!hooks.platform_checks().is_empty());
+    }
+
+    #[test]
+    fn a_stop_that_is_not_shared_shows_in_the_doctor() {
+        assert!(matches!(stop_check().level, kratos_core::HealthLevel::Ok));
+        let check = describe_stop(Err("access denied".into()));
+        assert!(matches!(check.level, kratos_core::HealthLevel::Warn));
+        assert!(check.detail.contains("access denied") && check.detail.contains("start it again"), "{}", check.detail);
     }
 
     #[test]

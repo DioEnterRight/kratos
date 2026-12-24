@@ -294,7 +294,7 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
             if let Some(why) = crate::files::protected_path_reason(&path) {
                 return Err(KratosError::Denied(format!("I won't remove that: {why}")));
             }
-            crate::files::move_to_trash(&path, &e.subdir("trash")?)?
+            super::file_work(|| crate::files::move_to_trash(&path, &e.subdir("trash")?))?
         }
         Action::FileMove { from, to } => {
             let (from, to) = (crate::host::expand_user_path(from), crate::host::expand_user_path(to));
@@ -303,10 +303,12 @@ pub(crate) fn run_action_for(e: &CapabilityEngine, action: Action, confirmed: bo
                     return Err(KratosError::Denied(format!("I won't move that: {why}")));
                 }
             }
-            if let Some(parent) = to.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            crate::files::move_path(&from, &to)?;
+            super::file_work(|| {
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                crate::files::move_path(&from, &to)
+            })?;
             format!("moved {} to {}", from.display(), to.display())
         }
         Action::Capability { id, args, .. } => {

@@ -119,8 +119,79 @@ fn resolve(target: &str) -> String {
     app_paths(&expanded).or_else(|| search_path(&expanded)).map(|p| p.display().to_string()).unwrap_or(expanded)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Launch {
     pid: Option<u32>,
+}
+
+/// `kratos.exe --open-with-normal-rights <file> <parameters> <folder or "">`: an elevated KRATOS
+/// has this helper open things, so what the user asks for starts with the user's own rights.
+const OPEN_FLAG: &str = "--open-with-normal-rights";
+/// Marks a helper exit code as "opened"; the other bits are the process id, 0 = none. Windows
+/// error codes and process ids stay far below it, crash codes above.
+const OPENED: u32 = 0x4000_0000;
+
+fn exit_code_of(outcome: std::result::Result<Launch, u32>) -> u32 {
+    match outcome {
+        Ok(launch) => OPENED | launch.pid.unwrap_or(0),
+        Err(code) => code.clamp(1, OPENED - 1),
+    }
+}
+
+fn outcome_of(exit_code: u32) -> std::result::Result<Launch, u32> {
+    match exit_code & !(OPENED - 1) {
+        OPENED => Ok(Launch { pid: Some(exit_code & (OPENED - 1)).filter(|p| *p != 0) }),
+        _ => Err(exit_code),
+    }
+}
+
+/// Second thing `main` does: be the [`OPEN_FLAG`] helper. `None` = a normal start.
+pub fn open_if_asked() -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    if args.next()? != OPEN_FLAG {
+        return None;
+    }
+    let mut next = || args.next().unwrap_or_default();
+    let (file, params, dir) = (next(), next(), next());
+    let dir = (!dir.is_empty()).then_some(dir);
+    Some(exit_code_of(launch(file, params, dir).unwrap_or(Err(1))) as i32)
+}
+
+/// Have the helper open `file`; the shell's rights first, our own without the administrator part otherwise.
+fn launch_with_normal_rights(file: &str, params: &str, dir: Option<&str>) -> Result<std::result::Result<Launch, u32>> {
+    use kratos_connectors::rights;
+    let exe = std::env::current_exe().map_err(|e| KratosError::Backend(format!("cannot find kratos.exe: {e}")))?;
+    let args = [OPEN_FLAG, file, params, dir.unwrap_or("")].map(str::to_string);
+    let line = format!("\"{}\" {}", exe.display(), shellargs::join_args(&args));
+    let code = match rights::run_as_desktop(&line) {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::warn!("opening without the desktop shell: {e}");
+            let status = rights::command(&exe).args(&args).status();
+            status.ok().and_then(|s| s.code()).ok_or_else(|| KratosError::Backend("could not start the launch helper".into()))? as u32
+        }
+    };
+    Ok(outcome_of(code))
+}
+
+/// [`execute`] on a short-lived thread with the STA apartment ShellExecuteEx needs.
+fn launch(file: String, params: String, dir: Option<String>) -> Result<std::result::Result<Launch, u32>> {
+    std::thread::Builder::new()
+        .name("kratos-shell".into())
+        .spawn(move || {
+            // SAFETY: STA apartment for this short-lived thread only, as
+            // ShellExecuteEx requires; balanced below when it succeeded.
+            let hr = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+            let result = execute(&file, &params, dir.as_deref());
+            if hr >= 0 {
+                // SAFETY: matches the successful CoInitializeEx above.
+                unsafe { CoUninitialize() };
+            }
+            result
+        })
+        .map_err(|e| KratosError::Backend(format!("cannot start the launcher thread: {e}")))?
+        .join()
+        .map_err(|_| KratosError::Backend("the launcher thread panicked".into()))
 }
 
 fn execute(file: &str, params: &str, dir: Option<&str>) -> std::result::Result<Launch, u32> {
@@ -170,23 +241,11 @@ pub fn shell_open(target: &str, args: &[String]) -> Result<String> {
             None
         }
     };
-    let (file_c, params_c) = (file.clone(), params.clone());
-    let outcome = std::thread::Builder::new()
-        .name("kratos-shell".into())
-        .spawn(move || {
-            // SAFETY: STA apartment for this short-lived thread only, as
-            // ShellExecuteEx requires; balanced below when it succeeded.
-            let hr = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
-            let result = execute(&file_c, &params_c, dir.as_deref());
-            if hr >= 0 {
-                // SAFETY: matches the successful CoInitializeEx above.
-                unsafe { CoUninitialize() };
-            }
-            result
-        })
-        .map_err(|e| KratosError::Backend(format!("cannot start the launcher thread: {e}")))?
-        .join()
-        .map_err(|_| KratosError::Backend("the launcher thread panicked".into()))?;
+    let outcome = if kratos_connectors::rights::lowering() {
+        launch_with_normal_rights(&file, &params, dir.as_deref())?
+    } else {
+        launch(file, params, dir)?
+    };
     match outcome {
         Ok(Launch { pid: Some(pid) }) => Ok(format!("Launched {target} (pid {pid})")),
         Ok(Launch { pid: None }) => Ok(format!("Opened {target}")),
@@ -194,5 +253,19 @@ pub fn shell_open(target: &str, args: &[String]) -> Result<String> {
             2 | 3 | 1155 | 1223 => KratosError::Denied(shellargs::shell_error_message(code, target)),
             _ => KratosError::Backend(shellargs::shell_error_message(code, target)),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_exit_code_carries_the_outcome() {
+        for outcome in [Ok(Launch { pid: Some(4321) }), Ok(Launch { pid: None }), Err(2), Err(1223)] {
+            assert_eq!(outcome_of(exit_code_of(outcome)), outcome);
+        }
+        assert_eq!(outcome_of(0), Err(0), "a helper that never got there did not open anything");
+        assert_eq!(outcome_of(0xC000_0005), Err(0xC000_0005), "a crash is not a launch");
     }
 }

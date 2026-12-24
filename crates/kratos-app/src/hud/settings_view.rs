@@ -17,6 +17,9 @@ use kratos_core::persona::STYLES;
 use kratos_core::settings::{KEY_SLOTS, ORB_SWATCHES};
 use std::f32::consts::PI;
 
+/// What the full-access switch does and what it cannot rule out.
+const FULL_ACCESS_NOTE: &str = "Runs as admin from a protected copy · one Windows prompt, again after an update · payment and delete asks stay. A program already running under your account could still steer KRATOS: use it only on a PC you trust.";
+
 /// Where the sheet sits (physical px) for the layout.
 pub(super) fn sheet_rect(c: &Ctx) -> Rect {
     let l = c.l;
@@ -91,6 +94,16 @@ fn hint(ink: &mut Ink, x: f32, y: f32, w: f32, text: &str, color: Rgb, a: f32) -
     let fitted = ink.fit(text, &st, w);
     ink.put(&fitted, x, y, &st);
     y + ink.lh(&st)
+}
+
+/// [`hint`] over as many lines as it needs, for text that must be read to the end.
+fn note(ink: &mut Ink, x: f32, mut y: f32, w: f32, text: &str, color: Rgb, a: f32) -> f32 {
+    let st = ink.st(FontFace::Body, 10.5, rgba(color, 0.9 * a));
+    for line in ink.wrap(text, &st, w).iter() {
+        ink.put(line, x, y, &st);
+        y += ink.lh(&st);
+    }
+    y
 }
 
 /// An underline text field with caret; `badge` = stored-key state on the right.
@@ -492,7 +505,7 @@ pub(super) fn draw(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutpu
     let fst = ink.st(FontFace::Body, 12.0, rgba(c.text, a));
     let fitted = ink.fit("Control every window", &fst, (col.right() - r.right() - 10.0 * k).max(0.0));
     ink.put(&fitted, r.right() + 10.0 * k, r.cy() - ink.lh(&fst) * 0.5, &fst);
-    hint(ink, col.x, r.bottom() + 6.0 * k, col.w, "Runs as admin · one UAC prompt · payment / delete asks stay", c.faint, a);
+    note(ink, col.x, r.bottom() + 6.0 * k, col.w, FULL_ACCESS_NOTE, mix(c.dim, c.text, 0.6), a);
 
     // 04 APPEARANCE
     let col = cols[3];

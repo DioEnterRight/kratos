@@ -55,6 +55,11 @@ use platform::ConsoleRole;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // helpers an elevated KRATOS starts to give programs normal rights; they do nothing else
+    if let Some(code) = kratos_connectors::rights::run_if_asked().or_else(platform::open_if_asked) {
+        std::process::exit(code);
+    }
+    fullaccess::harden();
     let cli = match cli::Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => return usage(&err),

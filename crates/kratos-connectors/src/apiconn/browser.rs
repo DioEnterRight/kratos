@@ -7,7 +7,7 @@
 
 use crate::{CResult, ConnError};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 /// Prefix of capture profile folders (the only folders this module deletes).
@@ -87,7 +87,7 @@ impl BrowserSession {
             return Err(ConnError::Denied(format!("{} already exists", profile.display())));
         }
         std::fs::create_dir_all(profile).map_err(|e| ConnError::Transport(e.to_string()))?;
-        let child = Command::new(exe)
+        let child = crate::rights::command(exe)
             .args(launch_args(profile))
             .stdin(Stdio::null())
             .stdout(Stdio::null())

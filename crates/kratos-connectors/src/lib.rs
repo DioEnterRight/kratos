@@ -21,6 +21,7 @@ pub mod hub;
 pub mod job;
 pub mod jsonrpc;
 pub mod oauth;
+pub mod rights;
 pub mod safety;
 pub mod schema;
 pub mod spotify;

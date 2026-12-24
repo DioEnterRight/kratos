@@ -33,7 +33,7 @@ mod power;
 pub(crate) mod secrets;
 mod sense;
 pub use sense::{watch_clipboard, ClipboardWatch};
-mod shell;
+pub mod shell;
 pub mod speech_rec;
 mod sysctl;
 mod system;
@@ -50,7 +50,7 @@ pub use shell::shell_open;
 pub use system::{activate_existing_hud, claim_hud_instance, exclude_from_capture, message_box, set_startup};
 // test builds keep the stop latch per thread (platform::TEST_STOP)
 #[cfg(not(test))]
-pub use system::{global_stop_active, set_global_stop};
+pub use system::{global_stop_active, set_global_stop, stop_is_shared};
 pub use winwatch::watch_window;
 
 use crate::platform::logic::{keys, layout, power as power_logic};
@@ -302,8 +302,7 @@ pub fn system_control(base: &PortableHooks, op: &str, arg: &Value) -> Result<Val
                 .get("exe")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .or_else(|| std::env::current_exe().ok().map(|p| p.display().to_string()))
-                .unwrap_or_else(|| "kratos.exe".into());
+                .unwrap_or_else(|| crate::fullaccess::home_exe().display().to_string());
             Ok(json!({ "summary": set_startup(&exe, enabled)? }))
         }
         "secret_store" => Ok(json!({ "summary": secrets::store(require_str(arg, "name")?, require_str(arg, "value")?)? })),
