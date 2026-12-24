@@ -118,6 +118,22 @@ fn an_off_the_record_run_leaves_no_playbook() {
 }
 
 #[test]
+fn a_wipe_takes_the_run_that_is_not_saved_yet() {
+    let (_d, e) = engine();
+    ask(&e, "quiet mode and copy standup", 20);
+    e.mind.forget_everything().unwrap();
+    next(&e, "z");
+    assert!(books(&e).is_empty(), "{:?}", books(&e));
+    // the same when it had been saved while nobody was talking
+    ask(&e, "quiet mode and copy standup", 25);
+    flush(&e);
+    assert_eq!(books(&e).len(), 1);
+    e.mind.forget_everything().unwrap();
+    next(&e, "z");
+    assert!(books(&e).is_empty(), "{:?}", books(&e));
+}
+
+#[test]
 fn memory_off_stores_nothing_and_slots_bind_only_exact_requests() {
     let (_d, e) = engine();
     assert!(e.invoke("cerebro_memory", &json!({ "op": "mode", "mode": "off" })).ok);

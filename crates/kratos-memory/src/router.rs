@@ -211,6 +211,11 @@ impl MemoryRouter {
         self.forgets.load(Ordering::SeqCst)
     }
 
+    /// What was heard but not learned yet stays unlearned.
+    pub fn drop_queued(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn note_forget(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.forgets.fetch_add(1, Ordering::SeqCst);
@@ -375,6 +380,11 @@ impl MemoryRouter {
     pub fn forget_turns_about(&self, topic: &str) -> Result<usize> {
         self.note_forget();
         Ok(self.with_store(|s| s.forget_turns_about(topic))?.unwrap_or(0))
+    }
+
+    /// How many turns [`Self::forget_turns_about`] would delete.
+    pub fn count_turns_about(&self, topic: &str) -> Result<usize> {
+        Ok(self.with_store(|s| s.count_turns_about(topic))?.unwrap_or(0))
     }
 
     pub fn forget_preview(&self, query: &str, limit: usize) -> Result<ForgetPreview> {
@@ -557,64 +567,18 @@ impl Cerebro {
     /// lives in Pune." → "I moved to Pune") and the replies to them. A text
     /// without content words deletes nothing.
     pub fn forget_turns_about(&self, text: &str) -> Result<usize> {
-        /// Words the extractor adds or varies; they say nothing about the topic.
-        const FILLER: &[&str] = &[
-            "about",
-            "birthday",
-            "brother",
-            "called",
-            "dislikes",
-            "father",
-            "favorite",
-            "favourite",
-            "friend",
-            "like",
-            "likes",
-            "live",
-            "lives",
-            "mother",
-            "name",
-            "old",
-            "prefer",
-            "prefers",
-            "remember",
-            "sister",
-            "user",
-            "users",
-            "work",
-            "working",
-            "works",
-        ];
-        let all = crate::embed::token_set(text);
-        let mut words: Vec<&String> = all.iter().filter(|w| !FILLER.contains(&w.as_str())).collect();
-        if words.is_empty() {
-            // "forget my birthday": the filler word is the topic itself
-            words = all.iter().filter(|w| matches!(w.as_str(), "birthday" | "brother" | "father" | "mother" | "sister")).collect();
-        }
-        if words.is_empty() {
-            return Ok(0);
-        }
         let inner = self.lock()?;
-        let turns: Vec<(i64, String, String)> = {
-            let mut stmt = inner.conn.prepare_cached("SELECT id, role, content FROM turns ORDER BY id ASC")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let mut ids: Vec<String> = Vec::new();
-        let mut asked = false;
-        for (id, role, content) in &turns {
-            let said = crate::embed::token_set(content);
-            let hit = words.iter().all(|w| said.contains(*w));
-            if hit || (asked && role == "assistant") {
-                ids.push(id.to_string());
-            }
-            asked = hit && role == "user";
-        }
+        let ids = turns_about(&inner.conn, text)?;
         if ids.is_empty() {
             return Ok(0);
         }
-        let json = format!("[{}]", ids.join(","));
+        let json = serde_json::json!(ids).to_string();
         Ok(inner.conn.execute("DELETE FROM turns WHERE id IN (SELECT value FROM json_each(?1))", params![json])?)
+    }
+
+    /// How many turns [`Self::forget_turns_about`] would delete.
+    pub fn count_turns_about(&self, text: &str) -> Result<usize> {
+        Ok(turns_about(&self.lock()?.conn, text)?.len())
     }
 
     /// Turns logged in `[from, to)`, oldest first.
@@ -676,6 +640,63 @@ impl Cerebro {
         }
         self.forget_ids(&removed)
     }
+}
+
+/// The turns that contain every content word of `text`, and the replies to them.
+fn turns_about(conn: &rusqlite::Connection, text: &str) -> Result<Vec<i64>> {
+    /// Words the extractor adds or varies; they say nothing about the topic.
+    const FILLER: &[&str] = &[
+        "about",
+        "birthday",
+        "brother",
+        "called",
+        "dislikes",
+        "father",
+        "favorite",
+        "favourite",
+        "friend",
+        "like",
+        "likes",
+        "live",
+        "lives",
+        "mother",
+        "name",
+        "old",
+        "prefer",
+        "prefers",
+        "remember",
+        "sister",
+        "user",
+        "users",
+        "work",
+        "working",
+        "works",
+    ];
+    let all = crate::embed::token_set(text);
+    let mut words: Vec<&String> = all.iter().filter(|w| !FILLER.contains(&w.as_str())).collect();
+    if words.is_empty() {
+        // "forget my birthday": the filler word is the topic itself
+        words = all.iter().filter(|w| matches!(w.as_str(), "birthday" | "brother" | "father" | "mother" | "sister")).collect();
+    }
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let turns: Vec<(i64, String, String)> = {
+        let mut stmt = conn.prepare_cached("SELECT id, role, content FROM turns ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut ids: Vec<i64> = Vec::new();
+    let mut asked = false;
+    for (id, role, content) in &turns {
+        let said = crate::embed::token_set(content);
+        let hit = words.iter().all(|w| said.contains(*w));
+        if hit || (asked && role == "assistant") {
+            ids.push(*id);
+        }
+        asked = hit && role == "user";
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -860,6 +881,7 @@ mod tests {
         let left: Vec<String> = r.recent_turns(10).unwrap().into_iter().map(|t| t.content).collect();
         assert_eq!(left, ["open spotify", "Opening it."]);
         r.log_turn("user", "I earn well, my salary is fine").unwrap();
+        assert_eq!(r.count_turns_about("my salary").unwrap(), 1);
         assert_eq!(r.forget_turns_about("my salary").unwrap(), 1);
         assert_eq!(r.forget_turns_about("my").unwrap(), 0, "no content word, nothing deleted");
         assert_eq!(r.recent_turns(10).unwrap().len(), 2);

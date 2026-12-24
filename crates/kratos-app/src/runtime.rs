@@ -2916,7 +2916,8 @@ mod tests {
         // off the record: neither the request nor the next exchange is written
         rt.engine.mind.skip_next_capture();
         host.on_live_turn("off the record", "Understood.");
-        host.on_live_turn("my salary is fifty lakh", "I see.");
+        host.on_live_turn("my salary is fifty lakh", "On it.");
+        host.on_live_turn("", "Your salary is fifty lakh.");
         let turns = rt.memory.recent_turns(5).unwrap();
         let logged: Vec<(String, String)> = turns.iter().map(|t| (t.role.clone(), t.content.clone())).collect();
         assert_eq!(logged[0], ("user".to_string(), "status report".to_string()));
@@ -3133,6 +3134,26 @@ mod tests {
         }
         assert_eq!(count_plugins(dir.path()), 2);
         assert_eq!(count_plugins(&dir.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn a_live_exchange_that_forgets_is_not_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _) = runtime(dir.path());
+        let host = AppVoiceHost::new(rt.agent.clone(), rt.lock.clone());
+        host.on_live_turn("the Falcon merger closes in March", "I see.");
+        let asked = host.tool_call("memory_forget", &json!({ "query": "the Falcon merger" }));
+        assert_eq!(asked["needs_confirmation"], true, "{asked}");
+        // the owner holds CONFIRM while the model is still talking
+        let view = rt.engine.ctx.gate.pending_view().unwrap();
+        let ticket = rt.engine.ctx.gate.confirm_local(&view.id).unwrap();
+        assert!(rt.engine.execute_ticket_action(ticket.action()).unwrap().ok);
+        host.on_live_turn("please drop the Falcon merger in March", "On it.");
+        host.on_live_turn("", "The Falcon merger is forgotten.");
+        assert!(rt.memory.recent_turns(9).unwrap().is_empty(), "{:?}", rt.memory.recent_turns(9));
+        host.on_live_turn("status report", "All systems nominal.");
+        assert_eq!(rt.memory.recent_turns(9).unwrap().len(), 2);
+        rt.shutdown();
     }
 
     #[test]

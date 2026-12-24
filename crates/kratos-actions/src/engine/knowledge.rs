@@ -218,6 +218,14 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                 if !m.mode().stores() {
                     return outcome(off_line(), json!({ "removed": 0 }));
                 }
+                let turns_line = |n: usize| format!("{n} conversation turn{} about \"{q}\"", if n == 1 { "" } else { "s" });
+                // the owner held CONFIRM on the turns alone: no memory was on that card
+                if confirmed && a.bool("turns") == Some(true) {
+                    let turns = m.forget_turns_about(&q).map_err(mem_err)?;
+                    return outcome(format!("Forgot {}.", turns_line(turns)), json!({ "removed": 0, "turns": turns }));
+                }
+                // nothing heard so far may be learned while the card waits
+                m.drop_queued();
                 let preview = m.forget_preview(&q, 25).map_err(mem_err)?;
                 if preview.ids.is_empty() {
                     let pinned = if preview.pinned > 0 {
@@ -225,7 +233,25 @@ pub fn cerebro(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Result<Capabi
                     } else {
                         String::new()
                     };
-                    return outcome(format!("I have nothing to forget about \"{q}\"{pinned}."), json!({ "removed": 0 }));
+                    // said, but not (or not yet) a memory: it is still in the conversation log
+                    let turns = m.count_turns_about(&q).map_err(mem_err)?;
+                    if turns > 0 {
+                        if let Some(p) = e.confirm(
+                            confirmed,
+                            "cerebro_memory",
+                            &json!({ "op": "forget", "query": q, "turns": true }),
+                            format!("Forget {}", turns_line(turns)),
+                            "Forgetting removes these sentences and their replies permanently.".into(),
+                        ) {
+                            return Ok(p);
+                        }
+                    }
+                    let turns = m.forget_turns_about(&q).map_err(mem_err)?;
+                    let line = match turns {
+                        0 => format!("I have nothing to forget about \"{q}\"{pinned}."),
+                        n => format!("Forgot {}{pinned}.", turns_line(n)),
+                    };
+                    return outcome(line, json!({ "removed": 0, "turns": turns }));
                 }
                 let lines: Vec<String> =
                     preview.candidates.iter().filter(|h| !h.pinned).take(3).map(|h| truncate(&h.content, 60)).collect();
@@ -1786,6 +1812,34 @@ mod tests {
         let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
         assert!(e.execute_ticket_action(ticket.action()).unwrap().summary.contains("forgotten"));
         assert!(e.invoke("cerebro_memory", &json!({"op": "remember"})).summary.contains("`content` is required"));
+    }
+
+    #[test]
+    fn forgetting_what_is_not_a_memory_yet_removes_the_sentences() {
+        let (_d, e) = engine();
+        let said = |text: &str| {
+            e.mind.log_turn("user", text).unwrap();
+            e.mind.log_turn("assistant", "I see.").unwrap();
+        };
+        said("the Falcon merger closes in March");
+        said("open spotify");
+        let epoch = e.mind.epoch();
+        let ask = e.invoke("cerebro_memory", &json!({"op": "forget", "query": "the Falcon merger"}));
+        assert!(ask.needs_confirmation && ask.summary.contains("2 conversation turns"), "{}", ask.summary);
+        assert!(e.mind.epoch() > epoch, "what is queued is not learned while the card waits");
+        assert_eq!(e.mind.recent_turns(10).unwrap().len(), 4, "nothing goes before the hold");
+        let view = e.ctx.gate.pending_view().unwrap();
+        // learned meanwhile: it was not on the card
+        e.mind.remember(kratos_memory::NewMemory::new("The Falcon merger needs a lawyer")).unwrap();
+        let ticket = e.ctx.gate.confirm_local(&view.id).unwrap();
+        let done = e.execute_ticket_action(ticket.action()).unwrap();
+        assert!(done.ok && done.summary.contains("Forgot 2 conversation turns"), "{}", done.summary);
+        let left: Vec<String> = e.mind.recent_turns(10).unwrap().into_iter().map(|t| t.content).collect();
+        assert_eq!(left, ["open spotify", "I see."]);
+        assert_eq!(e.mind.stats().unwrap().memories, 1);
+        let (epoch, none) = (e.mind.epoch(), e.invoke("cerebro_memory", &json!({"op": "forget", "query": "zebra crossing"})));
+        assert!(none.ok && none.summary.contains("nothing to forget"), "{}", none.summary);
+        assert!(e.mind.epoch() > epoch, "nor is it learned from what is still queued");
     }
 
     #[test]

@@ -5,6 +5,9 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 ## Unreleased
 
 ### Fixed
+- Stop also reaches a connector call that is refreshing its sign-in: KRATOS answers at once, no mail or event leaves afterwards, and it says when one had already left.
+- Memory: forgetting something KRATOS heard but had not stored yet removes those sentences too, the request to forget is not logged, and a wipe also drops the run that was about to become a playbook.
+- Connectors: the card finds recipients however a server names or nests them, and Autopilot never builds or turns on a connector on its own.
 - Memory: "off the record" now writes nothing at all, forgetting also removes the sentences that said it and everything still queued, and ordinary speech ("call me when it is done", "I moved to Chrome") no longer overwrites your name, home or work.
 - Connectors: an outage no longer signs you out, a server cannot collect another service's sign-in, unknown tools count as writes, the card names every recipient, long results come in pages, and Autopilot never sends, changes or links anything online on its own.
 - Settings: every change to kratos.toml goes through one locked, crash-safe writer that keeps `kratos.toml.bak`; a file that cannot be read is never replaced.

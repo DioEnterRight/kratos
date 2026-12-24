@@ -127,6 +127,23 @@ impl Drop for Owner<'_> {
     }
 }
 
+/// A forget the running exchange asked for, by the count of forgets before it.
+#[derive(Default)]
+struct ForgetMark {
+    asked: Option<u64>,
+    /// The mark of the exchange that ended last.
+    before: Option<u64>,
+}
+
+/// What [`Agent::take_forget`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forgetting {
+    /// The exchange asked to forget something: nothing is learned from it.
+    pub asked: bool,
+    /// It is forgotten already: the exchange must not be logged either.
+    pub done: bool,
+}
+
 pub struct Agent {
     pub engine: Arc<CapabilityEngine>,
     pub brain: Arc<FallbackBrain>,
@@ -138,6 +155,7 @@ pub struct Agent {
     recent_actions: Mutex<VecDeque<String>>,
     /// A Cerebro `remember` ran during the current directive.
     remembered: AtomicBool,
+    forget_mark: Mutex<ForgetMark>,
     turn: Mutex<()>,
     /// The paired phone whose turn holds the lock, so removing it can stop it.
     turn_phone: Mutex<Option<String>>,
@@ -548,6 +566,7 @@ impl Agent {
             seen_forgets: AtomicU64::new(0),
             recent_actions: Mutex::new(VecDeque::with_capacity(RECENT_ACTIONS)),
             remembered: AtomicBool::new(false),
+            forget_mark: Mutex::default(),
             turn: Mutex::new(()),
             turn_phone: Mutex::new(None),
             phone_drops: AtomicU64::new(0),
@@ -945,7 +964,12 @@ How you work:\n\
             None,
             None,
         );
+        let forgets = self.engine.mind.forgets();
         let out = self.engine.invoke(&id, &args);
+        // only forgetting waits for a hold there
+        if self.engine.mind.forgets() != forgets || (id == "cerebro_memory" && out.needs_confirmation) {
+            self.forget_mark.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).asked.get_or_insert(forgets);
+        }
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let kind = if out.needs_confirmation {
             FeedKind::Safety
@@ -1066,6 +1090,17 @@ How you work:\n\
         }
     }
 
+    /// Ends the exchange for the question whether it asked to forget something:
+    /// logging "forget that my salary is …" would bring the text back.
+    /// `continued`: a reply that belongs to the exchange before.
+    pub fn take_forget(&self, continued: bool) -> Forgetting {
+        let mut mark = self.forget_mark.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let asked = mark.asked.take();
+        let since = if continued { mark.before.or(asked) } else { asked };
+        mark.before = since;
+        Forgetting { asked: since.is_some(), done: since.is_some_and(|n| n != self.engine.mind.forgets()) }
+    }
+
     /// An off-the-record turn ended: its steps teach nothing.
     pub fn discard_learning(&self, user: &str) {
         let _ = self.trail.take_lesson(user);
@@ -1137,16 +1172,18 @@ How you work:\n\
         // Typed or spoken credentials never reach the turn log or memory.
         let (user, reply) = (kratos_core::safety::redact_secrets(user), kratos_core::safety::redact_secrets(reply));
         let mind = &self.engine.mind;
-        if mind.take_skip_capture() {
-            // off the record: it lives in this conversation only
+        let forget = self.take_forget(false);
+        if mind.take_skip_capture() || forget.done {
+            // off the record, or just forgotten: it lives in this conversation only
             self.discard_learning(&user);
             return;
         }
         self.finish_learning(&user, &reply);
         let _ = mind.log_turn("user", &user);
         let _ = mind.log_turn("assistant", &reply);
-        if self.remembered.load(Ordering::Relaxed) {
-            // an explicit remember already ran this turn; do not capture twice
+        if self.remembered.load(Ordering::Relaxed) || forget.asked || crate::memory_pipeline::command_intent(&user).is_some() {
+            // an explicit remember already ran this turn; do not capture twice,
+            // and a memory command is no statement about the owner
             return;
         }
         let legacy = cfg.memory.auto_capture && should_auto_capture(&user);
@@ -2185,6 +2222,21 @@ mod tests {
         agent.engine.mind.forget_everything().unwrap();
         agent.ensure_seeded();
         assert!(agent.history.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_turn_that_forgets_does_not_bring_the_text_back() {
+        let (_d, e, _m) = crate::engine::test_support::mock_engine_with(|cfg| cfg.safety.confirm_destructive = false);
+        let brain = Arc::new(OfflineBrain::new(IntentContext::default()));
+        let agent = Agent::new(Arc::new(e), Arc::new(FallbackBrain::new(vec![brain])));
+        let mind = agent.engine.mind.clone();
+        agent.remember_turn("the Falcon merger closes in March", "I see.");
+        assert_eq!(mind.recent_turns(9).unwrap().len(), 2);
+        let done = agent.handle("forget about the Falcon merger", Source::Hud);
+        assert!(done.text.contains("Forgot"), "{}", done.text);
+        assert!(mind.recent_turns(9).unwrap().is_empty(), "{:?}", mind.recent_turns(9));
+        agent.remember_turn("open spotify", "Opening it.");
+        assert_eq!(mind.recent_turns(9).unwrap().len(), 2, "the next exchange is logged again");
     }
 
     #[test]
