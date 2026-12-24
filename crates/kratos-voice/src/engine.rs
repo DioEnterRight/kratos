@@ -708,6 +708,21 @@ impl VoiceSettings {
         describe_route(&effective_route(self))
     }
 
+    /// The live models a session is tried with, best first.
+    pub fn live_order(&self) -> Vec<String> {
+        model_order(None, &self.live_model, &[])
+    }
+
+    /// A session with `model`: its key, voice and endpoint. `Err` says what is missing.
+    pub fn live_config(&self, model: &str) -> Result<LiveConfig, String> {
+        let key = self.gemini_key.clone().filter(|k| !k.trim().is_empty()).ok_or("no Gemini key is stored")?;
+        let mut cfg = LiveConfig::new(key, model, self.live_voice.clone());
+        cfg.language = self.language.clone();
+        cfg.endpoint_base = self.live_endpoint.clone();
+        cfg.silence_ms = self.patience_ms;
+        Ok(cfg)
+    }
+
     /// Re-pick the route with what the host probed (Whisper reachability, the
     /// platform recognizer); see [`select_route_probed`].
     pub fn apply_probe(&mut self, probe: &RouteProbe) {

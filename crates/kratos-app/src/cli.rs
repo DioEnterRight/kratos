@@ -111,6 +111,14 @@ pub enum Command {
         #[arg(long = "for", hide = true, value_name = "SID")]
         account: Option<String>,
     },
+    /// Developer diagnostic: one short live voice session with the stored key (no microphone, no
+    /// action). Each run uses up one of the day's free sessions
+    #[command(hide = true)]
+    LiveCheck {
+        /// Only this live model (default: the usual order until one answers)
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// Release a hard stop latched by double-Esc or STOP in any KRATOS process of this session
     Resume,
     /// The KRATOS cursor theme (`[orb] system_cursor`)

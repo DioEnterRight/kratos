@@ -30,6 +30,11 @@ pub fn protocol(model: &str) -> Protocol {
     }
 }
 
+/// The full resource name of a live model.
+pub fn full_name(model: &str) -> String {
+    crate::realtime::normalize_model_name(model)
+}
+
 /// Whether text can be sent into an open session. The duplex models only listen.
 pub fn takes_text(model: &str) -> bool {
     protocol(model) != Protocol::Duplex

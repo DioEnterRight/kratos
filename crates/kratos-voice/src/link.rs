@@ -6,6 +6,37 @@ use crate::models::{protocol, Protocol};
 use crate::realtime::{self, LiveConfig, LiveEvent};
 use serde_json::Value;
 
+type Observer = Box<dyn Fn(&str) + Send + Sync>;
+static OBSERVER: std::sync::OnceLock<Observer> = std::sync::OnceLock::new();
+
+/// Report every step of the less documented protocols to `observer`
+/// (`kratos live-check`). Only the first observer of a process counts.
+pub fn observe(observer: Observer) {
+    let _ = OBSERVER.set(observer);
+}
+
+pub(crate) fn step(line: impl FnOnce() -> String) {
+    if let Some(observer) = OBSERVER.get() {
+        observer(&line());
+    }
+}
+
+/// A frame for the eye: media as its size, the rest cut to one line.
+pub(crate) fn frame_line(value: &Value) -> String {
+    fn slim(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => map.iter().map(|(k, v)| (k.clone(), slim(v))).collect(),
+            Value::Array(items) => items.iter().map(slim).collect(),
+            Value::String(s) if s.len() > 200 => {
+                let head: String = s.chars().take(40).collect();
+                Value::String(format!("{head}… ({} characters)", s.len()))
+            }
+            other => other.clone(),
+        }
+    }
+    slim(value).to_string().chars().take(600).collect()
+}
+
 /// Write half of a live session.
 pub enum LiveSink {
     Bidi(realtime::LiveSink),

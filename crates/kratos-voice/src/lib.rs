@@ -5,6 +5,7 @@
 //! synthesized, J.A.R.V.I.S.-treated speech) on its own threads.
 
 pub mod audio;
+pub mod check;
 pub mod dsp;
 pub mod duplex;
 pub mod engine;
