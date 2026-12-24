@@ -1090,6 +1090,9 @@ impl HudState {
                     self.captions.user.set(&text, partial, now, false);
                     self.kinetic.update(&self.captions.user.text, partial, now);
                     self.note_activity();
+                    if !partial {
+                        self.presence.heard(now);
+                    }
                     if !partial && was_partial && !self.captions.user.text.is_empty() {
                         // a spoken directive just completed: it wakes the vault too
                         self.unlock();
@@ -1168,6 +1171,8 @@ impl HudState {
                 }
                 self.context = Some((context, now));
             }
+            // the calm view shows this one as a card
+            KratosEvent::Toast { text, .. } if self.density() == Density::Calm && self.presence.on_card(&text) => {}
             KratosEvent::Toast { text, level } => self.push_toast(level, words::say(&text)),
             KratosEvent::Voice { active, route, detail } => {
                 self.voice_active = active;
@@ -1245,7 +1250,8 @@ impl HudState {
             }
             KratosEvent::VoiceLockDenied => self.settings.enroll.denied(self.now),
             // the window shell plays the wake sequence (hud/wakefx); nothing to mirror here
-            KratosEvent::Wake { .. } | KratosEvent::Sense { .. } => {}
+            KratosEvent::Wake { .. } => {}
+            KratosEvent::Sense { note } => self.presence.sense(note, now, kratos_core::unix_ms()),
             KratosEvent::Memory { view } => {
                 if self.settings.memory.apply(*view) {
                     self.unlock();
@@ -1263,8 +1269,7 @@ impl HudState {
                     self.push_effect(Effect::Summon);
                 }
             }
-            // drawn by the receipt card; nothing in the core state changes
-            KratosEvent::Receipt { .. } => {}
+            KratosEvent::Receipt { receipt } => self.presence.receipt(&receipt, now),
         }
     }
 

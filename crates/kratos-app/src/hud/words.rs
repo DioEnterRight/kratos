@@ -2,9 +2,103 @@
 //! sentences a person reads once. Results of actions already arrive in words
 //! (`kratos_core::phrases`); this covers toasts and feed notices.
 
+use kratos_core::history::Receipt;
 use kratos_core::phrases::{clip, plain_reason};
 use kratos_core::presence::{Activity, Outcome};
+use kratos_core::sense::SenseNote;
 use kratos_core::{FeedEntry, FeedKind};
+
+/// Lines on one card; the rest are counted.
+const CARD_LINES: usize = 4;
+
+/// What a card on the Now wing says.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardText {
+    pub title: String,
+    /// Something is wrong and the owner should act: drawn in the danger colour.
+    pub alarm: bool,
+    pub lines: Vec<CardLine>,
+    /// Lines that did not fit.
+    pub more: usize,
+    /// What can be said or done about it; may be empty.
+    pub foot: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CardLine {
+    /// The mark in front; `None` for plain text.
+    pub outcome: Option<Outcome>,
+    pub text: String,
+    /// How a step turned out; may be empty.
+    pub note: String,
+}
+
+impl CardLine {
+    fn new(outcome: Option<Outcome>, text: &str) -> Self {
+        Self { outcome, text: clip(text.trim().trim_end_matches('.'), 90), note: String::new() }
+    }
+}
+
+/// The card for a sense note. `None` for notes that are not cards: a linked
+/// device is an Activity row and an estimate belongs to its task.
+pub fn sense_card(note: &SenseNote) -> Option<CardText> {
+    let card = match note {
+        SenseNote::ClipboardSwap { what, was, now } => CardText {
+            title: format!("The {what} you copied was replaced"),
+            alarm: true,
+            lines: vec![CardLine::new(None, &format!("You copied {was}")), CardLine::new(None, &format!("The clipboard now holds {now}"))],
+            more: 0,
+            foot: "Don't paste it. Copy it again.".into(),
+        },
+        SenseNote::AwayCard { report } => {
+            let groups = [
+                (Some(Outcome::NeedsYou), &report.waiting),
+                (Some(Outcome::Failed), &report.failed),
+                (None, &report.noticed),
+                (Some(Outcome::Done), &report.finished),
+            ];
+            let mut lines: Vec<CardLine> =
+                groups.into_iter().flat_map(|(outcome, items)| items.iter().map(move |text| CardLine::new(outcome, text))).collect();
+            let more = lines.len().saturating_sub(CARD_LINES);
+            lines.truncate(CARD_LINES);
+            let foot = if more > 0 { "Say “what did I miss?” for the rest.".into() } else { String::new() };
+            CardText { title: "While you were away".into(), alarm: false, lines, more, foot }
+        }
+        SenseNote::HabitOffer { request } => CardText {
+            title: "You have asked this three times".into(),
+            alarm: false,
+            lines: vec![CardLine::new(None, request)],
+            more: 0,
+            foot: "Say “call it” and a name, or “no”.".into(),
+        },
+        SenseNote::Linked { .. } | SenseNote::Eta { .. } => return None,
+    };
+    Some(card)
+}
+
+/// The card for a finished task: each step, and how sure KRATOS is of it.
+pub fn receipt_card(receipt: &Receipt) -> CardText {
+    let lines = receipt.steps.iter().take(CARD_LINES).map(|step| {
+        let (outcome, note) = match (step.ok, step.checked.trim()) {
+            (false, _) => (Outcome::Failed, "failed"),
+            (true, "") => (Outcome::Done, "not checked"),
+            (true, how) => (Outcome::Checked, how),
+        };
+        CardLine { note: note.to_string(), ..CardLine::new(Some(outcome), &step.what) }
+    });
+    let title = match receipt.failed() {
+        0 => "Finished".to_string(),
+        n => format!("Finished, {n} failed"),
+    };
+    let undo = receipt.steps.iter().any(|s| s.undoable);
+    CardText {
+        title,
+        alarm: false,
+        lines: lines.collect(),
+        more: receipt.steps.len().saturating_sub(CARD_LINES),
+        foot: if undo { "Say “undo that” to take it back.".into() } else { String::new() },
+    }
+}
 
 /// What follows `prefix` (matched ignoring ASCII case), trimmed.
 fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -144,6 +238,8 @@ pub fn notice(entry: &FeedEntry) -> Option<Activity> {
             t if t.to_ascii_lowercase().contains("briefing") => "Your briefing".into(),
             "Chronos" => "Changed the power plan".into(),
             "Background watchdog" => "Busy background apps".into(),
+            // the card has the details, and "what did I miss" says them again
+            "While you were away" => "You were away. Ask “what did I miss?”.".into(),
             _ => say(if detail.is_empty() { title } else { detail }),
         },
         FeedKind::Info => match title {
@@ -199,6 +295,56 @@ mod tests {
             let shown = say(raw);
             assert!(!shown.contains("os error") && !shown.contains('{') && !shown.contains("429"), "{raw} → {shown}");
         }
+    }
+
+    #[test]
+    fn a_receipt_never_claims_more_than_was_checked() {
+        use kratos_core::history::ReceiptStep;
+        let step = |what: &str, ok, checked: &str, undoable| ReceiptStep { what: what.into(), ok, checked: checked.into(), undoable };
+        let mut receipt = Receipt {
+            id: 1,
+            at_unix_ms: 1,
+            asked: "tidy up".into(),
+            steps: vec![
+                step("Moved 86 photos.", true, "checked on disk", true),
+                step("Opened Photos", true, "", false),
+                step("Emptied the bin", false, "", false),
+            ],
+        };
+        let card = receipt_card(&receipt);
+        assert_eq!(card.title, "Finished, 1 failed");
+        let told: Vec<_> = card.lines.iter().map(|l| (l.text.as_str(), l.note.as_str(), l.outcome)).collect();
+        assert_eq!(
+            told,
+            [
+                ("Moved 86 photos", "checked on disk", Some(Outcome::Checked)),
+                ("Opened Photos", "not checked", Some(Outcome::Done)),
+                ("Emptied the bin", "failed", Some(Outcome::Failed)),
+            ]
+        );
+        assert!(card.foot.contains("undo that"));
+        receipt.steps = (0..9).map(|i| step(&format!("Step {i}"), true, "", false)).collect();
+        let card = receipt_card(&receipt);
+        assert_eq!((card.lines.len(), card.more, card.foot.as_str()), (CARD_LINES, 9 - CARD_LINES, ""));
+    }
+
+    #[test]
+    fn sense_notes_become_cards_in_plain_words() {
+        use kratos_core::sense::away::AwayReport;
+        let report = AwayReport {
+            away_secs: 900,
+            finished: (0..6).map(|i| format!("Task {i}.")).collect(),
+            waiting: vec!["Delete the old folder".into()],
+            failed: Vec::new(),
+            noticed: vec!["Battery 18%.".into()],
+        };
+        let card = sense_card(&SenseNote::AwayCard { report }).expect("a card");
+        assert_eq!((card.lines[0].text.as_str(), card.lines[0].outcome), ("Delete the old folder", Some(Outcome::NeedsYou)));
+        assert_eq!((card.lines.len(), card.more), (CARD_LINES, 8 - CARD_LINES));
+        let swap = SenseNote::ClipboardSwap { what: "IBAN".into(), was: "…4321".into(), now: "…9876".into() };
+        let card = sense_card(&swap).expect("a card");
+        assert!(card.alarm && card.title.contains("IBAN") && card.lines[1].text.contains("…9876"));
+        assert!(sense_card(&SenseNote::Linked { device: "Pixel".into() }).is_none());
     }
 
     #[test]

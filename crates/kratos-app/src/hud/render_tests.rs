@@ -111,6 +111,37 @@ fn working() -> Vec<KratosEvent> {
     events
 }
 
+fn cards() -> [Vec<KratosEvent>; 3] {
+    use kratos_core::history::{Receipt, ReceiptStep};
+    use kratos_core::sense::{away::AwayReport, SenseNote};
+    let step = |what: &str, ok, checked: &str, undoable| ReceiptStep { what: what.into(), ok, checked: checked.into(), undoable };
+    let receipt = Receipt {
+        id: 4,
+        at_unix_ms: 0,
+        asked: "sort my downloads".into(),
+        steps: vec![
+            step("Moved 86 photos to Pictures", true, "checked on disk", true),
+            step("Opened Pictures", true, "saw the result on screen", false),
+            step("Set the folder view", true, "", false),
+            step("Emptied the bin", false, "", false),
+            step("Closed the window", true, "", false),
+        ],
+    };
+    let report = AwayReport {
+        away_secs: 2_400,
+        finished: vec!["Sorted Downloads".into(), "Backed up Documents".into()],
+        waiting: vec!["Delete the old project folder".into()],
+        failed: vec!["Couldn't reach GitHub".into()],
+        noticed: vec!["Battery 18%. Plug in.".into()],
+    };
+    let swap = SenseNote::ClipboardSwap { what: "IBAN".into(), was: "DE89 … 3000".into(), now: "LT12 … 9001".into() };
+    [
+        with(typical(), [KratosEvent::Receipt { receipt: Box::new(receipt) }]),
+        with(typical(), [KratosEvent::Sense { note: SenseNote::AwayCard { report } }]),
+        with(typical(), [KratosEvent::Sense { note: swap }]),
+    ]
+}
+
 fn with(mut events: Vec<KratosEvent>, more: impl IntoIterator<Item = KratosEvent>) -> Vec<KratosEvent> {
     events.extend(more);
     events
@@ -121,7 +152,11 @@ fn with(mut events: Vec<KratosEvent>, more: impl IntoIterator<Item = KratosEvent
 fn render_states() {
     let Some(dir) = std::env::var_os("KRATOS_RENDER_DIR").map(std::path::PathBuf::from) else { return };
     std::fs::create_dir_all(&dir).unwrap();
+    let [receipt, away, swap] = cards();
     let states: Vec<(&str, Vec<KratosEvent>)> = vec![
+        ("receipt", receipt),
+        ("away", away),
+        ("swap", swap),
         ("empty", base()),
         ("idle", typical()),
         ("stress", stress()),

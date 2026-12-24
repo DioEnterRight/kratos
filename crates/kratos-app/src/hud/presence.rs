@@ -5,12 +5,15 @@
 use std::collections::VecDeque;
 
 use kratos_core::appearance::Appearance;
+use kratos_core::history::Receipt;
 use kratos_core::presence::{Activity, Issue, Outcome, TaskState, TaskView, UpItem};
+use kratos_core::sense::SenseNote;
 use kratos_core::SafetyMode;
 
 use super::frame::{OrbitTask, OrbitTasks, TaskPhase};
 use super::orb::{PillInfo, PillState};
 use super::state::HudState;
+use super::words::{self, CardText};
 
 /// Results kept for the Activity list.
 pub const ACTIVITY_CAP: usize = 48;
@@ -25,6 +28,32 @@ const TASKS_CAP: usize = 8;
 
 /// Identical results this close together become one row with a count.
 const BATCH_MS: u64 = 2_000;
+
+/// How long each card stays.
+const SWAP_SECS: f64 = 120.0;
+const AWAY_SECS: f64 = 600.0;
+const OFFER_SECS: f64 = 40.0;
+const RECEIPT_SECS: f64 = 45.0;
+/// A request this soon after an offer is the one that caused it.
+const OFFER_SETTLE_SECS: f64 = 2.0;
+
+/// A card on the Now wing.
+#[derive(Clone, Debug)]
+pub struct Card {
+    pub text: CardText,
+    note: SenseNote,
+    born: f64,
+    until: f64,
+}
+
+/// A changed payment address outranks the news, and news outranks an offer.
+fn rank(note: &SenseNote) -> u8 {
+    match note {
+        SenseNote::ClipboardSwap { .. } => 2,
+        SenseNote::AwayCard { .. } => 1,
+        _ => 0,
+    }
+}
 
 /// One Activity row.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +85,14 @@ pub struct Presence {
     /// A screen capture is in progress.
     pub looking: bool,
     pub appearance: Appearance,
+    /// The latest sense card, while it lasts.
+    pub card: Option<Card>,
+    /// The latest finished task's card and when it leaves.
+    receipt: Option<(CardText, f64)>,
+    /// Receipt last heard of: its id and how many steps it had.
+    receipt_seen: Option<(u64, usize)>,
+    /// "About 40 s, usually" for the task in hand, and when it stops applying.
+    eta: Option<(String, f64)>,
     /// Where KRATOS last pointed (screen px) and when.
     pub target: Option<([i32; 2], f64)>,
 }
@@ -64,13 +101,19 @@ impl Presence {
     pub fn task(&mut self, view: Option<TaskView>, now: f64) {
         let Some(view) = view else {
             self.tasks.clear();
+            self.eta = None;
             return;
         };
+        if view.state.over() {
+            self.eta = None;
+        }
         if let Some(t) = self.tasks.iter_mut().find(|t| t.view.id == view.id) {
             *t = Tracked { view, changed: now };
             return;
         }
         self.tasks.push(Tracked { view, changed: now });
+        // the last task's receipt makes room for the new one
+        self.receipt = None;
         self.prune(now);
         if self.tasks.len() > TASKS_CAP {
             self.tasks.remove(0);
@@ -97,6 +140,69 @@ impl Presence {
     /// Forget finished tasks once they have been seen.
     pub fn prune(&mut self, now: f64) {
         self.tasks.retain(|t| !t.view.state.over() || now - t.changed < LINGER_SECS);
+        self.card.take_if(|c| now >= c.until);
+        self.receipt.take_if(|(_, until)| now >= *until);
+        self.eta.take_if(|(_, until)| now >= *until);
+    }
+
+    /// A note from the sense features: a card, the task's estimate, or a row.
+    pub fn sense(&mut self, note: SenseNote, now: f64, at_unix_ms: u64) {
+        let secs = match &note {
+            SenseNote::Linked { device } => {
+                let sentence = format!("Linked {}", device.trim());
+                self.record(Activity { at_unix_ms, sentence, asked: String::new(), outcome: Outcome::Done });
+                return;
+            }
+            SenseNote::Eta { text, seconds, .. } => {
+                let mut chars = text.chars();
+                let said = chars.next().map(|first| first.to_uppercase().chain(chars).collect::<String>());
+                self.eta = said.map(|said| (said, now + f64::from(*seconds) * 2.0 + 10.0));
+                return;
+            }
+            SenseNote::ClipboardSwap { .. } => SWAP_SECS,
+            SenseNote::AwayCard { .. } => AWAY_SECS,
+            SenseNote::HabitOffer { .. } => OFFER_SECS,
+        };
+        if self.card.as_ref().is_some_and(|c| now < c.until && rank(&c.note) > rank(&note)) {
+            return;
+        }
+        if let Some(text) = words::sense_card(&note) {
+            self.card = Some(Card { text, note, born: now, until: now + secs });
+        }
+    }
+
+    /// The record of a task, sent again after each step. One that comes back
+    /// unchanged was asked for, so it shows even when it is short.
+    pub fn receipt(&mut self, receipt: &Receipt, now: f64) {
+        let seen = (receipt.id, receipt.steps.len());
+        let asked_for = self.receipt_seen.replace(seen) == Some(seen);
+        // a single plain step is already one row in Activity
+        let worth = receipt.steps.len() > 1 || receipt.steps.iter().any(|s| s.undoable);
+        self.receipt = (asked_for || worth).then(|| (words::receipt_card(receipt), now + RECEIPT_SECS));
+    }
+
+    /// The owner said something new: an open offer is answered or passed over.
+    pub fn heard(&mut self, now: f64) {
+        self.card.take_if(|c| matches!(c.note, SenseNote::HabitOffer { .. }) && now - c.born > OFFER_SETTLE_SECS);
+    }
+
+    /// Whether a toast only repeats the card on screen.
+    pub fn on_card(&self, toast: &str) -> bool {
+        self.card.as_ref().is_some_and(|c| match &c.note {
+            SenseNote::AwayCard { report } => report.headline().as_deref() == Some(toast.trim()),
+            SenseNote::HabitOffer { .. } => toast.trim().starts_with("That is the third time you have asked for this."),
+            _ => false,
+        })
+    }
+
+    /// The receipt, once nothing is running any more.
+    pub fn finished(&self, now: f64) -> Option<&CardText> {
+        let busy = self.focus(now).is_some_and(|t| !t.state.over());
+        self.receipt.as_ref().filter(|_| !busy).map(|(text, _)| text)
+    }
+
+    pub fn eta(&self) -> Option<&str> {
+        self.eta.as_ref().map(|(text, _)| text.as_str())
     }
 
     /// The hard stop: nothing is running any more.
@@ -226,6 +332,54 @@ mod tests {
         p.record(item(9_000, "Opened Chrome", Outcome::Done));
         let counts: Vec<u32> = p.activity.iter().map(|r| r.count).collect();
         assert_eq!(counts, [1, 1, 3]);
+    }
+
+    #[test]
+    fn a_receipt_waits_for_the_task_and_leaves_by_itself() {
+        use kratos_core::history::ReceiptStep;
+        let step = |n: usize| ReceiptStep { what: format!("Step {n}"), ok: true, checked: String::new(), undoable: false };
+        let receipt = |id, n| Receipt { id, at_unix_ms: 0, asked: String::new(), steps: (0..n).map(step).collect() };
+        let mut p = Presence::default();
+        p.task(Some(view(1, TaskState::Working, &[])), 0.0);
+        p.receipt(&receipt(7, 1), 0.5);
+        p.receipt(&receipt(7, 2), 1.0);
+        assert!(p.finished(1.0).is_none(), "the task is still running");
+        p.task(Some(view(1, TaskState::Done, &[])), 2.0);
+        assert_eq!(p.finished(2.0).map(|c| c.lines.len()), Some(2), "one card, brought up to date");
+        p.prune(1.0 + RECEIPT_SECS);
+        assert!(p.finished(1.0 + RECEIPT_SECS).is_none(), "idle is quiet again");
+
+        p.receipt(&receipt(8, 1), 100.0);
+        assert!(p.finished(100.0).is_none(), "one plain step is a row in Activity, not a card");
+        p.receipt(&receipt(8, 1), 101.0);
+        assert!(p.finished(101.0).is_some(), "asking for it shows it");
+        p.task(Some(view(2, TaskState::Working, &[])), 102.0);
+        p.task(Some(view(2, TaskState::Done, &[])), 103.0);
+        assert!(p.finished(103.0).is_none(), "an old receipt never stands for a new task");
+    }
+
+    #[test]
+    fn sense_cards_keep_the_urgent_one_and_expire() {
+        let swap = SenseNote::ClipboardSwap { what: "IBAN".into(), was: "…1".into(), now: "…2".into() };
+        let offer = SenseNote::HabitOffer { request: "open the usual".into() };
+        let mut p = Presence::default();
+        p.sense(offer.clone(), 0.0, 0);
+        assert!(p.on_card("That is the third time you have asked for this. Say no."));
+        p.heard(1.0);
+        assert!(p.card.is_some(), "the request that caused the offer does not close it");
+        p.heard(5.0);
+        assert!(p.card.is_none(), "the next words do");
+        p.sense(swap, 10.0, 0);
+        p.sense(offer.clone(), 11.0, 0);
+        assert!(p.card.as_ref().is_some_and(|c| c.text.alarm), "an offer never hides a warning");
+        assert!(!p.on_card("The IBAN you copied has been replaced."), "the warning is also said out loud");
+        p.prune(10.0 + SWAP_SECS);
+        assert!(p.card.is_none());
+
+        p.sense(SenseNote::Eta { task: "Sort".into(), text: "about 40 s, usually".into(), seconds: 40 }, 200.0, 0);
+        assert_eq!(p.eta(), Some("About 40 s, usually"));
+        p.task(Some(view(3, TaskState::Done, &[])), 230.0);
+        assert_eq!(p.eta(), None, "the estimate ends with its task");
     }
 
     #[test]

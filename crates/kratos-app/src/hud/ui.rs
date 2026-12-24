@@ -67,6 +67,8 @@ const INK_THIRD: Rgb = [0.67, 0.67, 0.71];
 const INK_GOOD: Rgb = [0.42, 0.90, 0.60];
 const INK_WARN: Rgb = [1.0, 0.76, 0.30];
 const INK_DANGER: Rgb = [1.0, 0.45, 0.45];
+/// How far an old caption fades: it stays readable.
+const CAPTION_FADE: f32 = 0.3;
 
 /// Reference composition size: everything scales from here with the window.
 pub const REF_W: f32 = 1600.0;
@@ -1114,6 +1116,17 @@ fn status_text(state: &HudState) -> String {
     }
 }
 
+/// The status line under the core is showing the most urgent issue, so the
+/// Activity foot does not repeat it.
+fn centre_says_issue(st: &HudState) -> bool {
+    st.mode == AssistantMode::Idle
+        && !st.halted()
+        && !st.confirm_pending()
+        && !st.sealed
+        && st.gate_mode != SafetyMode::PausedPhysical
+        && !st.presence.issues.is_empty()
+}
+
 /// Why everything stopped, in one sentence.
 fn stopped_line(reason: Option<&str>) -> String {
     let reason = reason.unwrap_or_default().to_ascii_lowercase();
@@ -1508,9 +1521,9 @@ fn wing_frame(c: &Ctx, p: &mut Painter, size: [f32; 2], wing: usize) {
         let ty = y0 + (y1 - y0) * (0.5 + 0.5 * (c.t * 0.45 + wing as f32 * 1.7).sin());
         p.line_glow(rx - dir * 2.0 * s, ty, rx + dir * 14.0 * s, ty, 1.6 * s, rgba(c.acc2, 0.9), 4.0 * s);
     }
-    // hinge rule on the inner edge
+    // hinge rule on the inner edge: a hairline, not a light bar
     let hx = if outer { tw - 6.0 * s } else { 6.0 * s };
-    p.rule(hx, 30.0 * s, hx, th - 30.0 * s, 0.7 * s, rgba(c.acc, 0.3), 3.0 * s);
+    p.rule(hx, 30.0 * s, hx, th - 30.0 * s, 0.6 * s, rgba(c.acc, 0.16), 0.0);
 }
 
 /// Glitch + scan transition when an event lands on the wing, and the sealed overlay.
@@ -2516,6 +2529,10 @@ fn slots_kind(kinds: &[CalloutKind; 7], i: usize) -> CalloutKind {
 fn lock_title(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     let l = c.l;
     let st = c.st;
+    // the calm view says "Locked" once, under the core
+    if st.density() == Density::Calm {
+        return;
+    }
     let r = l.r * st.core_scale.value;
     let since_change = st.lock_age();
     // the sealed title leaves within a quarter second of waking (the core keeps its own
@@ -2558,7 +2575,7 @@ fn lock_title(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
 }
 
 fn caption_alpha(now: f64, cap: &Caption) -> f32 {
-    1.0 - smoothstep(30.0, 60.0, (now - cap.updated) as f32) * 0.45
+    1.0 - smoothstep(30.0, 60.0, (now - cap.updated) as f32) * CAPTION_FADE
 }
 
 /// Floating captions: the user's last line (dim) and KRATOS's reply (bright typewriter
@@ -3095,6 +3112,38 @@ mod tests {
         s.apply(KratosEvent::Halted { reason: "Double Esc".into() });
         s.autopilot = true;
         assert_eq!(status_line(&s), "You pressed Esc twice. Nothing is running.", "a stop is not dressed as Autopilot");
+    }
+
+    #[test]
+    fn every_ink_reads_on_every_theme() {
+        use crate::hud::theme::{contrast, Theme, DEFAULT_ORB_SRGB};
+        // the least a wing layer lets through (its opacity and its outer edge)
+        let wing = 0.95 * 0.88;
+        for name in ["orb", "ion", "crimson", "gold", "mono"] {
+            let (theme, _) = Theme::resolve(name, DEFAULT_ORB_SRGB);
+            // the card and slab tints lift the backdrop a little
+            let back = mix(theme.bg_bottom, WHITE, 0.05);
+            let shown = |ink: Rgb, a: f32| contrast(mix(back, ink, a), back);
+            for ink in [INK_SECOND, INK_THIRD, INK_GOOD, INK_WARN, INK_DANGER, theme.text] {
+                assert!(shown(ink, wing) >= 4.5, "{name}: {ink:?} reads at {}", shown(ink, wing));
+            }
+            assert!(shown(INK_SECOND, 1.0 - CAPTION_FADE) >= 4.5, "{name}: an old caption fades too far");
+        }
+    }
+
+    #[test]
+    fn an_issue_is_said_in_one_place() {
+        use crate::hud::state::Prefs;
+        use crate::hud::theme::Theme;
+        use crate::link::HudInfo;
+        use kratos_core::KratosEvent;
+        let mut s = HudState::new(HudInfo::default(), Theme::ion(), true, AssistantMode::Idle);
+        s.configure(Prefs { lock_on_start: false, ..Prefs::default() });
+        assert!(!centre_says_issue(&s));
+        s.apply(KratosEvent::Health { issues: vec![Issue::Offline] });
+        assert!(centre_says_issue(&s) && status_line(&s) == issue_line(&Issue::Offline));
+        s.apply(KratosEvent::Mode { mode: AssistantMode::Executing });
+        assert!(!centre_says_issue(&s), "while working the Activity foot says it");
     }
 
     #[test]

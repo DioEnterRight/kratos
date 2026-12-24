@@ -2,8 +2,8 @@
 //! approval card, the bar with its menu, and the keyboard focus ring.
 
 use super::{
-    caret, chip, glass_kind, hotkey_label, mix, rim_angle, status_key, status_line, BuildOutput, ClockText, Ctx, GlassList, GlassShape,
-    Hit, Icon, Ink, Layout, Painter, Rect, Region, WHITE,
+    caret, chip, glass_kind, mix, rim_angle, status_key, status_line, BuildOutput, ClockText, Ctx, GlassList, GlassShape, Hit, Icon, Ink,
+    Layout, Painter, Rect, Region, WHITE,
 };
 use crate::hud::input::{menu_rows, running_control};
 use crate::hud::text::FontFace;
@@ -72,7 +72,13 @@ pub(super) fn state_word(c: &Ctx) -> (&'static str, Rgb) {
 /// "Tuesday 22 December · 16:56" above the core.
 pub(super) fn date_line(c: &Ctx, ink: &mut Ink, clock: &ClockText) {
     let l = c.l;
-    let st = ink.st(FontFace::Body, 15.0, rgba(c.dim, c.boot));
+    // notices drop in at the same place: the date makes room for them
+    let notices = c.st.toasts.iter().map(|t| t.appear.value).fold(0.0_f32, f32::max).clamp(0.0, 1.0);
+    let a = c.boot * (1.0 - notices);
+    if a <= 0.01 {
+        return;
+    }
+    let st = ink.st(FontFace::Body, 15.0, rgba(c.dim, a));
     let time = clock.time.get(..5).unwrap_or(&clock.time);
     let y = (l.cy - l.r * 1.22 - ink.lh(&st)).max(10.0 * l.k);
     let line = ink.memo(super::skey(60, time, &[clock.date.len() as u64]), || format!("{} · {time}", clock.date));
@@ -237,7 +243,7 @@ pub(super) fn bar(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildOutput
         let text = if st.drop_hover {
             "Drop to add the file".to_string()
         } else if st.sealed {
-            format!("Say “unlock” or press {}", hotkey_label(&st.prefs.hotkey))
+            "Say “unlock”".to_string()
         } else {
             "Ask or type".to_string()
         };
