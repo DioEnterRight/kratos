@@ -1448,6 +1448,22 @@ fn render_png(
     transparent_preview: bool,
     (device, queue): (wgpu::Device, wgpu::Queue),
 ) -> anyhow::Result<()> {
+    let scale = snapshot_scale(width, height);
+    render_scaled(out, width, height, state, particles, orb_srgb, transparent_preview, (device, queue, scale))
+}
+
+/// [`render_png`] at an explicit display scale (1.5 = 150 %).
+#[allow(clippy::too_many_arguments)]
+fn render_scaled(
+    out: &Path,
+    width: u32,
+    height: u32,
+    state: &mut HudState,
+    particles: u32,
+    orb_srgb: [f32; 3],
+    transparent_preview: bool,
+    (device, queue, scale): (wgpu::Device, wgpu::Queue, f32),
+) -> anyhow::Result<()> {
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("kratos-hud-snapshot"),
@@ -1462,7 +1478,7 @@ fn render_png(
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let mut renderer = Renderer::new(&device, format, width, height, particles);
     let mut text = TextRenderer::new(&device, &queue, format, 1);
-    let layout = Layout::compute(width as f32, height as f32, snapshot_scale(width, height));
+    let layout = Layout::compute(width as f32, height as f32, scale);
     renderer.set_wing_size(&device, layout.wings[0].tex);
     let clock = ClockText::now();
     let mut cache = TextCache::default();
@@ -1742,44 +1758,103 @@ mod tests {
         }
     }
 
-    /// Settings with fixture data, for review: `KRATOS_SNAPSHOT_DIR=... cargo test
-    /// -p kratos-app render_settings -- --ignored`.
+    /// Settings with fixture data, for review: `KRATOS_HUD_SNAPSHOT_DIR=... cargo
+    /// test -p kratos-app render_settings -- --ignored`.
     #[test]
     #[ignore = "needs a GPU or software adapter (lavapipe/WARP)"]
     fn render_settings() {
-        use settings::{tests as fx, Section};
+        use settings::rows::{id, Target};
+        use settings::{tests as fx, Section, SettingsHit, SettingsPanel};
+        type Then = fn(&mut HudState);
         let dir = snap_dir();
-        let cfg = KratosConfig::default();
-        let orb = kratos_core::config::parse_hex_color(&cfg.orb.color).unwrap_or(theme::DEFAULT_ORB_SRGB);
-        let shot = |name: String, size: (u32, u32), mut panel: settings::SettingsPanel, section: Section, more: bool, search: &str| {
+        let violet = "#A66BFF";
+        let orb = kratos_core::config::parse_hex_color(violet).unwrap_or(theme::DEFAULT_ORB_SRGB);
+        let particles = KratosConfig::default().orb.particles;
+        let settle = |state: &mut HudState, from: u32| {
+            for i in from..from + 90 {
+                state.tick(f64::from(i) / 60.0, &AudioFrame::SILENT);
+            }
+        };
+        let shot = |name: &str, size: (u32, u32, f32), mut panel: SettingsPanel, section: Section, more: bool, then: Then| {
             let (device, queue, _) = gpu::headless_device().expect("adapter");
             let (theme, _) = Theme::resolve("", orb);
             let mut state = HudState::new(crate::link::HudInfo::default(), theme, true, AssistantMode::Idle);
             panel.more = [more; 11];
             panel.open = false;
+            panel.snapshot.values.insert("orb.color".into(), kratos_core::settings::SettingValue::text(violet));
             state.settings = panel;
+            settle(&mut state, 0);
             state.open_settings();
             state.settings.go(section);
-            state.settings.search = search.into();
-            for i in 1..=200 {
-                state.tick(f64::from(i) / 60.0, &AudioFrame::SILENT);
-            }
+            settle(&mut state, 90);
+            // one frame to learn the geometry, then the scenario
             let path = dir.join(format!("{name}.png"));
-            render_png(&path, size.0, size.1, &mut state, cfg.orb.particles, orb, false, (device, queue))
+            then(&mut state);
+            render_scaled(&path, size.0, size.1, &mut state, particles, orb, false, (device, queue, size.2))
                 .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         };
+        let none: Then = |_| {};
+        let normal = (1600, 900, 1.0);
+        let small = (1280, 720, 1.0);
+        let big = (2560, 1440, 1.0);
         for section in Section::ALL {
-            shot(format!("settings-{}", section.id()), (1600, 900), fx::typical(), section, false, "");
+            shot(&format!("settings-{}", section.id()), normal, fx::typical(), section, false, none);
         }
-        for section in [Section::Accounts, Section::Connectors, Section::Memory, Section::Routines, Section::Phone, Section::Brain] {
-            shot(format!("empty-{}", section.id()), (1600, 900), fx::panel(), section, false, "");
+        for section in [Section::Brain, Section::Accounts, Section::Connectors, Section::Memory, Section::Routines, Section::Phone] {
+            shot(&format!("empty-{}", section.id()), normal, fx::empty(), section, false, none);
         }
-        for section in [Section::General, Section::Voice, Section::Brain, Section::Connectors] {
-            shot(format!("stress-{}", section.id()), (1280, 720), fx::stressed(), section, true, "");
+        for section in [Section::General, Section::Voice, Section::Connectors] {
+            shot(&format!("720-{}", section.id()), small, fx::typical(), section, false, none);
+            shot(&format!("stress-{}", section.id()), small, fx::stressed(), section, true, none);
         }
         for section in [Section::Voice, Section::Privacy, Section::Appearance] {
-            shot(format!("more-{}", section.id()), (2560, 1440), fx::typical(), section, true, "");
+            shot(&format!("1440-{}", section.id()), big, fx::typical(), section, true, none);
         }
-        shot("search".into(), (1600, 900), fx::typical(), Section::General, false, "key");
+        shot("150-voice", (1920, 1080, 1.5), fx::typical(), Section::Voice, false, none);
+        shot("200-general", (2560, 1440, 2.0), fx::typical(), Section::General, false, none);
+        shot("search", normal, fx::typical(), Section::General, false, |s| s.settings.insert("key"));
+        shot("search-none", normal, fx::typical(), Section::General, false, |s| s.settings.insert("zzzz"));
+        let mut mute = fx::typical();
+        mute.snapshot.input_devices.clear();
+        shot("no-microphone", normal, mute, Section::Voice, false, none);
+        shot("error", normal, fx::typical(), Section::Brain, true, |s| {
+            s.settings.snapshot.values.insert("brain.local_model".into(), kratos_core::settings::SettingValue::Bool(true));
+            s.settings.start_edit(id("brain.ollama_url"), Target::Key("brain.ollama_url"));
+            if let Some(edit) = s.settings.edit.as_mut() {
+                edit.text = "localhost".into();
+            }
+            s.settings.commit();
+            s.settings.jump(Section::Brain, id("brain.ollama_url"));
+        });
+        shot("focus-ring", normal, fx::typical(), Section::General, false, |s| {
+            s.settings.focus = Some((id("general.startup_briefing"), 0));
+        });
+        shot("key-capture", normal, fx::typical(), Section::General, false, |s| {
+            s.settings.start_edit(id("general.hotkey"), Target::Hotkey("general.hotkey"));
+        });
+        shot("hold", normal, fx::typical(), Section::Phone, false, |s| {
+            let now = s.now;
+            s.settings.press(SettingsHit::Row(id("phone.a"), 0), 0.0, now);
+            s.now = now + 0.6;
+        });
+        shot("instructions", normal, fx::typical(), Section::Brain, false, |s| {
+            let row = id(kratos_core::settings::INSTRUCTIONS_KEY);
+            s.settings.start_edit(row, Target::Instructions);
+            for n in 1..=14 {
+                s.settings.insert(&format!("Rule {n}: keep answers short.\n"));
+            }
+        });
+        let mut hindi = fx::typical();
+        if let Some(m) = hindi.memory.as_mut() {
+            m.items[0].content = "\u{938}\u{941}\u{92c}\u{939} \u{91b}\u{94b}\u{91f}\u{947} \u{91c}\u{935}\u{93e}\u{92c} \u{92a}\u{938}\u{902}\u{926} \u{939}\u{948}\u{902}".into();
+        }
+        shot("devanagari", normal, hindi, Section::Memory, false, none);
+        // the far end of the long sections, where the More rows are
+        for section in [Section::General, Section::Voice, Section::Routines, Section::Appearance, Section::Accounts] {
+            shot(&format!("end-{}", section.id()), normal, fx::typical(), section, true, |s| {
+                s.settings.scroll.set(f32::MAX);
+                s.settings.scroll_to.set(f32::MAX);
+            });
+        }
     }
 }

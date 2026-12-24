@@ -97,13 +97,22 @@ pub enum Control {
         placeholder: String,
         editing: bool,
         counter: String,
+        offset: usize,
         buttons: Vec<String>,
     },
     Buttons(Vec<String>),
     Swatches {
         colors: Vec<[u8; 3]>,
+        names: Vec<String>,
         selected: Option<usize>,
     },
+    /// Many switches as one grid.
+    Chips {
+        labels: Vec<String>,
+        on: Vec<bool>,
+    },
+    /// A search result: the whole row opens it.
+    Link,
     /// The pairing code as a QR picture.
     Qr(String),
     /// The "More" disclosure.
@@ -136,6 +145,12 @@ pub struct Row {
     pub act: Act,
     /// Bit `p` set = part `p` must be held.
     pub holds: u64,
+    /// Bit `p` set = part `p` is a link, not a button.
+    pub links: u64,
+    /// Part 0 is the screen's main action.
+    pub primary: bool,
+    /// Read only: nothing here can be changed.
+    pub quiet: bool,
     pub note: Option<(Tone, String)>,
     pub enabled: bool,
 }
@@ -183,7 +198,19 @@ impl Row {
     }
 
     fn new(name: &str, label: &str, desc: &str, control: Control, act: Act) -> Self {
-        Self { id: id(name), label: label.into(), desc: desc.into(), control, act, holds: 0, note: None, enabled: true }
+        Self {
+            id: id(name),
+            label: label.into(),
+            desc: desc.into(),
+            control,
+            act,
+            holds: 0,
+            links: 0,
+            primary: false,
+            quiet: false,
+            note: None,
+            enabled: true,
+        }
     }
 
     fn info(name: &str, label: &str, desc: &str) -> Self {
@@ -203,6 +230,25 @@ impl Row {
     fn hold(mut self, part: u8) -> Self {
         self.holds |= 1 << part.min(63);
         self
+    }
+
+    fn main(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+
+    fn link(mut self, part: u8) -> Self {
+        self.links |= 1 << part.min(63);
+        self
+    }
+
+    fn read_only(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    pub fn linked(&self, part: u8) -> bool {
+        part < 64 && self.links & (1 << part) != 0
     }
 
     fn dim(mut self, off: bool) -> Self {
@@ -306,28 +352,48 @@ impl SettingsPanel {
             return self.section_rows(self.section, self.more[self.section.index()]);
         }
         let words: Vec<&str> = query.split_whitespace().collect();
-        let mut found = Vec::new();
-        for section in Section::ALL {
-            for row in self.section_rows(section, true) {
-                if matches!(row.control, Control::Heading | Control::Disclosure(_) | Control::Qr(_)) || row.label.is_empty() {
-                    continue;
-                }
-                let text = format!("{} {} {} {}", row.label, row.desc, section.title(), keywords(row.id)).to_lowercase();
-                if words.iter().all(|w| text.contains(w)) && !found.iter().any(|r: &Row| r.id == row.id) {
-                    let mut hit = Row::buttons("", &row.label, section.title(), vec![("Show", Do::Jump(section, row.id))]);
+        let all: Vec<(Section, Vec<Row>)> = Section::ALL.into_iter().map(|s| (s, self.section_rows(s, true))).collect();
+        // names and everyday words first; descriptions only when nothing else matches
+        let found = |deep: bool| {
+            let mut rows: Vec<Row> = Vec::new();
+            for (section, items) in &all {
+                let mut head = false;
+                for row in items {
+                    if matches!(row.control, Control::Heading | Control::Disclosure(_) | Control::Qr(_)) || row.label.is_empty() {
+                        continue;
+                    }
+                    let mut text = format!("{} {} {}", row.label, section.title(), keywords(row.id));
+                    if deep {
+                        text.push_str(&row.desc);
+                    }
+                    let text = text.to_lowercase();
+                    if !words.iter().all(|w| text.contains(w)) || rows.iter().any(|r| r.id == row.id) {
+                        continue;
+                    }
+                    if !head {
+                        rows.push(Row::heading(&format!("search.{}", section.id()), section.title()));
+                        head = true;
+                    }
+                    let desc = if row.desc.chars().count() <= 90 { row.desc.clone() } else { String::new() };
+                    let mut hit = Row::new("", &row.label, &desc, Control::Link, Act::Parts(vec![Do::Jump(*section, row.id)]));
                     hit.id = row.id;
-                    found.push(hit);
+                    rows.push(hit);
                 }
             }
+            rows
+        };
+        let mut rows = found(false);
+        if rows.is_empty() {
+            rows = found(true);
         }
-        if found.is_empty() {
-            found.push(Row::info(
+        if rows.is_empty() {
+            rows.push(Row::info(
                 "search.none",
                 "Nothing matches.",
                 "Try another word, such as \u{201c}key\u{201d} or \u{201c}voice\u{201d}.",
             ));
         }
-        found
+        rows
     }
 
     /// The rows of `section`; `more` includes what the disclosure hides.
@@ -358,10 +424,6 @@ impl SettingsPanel {
         }
         rows
     }
-}
-
-fn custom(c: &ConnectorStatus) -> bool {
-    matches!(c.kind.as_str(), "stdio" | "http") || c.kind == CUSTOM_API_KIND
 }
 
 /// Which connectors a group shows.
@@ -771,7 +833,14 @@ impl Build<'_> {
             INSTRUCTIONS_KEY,
             "Your instructions",
             "KRATOS follows these in every reply. They never switch off approvals, Stop or voice lock. Don\u{2019}t put passwords here.",
-            Control::Multiline { text, placeholder: "For example: Always answer in Hindi.".into(), editing, counter, buttons },
+            Control::Multiline {
+                text,
+                placeholder: "For example: Always answer in Hindi.".into(),
+                editing,
+                counter,
+                offset: p.area.get(),
+                buttons,
+            },
             Act::Edit { target, then },
         );
         if dirty {
@@ -779,9 +848,11 @@ impl Build<'_> {
         }
         self.push(row);
         let chain = plain_chain(&s.brain_chain);
+        let many = chain.contains(", then ");
         let chain = if chain.is_empty() { "Offline commands".to_string() } else { chain };
-        self.push(Row::info("brain.chain", "Answers come from", &format!("{chain}. The first that is reachable answers.")));
-        self.push(Row::info("brain.route", "Voice goes through", &plain_route(&s.voice_route)));
+        let line = if many { format!("{chain}. The first that is reachable answers.") } else { format!("{chain}.") };
+        self.push(Row::info("brain.chain", "Answers come from", &line).read_only());
+        self.push(Row::info("brain.route", "Voice goes through", &plain_route(&s.voice_route)).read_only());
         self.toggle("brain.local_model", "Use a local model", "Runs on this PC with Ollama. KRATOS never downloads models.");
         if self.disclosed() {
             if p.on("brain.local_model") {
@@ -833,10 +904,28 @@ impl Build<'_> {
                 buttons.push("Save".to_string());
                 then.push(Do::Commit(target.clone()));
             }
-            let placeholder = if account.set { "Paste the new key" } else { "Not added" };
+            let placeholder =
+                if account.set { "Paste the new key, then press Enter" } else { "Not added. Click and paste, then press Enter" };
+            let page = match slot {
+                "gemini" => Some(("Get a free key", Place::GeminiKeys)),
+                "google_id" => Some(("Open Google Cloud console", Place::GoogleConsole)),
+                "github" => Some(("Create a token on GitHub", Place::GithubTokens)),
+                "spotify" => Some(("Open the Spotify dashboard", Place::SpotifyApps)),
+                _ => None,
+            };
+            let mut link = None;
+            if let Some((text, place)) = page.filter(|_| !account.set) {
+                link = Some(buttons.len() as u8 + 1);
+                buttons.push(text.to_string());
+                then.push(send(HudCommand::OpenPlace(place)));
+            }
             let control =
                 Control::Field { text: String::new(), placeholder: placeholder.into(), secret: Some(typed), path: false, editing, buttons };
-            Row::new(slot, label, desc, control, Act::Edit { target, then })
+            let row = Row::new(slot, label, desc, control, Act::Edit { target, then });
+            match link {
+                Some(part) => row.link(part),
+                None => row,
+            }
         };
         self.push(row);
     }
@@ -853,25 +942,24 @@ impl Build<'_> {
         }
         self.push(Row::info("accounts.header", "", "Keys are stored encrypted by Windows on this PC, never in the settings file."));
         if !p.snapshot.accounts.iter().any(|a| a.set) {
-            self.push(Row::buttons(
-                "accounts.none",
-                "No keys yet.",
-                "KRATOS works for basic commands without one.",
-                vec![("Paste Gemini key", Do::Jump(Section::Accounts, id("gemini")))],
-            ));
+            self.push(
+                Row::buttons(
+                    "accounts.none",
+                    "No keys yet.",
+                    "KRATOS works for basic commands without one.",
+                    vec![("Paste Gemini key", Do::Jump(Section::Accounts, id("gemini")))],
+                )
+                .main(),
+            );
         }
-        self.secret("gemini", "Gemini key", "Live voice and the cloud brain. Free at aistudio.google.com/apikey.");
+        self.secret("gemini", "Gemini key", "Live voice and the cloud brain.");
         self.secret("openai", "OpenAI key", "Optional. OpenAI voice and brain.");
         self.secret("brave", "Brave Search key", "Optional. Better web search.");
         self.push(Row::heading("accounts.services", "Services"));
-        self.secret(
-            "google_id",
-            "Google client ID",
-            "For Gmail, Calendar and Drive. Create a free desktop OAuth client at console.cloud.google.com.",
-        );
+        self.secret("google_id", "Google client ID", "For Gmail, Calendar and Drive. Create a free desktop OAuth client.");
         self.secret("google_secret", "Google client secret", "From the same OAuth client.");
         self.secret("github", "GitHub token", "For repositories and issues.");
-        self.secret("spotify", "Spotify client ID", "From your app at developer.spotify.com.");
+        self.secret("spotify", "Spotify client ID", "From your app in the Spotify dashboard.");
         if self.disclosed() {
             self.push(Row::heading("accounts.home", "Home Assistant"));
             self.secret("home_assistant", "Home Assistant token", "A long-lived token from your Home Assistant profile.");
@@ -937,9 +1025,9 @@ impl Build<'_> {
         if item.tools > 0 {
             desc.push_str(&format!(", {}", plural(item.tools as u64, "tool", "tools")));
         }
-        if item.state == ConnState::Error && !item.detail.is_empty() && item.detail.chars().count() <= 80 {
-            // longer details are raw error text; those belong in the log
-            desc.push_str(&format!(". {}", item.detail));
+        if item.state == ConnState::Error {
+            // the raw reason is under About, not in the list
+            desc = "Not working. Try again, or see About.".into();
         } else if matches!(item.state, ConnState::Available | ConnState::NeedsSetup) && !item.needs.is_empty() {
             desc.push_str(&format!(". Needs {}", item.needs));
         }
@@ -969,11 +1057,20 @@ impl Build<'_> {
         if p.busy {
             self.push(Row::info("connectors.busy", "Working", "Finish signing in in your browser if a page opened."));
         }
-        let groups: [(&str, &str, Belongs); 4] = [
-            ("connectors.on", "Connected", |c: &ConnectorStatus| c.kind != "catalog" && c.kind != "ui" && !custom(c)),
-            ("connectors.mine", "Added by you", custom),
-            ("connectors.learned", "Apps KRATOS learned", |c: &ConnectorStatus| c.kind == "ui"),
-            ("connectors.available", "Available", |c: &ConnectorStatus| c.kind == "catalog"),
+        let groups: [(&str, &str, Belongs); 5] = [
+            ("connectors.on", "Connected", |c| {
+                c.kind != "catalog" && c.kind != "ui" && matches!(c.state, ConnState::Connected | ConnState::Connecting)
+            }),
+            ("connectors.attention", "Needs attention", |c| {
+                c.kind != "catalog"
+                    && c.kind != "ui"
+                    && matches!(c.state, ConnState::Error | ConnState::NeedsSignIn | ConnState::NeedsSetup)
+            }),
+            ("connectors.off", "Off", |c| {
+                c.kind != "catalog" && c.kind != "ui" && matches!(c.state, ConnState::Disabled | ConnState::Available)
+            }),
+            ("connectors.learned", "Apps KRATOS learned", |c| c.kind == "ui"),
+            ("connectors.available", "Available", |c| c.kind == "catalog"),
         ];
         if !snapshot.items.iter().any(|c| c.state == ConnState::Connected) {
             self.push(Row::info("connectors.none", "Nothing connected yet.", "Pick one below."));
@@ -1045,14 +1142,13 @@ impl Build<'_> {
             self.push(Row::info("memory.empty", "", &text));
         }
         for item in &view.items {
-            let kind = if item.kind.is_empty() { "Memory".to_string() } else { item.kind.replace('_', " ") };
-            let desc = if item.pinned { format!("{kind}, pinned") } else { kind };
+            let desc = if item.pinned { "Pinned" } else { "" };
             let forget = if p.armed == Some(item.id) { "Forget this?" } else { "Forget" };
             let pin = if item.pinned { "Unpin" } else { "Pin" };
             let mut row = Row::buttons(
                 "",
                 &item.content,
-                &desc,
+                desc,
                 vec![
                     (pin, send(HudCommand::Memory(MemoryRequest::Pin { id: item.id, pinned: !item.pinned }))),
                     (forget, Do::Forget(item.id)),
@@ -1104,12 +1200,8 @@ impl Build<'_> {
                 .hold(0),
             );
         }
-        self.push(Row::heading("memory.danger", "Forget"));
-        let (title, button) = if mode == "short_term" {
-            ("Forget this session", "Hold to forget this session")
-        } else {
-            ("Forget everything", "Hold to forget everything")
-        };
+        let (title, button) =
+            if mode == "short_term" { ("Forget this session", "Hold to forget") } else { ("Forget everything", "Hold to forget") };
         self.push(
             Row::buttons(
                 "memory.wipe",
@@ -1128,41 +1220,6 @@ impl Build<'_> {
     fn routines(&mut self) {
         let p = self.panel;
         let on = p.on("proactive.enabled");
-        self.toggle("proactive.enabled", "Alerts", "KRATOS tells you when something needs you.");
-        self.toggle_if(on, "proactive.speak", "Say alerts aloud", "Off shows them silently.");
-        if let Some(view) = &p.routines {
-            let dnd = view.dnd;
-            self.push(
-                Row::new(
-                    "proactive.dnd",
-                    "Do not disturb",
-                    "Holds alerts until you turn this off.",
-                    Control::Toggle(dnd),
-                    Act::Parts(vec![send(HudCommand::Routines(RoutinesCommand::Dnd(!dnd)))]),
-                )
-                .dim(!on),
-            );
-        }
-        self.text("proactive.quiet_hours", "Quiet hours", "No spoken alerts in this window, such as 23:00-07:00.", "Off");
-        self.dim_last(!on);
-        self.push(Row::heading("alerts.head", "Alert types"));
-        for kind in AlertKind::ALL {
-            // AlertKind ids are the `proactive.alert_<id>` keys
-            let Some(s) = setting(&format!("proactive.alert_{}", kind.id())) else { continue };
-            let label = match kind.id() {
-                "battery" => "Battery low or critical",
-                "disk" => "Disk nearly full",
-                "thermal" => "CPU or GPU temperature",
-                "network" => "Network lost or back",
-                "headset" => "Headset battery",
-                "meeting" => "Upcoming meetings",
-                "process" => "Long task finished",
-                "heartbeat" => "Check-ins",
-                "routine" => "Routine results",
-                _ => kind.label(),
-            };
-            self.toggle_if(on, s.key, label, "");
-        }
         self.push(Row::heading("routines.head", "Routines"));
         match &p.routines {
             None => self.push(Row::info("routines.wait", "Working", "Reading your routines.")),
@@ -1178,7 +1235,11 @@ impl Build<'_> {
                         "every Monday at 10 open my calendar",
                         "every hour check the weather",
                     ];
-                    self.push(Row::info("routines.empty", "No routines yet.", "Try one of these."));
+                    self.push(Row::info(
+                        "routines.empty",
+                        "No routines yet.",
+                        "Try \u{201c}every morning at 9 brief me\u{201d}, or pick one.",
+                    ));
                     for (i, chip) in chips.iter().enumerate() {
                         self.push(Row::buttons(&format!("routines.chip{i}"), "", "", vec![(chip, Do::Fill((*chip).into()))]));
                     }
@@ -1202,6 +1263,50 @@ impl Build<'_> {
                 }
                 self.push(Row::info("routines.note", "", "Saved on this PC. Risky steps still ask you."));
             }
+        }
+        self.push(Row::heading("alerts.head", "Alerts"));
+        self.toggle("proactive.enabled", "Alerts", "KRATOS tells you when something needs you.");
+        self.toggle_if(on, "proactive.speak", "Say alerts aloud", "Off shows them silently.");
+        if let Some(view) = &p.routines {
+            let dnd = view.dnd;
+            self.push(
+                Row::new(
+                    "proactive.dnd",
+                    "Do not disturb",
+                    "Holds alerts until you turn this off.",
+                    Control::Toggle(dnd),
+                    Act::Parts(vec![send(HudCommand::Routines(RoutinesCommand::Dnd(!dnd)))]),
+                )
+                .dim(!on),
+            );
+        }
+        let shown = p.string("proactive.quiet_hours");
+        let target = Target::Key("proactive.quiet_hours");
+        let editing = p.editing(&target);
+        let text = p.draft(&target).map_or_else(|| shown.clone(), str::to_string);
+        let clear = !shown.is_empty() && !editing;
+        let buttons = if clear { vec!["Turn off".to_string()] } else { Vec::new() };
+        let then = if clear { vec![Do::Set("proactive.quiet_hours", SettingValue::text(""))] } else { Vec::new() };
+        let control = Control::Field { text, placeholder: "Off".into(), secret: None, path: false, editing, buttons };
+        let desc = "No spoken alerts in this window, such as 23:00-07:00.";
+        self.push(Row::new("proactive.quiet_hours", "Quiet hours", desc, control, Act::Edit { target, then }).dim(!on));
+        self.push(Row::heading("alerts.types", "Alert types"));
+        for kind in AlertKind::ALL {
+            // AlertKind ids are the `proactive.alert_<id>` keys
+            let Some(s) = setting(&format!("proactive.alert_{}", kind.id())) else { continue };
+            let label = match kind.id() {
+                "battery" => "Battery low or critical",
+                "disk" => "Disk nearly full",
+                "thermal" => "CPU or GPU temperature",
+                "network" => "Network lost or back",
+                "headset" => "Headset battery",
+                "meeting" => "Upcoming meetings",
+                "process" => "Long task finished",
+                "heartbeat" => "Check-ins",
+                "routine" => "Routine results",
+                _ => kind.label(),
+            };
+            self.toggle_if(on, s.key, label, "");
         }
         if self.disclosed() {
             self.segments(
@@ -1242,11 +1347,13 @@ impl Build<'_> {
             Control::Toggle(view.enabled),
             Act::Parts(vec![send(HudCommand::Phone(PhoneCommand::Enable(!view.enabled)))]),
         ));
-        let mut status = Row::info("phone.status", &view.headline(now), &view.hint(now));
-        if let Some(error) = &view.error {
-            status = status.note(Tone::Error, error.clone());
+        if let Some(row) = self.rows.last_mut() {
+            // the headline says it once: the paired list below says the rest
+            if !view.enabled || view.phones.is_empty() {
+                row.desc = view.headline(now);
+            }
+            row.note = view.error.clone().map(|e| (Tone::Error, e));
         }
-        self.push(status);
         if view.enabled {
             match &view.pairing {
                 Some(code) if code.seconds_left(now) > 0 => {
@@ -1256,7 +1363,7 @@ impl Build<'_> {
                     self.push(Row::buttons(
                         "phone.pair",
                         &clock,
-                        "Scan it with the KRATOS page on your phone.",
+                        "Scan it with your phone\u{2019}s camera.",
                         vec![
                             ("Copy link", send(HudCommand::Phone(PhoneCommand::CopyLink))),
                             ("Cancel", send(HudCommand::Phone(PhoneCommand::EndPairing))),
@@ -1265,7 +1372,9 @@ impl Build<'_> {
                 }
                 expired => {
                     let title = if expired.is_some() { "Code expired, make a new one" } else { "Add a phone" };
-                    self.push(Row::buttons("phone.pair", title, "", vec![("Pair a phone", send(HudCommand::Phone(PhoneCommand::Pair)))]));
+                    self.push(
+                        Row::buttons("phone.pair", title, "", vec![("Pair a phone", send(HudCommand::Phone(PhoneCommand::Pair)))]).main(),
+                    );
                 }
             }
         }
@@ -1325,14 +1434,14 @@ impl Build<'_> {
             "confirm_destructive",
             p.on("safety.confirm_destructive"),
             "Ask before risky changes",
-            "Moving files, closing windows and forgetting memories wait for your hold.",
+            "Moving files and closing windows wait for your hold. Turning this off takes a hold.",
         );
         self.safety(
             "safety.autopilot",
             "autopilot",
             p.autopilot,
             "Autopilot",
-            "Skips the hold for tasks you start. Payments, permanent deletion and security switches still ask. Off after a hard stop or restart.",
+            "Turning it on takes a hold. Then tasks you start run without asking; payments, permanent deletion and security still ask. Off after a hard stop or restart.",
         );
         let full = p.snapshot.full_access;
         self.push(Row::new(
@@ -1345,9 +1454,13 @@ impl Build<'_> {
         self.toggle(
             "general.activity_log",
             "Remember my activity",
-            "Front app and window title once a minute, kept 7 days on this PC. Used for your briefing. Off deletes it.",
+            "A 7-day log of the front app and window title, kept on this PC for your briefing. Off deletes it.",
         );
-        self.toggle("chronos.enabled", "Notice what I am working on", "Tracks the front app to suggest help.");
+        self.toggle(
+            "chronos.enabled",
+            "Notice what I am working on",
+            "Looks at what is in front right now to suggest help. The log above is separate.",
+        );
         if self.disclosed() {
             self.toggle("hud.lock_on_start", "Start locked", "Wake it with the keys or a click.");
             self.segments(
@@ -1381,12 +1494,13 @@ impl Build<'_> {
             })
             .collect();
         let selected = ORB_SWATCHES.iter().position(|h| h.eq_ignore_ascii_case(&current));
-        let name = selected.map_or("Custom", |i| ["Cyan", "Red", "Green", "Amber", "Violet", "White"][i]);
+        const NAMES: [&str; 6] = ["Cyan", "Red", "Green", "Amber", "Violet", "White"];
+        let shown = selected.map_or_else(|| format!("Custom {current}"), |i| format!("{} {}", NAMES[i], ORB_SWATCHES[i]));
         self.push(Row::new(
             "orb.color",
             "Colour",
-            &format!("{name}. One accent for the core, orb, cursor and phone."),
-            Control::Swatches { colors, selected },
+            &format!("{shown}. One accent for the core, orb, cursor and phone."),
+            Control::Swatches { colors, names: NAMES.iter().map(|n| n.to_string()).collect(), selected },
             Act::Parts(ORB_SWATCHES.iter().map(|h| Do::Colour(h)).collect()),
         ));
         self.choices("hud.density", "Detail", "Full adds instrument readouts around the edges.", &[("calm", "Calm"), ("full", "Full")]);
@@ -1399,24 +1513,18 @@ impl Build<'_> {
         self.toggle("orb.enabled", "Desktop orb", "A small orb that stays on your desktop.");
         if self.disclosed() {
             if p.on("hud.effects") {
-                self.push(Row::heading("effects.head", "Which effects"));
-                for kind in MomentKind::ALL {
+                const EFFECTS: [&str; 10] =
+                    ["Listening", "Thinking", "Working", "Done", "Problem", "Approval", "Drawing", "Hard stop", "Autopilot", "Watching"];
+                let (mut labels, mut on, mut acts) = (Vec::new(), Vec::new(), Vec::new());
+                for (at, kind) in MomentKind::ALL.into_iter().enumerate() {
                     let Some(s) = setting(&format!("hud.{}", kind.key())) else { continue };
-                    let label = [
-                        "Listening",
-                        "Thinking",
-                        "Working",
-                        "Done",
-                        "Problem",
-                        "Approval",
-                        "Drawing",
-                        "Hard stop",
-                        "Autopilot",
-                        "Watching",
-                    ];
-                    let at = MomentKind::ALL.iter().position(|k| *k == kind).unwrap_or(0);
-                    self.toggle(s.key, label.get(at).copied().unwrap_or_else(|| kind.label()), "");
+                    let lit = p.on(s.key);
+                    labels.push(EFFECTS.get(at).copied().unwrap_or_else(|| kind.label()).to_string());
+                    on.push(lit);
+                    acts.push(Do::Set(s.key, SettingValue::Bool(!lit)));
                 }
+                let control = Control::Chips { labels, on };
+                self.push(Row::new("hud.effect_grid", "Which effects", "", control, Act::Parts(acts)));
             }
             if p.on("orb.enabled") {
                 self.push(Row::heading("orb.head", "Desktop orb"));
@@ -1467,6 +1575,11 @@ impl Build<'_> {
             };
             let mut row = Row::info("", &d.label, "").note(tone, d.detail.clone());
             row.id = id(&format!("about.check{i}"));
+            self.push(row);
+        }
+        for c in p.connectors.iter().flat_map(|s| &s.items).filter(|c| c.state == ConnState::Error && !c.detail.is_empty()) {
+            let mut row = Row::info("", &c.name, "").note(Tone::Error, c.detail.clone());
+            row.id = id(&format!("about.connector.{}", c.id));
             self.push(row);
         }
         if self.disclosed() {

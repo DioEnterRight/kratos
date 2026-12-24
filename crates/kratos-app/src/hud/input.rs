@@ -577,8 +577,8 @@ pub fn pointer_up(state: &mut HudState, hit: Option<Hit>) {
 
 /// Mouse wheel (`lines` > 0 scrolls up/back to newer entries).
 pub fn wheel(state: &mut HudState, hit: Option<Hit>, lines: f32) {
-    if matches!(hit, Some(Hit::Settings(_))) {
-        state.settings.wheel(lines);
+    if let Some(Hit::Settings(h)) = hit {
+        state.settings.wheel(Some(h), lines);
     } else if hit == Some(Hit::Feed) {
         let max = state.feed.len().saturating_sub(1) as f32;
         state.feed_scroll = (state.feed_scroll - lines).clamp(0.0, max);

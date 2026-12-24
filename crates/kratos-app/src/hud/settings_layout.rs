@@ -12,6 +12,10 @@ const PAD: f32 = 28.0;
 const GAP: f32 = 16.0;
 /// Narrower than this the control goes under the words.
 const SIDE_BY_SIDE: f32 = 520.0;
+/// Widest a description runs (about 64 characters).
+const DESC_MAX: f32 = 440.0;
+/// Text never goes under this many px, times the display scale.
+pub const MIN_TEXT: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Font {
@@ -72,6 +76,8 @@ pub struct Placed {
     pub counter: Option<Block>,
     /// Field frame, slider track, segment strip or QR square.
     pub frame: Option<Rect>,
+    /// Lines a long text area can still scroll.
+    pub scroll_max: usize,
     pub parts: Vec<Part>,
 }
 
@@ -183,36 +189,36 @@ fn block(m: &mut dyn Measure, lines: Vec<String>, font: Font, x: f32, y: f32, w:
     Block { lines, rect: Rect::new(x, y, w, h), font }
 }
 
-/// Buttons side by side, wrapping. Returns the parts and the height used.
-fn buttons(m: &mut dyn Measure, frame: &Frame, labels: &[String], first: u8, area: Rect, right: bool) -> (Vec<Part>, f32) {
-    let (x, y, width) = (area.x, area.y, area.w);
+/// Buttons side by side, wrapping inside `area` (its height is ignored).
+/// Faces are inset 4 units, or joined edge to edge when `joined`. Returns the
+/// parts and the height used.
+fn buttons(m: &mut dyn Measure, frame: &Frame, labels: &[String], first: u8, area: Rect, joined: bool, right: bool) -> (Vec<Part>, f32) {
     let (u, t) = (frame.unit, frame.target());
-    let mut parts = Vec::new();
-    let (mut cx, mut cy) = (x, y);
+    let gap = if joined { 0.0 } else { 4.0 * u };
+    let mut parts: Vec<Part> = Vec::new();
+    let (mut cx, mut cy) = (area.x, area.y);
     for (i, label) in labels.iter().enumerate() {
-        let text = wrap(m, label, Font::Button, width - 32.0 * u);
+        let text = wrap(m, label, Font::Button, area.w - 32.0 * u);
         let tw = text.iter().map(|l| m.width(l, Font::Button)).fold(0.0, f32::max);
-        let w = (tw + 32.0 * u).max(t).min(width);
+        let w = (tw + 32.0 * u).max(t).min(area.w);
         let h = (m.line(Font::Button) * text.len() as f32 + 16.0 * u).max(t);
-        if cx + w > x + width + 0.5 && cx > x {
-            cx = x;
-            cy += h + 4.0 * u;
+        if cx + w > area.x + area.w + 0.5 && cx > area.x {
+            cx = area.x;
+            cy += h + gap;
         }
         let rect = Rect::new(cx, cy, w, h);
-        parts.push(Part { part: first + i as u8, rect, face: rect.inset(4.0 * u), text });
-        cx += w + 4.0 * u;
+        let face = if joined { Rect::new(rect.x, rect.y + 4.0 * u, rect.w, rect.h - 8.0 * u) } else { rect.inset(4.0 * u) };
+        parts.push(Part { part: first + i as u8, rect, face, text });
+        cx += w + gap;
     }
-    if right {
-        // align the last line to the right edge
-        let shift = parts.last().map_or(0.0, |p| x + width - p.rect.right());
-        if parts.iter().all(|p| p.rect.y == y) {
-            for p in &mut parts {
-                p.rect.x += shift;
-                p.face.x += shift;
-            }
+    if right && parts.iter().all(|p| p.rect.y == area.y) {
+        let shift = parts.last().map_or(0.0, |p| area.x + area.w - p.rect.right());
+        for p in &mut parts {
+            p.rect.x += shift;
+            p.face.x += shift;
         }
     }
-    let height = parts.iter().map(|p| p.rect.bottom() - y).fold(0.0, f32::max);
+    let height = parts.iter().map(|p| p.rect.bottom() - area.y).fold(0.0, f32::max);
     (parts, height)
 }
 
@@ -221,10 +227,11 @@ fn beside(m: &mut dyn Measure, frame: &Frame, control: &Control) -> Option<f32> 
     let (u, t) = (frame.unit, frame.target());
     match control {
         Control::Toggle(_) => Some(t.max(64.0 * u)),
-        Control::Stepper(text) => Some((m.width(text, Font::Desc) + 24.0 * u).clamp(96.0 * u, 200.0 * u) + 2.0 * t),
+        // every stepper is the same width, so they line up
+        Control::Stepper(_) => Some(150.0 * u + 2.0 * t),
         Control::Buttons(labels) => {
             let total: f32 = labels.iter().map(|l| (m.width(l, Font::Button) + 36.0 * u).max(t) + 4.0 * u).sum();
-            (total <= 260.0 * u).then_some(total)
+            (total <= 300.0 * u).then_some(total)
         }
         _ => None,
     }
@@ -245,14 +252,16 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
         value: None,
         counter: None,
         frame: None,
+        scroll_max: 0,
         parts: Vec::new(),
     };
 
     if let Control::Disclosure(open) = row.control {
         let text = if open { "Less" } else { "More" };
-        let (parts, h) = buttons(m, frame, &[text.to_string()], 0, Rect::new(x0, cy, inner, 0.0), false);
-        out.parts = parts;
-        out.rect.h = h + 20.0 * u;
+        // words and a chevron, nothing around them
+        let rect = Rect::new(x0, cy, (m.width(text, Font::Button) + 36.0 * u).max(t), t);
+        out.parts.push(Part { part: 0, rect, face: rect, text: vec![text.to_string()] });
+        out.rect.h = t + 20.0 * u;
         return out;
     }
     if row.control == Control::Heading {
@@ -264,8 +273,14 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
         return out;
     }
 
+    let link = row.control == Control::Link;
     let side = if width >= SIDE_BY_SIDE * u * 0.9 { beside(m, frame, &row.control) } else { None };
-    let words = side.map_or(inner, |w| inner - w - GAP * u);
+    let words = match side {
+        Some(w) => inner - w - GAP * u,
+        None if link => inner - 24.0 * u,
+        None => inner,
+    };
+    let desc_w = words.min(DESC_MAX * u);
     if !row.label.is_empty() {
         let lines = wrap(m, &row.label, Font::Label, words);
         let b = block(m, lines, Font::Label, x0, cy, words);
@@ -273,80 +288,89 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
         out.label = Some(b);
     }
     if !row.desc.is_empty() {
-        let lines = wrap(m, &row.desc, Font::Desc, words);
-        let b = block(m, lines, Font::Desc, x0, cy, words);
+        let lines = wrap(m, &row.desc, Font::Desc, desc_w);
+        let b = block(m, lines, Font::Desc, x0, cy, desc_w);
         cy = b.rect.bottom() + 2.0 * u;
         out.desc = Some(b);
     }
-    let words_bottom = cy;
+    // a short label sits level with the middle of the control beside it
+    let drop = if side.is_some() { ((t - (cy - y - 10.0 * u)) * 0.5).max(0.0) } else { 0.0 };
+    for b in [&mut out.label, &mut out.desc].into_iter().flatten() {
+        b.rect.y += drop;
+    }
+    let words_bottom = cy + drop;
     // where a control below the words starts
     let below = if out.label.is_some() || out.desc.is_some() { words_bottom + 6.0 * u } else { words_bottom };
-    let beside_x = side.map(|w| x0 + inner - w);
+    // every control ends on this line
+    let edge = x0 + inner;
+    let top = y + 10.0 * u;
     let mut bottom = words_bottom;
 
     match &row.control {
         Control::Info | Control::Heading | Control::Disclosure(_) => {}
+        Control::Link => {
+            let h = (words_bottom + 10.0 * u - y).max(t);
+            let rect = Rect::new(x0, y, inner, h);
+            out.parts.push(Part { part: 0, rect, face: rect, text: Vec::new() });
+            bottom = y + h - 10.0 * u;
+        }
         Control::Toggle(_) => {
-            let (bx, by) = match beside_x {
-                Some(bx) => (bx + side.unwrap_or(t) - t.max(64.0 * u), y + 8.0 * u),
-                None => (x0, below),
-            };
-            let rect = Rect::new(bx, by, t.max(64.0 * u), t);
-            let face = Rect::new(rect.right() - 54.0 * u, rect.cy() - 15.0 * u, 52.0 * u, 30.0 * u);
+            let w = t.max(64.0 * u);
+            let rect = if side.is_some() { Rect::new(edge - w, top, w, t) } else { Rect::new(x0, below, w, t) };
+            let fx = if side.is_some() { rect.right() - 52.0 * u } else { rect.x };
+            let face = Rect::new(fx, rect.cy() - 15.0 * u, 52.0 * u, 30.0 * u);
             out.parts.push(Part { part: 0, rect, face, text: Vec::new() });
             bottom = bottom.max(rect.bottom());
         }
         Control::Stepper(text) => {
-            let (sx, sy, sw) = match beside_x {
-                Some(bx) => (bx, y + 8.0 * u, side.unwrap_or(inner)),
+            let (sx, sy, sw) = match side {
+                Some(w) => (edge - w, top, w),
                 None => (x0, below, inner.min(360.0 * u)),
             };
             let vw = sw - 2.0 * t;
             let lines = wrap(m, text, Font::Desc, vw - 12.0 * u);
-            let h = (m.line(Font::Desc) * lines.len() as f32 + 16.0 * u).max(t);
+            let th = m.line(Font::Desc) * lines.len() as f32;
+            let h = (th + 16.0 * u).max(t);
             let left = Rect::new(sx, sy, t, h);
             let right = Rect::new(sx + sw - t, sy, t, h);
             out.parts.push(Part { part: 0, rect: left, face: left.inset(5.0 * u), text: vec!["\u{2039}".into()] });
             out.parts.push(Part { part: 1, rect: right, face: right.inset(5.0 * u), text: vec!["\u{203a}".into()] });
-            let th = m.line(Font::Desc) * lines.len() as f32;
             out.value = Some(block(m, lines, Font::Desc, sx + t, sy + (h - th) * 0.5, vw));
-            out.frame = Some(Rect::new(sx, sy, sw, h).inset(3.0 * u));
+            out.frame = Some(Rect::new(sx, sy, sw, h));
             bottom = bottom.max(sy + h);
         }
         Control::Segments { options, .. } => {
-            let (parts, h) = buttons(m, frame, options, 0, Rect::new(x0, below, inner, 0.0), false);
+            let (parts, h) = buttons(m, frame, options, 0, Rect::new(x0, below, inner, 0.0), true, false);
             out.parts = parts;
             bottom = below + h;
         }
         Control::Buttons(labels) => {
-            let (bx, by, bw) = match beside_x {
-                Some(bx) => (bx, y + 8.0 * u, side.unwrap_or(inner)),
-                None => (x0, below, inner),
+            // faces are inset, so the area reaches 4 units past the words
+            let (area, by) = match side {
+                Some(w) => (Rect::new(edge - w + 4.0 * u, top, w, 0.0), top),
+                None => (Rect::new(x0 - 4.0 * u, below, inner + 8.0 * u, 0.0), below),
             };
-            let (parts, h) = buttons(m, frame, labels, 0, Rect::new(bx, by, bw, 0.0), beside_x.is_some());
+            let (parts, h) = buttons(m, frame, labels, 0, area, false, side.is_some());
             out.parts = parts;
             bottom = bottom.max(by + h);
         }
         Control::Slider { text, notches, .. } => {
             let value_w = 72.0 * u;
-            let track_w = (inner - value_w - GAP * u).min(360.0 * u);
-            let track = Rect::new(x0, below, track_w, t);
+            let track_w = inner - value_w - GAP * u;
             let n = (*notches).max(1);
             let step = track_w / n as f32;
             for i in 0..n {
                 let rect = Rect::new(x0 + step * i as f32, below, step, t);
                 out.parts.push(Part { part: i as u8, rect, face: rect, text: Vec::new() });
             }
-            out.frame = Some(track);
+            out.frame = Some(Rect::new(x0, below, track_w, t));
             let lines = wrap(m, text, Font::Desc, value_w);
             let vy = below + (t - m.line(Font::Desc)) * 0.5;
-            out.value = Some(block(m, lines, Font::Desc, track.right() + GAP * u, vy, value_w));
+            out.value = Some(block(m, lines, Font::Desc, edge - value_w, vy, value_w));
             bottom = below + t;
         }
         Control::Field { text, placeholder, secret, path, editing, buttons: labels } => {
-            let fw = inner.min(520.0 * u);
-            let box_rect = Rect::new(x0, below, fw, t);
-            let room = fw - 24.0 * u;
+            let room = inner - 24.0 * u;
             let shown = match secret {
                 Some(0) => placeholder.clone(),
                 Some(n) => "\u{2022}".repeat((*n).min(18)),
@@ -366,61 +390,82 @@ pub fn place(m: &mut dyn Measure, frame: &Frame, index: usize, row: &Row, x: f32
             };
             let lines = wrap(m, &shown, Font::Desc, room);
             let th = m.line(Font::Desc) * lines.len() as f32;
-            let box_rect = Rect::new(box_rect.x, box_rect.y, box_rect.w, (th + 20.0 * u).max(t));
+            let box_rect = Rect::new(x0, below, inner, (th + 20.0 * u).max(t));
             out.value = Some(block(m, lines, Font::Desc, x0 + 12.0 * u, box_rect.y + (box_rect.h - th) * 0.5, room));
             out.frame = Some(box_rect);
             out.parts.push(Part { part: 0, rect: box_rect, face: box_rect, text: Vec::new() });
             bottom = box_rect.bottom();
             if !labels.is_empty() {
-                let (parts, h) = buttons(m, frame, labels, 1, Rect::new(x0, bottom + 6.0 * u, inner, 0.0), false);
+                let area = Rect::new(x0 - 4.0 * u, bottom + 4.0 * u, inner + 8.0 * u, 0.0);
+                let (parts, h) = buttons(m, frame, labels, 1, area, false, false);
                 out.parts.extend(parts);
-                bottom += 6.0 * u + h;
+                bottom += 4.0 * u + h;
             }
         }
-        Control::Multiline { text, placeholder, editing, counter, buttons: labels } => {
-            let fw = inner;
-            let room = fw - 24.0 * u;
+        Control::Multiline { text, placeholder, editing, counter, offset, buttons: labels } => {
+            let room = inner - 24.0 * u;
             let line = m.line(Font::Desc);
             let all = wrap(m, if text.is_empty() && !*editing { placeholder } else { text }, Font::Desc, room);
-            // at most ten lines: the end while typing, the start otherwise
+            // ten lines at a time; the wheel moves through the rest
             let count = all.len().min(10);
-            let shown: Vec<String> = if *editing { all[all.len() - count..].to_vec() } else { all[..count].to_vec() };
-            let h = line * shown.len().max(4) as f32 + 20.0 * u;
-            let box_rect = Rect::new(x0, below, fw, h);
+            let start = (*offset).min(all.len() - count);
+            out.scroll_max = all.len() - count;
+            let shown = all[start..start + count].to_vec();
+            let h = line * count.max(4) as f32 + 20.0 * u;
+            let box_rect = Rect::new(x0, below, inner, h);
             out.value = Some(block(m, shown, Font::Desc, x0 + 12.0 * u, below + 10.0 * u, room));
             out.frame = Some(box_rect);
             out.parts.push(Part { part: 0, rect: box_rect, face: box_rect, text: Vec::new() });
-            let mut count_text = counter.clone();
-            if all.len() > count {
-                count_text = format!("{} more lines. {counter}", all.len() - count);
-            }
-            let lines = wrap(m, &count_text, Font::Desc, fw);
-            let c = block(m, lines, Font::Desc, x0, box_rect.bottom() + 4.0 * u, fw);
+            let count_text = if all.len() > count { format!("{counter}. Scroll to see all {} lines.", all.len()) } else { counter.clone() };
+            let lines = wrap(m, &count_text, Font::Desc, inner);
+            let c = block(m, lines, Font::Desc, x0, box_rect.bottom() + 4.0 * u, inner);
             bottom = c.rect.bottom();
             out.counter = Some(c);
             if !labels.is_empty() {
-                let (parts, h) = buttons(m, frame, labels, 1, Rect::new(x0, bottom + 6.0 * u, inner, 0.0), false);
+                let area = Rect::new(x0 - 4.0 * u, bottom + 4.0 * u, inner + 8.0 * u, 0.0);
+                let (parts, h) = buttons(m, frame, labels, 1, area, false, false);
                 out.parts.extend(parts);
-                bottom += 6.0 * u + h;
+                bottom += 4.0 * u + h;
             }
         }
-        Control::Swatches { colors, .. } => {
-            let per = ((inner / t).floor() as usize).max(1);
-            for i in 0..colors.len() {
-                let rect = Rect::new(x0 + t * (i % per) as f32, below + t * (i / per) as f32, t, t);
-                out.parts.push(Part {
-                    part: i as u8,
-                    rect,
-                    face: Rect::centered(rect.cx(), rect.cy(), 26.0 * u, 26.0 * u),
-                    text: Vec::new(),
-                });
+        Control::Swatches { names, .. } => {
+            // a dot over its name
+            let cols = ((inner / (84.0 * u).max(t)).floor() as usize).clamp(1, names.len().max(1));
+            let cw = (inner / cols as f32).min(104.0 * u).max(t);
+            let mut ry = below;
+            for (row_at, chunk) in names.chunks(cols).enumerate() {
+                let wrapped: Vec<Vec<String>> = chunk.iter().map(|n| wrap(m, n, Font::Desc, cw - 4.0 * u)).collect();
+                let lines = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+                let h = t + m.line(Font::Desc) * lines as f32 + 4.0 * u;
+                for (i, text) in wrapped.into_iter().enumerate() {
+                    let rect = Rect::new(x0 + cw * i as f32, ry, cw, h);
+                    let face = Rect::centered(rect.cx(), ry + t * 0.5, 28.0 * u, 28.0 * u);
+                    out.parts.push(Part { part: (row_at * cols + i) as u8, rect, face, text });
+                }
+                ry += h;
             }
-            bottom = out.parts.last().map_or(below, |p| p.rect.bottom());
+            bottom = ry;
+        }
+        Control::Chips { labels, .. } => {
+            let cols = ((inner / (150.0 * u).max(t)).floor() as usize).max(1);
+            let cw = (inner + 8.0 * u) / cols as f32;
+            let mut ry = below;
+            for (row_at, chunk) in labels.chunks(cols).enumerate() {
+                let wrapped: Vec<Vec<String>> = chunk.iter().map(|n| wrap(m, n, Font::Button, cw - 24.0 * u)).collect();
+                let lines = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+                let h = (m.line(Font::Button) * lines as f32 + 16.0 * u).max(t);
+                for (i, text) in wrapped.into_iter().enumerate() {
+                    let rect = Rect::new(x0 - 4.0 * u + cw * i as f32, ry, cw, h);
+                    out.parts.push(Part { part: (row_at * cols + i) as u8, rect, face: rect.inset(4.0 * u), text });
+                }
+                ry += h;
+            }
+            bottom = ry;
         }
         Control::Qr(_) => {
-            let side = (220.0 * u).min(inner);
-            out.frame = Some(Rect::new(x0, below, side, side));
-            bottom = below + side;
+            let size = (220.0 * u).min(inner);
+            out.frame = Some(Rect::new(x0, below, size, size));
+            bottom = below + size;
         }
     }
 

@@ -562,6 +562,10 @@ impl KratosRuntime {
             Place::Settings => self.config_path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
             Place::Logs => crate::logging::log_dir().display().to_string(),
             Place::SoundSettings => "ms-settings:sound".to_string(),
+            Place::GeminiKeys => "https://aistudio.google.com/apikey".to_string(),
+            Place::GoogleConsole => "https://console.cloud.google.com/apis/credentials".to_string(),
+            Place::GithubTokens => "https://github.com/settings/tokens".to_string(),
+            Place::SpotifyApps => "https://developer.spotify.com/dashboard".to_string(),
         };
         if let Err(e) = self.engine.ctx.hooks.open_target(&target, &[]) {
             self.bus.toast(ToastLevel::Warning, format!("Couldn't open it. {e}"));

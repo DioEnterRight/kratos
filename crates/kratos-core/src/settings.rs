@@ -228,6 +228,11 @@ pub enum Place {
     Settings,
     Logs,
     SoundSettings,
+    /// Where to get a key or an OAuth client, on the provider's own site.
+    GeminiKeys,
+    GoogleConsole,
+    GithubTokens,
+    SpotifyApps,
 }
 
 /// One line of the diagnostics report.

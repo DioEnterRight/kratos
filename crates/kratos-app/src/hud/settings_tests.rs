@@ -11,15 +11,22 @@ use kratos_core::proactive::{RoutineRowView, RoutinesView};
 use kratos_core::settings::{KeyStatus, LearningView, SettingsSnapshot, ACCOUNT_SLOTS};
 
 /// Fixed-pitch stand-in for the font: wider than the real faces on average.
-struct Mono(f32);
+struct Mono(f32, f32);
+
+impl Mono {
+    /// The size the view draws at: the unit, but never under the 12 px floor.
+    fn px(&self, font: Font) -> f32 {
+        (font.size() * self.0).max(layout::MIN_TEXT * self.1)
+    }
+}
 
 impl Measure for Mono {
     fn width(&mut self, text: &str, font: Font) -> f32 {
-        text.chars().count() as f32 * font.size() * 0.56 * self.0
+        text.chars().count() as f32 * self.px(font) * 0.56
     }
 
     fn line(&mut self, font: Font) -> f32 {
-        font.size() * 1.4 * self.0
+        self.px(font) * 1.4
     }
 }
 
@@ -138,6 +145,25 @@ pub(crate) fn typical() -> SettingsPanel {
     p
 }
 
+/// A new PC: every list is there and empty.
+pub(crate) fn empty() -> SettingsPanel {
+    let mut p = panel();
+    let catalog = |id: &str, name: &str| ConnectorStatus {
+        id: id.into(),
+        name: name.into(),
+        kind: "catalog".into(),
+        state: ConnState::Available,
+        detail: String::new(),
+        needs: String::new(),
+        tools: 0,
+    };
+    p.connectors = Some(ConnectorsSnapshot { items: vec![catalog("notion", "Notion"), catalog("linear", "Linear")], ..Default::default() });
+    p.memory = Some(MemoryView { mode: "long_term".into(), ..Default::default() });
+    p.routines = Some(RoutinesView::default());
+    p.phone = Some(PhoneView { enabled: true, listening: true, port: 47815, ..Default::default() });
+    p
+}
+
 /// The longest things a real PC can put on screen.
 pub(crate) fn stressed() -> SettingsPanel {
     let mut p = panel();
@@ -227,7 +253,7 @@ pub(crate) fn stressed() -> SettingsPanel {
 fn lay(p: &SettingsPanel, frame: Frame, scale: f32) -> (Vec<Row>, Screen) {
     let rows = p.rows();
     let titles: Vec<&str> = Section::ALL.iter().map(|s| s.title()).collect();
-    let s = layout::screen(&mut Mono(scale), frame, &titles, p.section.index(), &rows, 0.0);
+    let s = layout::screen(&mut Mono(scale, frame.dpi), frame, &titles, p.section.index(), &rows, 0.0);
     (rows, s)
 }
 
@@ -239,7 +265,7 @@ fn check_row(frame: &Frame, row: &Row, p: &Placed, column: &crate::hud::ui::Rect
     let inside = |r: &crate::hud::ui::Rect| {
         r.x >= column.x - 0.5 && r.right() <= column.right() + 0.5 && r.y >= p.rect.y - 0.5 && r.bottom() <= p.rect.bottom() + 0.5
     };
-    let mut m = Mono(scale);
+    let mut m = Mono(scale, frame.dpi);
     let blocks: Vec<&layout::Block> = [&p.label, &p.desc, &p.note, &p.value, &p.counter].into_iter().flatten().collect();
     for b in &blocks {
         assert!(inside(&b.rect), "{at} {}: text box outside the row {:?} {:?}", row.label, b.rect, p.rect);
@@ -272,7 +298,7 @@ fn check_row(frame: &Frame, row: &Row, p: &Placed, column: &crate::hud::ui::Rect
             assert!(!overlaps(&a.rect, &b.rect), "{at} {}: targets overlap", row.label);
         }
         for b in &blocks {
-            let own = text_field && a.part == 0 || matches!(row.control, Control::Stepper(_));
+            let own = text_field && a.part == 0 || matches!(row.control, Control::Stepper(_) | Control::Link | Control::Swatches { .. });
             assert!(own || !overlaps(&a.rect, &b.rect), "{at} {}: a control covers {:?}", row.label, b.lines);
         }
     }
@@ -306,7 +332,7 @@ fn every_section_fits_at_every_size_and_scale() {
                 for (r, lines) in &s.tabs {
                     assert!(r.h + 0.5 >= frame.target(), "{at}: rail target");
                     for line in lines {
-                        assert!(Mono(frame.unit).width(line, Font::Rail) <= r.w, "{at}: rail label `{line}`");
+                        assert!(Mono(frame.unit, frame.dpi).width(line, Font::Rail) <= r.w, "{at}: rail label `{line}`");
                     }
                 }
                 let chosen = &s.tabs[section.index()].0;
@@ -455,7 +481,7 @@ fn typing_finds_a_setting_and_enter_jumps_to_it() {
     }
     let found: Vec<u32> = p.rows().iter().map(|r| r.id).collect();
     assert!(found.contains(&id("hud.agent_cursor")) && found.contains(&id("orb.system_cursor")), "{found:?}");
-    let first = found[0];
+    let first = p.rows().iter().find(|r| r.control == Control::Link).unwrap().id;
     p.click(SettingsHit::Row(first, 0), 1.0);
     assert!(p.search.is_empty());
     assert_eq!((p.section, p.focus.map(|f| f.0)), (Section::Appearance, Some(first)));
@@ -464,6 +490,17 @@ fn typing_finds_a_setting_and_enter_jumps_to_it() {
         p.insert(&c.to_string());
     }
     assert_eq!(p.rows().len(), 1);
+    // the cross empties it
+    p.click(SettingsHit::Clear, 2.0);
+    assert!(p.search.is_empty());
+}
+
+#[test]
+fn a_word_in_a_description_counts_only_when_no_name_matches() {
+    let mut p = panel();
+    p.insert("key");
+    let labels: Vec<String> = p.rows().into_iter().map(|r| r.label).collect();
+    assert!(labels.contains(&"Gemini key".to_string()) && !labels.contains(&"Live voice".to_string()), "{labels:?}");
 }
 
 #[test]
@@ -495,7 +532,7 @@ fn the_column_scrolls_by_wheel_and_drag_and_a_press_stops_it() {
     let mut p = stressed();
     p.go(Section::Routines);
     p.max_scroll.set(4000.0);
-    p.wheel(-3.0);
+    p.wheel(None, -3.0);
     assert!(p.scroll_to.get() > 0.0);
     p.press(SettingsHit::Column, 500.0, 1.0);
     p.drag_to(300.0, None, 1.02);
@@ -511,7 +548,7 @@ fn the_column_scrolls_by_wheel_and_drag_and_a_press_stops_it() {
 
 #[test]
 fn long_text_wraps_and_paths_keep_both_ends() {
-    let mut m = Mono(1.0);
+    let mut m = Mono(1.0, 1.0);
     let token = "qwen3.5:4b-instruct-q4_K_M-long-context".repeat(4);
     let lines = layout::wrap(&mut m, &token, Font::Desc, 160.0);
     assert!(lines.iter().all(|l| m.width(l, Font::Desc) <= 160.0));

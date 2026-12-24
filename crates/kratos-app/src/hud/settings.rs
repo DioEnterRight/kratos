@@ -124,6 +124,8 @@ pub enum SettingsHit {
     Close,
     Rail(u8),
     Search,
+    /// The cross that empties the search.
+    Clear,
     /// Control `.1` of the row with id `.0`.
     Row(u32, u8),
     /// Something on the enrollment sheet.
@@ -233,6 +235,9 @@ pub struct SettingsPanel {
     pub unit: Cell<f32>,
     /// Scroll the focused row into view on the next frame.
     pub reveal: Cell<bool>,
+    /// First line shown in Your instructions, and how far it can go.
+    pub area: Cell<usize>,
+    pub area_max: Cell<usize>,
     velocity: f32,
     drag: Option<Drag>,
     out: Vec<PanelAction>,
@@ -278,6 +283,8 @@ impl SettingsPanel {
             max_scroll: Cell::new(0.0),
             unit: Cell::new(1.0),
             reveal: Cell::new(false),
+            area: Cell::new(0),
+            area_max: Cell::new(0),
             velocity: 0.0,
             drag: None,
             out: Vec::new(),
@@ -453,6 +460,7 @@ impl SettingsPanel {
             self.focus = None;
             self.scroll.set(0.0);
             self.scroll_to.set(0.0);
+            self.area.set(0);
             self.velocity = 0.0;
             self.armed = None;
             self.hold = None;
@@ -668,8 +676,15 @@ impl SettingsPanel {
     }
 
     /// Mouse wheel over the screen (`lines` > 0 scrolls up).
-    pub fn wheel(&mut self, lines: f32) {
+    pub fn wheel(&mut self, hit: Option<SettingsHit>, lines: f32) {
         self.velocity = 0.0;
+        // a long text area scrolls itself
+        if hit == Some(SettingsHit::Row(rows::id(INSTRUCTIONS_KEY), 0)) && self.area_max.get() > 0 {
+            let max = self.area_max.get();
+            let at = self.area.get().min(max) as f32 - lines * 3.0;
+            self.area.set((at.max(0.0) as usize).min(max));
+            return;
+        }
         self.scroll_to.set((self.scroll_to.get() - lines * WHEEL_STEP).clamp(0.0, self.max_scroll.get()));
     }
 
@@ -683,6 +698,12 @@ impl SettingsPanel {
         match hit {
             SettingsHit::Sheet | SettingsHit::Column => {}
             SettingsHit::Search => self.focus = None,
+            SettingsHit::Clear => {
+                self.search.clear();
+                self.focus = None;
+                self.scroll.set(0.0);
+                self.scroll_to.set(0.0);
+            }
             SettingsHit::Close => {
                 self.hide();
                 self.out.push(PanelAction::Close);
@@ -757,6 +778,8 @@ impl SettingsPanel {
         };
         self.notes.remove(&row);
         self.focus = Some((row, 0));
+        // typing starts at the end
+        self.area.set(usize::MAX);
         self.edit = Some(Edit { row, target, text });
     }
 
@@ -986,6 +1009,7 @@ impl SettingsPanel {
             return;
         }
         let multiline = e.target == Target::Instructions;
+        self.area.set(usize::MAX);
         let cap = if multiline { kratos_core::config::MAX_INSTRUCTIONS_CHARS } else { FIELD_CAP };
         let secret = matches!(e.target, Target::Secret(_));
         let mut over = false;
@@ -1074,7 +1098,7 @@ impl SettingsPanel {
                     self.activate(row, next as u8, now);
                 }
             }
-            Control::Swatches { colors, selected } => {
+            Control::Swatches { colors, selected, .. } => {
                 let next = step(selected.unwrap_or(0), colors.len()) as u8;
                 self.focus = Some((row, next));
                 self.activate(row, next, now);
@@ -1145,8 +1169,8 @@ impl SettingsPanel {
             }
             Key::Named(NamedKey::PageDown) if ctrl => self.step_section(true),
             Key::Named(NamedKey::PageUp) if ctrl => self.step_section(false),
-            Key::Named(NamedKey::PageDown) => self.wheel(-5.0),
-            Key::Named(NamedKey::PageUp) => self.wheel(5.0),
+            Key::Named(NamedKey::PageDown) => self.wheel(None, -5.0),
+            Key::Named(NamedKey::PageUp) => self.wheel(None, 5.0),
             Key::Named(NamedKey::Enter) if self.edit.is_some() => {
                 if self.editing(&Target::Instructions) && !ctrl {
                     self.insert("\n");
@@ -1177,7 +1201,7 @@ impl SettingsPanel {
             }
             // Enter in the search takes the first result
             Key::Named(NamedKey::Enter) if self.edit.is_none() => {
-                if let Some(first) = self.rows().first().map(|r| r.id) {
+                if let Some(first) = self.rows().iter().find(|r| r.control == Control::Link).map(|r| r.id) {
                     if !repeat {
                         self.activate(first, 0, now);
                     }
