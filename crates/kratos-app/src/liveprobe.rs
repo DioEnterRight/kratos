@@ -57,7 +57,10 @@ pub fn run(cfg: &KratosConfig, secrets: &Secrets, args: ProbeArgs) -> Result<Exi
         _ => AnswerId::Right,
     };
     let patch: Value = serde_json::from_str(&args.patch).map_err(|e| anyhow!("--patch: {e}"))?;
-    let model = args.model.clone().unwrap_or_else(|| cfg.voice.gemini_model.clone());
+    // the probe speaks BidiGenerateContent; `kratos live-check` tries the others
+    let bidi = |m: &String| kratos_voice::models::protocol(m) == kratos_voice::models::Protocol::Bidi;
+    let model =
+        args.model.clone().unwrap_or_else(|| Some(settings.live_model.clone()).filter(bidi).unwrap_or("models/gemini-live-1".into()));
     let plan = |says: Vec<String>, patch: Value| -> Result<ProbePlan> {
         let mut live = LiveConfig::new(key.clone(), model.clone(), settings.live_voice.clone());
         live.system_prompt = match args.prompt.as_deref() {

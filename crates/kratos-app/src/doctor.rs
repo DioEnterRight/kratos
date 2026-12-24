@@ -416,7 +416,7 @@ fn voice_summary(cfg: &KratosConfig, secrets: &Secrets, env: &Environment) -> (V
         route: route.to_string(),
         detail,
         enabled: v.enabled,
-        live_model: v.gemini_model.clone(),
+        live_model: settings.live_model.clone(),
         gemini_voice: v.gemini_voice.clone(),
         stt_provider: v.stt_provider.clone(),
         tts_provider: v.tts_provider.clone(),

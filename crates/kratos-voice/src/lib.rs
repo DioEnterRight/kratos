@@ -6,9 +6,12 @@
 
 pub mod audio;
 pub mod dsp;
+pub mod duplex;
 pub mod engine;
 pub mod enroll;
 pub mod lanes;
+pub mod link;
+pub mod models;
 pub mod probe;
 pub mod realtime;
 pub mod ring;

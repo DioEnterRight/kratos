@@ -676,7 +676,7 @@ pub fn clean_instructions(raw: &str) -> String {
 
 /// Parses `#RRGGBB` (or `RRGGBB`) into linear-ish 0..1 sRGB components.
 /// The Gemini Live model used unless the config names another.
-pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-live-1";
+pub const DEFAULT_LIVE_MODEL: &str = "models/gemini-live-duplex-1";
 
 /// Defaults of earlier releases. The service closes these sessions (`1008
 /// Requested entity was not found`) as soon as they call one of KRATOS's tools,
@@ -686,6 +686,20 @@ pub fn is_retired_live_model(model: &str) -> bool {
         model.trim().trim_start_matches("models/"),
         "gemini-2.5-flash-native-audio-preview-09-2025" | "gemini-2.5-flash-native-audio-preview-12-2025"
     )
+}
+
+/// The live model to start with. KRATOS writes its defaults into
+/// `kratos.toml`, so a value that was the default of an earlier release says
+/// nothing about what the owner wants: it follows the default. Any other name
+/// is the owner's choice.
+pub fn effective_live_model(configured: &str) -> String {
+    let name = configured.trim().trim_start_matches("models/");
+    let former = is_retired_live_model(name) || matches!(name, "" | "gemini-live-1" | "gemini-3.8-live" | "gemini-3.1-flash-live-preview");
+    if former {
+        DEFAULT_LIVE_MODEL.into()
+    } else {
+        configured.trim().to_string()
+    }
 }
 
 pub fn parse_hex_color(text: &str) -> Option<[f32; 3]> {

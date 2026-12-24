@@ -1,0 +1,110 @@
+//! One face for the live voice protocols: the engine opens a session with the
+//! model it wants and talks to it the same way, whatever runs on the wire.
+
+use crate::duplex::{self, DuplexSink, DuplexStream};
+use crate::models::{protocol, Protocol};
+use crate::realtime::{self, LiveConfig, LiveEvent};
+use serde_json::Value;
+
+/// Write half of a live session.
+pub enum LiveSink {
+    Bidi(realtime::LiveSink),
+    Duplex(DuplexSink),
+}
+
+/// Read half of a live session.
+pub enum LiveStream {
+    Bidi(realtime::LiveStream),
+    Duplex(DuplexStream),
+}
+
+/// Open a session with `cfg.model` in the protocol that model speaks.
+pub async fn connect_split(cfg: &LiveConfig) -> Result<(LiveSink, LiveStream), String> {
+    Ok(match protocol(&cfg.model) {
+        Protocol::Bidi => {
+            let (sink, stream) = realtime::connect_split(cfg).await?;
+            (LiveSink::Bidi(sink), LiveStream::Bidi(stream))
+        }
+        Protocol::Duplex => {
+            let (sink, stream) = duplex::connect_split(cfg).await?;
+            (LiveSink::Duplex(sink), LiveStream::Duplex(stream))
+        }
+    })
+}
+
+macro_rules! each {
+    ($self:ident, $s:ident => $call:expr) => {
+        match $self {
+            Self::Bidi($s) => $call,
+            Self::Duplex($s) => $call,
+        }
+    };
+}
+
+impl LiveSink {
+    pub async fn send_json(&mut self, value: Value) -> Result<(), String> {
+        each!(self, s => s.send_json(value).await)
+    }
+
+    pub async fn send_audio(&mut self, pcm16le: &[u8], rate: u32) -> Result<(), String> {
+        each!(self, s => s.send_audio(pcm16le, rate).await)
+    }
+
+    /// Show the model a JPEG picture of the screen.
+    pub async fn send_video(&mut self, jpeg: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Bidi(s) => s.send_json(realtime_video(jpeg)).await,
+            Self::Duplex(s) => s.send_video(jpeg).await,
+        }
+    }
+
+    pub async fn send_text(&mut self, text: &str) -> Result<(), String> {
+        each!(self, s => s.send_text(text).await)
+    }
+
+    pub async fn send_tool_responses(&mut self, responses: &[(String, String, Value)]) -> Result<(), String> {
+        each!(self, s => s.send_tool_responses(responses).await)
+    }
+
+    /// The microphone closed or paused.
+    pub async fn end_audio_stream(&mut self) -> Result<(), String> {
+        each!(self, s => s.end_audio_stream().await)
+    }
+
+    pub async fn ping(&mut self) -> Result<(), String> {
+        each!(self, s => s.ping().await)
+    }
+
+    /// The session will not be carried on: let the service forget it.
+    pub async fn finish(&mut self) -> Result<(), String> {
+        match self {
+            Self::Bidi(_) => Ok(()),
+            Self::Duplex(s) => s.finish().await,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        each!(self, s => s.is_closed())
+    }
+
+    pub async fn close(&mut self) {
+        each!(self, s => s.close().await)
+    }
+}
+
+impl LiveStream {
+    /// The next events. Cancel-safe.
+    pub async fn next_events(&mut self) -> Result<Vec<LiveEvent>, String> {
+        each!(self, s => s.next_events().await)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        each!(self, s => s.is_closed())
+    }
+}
+
+fn realtime_video(jpeg: &[u8]) -> Value {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    serde_json::json!({ "realtimeInput": { "video": { "data": data, "mimeType": "image/jpeg" } } })
+}

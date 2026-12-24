@@ -17,11 +17,16 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 const LIVE_ENDPOINT: &str =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
-/// Live models tried in order after the configured one when session setup
-/// fails because a model was renamed, retired or is not enabled for the key's
-/// project: stable ones first, the legacy preview last.
-pub const FALLBACK_LIVE_MODELS: [&str; 4] =
-    ["models/gemini-live-1", "models/gemini-4-live", "models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"];
+/// Live models tried in order after the configured one when a model is used up
+/// for the day, was renamed or retired, or is not enabled for the key's
+/// project: the best one first, the legacy preview last.
+pub const FALLBACK_LIVE_MODELS: [&str; 5] = [
+    "models/gemini-live-duplex-1",
+    "models/gemini-live-1",
+    "models/gemini-4-live",
+    "models/gemini-3.8-live",
+    "models/gemini-3.1-flash-live-preview",
+];
 
 /// Models that keep talking while a tool call runs unless told to wait. The
 /// engine answers calls in order, so these are told to block. The extended

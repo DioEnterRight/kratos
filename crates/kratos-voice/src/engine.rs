@@ -35,7 +35,9 @@
 
 use crate::audio::{self, CaptureHandle, StreamingPlayer};
 use crate::dsp::{self, Downsampler, JarvisFx, VadEvent, VoiceActivityDetector, VoicePreset, REPLY_RATE, STREAM_RATE};
-use crate::realtime::{self, LiveConfig, LiveEvent, LiveSink, TranscriptSource, VoiceRoute};
+use crate::link::{self, LiveSink};
+use crate::models::{self, ModelHealth};
+use crate::realtime::{self, LiveConfig, LiveEvent, TranscriptSource, VoiceRoute};
 use crate::speaker::Verdict;
 use crate::spectrum::{SpectrumAnalyzer, FFT_SIZE};
 use crate::speech;
@@ -63,9 +65,13 @@ const FRAME: usize = (STREAM_RATE / 50) as usize;
 const LIVE_SEND_FRAMES: usize = 1;
 /// Push-to-talk gives up when nobody speaks for this long.
 const NO_SPEECH_TIMEOUT: Duration = Duration::from_secs(12);
-/// A finished push-to-talk session stays connected this long so the next
-/// Alt+Space answers instantly.
-const WARM_SESSION: Duration = Duration::from_secs(45);
+/// A finished push-to-talk session stays connected this long: the next
+/// Alt+Space answers instantly and does not use up another of the day's
+/// sessions. No microphone audio is sent meanwhile.
+const WARM_SESSION: Duration = Duration::from_secs(10 * 60);
+/// The service allows one session at a time: a new one waits this long after
+/// the old one was closed.
+const SESSION_GAP: Duration = Duration::from_millis(400);
 /// Gemini Live closes a connection after about ten minutes; an idle session
 /// is replaced a little before that.
 const LIVE_RECYCLE_AGE: Duration = Duration::from_secs(9 * 60);
@@ -133,20 +139,12 @@ const HEALTHY_SESSION: Duration = Duration::from_secs(60);
 /// The first words of the error when every candidate model was turned down.
 const ALL_REFUSED: &str = "no live model accepted the session";
 
-/// Whether trying again cannot help: the key, the account or the quota.
+/// Whether trying again cannot help: the key or the account. A used-up limit
+/// belongs to one model only ([`models::limit_used_up`]).
 fn link_error_is_fatal(error: &str, failures: u32) -> bool {
     let e = error.to_ascii_lowercase();
-    let account = [
-        "api key",
-        "api_key",
-        "permission denied",
-        "permission_denied",
-        "unauthenticated",
-        "401 unauthorized",
-        "403 forbidden",
-        "billing",
-        "quota",
-    ];
+    let account =
+        ["api key", "api_key", "permission denied", "permission_denied", "unauthenticated", "401 unauthorized", "403 forbidden", "billing"];
     account.iter().any(|needle| e.contains(needle)) || (failures >= 2 && e.starts_with(ALL_REFUSED))
 }
 
@@ -570,6 +568,8 @@ pub struct VoiceSettings {
     pub fallback_route: Option<VoiceRoute>,
     /// Refuse to open the default device in place of a configured one that is missing.
     pub strict_devices: bool,
+    /// Which live models are used up or keep refusing.
+    pub health: Arc<ModelHealth>,
 }
 
 fn redacted(value: &Option<String>) -> &'static str {
@@ -664,14 +664,15 @@ impl VoiceSettings {
             }
         }
         let live_voice = if v.gemini_voice.trim().is_empty() { "Charon".to_string() } else { v.gemini_voice.trim().to_string() };
-        let route = select_route(v.enabled, &stt, gemini_key.as_deref(), &v.gemini_model, &live_voice, &whisper_url);
+        let live_model = kratos_core::config::effective_live_model(&v.gemini_model);
+        let route = select_route(v.enabled, &stt, gemini_key.as_deref(), &live_model, &live_voice, &whisper_url);
         let device = |d: &Option<String>| d.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_string);
         Self {
             enabled: v.enabled,
             route,
             stt_provider: stt,
             gemini_key,
-            live_model: v.gemini_model.clone(),
+            live_model,
             live_voice,
             live_endpoint: v.gemini_endpoint.clone(),
             language: cfg.general.language.clone(),
@@ -695,6 +696,7 @@ impl VoiceSettings {
             whisper_waiting: false,
             fallback_route: None,
             strict_devices: false,
+            health: ModelHealth::of_process(),
         }
     }
 }
@@ -1605,6 +1607,8 @@ enum LinkIn {
     /// asks for it again.
     Note(String),
     StreamEnd,
+    /// The session will not be carried on: the service can forget it.
+    Finish,
     /// Answer every running function call as cancelled (the user said stop).
     CancelTools,
     Close,
@@ -1667,6 +1671,10 @@ struct LinkPlan {
     preferred_model: Option<String>,
     /// Models the server kept closing mid-task: tried last.
     demoted: Vec<String>,
+    /// Models that are used up, keep refusing or do not take the text to send.
+    skip: Vec<String>,
+    /// How long to wait for the previous session to be gone.
+    settle: Duration,
     voice: String,
     language: String,
     endpoint: String,
@@ -1743,6 +1751,7 @@ async fn forward(sink: &mut LiveSink, msg: LinkIn) -> Result<(), String> {
         LinkIn::Audio(pcm) => sink.send_audio(&pcm, STREAM_RATE).await,
         LinkIn::Text(text) | LinkIn::Note(text) => sink.send_text(&text).await,
         LinkIn::StreamEnd => sink.end_audio_stream().await,
+        LinkIn::Finish => sink.finish().await,
         LinkIn::CancelTools | LinkIn::Close => Ok(()),
     }
 }
@@ -1806,7 +1815,11 @@ async fn live_link_main(
     let mut pending_bytes = 0usize;
     let mut last_error = String::from("no live model answered");
     let mut session = None;
-    let candidates = model_order(plan.preferred_model.as_deref(), &plan.configured_model, &plan.demoted);
+    let mut candidates = model_order(plan.preferred_model.as_deref(), &plan.configured_model, &plan.demoted);
+    candidates.retain(|m| !plan.skip.contains(m));
+    if !plan.settle.is_zero() {
+        tokio::time::sleep(plan.settle).await;
+    }
     // the model that holds the session is first tried with its handle, then fresh
     let mut attempts: Vec<(String, Option<String>)> = Vec::new();
     for model in candidates {
@@ -1818,6 +1831,12 @@ async fn live_link_main(
     let mut resumed = false;
     for (model, handle) in attempts {
         let resuming = handle.is_some();
+        // the duplex protocol is young: whatever goes wrong with it, the next model is tried
+        let go_on = |error: &str| {
+            models::protocol(&model) == models::Protocol::Duplex
+                || models::limit_used_up(error)
+                || realtime::setup_error_is_model_specific(error)
+        };
         let mut cfg = LiveConfig::new(plan.key.clone(), model.clone(), plan.voice.clone());
         cfg.system_prompt = system_prompt.clone();
         cfg.tools = tools.clone();
@@ -1826,7 +1845,7 @@ async fn live_link_main(
         cfg.silence_ms = plan.silence_ms;
         cfg.resume = handle;
 
-        let connect = tokio::time::timeout(CONNECT_TIMEOUT, realtime::connect_split(&cfg));
+        let connect = tokio::time::timeout(CONNECT_TIMEOUT, link::connect_split(&cfg));
         tokio::pin!(connect);
         let connected = loop {
             tokio::select! {
@@ -1841,8 +1860,8 @@ async fn live_link_main(
             Ok(halves) => halves,
             Err(e) => {
                 last_error = realtime::redact_key(&e, &plan.key);
-                if realtime::setup_error_is_model_specific(&last_error) {
-                    send(LiveOut::Fallback { model, error: last_error.clone() });
+                if go_on(&last_error) {
+                    send(if resuming { LiveOut::ResumeRefused } else { LiveOut::Fallback { model, error: last_error.clone() } });
                     continue;
                 }
                 return Err(last_error);
@@ -1883,12 +1902,8 @@ async fn live_link_main(
             Err(e) => {
                 sink.close().await;
                 last_error = realtime::redact_key(&e, &plan.key);
-                if resuming && realtime::setup_error_is_model_specific(&last_error) {
-                    send(LiveOut::ResumeRefused);
-                    continue;
-                }
-                if realtime::setup_error_is_model_specific(&last_error) {
-                    send(LiveOut::Fallback { model, error: last_error.clone() });
+                if go_on(&last_error) {
+                    send(if resuming { LiveOut::ResumeRefused } else { LiveOut::Fallback { model, error: last_error.clone() } });
                     continue;
                 }
                 return Err(last_error);
@@ -2443,7 +2458,14 @@ struct Worker {
     // Gemini Live
     live: Option<LiveLink>,
     next_session: u64,
-    preferred_model: Option<String>,
+    /// The open session (or the one being opened) only listens: it takes no text.
+    listens_only: bool,
+    /// The next session has to take text: it is told something first.
+    text_next: bool,
+    /// Models that refused since the last session opened.
+    missed: Vec<String>,
+    /// When KRATOS itself closed a session last.
+    link_closed: Option<Instant>,
     /// The model of the open session and when it became ready.
     ready_model: Option<(String, Instant)>,
     /// Server closes per model that struck during tool work.
@@ -2578,7 +2600,10 @@ impl Worker {
             system_session: 0,
             live: None,
             next_session: 0,
-            preferred_model: None,
+            listens_only: false,
+            text_next: false,
+            missed: Vec::new(),
+            link_closed: None,
             ready_model: None,
             strikes: HashMap::new(),
             fallback_told: Default::default(),
@@ -2982,6 +3007,7 @@ impl Worker {
             p.clear();
         }
         self.live_send(LinkIn::CancelTools);
+        self.resume = None;
         self.close_live();
         self.forget_pending();
         if let Some(l) = self.listen.as_mut() {
@@ -2994,7 +3020,6 @@ impl Worker {
         self.turn = LiveTurn::default();
         self.pending_typed.clear();
         self.end_task();
-        self.resume = None;
         self.request.clear();
         self.drop_gap_audio();
         self.utterance = None;
@@ -3252,6 +3277,12 @@ impl Worker {
         }
         let session = matches!(self.route, VoiceRoute::GeminiLive { .. }) && self.live.is_some() && self.gate.mode() != SafetyMode::Stopped;
         if !session {
+            self.answer_typed(text);
+            return;
+        }
+        if self.listens_only {
+            // the model in this session only listens: the host answers, aloud
+            self.interrupt_speech();
             self.answer_typed(text);
             return;
         }
@@ -4334,18 +4365,31 @@ impl Worker {
             self.stop_listening_now("voice link offline");
             return;
         };
+        // a task to carry on is told in words: that takes a model that reads
+        let told = std::mem::take(&mut self.text_next) || self.task.as_ref().is_some_and(|t| t.lost && t.running());
+        let all = self.session_models(&model);
+        let usable: Vec<String> = all.iter().filter(|m| self.s.health.usable(m, chrono::Utc::now())).cloned().collect();
+        let reads = told && usable.iter().any(|m| models::takes_text(m));
+        let Some(first) = usable.iter().find(|m| !reads || models::takes_text(m)) else {
+            self.refuse_used_up();
+            return;
+        };
+        self.listens_only = !models::takes_text(first);
+        let gap = self.link_closed.map_or(SESSION_GAP, |at| at.elapsed());
         self.next_session += 1;
         let id = self.next_session;
         let plan = LinkPlan {
             key,
             configured_model: model,
-            preferred_model: self.preferred_model.clone(),
-            demoted: self.strikes.iter().filter(|(_, n)| **n >= 2).map(|(m, _)| m.clone()).collect(),
+            preferred_model: self.held_session().map(|(m, _)| m),
+            demoted: self.demoted(),
+            skip: all.iter().filter(|m| !usable.contains(m) || (reads && !models::takes_text(m))).cloned().collect(),
+            settle: if self.listens_only { SESSION_GAP.saturating_sub(gap) } else { Duration::ZERO },
             voice,
             language: self.s.language.clone(),
             endpoint: self.s.live_endpoint.clone(),
             silence_ms: self.s.patience_ms,
-            resume: self.resume.as_ref().filter(|(_, _, at)| at.elapsed() < HANDLE_TTL).map(|(m, h, _)| (m.clone(), h.clone())),
+            resume: self.held_session(),
         };
         match spawn_live_link(id, plan, self.host.clone(), self.tx.clone(), self.shared.clone()) {
             Ok(link) => {
@@ -4355,6 +4399,9 @@ impl Worker {
                 self.gap_bytes = 0;
                 self.live = Some(link);
                 self.live_opened = Some(Instant::now());
+                if self.listen.is_none() {
+                    self.warm_until = Some(Instant::now() + WARM_SESSION);
+                }
                 self.voice_event("connecting voice link".into());
             }
             Err(e) => {
@@ -4367,11 +4414,86 @@ impl Worker {
     fn close_live(&mut self) {
         if let Some(link) = self.live.take() {
             link.cancelled.store(true, Ordering::SeqCst);
+            if self.listens_only && self.resume.is_none() {
+                // nobody will join it again
+                let _ = link.tx.send(LinkIn::Finish);
+            }
             let _ = link.tx.send(LinkIn::Close);
+            self.link_closed = Some(Instant::now());
+        }
+    }
+
+    /// The model and handle of the last session while it can be carried on.
+    fn held_session(&self) -> Option<(String, String)> {
+        self.resume.as_ref().filter(|(_, _, at)| at.elapsed() < HANDLE_TTL).map(|(m, h, _)| (m.clone(), h.clone()))
+    }
+
+    fn demoted(&self) -> Vec<String> {
+        self.strikes.iter().filter(|(_, n)| **n >= 2).map(|(m, _)| m.clone()).collect()
+    }
+
+    /// Every model a session could be opened with, best first.
+    fn session_models(&self, configured: &str) -> Vec<String> {
+        model_order(self.held_session().as_ref().map(|(m, _)| m.as_str()), configured, &self.demoted())
+    }
+
+    fn model_left(&self) -> bool {
+        let VoiceRoute::GeminiLive { model, .. } = &self.route else { return false };
+        self.session_models(model).iter().any(|m| self.s.health.usable(m, chrono::Utc::now()))
+    }
+
+    /// Every live model is used up: say so once, and when it is back. The task
+    /// stays stored for "carry on".
+    fn refuse_used_up(&mut self) {
+        let VoiceRoute::GeminiLive { model, .. } = &self.route else { return };
+        let back = self.s.health.back_at(&self.session_models(model), chrono::Utc::now());
+        let line = models::used_up_line(back);
+        self.shelve_task();
+        self.report_error("Live voice is used up", line.clone());
+        let issue = back.map(|at| Issue::Quota { until_unix: Some(at.timestamp()) });
+        self.bus.health(IssueSource::Voice, issue.into_iter().collect());
+        self.stop_listening_now("voice link offline");
+        self.bus.caption(Speaker::Kratos, line.clone(), false);
+        self.enqueue_speech(line);
+    }
+
+    /// The model in this session only listens, and it has to be told something
+    /// (a nudge, an approval, the task to carry on): the task moves to a
+    /// session with a model that reads. Without a task the note is dropped.
+    fn move_task(&mut self, note: String) {
+        let VoiceRoute::GeminiLive { model, .. } = self.route.clone() else { return };
+        let reads = self.session_models(&model).iter().any(|m| models::takes_text(m) && self.s.health.usable(m, chrono::Utc::now()));
+        let Some(t) = self.task.as_mut().filter(|t| reads && t.in_flight.is_empty() && t.recaps < MAX_RECAPS) else {
+            tracing::info!("voice link: a note was dropped, this session takes no text");
+            return;
+        };
+        t.recaps += 1;
+        t.lost = false;
+        t.seen = Instant::now();
+        let recap = t.recap();
+        let text = if note.contains(&recap) {
+            note
+        } else {
+            format!("(KRATOS system note: you take this task over from a session you do not remember. Finish it now; do not repeat what is done.)\n{recap}\n{note}")
+        };
+        if let Ok(mut s) = self.shared.lock() {
+            s.guard_repeats = true;
+        }
+        tracing::info!("voice link: the task moves to a model that takes text");
+        self.resume = None;
+        self.close_live();
+        self.text_next = true;
+        self.open_live();
+        if let Some(link) = &self.live {
+            let _ = link.tx.send(LinkIn::Note(text));
         }
     }
 
     fn live_send(&mut self, msg: LinkIn) {
+        let msg = match msg {
+            LinkIn::Note(text) if self.listens_only && self.live.is_some() => return self.move_task(text),
+            other => other,
+        };
         if let Some(link) = &self.live {
             // A send error means the thread is exiting; its Closed event follows.
             let _ = link.tx.send(msg);
@@ -4397,8 +4519,12 @@ impl Worker {
                 self.bus.health(IssueSource::Voice, Vec::new());
                 self.voice_event(format!("live · {}", short_model(&model)));
                 tracing::info!("voice link ready on {model}");
-                self.ready_model = Some((model.clone(), Instant::now()));
-                self.preferred_model = Some(model);
+                for refused in self.missed.drain(..) {
+                    self.s.health.missed(&refused);
+                }
+                self.s.health.answered(&model);
+                self.listens_only = !models::takes_text(&model);
+                self.ready_model = Some((model, Instant::now()));
                 self.resumed_session = resumed;
                 self.recap_lost_task(resumed);
             }
@@ -4415,6 +4541,15 @@ impl Worker {
             }
             LiveOut::Step { name, what, ok, waiting } => self.step_done(&name, Some((&what, ok)), waiting),
             LiveOut::Fallback { model, error } => {
+                tracing::info!("voice link: {} is not available ({}); trying the next model", short_model(&model), truncate(&error, 300));
+                if models::limit_used_up(&error) {
+                    self.s.health.used_up(&model, &error, chrono::Utc::now());
+                    return;
+                }
+                self.missed.push(model.clone());
+                if models::protocol(&model) == models::Protocol::Duplex {
+                    return;
+                }
                 if !self.fallback_told.insert(model.clone()) {
                     return;
                 }
@@ -4841,9 +4976,9 @@ impl Worker {
         }
         let strikes = self.strikes.entry(model.clone()).or_insert(0);
         *strikes = strikes.saturating_add(1);
-        if *strikes >= 2 && self.preferred_model.as_deref() == Some(model.as_str()) {
-            tracing::warn!("voice link: {model} keeps closing the session; trying another model");
-            self.preferred_model = None;
+        if *strikes >= 2 {
+            tracing::warn!("voice link: {model} keeps closing the session; trying it last from now on");
+            self.resume = None;
         }
     }
 
@@ -4860,6 +4995,10 @@ impl Worker {
         }
         if self.ready_model.as_ref().is_some_and(|(_, at)| at.elapsed() >= HEALTHY_SESSION) {
             self.reconnect.reset();
+        }
+        self.missed.clear();
+        if let (true, Some((model, _)), Some(e)) = (was_ready, &self.ready_model, error.as_deref().filter(|e| models::limit_used_up(e))) {
+            self.s.health.used_up(model, e, chrono::Utc::now());
         }
         self.strike_model(error.as_deref());
         // Typed directives the link never got to answer go to the host.
@@ -4890,6 +5029,10 @@ impl Worker {
         self.turn.tools_running = 0;
         for text in unanswered {
             self.answer_typed(text);
+        }
+        if error.is_some() && (self.listen.is_some() || mid_turn || self.task_running()) && !self.model_left() {
+            self.refuse_used_up();
+            return;
         }
         if error.as_deref().is_some_and(|e| link_error_is_fatal(e, self.reconnect.failures())) {
             self.refuse_link(error.unwrap_or_default());
@@ -4998,6 +5141,9 @@ impl Worker {
 #[cfg(test)]
 #[path = "engine_flow_tests.rs"]
 mod flow_tests;
+#[cfg(test)]
+#[path = "engine_model_tests.rs"]
+mod model_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5096,6 +5242,8 @@ mod tests {
             input_device: Some("definitely-not-a-real-microphone-xyz".into()),
             output_device: Some("definitely-not-a-real-speaker-xyz".into()),
             strict_devices: true,
+            // nothing listens there: a test never reaches the real service
+            live_endpoint: "ws://127.0.0.1:9/ws".into(),
             ..VoiceSettings::default()
         }
     }
@@ -5130,6 +5278,12 @@ mod tests {
         cfg.general.language = "en-IN".into();
         let s = VoiceSettings::from_config(&cfg, &secrets);
         assert_eq!(s.route, VoiceRoute::GeminiLive { model: cfg.voice.gemini_model.clone(), voice: "Charon".into() });
+        // KRATOS wrote the old default there; only another name is the owner's choice
+        cfg.voice.gemini_model = "models/gemini-live-1".into();
+        assert_eq!(VoiceSettings::from_config(&cfg, &secrets).live_model, kratos_core::config::DEFAULT_LIVE_MODEL);
+        cfg.voice.gemini_model = "models/gemini-4-live".into();
+        assert_eq!(VoiceSettings::from_config(&cfg, &secrets).live_model, "models/gemini-4-live");
+        cfg.voice.gemini_model = kratos_core::config::DEFAULT_LIVE_MODEL.into();
         assert!(s.continuous);
         assert_eq!(s.language, "en-IN");
         assert_eq!(s.gemini_key.as_deref(), Some("g-key"));
@@ -5685,6 +5839,8 @@ mod tests {
             configured_model: "bad-model".into(),
             preferred_model: None,
             demoted: Vec::new(),
+            skip: Vec::new(),
+            settle: Duration::ZERO,
             resume: None,
             voice: "Charon".into(),
             language: "auto".into(),
@@ -5717,10 +5873,7 @@ mod tests {
             matches!(&events[0], LiveOut::Fallback { model, error } if model == "models/bad-model" && error.contains("not found")),
             "{events:?}"
         );
-        assert!(
-            events.iter().any(|e| matches!(e, LiveOut::Ready { model, .. } if model == realtime::FALLBACK_LIVE_MODELS[0])),
-            "{events:?}"
-        );
+        assert!(events.iter().any(|e| matches!(e, LiveOut::Ready { model, .. } if model == "models/gemini-live-1")), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, LiveOut::ToolStarted { name } if name == "capability")));
         assert!(events.iter().any(|e| matches!(e, LiveOut::ToolFinished { ok: true, .. })));
         assert!(events.iter().any(|e| matches!(e, LiveOut::Audio { samples, rate: 24_000 } if samples.len() == 4_800)));
@@ -5743,7 +5896,7 @@ mod tests {
         assert_eq!(seen.iter().filter(|v| v.pointer("/realtimeInput/video").is_some()).count(), 1);
         assert_eq!(responses[0]["toolResponse"], responses[1]["toolResponse"]);
         assert_eq!(seen[0]["setup"]["model"], "models/bad-model");
-        assert_eq!(seen[1]["setup"]["model"], realtime::FALLBACK_LIVE_MODELS[0]);
+        assert_eq!(seen[1]["setup"]["model"], "models/gemini-live-1", "this server does not know the duplex protocol");
         assert_eq!(seen[1]["setup"]["tools"][0]["functionDeclarations"][0]["name"], "capability");
         assert!(seen[1]["setup"]["systemInstruction"]["parts"][0]["text"]
             .as_str()
@@ -6433,6 +6586,8 @@ mod tests {
             configured_model: "test-live-model".into(),
             preferred_model: None,
             demoted: Vec::new(),
+            skip: Vec::new(),
+            settle: Duration::ZERO,
             resume: None,
             voice: "Charon".into(),
             language: "auto".into(),
@@ -6560,8 +6715,9 @@ mod tests {
             w.on_live(LiveOut::Ready { model: "models/shaky".into(), resumed: false });
             w.on_live_closed(closed());
         }
-        assert_eq!(w.preferred_model, None);
         assert_eq!(w.strikes.get("models/shaky"), Some(&2));
+        assert_eq!(w.session_models("models/shaky").last().map(String::as_str), Some("models/shaky"));
+        assert!(w.held_session().is_none(), "nor is its session carried on");
     }
 
     fn notes(sent: &[LinkIn]) -> Vec<String> {
