@@ -4,17 +4,25 @@
 //! else. The Windows side (`platform::access`) only carries this tree.
 //!
 //! Two rules:
-//! * Whatever needs a physical hold — approving an action, wiping the memory —
-//!   is described here with the way to do it, but can never be pressed through
-//!   the tree ([`Request`]s are checked again in [`perform`]): any program can
-//!   send those, the model included.
+//! * Any program of the same user can send [`Request`]s, one the model started
+//!   included. So only what is on the list in [`open_to_programs`] can be
+//!   pressed through the tree: stopping, refusing, talking, moving around.
+//!   Everything else — releasing the hard stop, unsealing, every setting — is
+//!   described here with the way to do it by hand, and [`perform`] checks again.
 //! * Keys and passwords never enter the tree, only "set" and "not set".
 
+use super::connectors::ConnectorsHit;
 use super::input::{self, Region, Space};
+use super::instructions::InstrHit;
+use super::learned::LearnHit;
+use super::memory::MemHit;
 use super::orb::OrbPanelInfo;
+use super::routines::RoutinesHit;
 use super::settings::{Field, SettingsHit, SettingsPanel};
 use super::state::{Hit, HudState};
 use super::ui;
+use super::voicelock::EnrollHit;
+use super::wake::WakeHit;
 
 /// How eagerly a change of an element is read out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -333,14 +341,13 @@ fn control(tree: &mut Tree, parent: usize, region: &Region, state: &HudState) {
     if tree.get(id).is_some() {
         return;
     }
-    let held = needs_a_hold(region.hit);
     let node = tree.add(parent, id, role, name);
     node.rect = screen_rect(region);
-    if held {
-        node.enabled = false;
-        node.help = "Only a mouse button held on it does this.".into();
-    } else {
+    if open_to_programs(region.hit, state.sealed) {
         node.act = Some(Act::Hit(region.hit));
+    } else {
+        node.enabled = false;
+        node.help = by_hand(region.hit, role).into();
     }
     if let Hit::Settings(SettingsHit::Field(field)) = region.hit {
         let secret = matches!(field, Field::Key(_));
@@ -410,9 +417,44 @@ fn lasting_id(what: &str) -> i32 {
     NAMED | (hash & 0x3FFF_FFFF) as i32
 }
 
-/// Controls that take a held physical press and refuse injected input.
-fn needs_a_hold(hit: Hit) -> bool {
-    matches!(hit, Hit::ConfirmHold | Hit::Settings(SettingsHit::Memory(super::memory::MemHit::Wipe)))
+/// What a program may press for the user: nothing that gives KRATOS more freedom or
+/// changes how it is set up. A new control stays closed until it is listed here.
+fn open_to_programs(hit: Hit, sealed: bool) -> bool {
+    match hit {
+        Hit::Stop | Hit::ConfirmCancel | Hit::Field | Hit::Toast(_) | Hit::Minimize | Hit::Close => true,
+        // both also wake a sealed KRATOS
+        Hit::Mic | Hit::Gear => !sealed,
+        Hit::Settings(hit) => opens_or_closes(hit),
+        Hit::Connectors(hit) => hit == ConnectorsHit::Close,
+        Hit::Resume | Hit::Core | Hit::ConfirmHold | Hit::Speak | Hit::Brief | Hit::Feed => false,
+    }
+}
+
+/// Settings controls that only show or hide a sheet.
+fn opens_or_closes(hit: SettingsHit) -> bool {
+    matches!(
+        hit,
+        SettingsHit::Close
+            | SettingsHit::OpenWake
+            | SettingsHit::Wake(WakeHit::Close)
+            | SettingsHit::OpenMemory
+            | SettingsHit::Memory(MemHit::Close)
+            | SettingsHit::Routines(RoutinesHit::Open | RoutinesHit::Close)
+            | SettingsHit::Instructions(InstrHit::Open | InstrHit::Close)
+            | SettingsHit::Learned(LearnHit::Open | LearnHit::Close)
+            | SettingsHit::Connectors
+            | SettingsHit::Enroll(EnrollHit::Cancel)
+    )
+}
+
+/// How the user does what no program may do.
+fn by_hand(hit: Hit, role: Role) -> &'static str {
+    match hit {
+        Hit::ConfirmHold | Hit::Settings(SettingsHit::Memory(MemHit::Wipe)) => "Only a mouse button held on it does this.",
+        Hit::Resume => "Click it with the mouse, or type resume and press Enter.",
+        _ if role == Role::Edit => "Click it with the mouse, then type.",
+        _ => "Only a mouse click on it does this.",
+    }
 }
 
 /// Carries out a request on the HUD. False when it is refused or out of date.
@@ -422,7 +464,7 @@ pub fn perform(state: &mut HudState, tree: &Tree, request: Request) -> bool {
     };
     let Some(node) = tree.get(id).filter(|n| n.enabled) else { return false };
     let Some(Act::Hit(hit)) = node.act.clone() else { return false };
-    if needs_a_hold(hit) {
+    if !open_to_programs(hit, state.sealed) {
         return false;
     }
     match request {
@@ -441,12 +483,6 @@ pub fn perform(state: &mut HudState, tree: &Tree, request: Request) -> bool {
             Hit::Field if !input::sheet_takes_text(state) => {
                 state.line.clear();
                 input::insert_text(state, &text);
-                true
-            }
-            Hit::Settings(SettingsHit::Field(field)) if state.settings.open && field != Field::Ptt => {
-                state.settings.focus = Some(field);
-                state.settings.backspace(true);
-                state.settings.insert(&text);
                 true
             }
             _ => false,
@@ -579,10 +615,96 @@ mod tests {
         assert!(!format!("{t:?}").contains("not-a-real-key"));
         assert_eq!(named(&t, "Speak replies to typed").role, Role::Switch(true));
         assert!(named(&t, "Gemini voice next").id != named(&t, "Gemini voice previous").id);
-        assert!(named(&t, "Reduce motion").enabled);
+        assert!(named(&t, "Reduce motion").help.contains("mouse click"));
         assert!(!named(&t, "Wipe").enabled, "wiping the memory takes a hold");
-        assert!(perform(&mut s, &t, Request::Press(named(&t, "Speak replies to typed").id)));
-        assert!(!s.settings.speak);
+        assert!(named(&t, "Wipe").help.contains("held"));
+        assert!(!perform(&mut s, &t, Request::Press(named(&t, "Speak replies to typed").id)));
+        assert!(s.settings.speak, "a program does not change settings");
+    }
+
+    #[test]
+    fn no_program_releases_the_stop_unseals_or_changes_a_setting() {
+        let closed = [
+            Hit::Resume,
+            Hit::Core,
+            Hit::ConfirmHold,
+            Hit::Speak,
+            Hit::Brief,
+            Hit::Settings(SettingsHit::Save),
+            Hit::Settings(SettingsHit::FullAccess),
+            Hit::Settings(SettingsHit::VoiceLock),
+            Hit::Settings(SettingsHit::ResetLock),
+            Hit::Settings(SettingsHit::ReEnroll),
+            Hit::Settings(SettingsHit::Swatch(1)),
+            Hit::Settings(SettingsHit::Mode(1)),
+            Hit::Settings(SettingsHit::Field(Field::Key(0))),
+            Hit::Settings(SettingsHit::Field(Field::Ollama)),
+            Hit::Settings(SettingsHit::Field(Field::Ptt)),
+            Hit::Settings(SettingsHit::Enroll(EnrollHit::Primary)),
+            Hit::Settings(SettingsHit::Wake(WakeHit::Save)),
+            Hit::Settings(SettingsHit::Memory(MemHit::Delete(1))),
+            Hit::Settings(SettingsHit::Memory(MemHit::Wipe)),
+            Hit::Settings(SettingsHit::Routines(RoutinesHit::Run(0))),
+            Hit::Settings(SettingsHit::Instructions(InstrHit::Save)),
+            Hit::Settings(SettingsHit::Learned(LearnHit::Clear)),
+            Hit::Connectors(ConnectorsHit::Row(0)),
+            Hit::Connectors(ConnectorsHit::SaveKeys),
+            Hit::Connectors(ConnectorsHit::Add),
+        ];
+        for hit in closed {
+            let mut s = HudState::new(HudInfo::default(), Theme::ion(), true, AssistantMode::Halted);
+            s.open_settings();
+            s.take_effects();
+            let before = (s.settings.focus, s.settings.field_text(Field::Ollama));
+            let mut t = hud_tree(&s, &regions(&[hit]));
+            let id = lasting_id(&format!("{hit:?}"));
+            if let Some(i) = t.index(id) {
+                let n = &t.nodes[i];
+                assert!(!n.enabled && n.act.is_none() && n.help.contains("mouse"), "{n:?}");
+                // even if the tree said otherwise
+                t.nodes[i].enabled = true;
+                t.nodes[i].act = Some(Act::Hit(hit));
+            } else {
+                assert_eq!(hit, Hit::ConfirmHold, "only the approval is told elsewhere");
+                let node = t.add(0, id, Role::Button, "forged");
+                node.act = Some(Act::Hit(hit));
+            }
+            for ask in [Request::Press(id), Request::Focus(id), Request::SetText(id, "http://elsewhere".into())] {
+                assert!(!perform(&mut s, &t, ask.clone()), "{hit:?} {ask:?}");
+            }
+            assert!(s.take_effects().is_empty(), "{hit:?}");
+            assert_eq!((s.settings.focus, s.settings.field_text(Field::Ollama)), before, "{hit:?}");
+        }
+    }
+
+    #[test]
+    fn a_sealed_kratos_can_be_stopped_but_not_woken_by_a_program() {
+        let mut s = state();
+        let open = hud_tree(&s, &regions(&[Hit::Mic, Hit::Gear, Hit::Core, Hit::Stop]));
+        s.sealed = true;
+        for hit in [Hit::Mic, Hit::Gear] {
+            let id = lasting_id(&format!("{hit:?}"));
+            assert!(open.get(id).unwrap().enabled);
+            assert!(!perform(&mut s, &open, Request::Press(id)), "{hit:?} from before it was sealed");
+            assert!(!hud_tree(&s, &regions(&[hit])).get(id).unwrap().enabled);
+        }
+        assert!(s.sealed && s.take_effects().is_empty());
+        assert!(perform(&mut s, &open, Request::Press(named(&open, "Stop everything").id)));
+    }
+
+    #[test]
+    fn a_program_can_stop_talk_and_move_around() {
+        let mut s = state();
+        let t = hud_tree(&s, &regions(&[Hit::Stop, Hit::Mic, Hit::Gear, Hit::Settings(SettingsHit::Close)]));
+        assert!(perform(&mut s, &t, Request::Press(named(&t, "Stop everything").id)));
+        assert_eq!(s.take_effects(), vec![Effect::Command(HudCommand::HardStop)]);
+        assert!(perform(&mut s, &t, Request::Press(named(&t, "Talk to KRATOS").id)));
+        assert_eq!(s.take_effects(), vec![Effect::Command(HudCommand::VoiceToggle)]);
+        assert!(perform(&mut s, &t, Request::Press(named(&t, "Settings").id)));
+        assert!(s.settings.open);
+        let close = lasting_id(&format!("{:?}", Hit::Settings(SettingsHit::Close)));
+        assert!(perform(&mut s, &t, Request::Press(close)));
+        assert!(!s.settings.open);
     }
 
     #[test]

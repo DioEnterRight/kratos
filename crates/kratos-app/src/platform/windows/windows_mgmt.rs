@@ -301,6 +301,7 @@ pub(super) fn place(hwnd: HWND, target: Area) -> bool {
 /// Control the window matching `title`: focus, minimize, maximize, restore,
 /// close (WM_CLOSE: the app may still ask to save) or tile into `zone`.
 pub fn control(title: &str, operation: &str, zone: Option<&str>) -> Result<String> {
+    super::input::check()?;
     let entry = find(title).ok_or_else(|| KratosError::Denied(format!("no open window matches \"{}\"", title.trim())))?;
     let hwnd = entry.hwnd;
     let name = truncate(&entry.info.title, 60);
@@ -426,6 +427,7 @@ pub fn monitor_bounds(index: usize) -> Option<Area> {
 
 /// Tile every visible, non-minimized application window on its own monitor.
 pub fn tile_all(layout_name: &str) -> Result<Value> {
+    super::input::check()?;
     let layout = GridLayout::parse(layout_name)
         .ok_or_else(|| KratosError::Denied(format!("unknown layout `{layout_name}` (grid, columns, rows)")))?;
     let monitors = monitor_list();

@@ -938,10 +938,17 @@ pub fn watch_safety_hooks() {
 }
 
 /// The assistant is going down unexpectedly: block every further step, let go of held
-/// buttons and keys. Safe to call from a panic hook.
-pub fn emergency_stop() {
+/// buttons and keys. Safe to call from a panic hook. True when a hard stop was latched
+/// before this: whatever comes after must stay stopped.
+pub fn emergency_stop() -> bool {
     #[cfg(target_os = "windows")]
-    windows::hotkeys::emergency_stop();
+    {
+        windows::hotkeys::emergency_stop()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
 }
 
 /// The accessible side of one KRATOS window (UI Automation on Windows).

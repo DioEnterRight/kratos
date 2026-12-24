@@ -868,7 +868,7 @@ impl KratosRuntime {
         self.sync_global_stop();
         match opts.initial_mode {
             // A local start state: this HUD halts, other KRATOS processes don't.
-            AssistantMode::Halted => {
+            AssistantMode::Halted if self.gate.mode() != SafetyMode::Stopped => {
                 self.gate.hard_stop();
                 self.halted_events("Started halted (--mode halted)");
             }

@@ -459,7 +459,8 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        if self.node()?.role == Role::Edit {
+        let n = self.node()?;
+        if n.role == Role::Edit && n.enabled {
             self.shared.ask(Request::Focus(self.id));
         }
         Ok(())
@@ -488,7 +489,8 @@ impl IToggleProvider_Impl for Element_Impl {
 
 impl IValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: &PCWSTR) -> Result<()> {
-        if self.node()?.role != Role::Edit {
+        let n = self.node()?;
+        if n.role != Role::Edit || !n.enabled {
             return Err(refused());
         }
         // SAFETY: UI Automation passes a NUL-terminated string.
@@ -502,7 +504,8 @@ impl IValueProvider_Impl for Element_Impl {
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(BOOL::from(self.node()?.role != Role::Edit))
+        let n = self.node()?;
+        Ok(BOOL::from(n.role != Role::Edit || !n.enabled))
     }
 }
 

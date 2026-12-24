@@ -218,20 +218,24 @@ pub fn watch_hooks() {
 
 /// Latch the hard stop and let go of everything held, for a process that is
 /// about to die. The work runs beside the caller: a panic can happen while the
-/// caller holds the very lock this needs.
-pub fn emergency_stop() {
+/// caller holds the very lock this needs. Returns whether a hard stop was
+/// latched before; when nobody can tell in time, the answer is yes.
+pub fn emergency_stop() -> bool {
     let (done_tx, done) = channel();
     let spawned = std::thread::Builder::new().name("kratos-last-stop".into()).spawn(move || {
         input::release_held();
-        if let Some(l) = LISTENER.get() {
-            l.gate.hard_stop();
-        }
+        let stopped = LISTENER.get().is_some_and(latch);
         input::release_held();
-        let _ = done_tx.send(());
+        let _ = done_tx.send(stopped || crate::platform::global_stop_active());
     });
-    if spawned.is_ok() {
-        let _ = done.recv_timeout(Duration::from_millis(500));
-    }
+    spawned.is_err() || done.recv_timeout(Duration::from_millis(500)).unwrap_or(true)
+}
+
+/// Latch the hard stop; true when it was latched already.
+fn latch(l: &Listener) -> bool {
+    let before = l.gate.mode() == SafetyMode::Stopped;
+    l.gate.hard_stop();
+    before
 }
 
 /// The wake hotkey and whether it is registered (false: hook fallback).
@@ -881,6 +885,18 @@ mod tests {
         }
         assert_eq!(l.gate.mode(), SafetyMode::Stopped, "the On-Screen Keyboard must be able to stop KRATOS");
         assert!(LAST_PRESS_INJECTED.load(Ordering::Acquire), "and still cannot approve anything");
+    }
+
+    #[test]
+    fn the_last_stop_knows_whether_the_user_had_stopped_already() {
+        let (_one, l) = fresh();
+        assert!(l.gate.begin_run().is_some());
+        assert!(!latch(&l), "a crash in the middle of a run");
+        assert_eq!(l.gate.mode(), SafetyMode::Stopped);
+        l.gate.clear_stop_locally();
+        tap(&l, ESC, 1_000);
+        tap(&l, ESC, 1_200);
+        assert!(latch(&l), "double Esc, then a crash");
     }
 
     #[test]

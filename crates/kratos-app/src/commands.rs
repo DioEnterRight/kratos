@@ -147,8 +147,10 @@ pub fn report_fatal(err: &anyhow::Error, interactive_gui: bool) {
 // ---------------------------------------------------------------------------
 
 fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launch: bool, elevated: bool) -> Result<ExitCode> {
+    let halted = args.mode == AssistantMode::Halted;
     // Full access: a normal launch hands over to the elevated task (no prompt) and exits.
-    if !elevated && !crate::fullaccess::is_elevated() && !platform::activate_existing_hud() && crate::fullaccess::enabled() {
+    // The task takes no arguments, so a halted start stays here.
+    if !halted && !elevated && !crate::fullaccess::is_elevated() && !platform::activate_existing_hud() && crate::fullaccess::enabled() {
         if crate::fullaccess::hand_off(startup_launch) {
             tracing::info!("full access: handed over to the elevated launcher");
             return Ok(ExitCode::SUCCESS);
@@ -157,6 +159,11 @@ fn run_hud(cfg: KratosConfig, config_path: PathBuf, args: RunArgs, startup_launc
     }
     let startup_launch = if elevated { crate::fullaccess::take_handoff() } else { startup_launch };
     let recovered = crate::crash::take_recovered_mark();
+    if recovered && halted {
+        // the stop was shared by every KRATOS process before the crash: share it again, now,
+        // so it also outlives a second crash on the way up
+        platform::set_global_stop(true);
+    }
     // the instance that handed over (or switched full access on, or crashed) may still be closing
     let tries = if elevated || recovered { 40 } else { 1 };
     let mut claimed = false;

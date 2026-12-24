@@ -946,6 +946,7 @@ pub fn ui_snapshot(arg: &Value) -> Result<Value> {
 
 /// `ui_act`: perform an action through a control pattern (or name the fallback).
 pub fn ui_act(arg: &Value) -> Result<Value> {
+    super::input::check()?;
     let req: ElementRequest = parse(arg)?;
     foreign_window(req.hwnd)?;
     match call(ACT_TIMEOUT, |tx| Job::Act(req, tx)) {
@@ -985,5 +986,25 @@ mod tests {
         assert_eq!(rect_of(RECT { left: 10, top: 20, right: 30, bottom: 25 }), [10, 20, 20, 5]);
         assert_eq!(rect_of(RECT { left: 10, top: 20, right: 5, bottom: 10 }), [10, 20, 0, 0]);
         assert_eq!(clip("abcdef".into(), 3), "abc");
+    }
+
+    #[test]
+    fn work_in_other_windows_asks_the_brakes_first() {
+        use super::super::{sense, windows_mgmt};
+        let gate = std::sync::Arc::new(kratos_core::SafetyGate::default());
+        let epoch = gate.begin_run().expect("a run starts");
+        let _fence = kratos_core::fence::arm(&gate, epoch);
+        assert!(gate.on_physical_activity(), "the user takes over");
+        let nowhere = serde_json::json!({});
+        let refused = [
+            ui_act(&nowhere).map(|_| ()),
+            windows_mgmt::control("no such window 7f3a", "focus", None).map(|_| ()),
+            windows_mgmt::tile_all("no such layout").map(|_| ()),
+            sense::place_window(&nowhere).map(|_| ()),
+        ];
+        for (i, r) in refused.into_iter().enumerate() {
+            let why = r.expect_err("nothing may go on").to_string();
+            assert!(why.contains("took over"), "{i}: {why}");
+        }
     }
 }

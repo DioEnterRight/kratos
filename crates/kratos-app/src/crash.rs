@@ -220,11 +220,22 @@ fn may_restart(dir: &Path, now: i64) -> bool {
     (1..=MAX_RESTARTS).contains(&recent)
 }
 
-/// Start the KRATOS that takes over: orb only, waiting for this process to be gone.
-fn start_successor() -> bool {
+/// How the KRATOS that takes over is started: orb only, and still stopped when a hard
+/// stop was latched. That latch dies with the last process that knows of it, and only
+/// the user may release it.
+fn successor_args(stopped: bool) -> &'static [&'static str] {
+    if stopped {
+        &["run", "--minimized", "--mode", "halted"]
+    } else {
+        &["run", "--minimized"]
+    }
+}
+
+/// Start the KRATOS that takes over. It waits for this process to be gone.
+fn start_successor(stopped: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     std::process::Command::new(exe)
-        .args(["run", "--minimized"])
+        .args(successor_args(stopped))
         .env(RECOVERED_ENV, "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -241,12 +252,12 @@ pub fn take_recovered_mark() -> bool {
     marked
 }
 
-/// Come back, or say why not. `dies`: the process ends after this.
-fn recover_or_tell(dir: &Path, details: &CrashDetails, saved: &io::Result<PathBuf>, interactive_gui: bool, dies: bool) {
-    if !interactive_gui || !dies {
+/// Come back, or say why not. `stopped`: a hard stop was latched before the crash.
+fn recover_or_tell(dir: &Path, details: &CrashDetails, saved: &io::Result<PathBuf>, interactive_gui: bool, stopped: bool) {
+    if !interactive_gui {
         return;
     }
-    if saved.is_ok() && may_restart(dir, details.unix_secs) && start_successor() {
+    if saved.is_ok() && may_restart(dir, details.unix_secs) && start_successor(stopped) {
         return;
     }
     crate::platform::message_box("KRATOS crashed", &crash_dialog_text(&details.message, saved), true);
@@ -258,7 +269,7 @@ static WINDOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// `dump` writes the minidump to the path it is given.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn on_fault(code: u32, address: usize, frames: &[usize], dump: impl FnOnce(&Path) -> bool) {
-    crate::platform::emergency_stop();
+    let stopped = crate::platform::emergency_stop();
     crate::platform::restore_system_cursors();
     let dir = crate::logging::log_dir();
     let details = CrashDetails {
@@ -277,7 +288,7 @@ pub fn on_fault(code: u32, address: usize, frames: &[usize], dump: impl FnOnce(&
     if let Ok(path) = &saved {
         dump(&path.with_extension("dmp"));
     }
-    recover_or_tell(&dir, &details, &saved, WINDOWED.load(std::sync::atomic::Ordering::Relaxed), true);
+    recover_or_tell(&dir, &details, &saved, WINDOWED.load(std::sync::atomic::Ordering::Relaxed), stopped);
 }
 
 /// Install the crash hook. Call once, early in `main`, after logging is up.
@@ -291,9 +302,8 @@ pub fn install_panic_hook(interactive_gui: bool) {
     std::panic::set_hook(Box::new(move |info| {
         // Before anything that could fail or wait: nothing may go on clicking behind a
         // dead KRATOS, and the user must not be left with its cursors.
-        if cfg!(panic = "abort") {
-            crate::platform::emergency_stop();
-        }
+        let dies = cfg!(panic = "abort");
+        let stopped = dies && crate::platform::emergency_stop();
         crate::platform::restore_system_cursors();
         let message = panic_message(info.payload());
         let location =
@@ -316,7 +326,7 @@ pub fn install_panic_hook(interactive_gui: bool) {
         let saved = write_crash_report(&dir, details.unix_secs, &crash_report(&details));
         tracing::error!(target: "kratos::crash", %message, %location, %thread, report = ?saved.as_ref().ok(), "KRATOS panicked");
         default_hook(info);
-        recover_or_tell(&dir, &details, &saved, interactive_gui, cfg!(panic = "abort"));
+        recover_or_tell(&dir, &details, &saved, interactive_gui && dies, stopped);
     }));
 }
 
@@ -442,6 +452,18 @@ mod tests {
         assert!(crash(1_700_000_005));
         assert!(!crash(1_700_000_010), "the third in ten minutes stays closed and tells the owner");
         assert!(crash(1_700_000_010 + RESTART_WINDOW_SECS + 1), "a crash much later restarts again");
+    }
+
+    #[test]
+    fn a_latched_stop_survives_the_crash() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+        use kratos_core::AssistantMode;
+        for (stopped, mode) in [(false, AssistantMode::Idle), (true, AssistantMode::Halted)] {
+            let cli = Cli::try_parse_from(std::iter::once("kratos").chain(successor_args(stopped).iter().copied())).unwrap();
+            let Some(Command::Run(run)) = cli.command else { panic!("not a run") };
+            assert_eq!((run.mode, run.minimized), (mode, true));
+        }
     }
 
     #[test]
