@@ -163,11 +163,10 @@ impl Worker {
         }
         (self.vigil.idle, self.vigil.rest_until, self.vigil.useful) = (0, None, Some(now));
         let what = if user.is_empty() { self.request.clone() } else { user.to_string() };
-        if self.host.watching().is_none() && vigil::begins(&what, if cut { "" } else { reply }) {
-            if self.host.watch(Some(&what)) {
-                self.bus.caption(Speaker::Kratos, WATCHING_LINE, false);
-                tracing::info!("screen watch: the model only spoke of it, KRATOS does it");
-            }
+        let begins = self.host.watching().is_none() && vigil::begins(&what, if cut { "" } else { reply });
+        if begins && self.host.watch(Some(&what)) {
+            self.bus.caption(Speaker::Kratos, WATCHING_LINE, false);
+            tracing::info!("screen watch: the model only spoke of it, KRATOS does it");
         }
     }
 }
