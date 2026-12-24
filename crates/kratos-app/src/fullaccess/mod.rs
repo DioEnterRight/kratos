@@ -81,6 +81,8 @@ pub enum State {
     Outdated(String),
     /// Another program could use the registered task; the reason, as a clause.
     Unsafe(String),
+    /// Something a new approval does not change; the reason and the way out, as a clause.
+    Blocked(String),
 }
 
 impl State {
@@ -94,6 +96,7 @@ impl State {
                 Some(format!("Full access is paused because KRATOS was updated{from}. {RENEW} to approve this version."))
             }
             Self::Unsafe(why) => Some(format!("Full access is paused because {why}. {RENEW} to renew it.")),
+            Self::Blocked(why) => Some(format!("Full access is paused because {why}.")),
         }
     }
 }
@@ -144,23 +147,30 @@ fn registered() -> Option<Task> {
     out.status.success().then(|| parse_task(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// An elevated KRATOS follows no links, so it could not reach its own files through one.
+fn own_folder_is_a_link() -> Option<String> {
+    let link = copy::link_on_the_way(&kratos_core::config::user_data_dir())?;
+    Some(format!("your KRATOS folder is reached through a link ({}); it works once a real folder is in that place", link.display()))
+}
+
 /// Last answer of [state]: 0 = not asked yet, 1 = not in use, 2 = on.
 static KNOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Ask Task Scheduler and check what it says.
 pub fn state() -> State {
-    let own_folder_is_a_link = || match copy::link_on_the_way(&kratos_core::config::user_data_dir()) {
-        Some(link) => Err(format!("your KRATOS folder is reached through a link ({})", link.display())),
-        None => Ok(()),
-    };
     let copy = copy::exe();
-    let state = judge(
+    let mut state = judge(
         registered().as_ref(),
         copy.as_ref().map(|c| c.display().to_string()).as_deref(),
-        || copy::trusted().and_then(|()| own_folder_is_a_link()),
+        copy::trusted,
         || copy.as_ref().is_some_and(|c| std::env::current_exe().is_ok_and(|own| copy::same_build(&own, c))),
         || copy::origin().map(|o| o.version).unwrap_or_default(),
     );
+    if matches!(state, State::On | State::Outdated(_)) {
+        if let Some(why) = own_folder_is_a_link() {
+            state = State::Blocked(why);
+        }
+    }
     KNOWN.store(if state == State::On { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     state
 }
@@ -310,15 +320,70 @@ fn run_task() -> bool {
 }
 
 /// Start the elevated KRATOS through the task; call only after [`state`] said
-/// [`State::On`]. Returns false when the task could not run (the caller then
-/// starts normally).
+/// [`State::On`]. Returns false when it did not start (the caller then starts
+/// normally). After a switch-off in the elevated KRATOS the successor already
+/// waits (see [`switch`]) and there is nothing left to start.
 pub fn hand_off(startup: bool) -> bool {
-    let _ = std::fs::write(handoff_file(), if startup { "startup" } else { "normal" });
-    let started = run_task();
-    if !started {
-        let _ = std::fs::remove_file(handoff_file());
+    if copy::is_this_process() {
+        return true;
     }
-    started
+    let file = handoff_file();
+    if std::fs::write(&file, if startup { "startup" } else { "normal" }).is_err() {
+        return run_task();
+    }
+    let taken = wait_until_taken(run_task, || !file.exists(), Duration::from_millis(250));
+    if !taken {
+        let _ = std::fs::remove_file(&file);
+    }
+    taken
+}
+
+/// `schtasks /Run` only says that the start was asked for, and Task Scheduler
+/// drops it while an earlier elevated KRATOS is still closing. The new one takes
+/// the hand-off file first thing: ask again every 3 s until it did, for 15 s.
+fn wait_until_taken(run: impl Fn() -> bool, taken: impl Fn() -> bool, pause: Duration) -> bool {
+    for _ in 0..5 {
+        if !run() {
+            return false;
+        }
+        for _ in 0..12 {
+            if taken() {
+                return true;
+            }
+            std::thread::sleep(pause);
+        }
+    }
+    taken()
+}
+
+/// Start the installed KRATOS with normal rights; it waits for this one to
+/// close. Done by this process itself: once full access is off, the protected
+/// kratos.exe that starts programs for us is no longer in its place.
+#[cfg(windows)]
+fn start_normal_successor() -> bool {
+    // `--elevated` makes it wait for the running KRATOS; without the rights it is a normal start
+    let line = format!("\"{}\" {ELEVATED_FLAG}", home_exe().display());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("kratos-successor".into()).spawn(move || {
+        // returns when that KRATOS ends, or at once when it could not start
+        let _ = tx.send(rights::run_as_desktop(&line));
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("full access: could not start KRATOS with normal rights: {e}");
+        return false;
+    }
+    match rx.recv_timeout(Duration::from_millis(1500)) {
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+        ended => {
+            tracing::warn!("full access: KRATOS with normal rights did not start: {ended:?}");
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn start_normal_successor() -> bool {
+    false
 }
 
 /// Read (and clear) what the launch that handed over asked for: true = sign-in launch.
@@ -351,13 +416,15 @@ impl Failure {
 
     /// What the helper's exit code says to the user who approved it.
     fn from_helper(code: u32) -> Self {
-        match u8::try_from(code).unwrap_or(1) {
-            OTHER_ACCOUNT => {
+        match u8::try_from(code) {
+            Ok(OTHER_ACCOUNT) => {
                 Self::new(OTHER_ACCOUNT, "it was approved with another account; it works only for the account that uses KRATOS")
             }
-            NO_COPY => Self::new(NO_COPY, "the protected copy could not be made; the log has the details"),
-            NO_TASK => Self::new(NO_TASK, "Task Scheduler did not take the change; the log has the details"),
-            code => Self::new(code, format!("the elevated helper failed (exit {code}); the log has the details")),
+            Ok(NO_COPY) => Self::new(NO_COPY, "the protected copy could not be made; the log has the details"),
+            Ok(NO_TASK) => Self::new(NO_TASK, "Task Scheduler did not take the change; the log has the details"),
+            Ok(small) => Self::new(small, format!("the elevated helper failed (exit {small}); the log has the details")),
+            // a crash: Windows' own number is what helps to find it
+            Err(_) => Self::new(1, format!("the elevated helper crashed (exit {code:#010X})")),
         }
     }
 }
@@ -465,6 +532,16 @@ fn anything_left() -> bool {
     registered().is_some() || copy::exe().is_some_and(|exe| exe.exists())
 }
 
+/// Why the elevated helper did not start.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn not_elevated(error: &std::io::Error) -> Failure {
+    const ERROR_CANCELLED: i32 = 1223;
+    match error.raw_os_error() {
+        Some(ERROR_CANCELLED) => Failure::new(1, "administrator approval was declined"),
+        _ => Failure::new(1, format!("Windows could not start the elevated helper: {error}")),
+    }
+}
+
 /// Run `kratos full-access on|off` elevated (one UAC prompt) and wait for it.
 #[cfg(windows)]
 fn elevate_helper(on: bool) -> Result<(), Failure> {
@@ -490,7 +567,7 @@ fn elevate_helper(on: bool) -> Result<(), Failure> {
     info.nShow = SW_HIDE;
     // SAFETY: every string pointer outlives the call.
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        return Err(Failure::new(1, "administrator approval was declined"));
+        return Err(not_elevated(&std::io::Error::last_os_error()));
     }
     if info.hProcess.is_null() {
         return Err(Failure::new(1, "the elevated helper did not start"));
@@ -516,6 +593,10 @@ fn elevate_helper(_on: bool) -> Result<(), Failure> {
 
 /// Switch it on or off, with a UAC prompt when this process is not elevated.
 fn set(on: bool, account: Option<&str>) -> Result<(), Failure> {
+    // said before the prompt: approving it would change nothing
+    if let Some(why) = own_folder_is_a_link().filter(|_| on) {
+        return Err(Failure::new(1, why));
+    }
     match (is_elevated(), on) {
         (true, true) => install(account)?,
         (true, false) => remove()?,
@@ -532,10 +613,21 @@ fn set(on: bool, account: Option<&str>) -> Result<(), Failure> {
 }
 
 /// The SETTINGS switch (run on a worker thread). Returns the message to show.
-/// `Ok(true)` = KRATOS should now restart elevated through the task.
+/// `Ok(true)` = KRATOS should now end after [`hand_off`]: another one, elevated
+/// through the task or with normal rights again, takes over.
 pub fn switch(on: bool) -> Result<(String, bool), String> {
     if state() != if on { State::On } else { State::Off } {
         set(on, None).map_err(|e| e.text)?;
+    }
+    if !on && copy::is_this_process() {
+        // this process keeps its administrator rights and has lost the program it starts others with
+        return Ok(if start_normal_successor() {
+            ("Full access off: restarting KRATOS with normal rights.".into(), true)
+        } else if rights::lowering() {
+            ("Full access is off. Please restart KRATOS now: until then it cannot open programs.".into(), false)
+        } else {
+            ("Full access off: KRATOS runs normally from its next start.".into(), false)
+        });
     }
     Ok(match (on, is_elevated()) {
         (true, true) => (format!("Full access on: KRATOS runs as administrator. {CAUTION}"), false),
@@ -646,8 +738,36 @@ mod tests {
     #[test]
     fn the_helper_exit_code_becomes_a_reason() {
         assert!(Failure::from_helper(OTHER_ACCOUNT.into()).text.contains("another account"));
-        assert!(Failure::from_helper(0xC000_0005).text.contains("exit 1"));
+        let crash = Failure::from_helper(0xC000_0005);
+        assert!(crash.text.contains("0xC0000005") && crash.code == 1, "{}", crash.text);
+        assert!(Failure::from_helper(1).text.contains("exit 1"));
         assert_eq!(Failure::from_helper(NO_COPY.into()).code, NO_COPY);
+    }
+
+    #[test]
+    fn only_a_declined_prompt_is_called_declined() {
+        assert!(not_elevated(&std::io::Error::from_raw_os_error(1223)).text.contains("declined"));
+        assert!(!not_elevated(&std::io::Error::from_raw_os_error(2)).text.contains("declined"));
+    }
+
+    #[test]
+    fn a_cause_that_renewing_cannot_change_does_not_ask_for_it() {
+        let notice = State::Blocked("your KRATOS folder is reached through a link".into()).notice().unwrap();
+        assert!(!notice.contains("Switch it on again"), "{notice}");
+    }
+
+    #[test]
+    fn a_hand_over_counts_once_the_new_kratos_took_it() {
+        let asked = std::cell::Cell::new(0);
+        let run = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        // the first request is dropped: the old KRATOS is still closing
+        assert!(wait_until_taken(run, || asked.get() == 2, Duration::ZERO));
+        assert_eq!(asked.get(), 2);
+        assert!(!wait_until_taken(run, || false, Duration::ZERO), "nobody took it");
+        assert!(!wait_until_taken(|| false, || true, Duration::ZERO), "the task did not run");
     }
 
     #[test]
