@@ -145,6 +145,17 @@ mod tests {
         assert!(leads_for(&Action::OpenApp { app: "notepad".into(), args: vec![] }).is_empty(), "launches never wait");
     }
 
+    /// The shortest of three runs: a wait for the ghost is in every one of
+    /// them, a busy build machine is not.
+    fn quickest(e: &CapabilityEngine, args: Value) -> Duration {
+        let run = |_| {
+            let t = std::time::Instant::now();
+            assert!(e.invoke("desktop_control", &args).ok);
+            t.elapsed()
+        };
+        (0..3).map(run).min().unwrap_or_default()
+    }
+
     #[test]
     fn no_presenter_means_no_event_and_no_wait() {
         static BOARD: ArrivalBoard = ArrivalBoard::new();
@@ -153,9 +164,8 @@ mod tests {
         let (_d, mut e) = engine_with(hooks.clone());
         let (bus, rx) = EventBus::channel();
         e.ctx.bus = bus;
-        let t = std::time::Instant::now();
-        assert!(e.invoke("desktop_control", &json!({"op": "click", "x": 10, "y": 20})).ok);
-        assert!(t.elapsed() < Duration::from_millis(200));
+        let waited = quickest(&e, json!({"op": "click", "x": 10, "y": 20}));
+        assert!(waited < Duration::from_millis(200), "{waited:?}");
         assert!(rx.try_iter().all(|ev| !matches!(ev, KratosEvent::AgentPointer { .. })));
     }
 
@@ -320,9 +330,7 @@ mod tests {
         let (_d, mut e) = engine_with(hooks.clone());
         let (bus, rx) = EventBus::channel();
         e.ctx.bus = bus;
-        let t = std::time::Instant::now();
-        assert!(e.invoke("desktop_control", &json!({"op": "type", "text": "chrome"})).ok);
-        let waited = t.elapsed();
+        let waited = quickest(&e, json!({"op": "type", "text": "chrome"}));
         assert!(waited < Duration::from_millis(200), "keyboard input does not wait for the ghost cursor: {waited:?}");
         let ev = rx.try_iter().find(|ev| matches!(ev, KratosEvent::AgentPointer { .. })).expect("pointer event");
         let KratosEvent::AgentPointer { x, y, kind, label, .. } = ev else { unreachable!() };

@@ -438,6 +438,7 @@ pub(super) fn place(hwnd: HWND, target: Area) -> bool {
 /// Control the window matching `title`: focus, minimize, maximize, restore,
 /// close (WM_CLOSE: the app may still ask to save) or tile into `zone`.
 pub fn control(title: &str, operation: &str, zone: Option<&str>) -> Result<String> {
+    super::input::check()?;
     let entry = find(title, operation.trim().eq_ignore_ascii_case("close"))?;
     operate(entry.hwnd, &entry.info.title, operation, zone)
 }
