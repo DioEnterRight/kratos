@@ -833,6 +833,8 @@ impl KratosRuntime {
         match std::thread::Builder::new().name(format!("kratos-{name}")).spawn(move || work(rt)) {
             Ok(handle) => {
                 if let Ok(mut workers) = self.workers.lock() {
+                    // An ended worker keeps its Windows thread handle until it is dropped here.
+                    workers.retain(|w| !w.is_finished());
                     workers.push(handle);
                 }
             }
@@ -2613,6 +2615,19 @@ mod tests {
             other => panic!("no reply caption: {other:?}"),
         }
         rt.shutdown();
+    }
+
+    #[test]
+    fn ended_workers_are_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _events) = runtime(dir.path());
+        rt.spawn("first", |_| {});
+        let deadline = Instant::now() + WAIT;
+        while !rt.workers.lock().unwrap().iter().all(|w| w.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.spawn("second", |_| {});
+        assert_eq!(rt.workers.lock().unwrap().len(), 1, "starting a worker drops the ones that ended");
     }
 
     #[test]

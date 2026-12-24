@@ -769,4 +769,11 @@ mod tests {
         let wake = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("Wake")).expect("struct Wake");
         assert_eq!(wake.1.inner.size(module.to_ctx()) as usize, std::mem::size_of::<WakeUniforms>());
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_wake_pipeline_compiles_with_direct3d_12() {
+        let (device, _queue) = crate::hud::gpu::dx12_software_device();
+        pipeline_for(&device, wgpu::TextureFormat::Bgra8Unorm);
+    }
 }
