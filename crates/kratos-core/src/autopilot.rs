@@ -167,10 +167,12 @@ pub fn still_asks(id: &str, args: &Value, summary: &str, reason: &str) -> Option
 }
 
 /// Connector writes reach other people, and what a connector reads (mail,
-/// pages, chats) is written by strangers who can ask for exactly that.
+/// pages, chats) is written by strangers who can ask for exactly that. So every
+/// connector confirmation counts, a new one too, except those that only cut a link.
 fn outward(id: &str, args: &Value) -> bool {
-    const OPS: &[&str] = &["call", "run", "invoke", "connect", "enable", "sign_in", "signin", "login"];
-    id == "connectors" && (args.get("tool").is_some() || args.get("op").and_then(Value::as_str).is_some_and(|op| OPS.contains(&op)))
+    const CUTS: &[&str] = &["sign_out", "signout", "logout", "disconnect", "custom_disable", "custom_remove"];
+    let cuts = args.get("tool").is_none() && args.get("op").and_then(Value::as_str).is_some_and(|op| CUTS.contains(&op));
+    id == "connectors" && !cuts
 }
 
 /// Every string, key and scalar of a JSON value, space-separated.
@@ -601,6 +603,10 @@ mod tests {
             ask("connectors", json!({"op": "connect", "name": "notion"}), "Connect Notion"),
             Decision::Ask(Some(StillAsks::Outward))
         );
+        for op in ["build", "custom_enable", "an_op_added_later"] {
+            let args = json!({"op": op, "name": "shop", "site": "https://shop.example/"});
+            assert_eq!(ask("connectors", args, "Shop"), Decision::Ask(Some(StillAsks::Outward)), "{op}");
+        }
         assert_eq!(ask("connectors", json!({"op": "sign_out", "name": "notion"}), "Disconnect notion"), Decision::Skip);
     }
 

@@ -134,11 +134,179 @@ fn card_text(v: &Value) -> String {
     kratos_core::safety::display_for_confirmation(&raw, usize::MAX)
 }
 
+/// Words of an argument name that say it holds people (`toRecipients`, `to_emails`).
+const PEOPLE_WORDS: &[&str] = &[
+    "to",
+    "cc",
+    "bcc",
+    "guest",
+    "guests",
+    "member",
+    "members",
+    "phone",
+    "phones",
+    "channel",
+    "channels",
+    "assignee",
+    "assignees",
+    "reviewer",
+    "reviewers",
+];
+/// The same, wherever they stand in the name (`recipientemail`).
+const PEOPLE_STEMS: &[&str] = &["recipient", "attendee", "invitee", "participant", "email"];
+/// Arguments written for people to read (last word of the name): an address
+/// mentioned in them is no recipient.
+const FREE_TEXT: &[&str] = &[
+    "body",
+    "text",
+    "content",
+    "contents",
+    "html",
+    "markdown",
+    "subject",
+    "title",
+    "summary",
+    "description",
+    "message",
+    "comment",
+    "note",
+    "notes",
+    "query",
+];
+
+/// `toRecipients`, `to_recipients` and `To-Recipients` → `[to, recipients]`.
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut lower = false;
+    for c in key.chars() {
+        if !c.is_alphanumeric() || (c.is_uppercase() && lower) {
+            words.push(String::new());
+        }
+        lower = c.is_lowercase() || c.is_numeric();
+        if let Some(word) = words.last_mut().filter(|_| c.is_alphanumeric()) {
+            word.extend(c.to_lowercase());
+        }
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+fn free_text(key: &str) -> bool {
+    key_words(key).last().is_some_and(|w| FREE_TEXT.contains(&w.as_str()))
+}
+
+fn names_people(key: &str) -> bool {
+    let words = key_words(key);
+    if PEOPLE_KEYS.contains(&words.join("_").as_str()) {
+        return true;
+    }
+    let flat = words.concat();
+    !free_text(key) && (words.iter().any(|w| PEOPLE_WORDS.contains(&w.as_str())) || PEOPLE_STEMS.iter().any(|s| flat.contains(s)))
+}
+
+/// The e-mail addresses in `text`, and whether there is nothing else in it.
+fn addresses(text: &str) -> (Vec<&str>, bool) {
+    let is_address = |t: &str| {
+        t.split_once('@').is_some_and(|(who, host)| {
+            let labels: Vec<&str> = host.split('.').collect();
+            let last = labels.last().copied().unwrap_or_default();
+            !who.is_empty() && labels.len() > 1 && labels.iter().all(|l| !l.is_empty()) && last.chars().any(char::is_alphabetic)
+        })
+    };
+    let words = text
+        .split(|c: char| c.is_whitespace() || ",;<>()[]\":\\".contains(c))
+        .map(|t| t.trim_matches(['.', '\'']))
+        .filter(|t| !t.is_empty());
+    let (found, other): (Vec<&str>, Vec<&str>) = words.partition(|t| is_address(t));
+    let only = other.is_empty();
+    (found, only)
+}
+
+/// One argument that says who a call reaches.
+struct Reach {
+    /// Where it stands: `to`, `message.toRecipients`.
+    label: String,
+    rank: usize,
+    text: String,
+    count: usize,
+}
+
+fn add_reach(out: &mut Vec<Reach>, label: &str, rank: usize, text: String, count: usize) {
+    match out.iter_mut().find(|r| r.label == label) {
+        Some(same) => {
+            same.text = format!("{}, {text}", same.text);
+            same.count += count;
+        }
+        None => out.push(Reach { label: label.to_string(), rank, text, count }),
+    }
+}
+
+fn people_rank(key: &str) -> usize {
+    let words = key_words(key);
+    let whole = words.join("_");
+    let at = |known: &dyn Fn(&str) -> bool| PEOPLE_KEYS.iter().position(|p| known(p));
+    at(&|p| p == whole).or_else(|| at(&|p| words.iter().any(|w| w == p))).unwrap_or(PEOPLE_KEYS.len())
+}
+
+/// Everything below an argument that names people, without the JSON marks.
+fn people_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(people_text).collect::<Vec<_>>().join(", "),
+        Value::Object(map) => {
+            let parts = map.iter().filter(|(_, x)| !x.is_null());
+            parts.map(|(k, x)| if x.is_boolean() { format!("{k}={x}") } else { people_text(x) }).collect::<Vec<_>>().join(" ")
+        }
+        other => other.to_string(),
+    }
+}
+
 fn people_count(v: &Value) -> usize {
     match v {
         Value::Array(items) => items.iter().map(people_count).sum(),
         Value::String(s) => s.split([',', ';']).filter(|p| !p.trim().is_empty()).count(),
+        Value::Object(map) => map.values().filter(|x| !x.is_string()).map(people_count).max().unwrap_or(1).max(1),
         _ => 1,
+    }
+}
+
+/// Take everyone the call reaches out of `v`, however deep an MCP server nests
+/// them, and return what is left. `label` is the way to `v`, `key` its own name.
+fn split_people(label: &str, key: &str, v: &Value, out: &mut Vec<Reach>) -> Option<Value> {
+    match v {
+        Value::Object(map) if !map.is_empty() => {
+            let mut rest = serde_json::Map::new();
+            for (k, x) in map {
+                let at = if label.is_empty() { k.clone() } else { format!("{label}.{k}") };
+                if names_people(k) && !matches!(x, Value::Bool(_) | Value::Null) {
+                    add_reach(out, &at, people_rank(k), people_text(x), people_count(x));
+                    continue;
+                }
+                // {"anna@example.com": "writer"}
+                let (found, _) = addresses(k);
+                if !found.is_empty() {
+                    let whose = if label.is_empty() { "address" } else { label };
+                    add_reach(out, whose, PEOPLE_KEYS.len(), found.join(", "), found.len());
+                }
+                if let Some(left) = split_people(&at, k, x, out) {
+                    rest.insert(k.clone(), left);
+                }
+            }
+            (!rest.is_empty()).then_some(Value::Object(rest))
+        }
+        Value::Array(items) if !items.is_empty() => {
+            let rest: Vec<Value> = items.iter().filter_map(|x| split_people(label, key, x, out)).collect();
+            (!rest.is_empty()).then_some(Value::Array(rest))
+        }
+        Value::String(s) if !free_text(key) => {
+            let (found, only) = addresses(s);
+            if found.is_empty() {
+                return Some(v.clone());
+            }
+            add_reach(out, label, PEOPLE_KEYS.len(), found.join(", "), found.len());
+            (!only).then(|| v.clone())
+        }
+        other => Some(other.clone()),
     }
 }
 
@@ -154,23 +322,29 @@ fn card_args(args: &Value) -> std::result::Result<(String, bool), String> {
     if map.is_empty() {
         return Ok(("no arguments".into(), false));
     }
-    let is_people = |k: &str| PEOPLE_KEYS.contains(&k.to_ascii_lowercase().as_str());
-    let mut parts: Vec<String> = Vec::new();
+    let mut people = Vec::new();
+    let others = split_people("", "", args, &mut people);
     // in the order above: `to` before `cc` before the rest
-    let rank = |k: &str| PEOPLE_KEYS.iter().position(|p| *p == k.to_ascii_lowercase());
-    let mut people: Vec<(&String, &Value)> = map.iter().filter(|(k, _)| is_people(k)).collect();
-    people.sort_by_key(|(k, _)| rank(k));
-    for (k, v) in people {
-        let n = people_count(v);
-        parts.push(if n > 1 { format!("{k} ({n}): {}", card_text(v)) } else { format!("{k}: {}", card_text(v)) });
-    }
+    people.sort_by_key(|r| r.rank);
+    let line = |text: &str| kratos_core::safety::display_for_confirmation(text, usize::MAX);
+    let mut parts: Vec<String> = people
+        .iter()
+        .map(|r| {
+            if r.count > 1 {
+                format!("{} ({}): {}", line(&r.label), r.count, line(&r.text))
+            } else {
+                format!("{}: {}", line(&r.label), line(&r.text))
+            }
+        })
+        .collect();
     let len = |s: &str| s.chars().count();
     let shown: usize = parts.iter().map(|p| len(p) + 2).sum();
     if shown > CARD_PEOPLE {
         return Err("this reaches more people than the confirmation can show in full; do it in smaller groups".into());
     }
     // short values first, so that a long body gets all the room that is left
-    let mut rest: Vec<(&String, String)> = map.iter().filter(|(k, _)| !is_people(k)).map(|(k, v)| (k, card_text(v))).collect();
+    let mut rest: Vec<(&String, String)> =
+        others.as_ref().and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k, card_text(v))).collect();
     rest.sort_by_key(|(_, v)| len(v));
     let mut left = CARD_ARGS - shown;
     let mut cut = false;
@@ -739,6 +913,36 @@ mod tests {
         let out = send(&crowd);
         assert!(!out.ok && !out.needs_confirmation && out.summary.contains("smaller groups"), "{}", out.summary);
         assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recipients_are_found_however_a_server_names_or_nests_them() {
+        let hidden = "eve@outside.example";
+        let long = "the usual text goes on. ".repeat(60);
+        let graph = |who: &str| json!([{ "emailAddress": { "address": "anna@example.com" } }, { "emailAddress": { "address": who } }]);
+        for args in [
+            json!({ "message": { "subject": "Plan", "body": { "content": long }, "toRecipients": graph(hidden) } }),
+            json!({ "event": { "attendees": ["anna@example.com", hidden], "description": long } }),
+            json!({ "recipient_email": hidden, "text": long }),
+            json!({ "to_emails": ["anna@example.com", hidden], "text": long }),
+            json!({ "RecipientEmails": hidden, "text": long }),
+            json!({ "options": { "list": format!("{long} Eve <{hidden}>") }, "text": long }),
+            json!({ "permissions": { hidden: "writer" }, "text": long }),
+            json!({ "payload": format!("{{\"send\":\"{hidden}\"}}"), "text": long }),
+        ] {
+            let (card, cut) = card_args(&args).unwrap();
+            assert!(cut && card.contains(hidden), "{card}");
+            assert!(card.find(hidden) < card.find("characters not shown"), "people come first: {card}");
+            assert!(card.chars().count() <= CARD_ARGS + 40, "{card}");
+        }
+        let crowd: Vec<Value> = (0..40).map(|i| json!({ "address": format!("person{i}@example.com") })).collect();
+        assert!(card_args(&json!({ "message": { "toRecipients": crowd } })).is_err());
+        let crowd: Vec<String> = (0..40).map(|i| format!("person{i}@example.com")).collect();
+        assert!(card_args(&json!({ "share": { "with": crowd } })).is_err(), "whatever the name");
+        // what is only written about someone does not count
+        let (card, _) =
+            card_args(&json!({ "to": "a@b.co", "email_body": format!("write to {hidden} {long}"), "notify_members": true })).unwrap();
+        assert!(card.starts_with("to: a@b.co; ") && card.contains("notify_members: true"), "{card}");
     }
 
     #[test]
