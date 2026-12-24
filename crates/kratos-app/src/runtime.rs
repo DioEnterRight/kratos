@@ -1298,7 +1298,8 @@ impl KratosRuntime {
                 if interactive {
                     self.lock.set(false);
                     self.bus.emit(KratosEvent::Summon);
-                    self.voice_command(VoiceCommand::Listen, true);
+                    // the same keys start a session and end it
+                    self.voice_command(VoiceCommand::Toggle, true);
                 }
             }
             HotkeyEvent::Kill => {

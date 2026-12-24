@@ -24,6 +24,7 @@ use super::orb::OrbInput;
 use super::state::{ease_in_out, Caption, FeedItem, Hit, HudState, Kinetic, HISTORY_LEN, HOLD_SECS};
 use super::text::{FontFace, TextRenderer, TextStyle};
 use super::theme::{mix, rgba, Rgb};
+use kratos_core::phrases::clip;
 use kratos_core::presence::Issue;
 use kratos_core::{AssistantMode, FeedKind, SafetyMode, ToastLevel};
 use std::collections::hash_map::DefaultHasher;
@@ -1104,7 +1105,7 @@ fn status_text(state: &HudState) -> String {
         AssistantMode::Executing => {
             let step = state.presence.focus(state.now).and_then(|t| t.current().and_then(|i| t.steps.get(i)));
             match step {
-                Some(step) => format!("{}. Touch the mouse to take over.", step.label.trim_end_matches('.')),
+                Some(step) => format!("{}. Touch the mouse to take over.", clip(&step.label, 40).trim_end_matches('.')),
                 None => "Touch the mouse or keyboard to take over.".into(),
             }
         }
@@ -2275,9 +2276,7 @@ fn overlay(c: &Ctx, p: &mut Painter, ink: &mut Ink, clock: &ClockText, out: &mut
         } else {
             centre::date_line(c, ink, clock);
         }
-        if full {
-            callouts(c, p, ink);
-        }
+        callouts(c, p, ink);
         lock_title(c, p, ink);
         centre::word_and_status(c, p, ink);
     }
@@ -2406,7 +2405,7 @@ fn callouts(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     let st = c.st;
     let tel = &st.telemetry;
     let base_a = c.boot * (1.0 - c.gate) * (1.0 - c.seal);
-    if base_a <= 0.01 {
+    if base_a <= 0.01 || st.density() == Density::Calm {
         return;
     }
     let mut kinds = [CalloutKind::Cpu; 7];
@@ -2586,17 +2585,6 @@ fn captions(c: &Ctx, p: &mut Painter, ink: &mut Ink, alpha: f32) {
     }
     let mut y = area.y;
     if user.text.is_empty() && kr.text.is_empty() {
-        let hint = ink.st(FontFace::Body, 14.0, rgba(c.faint, a));
-        let sealed = st.sealed;
-        let text = ink.memo(skey(25, &st.prefs.hotkey, &[sealed as u64]), || {
-            if sealed {
-                format!("Say “unlock” or press {}", hotkey_label(&st.prefs.hotkey))
-            } else {
-                format!("Say “Kratos”, press {} or type.", hotkey_label(&st.prefs.hotkey))
-            }
-        });
-        let fitted = ink.fit(&text, &hint, area.w);
-        ink.put_center(&fitted, area.cx(), y + 6.0 * l.k, &hint);
         return;
     }
     // the user line appears once the kinetic words have collapsed into it

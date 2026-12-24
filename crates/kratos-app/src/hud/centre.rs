@@ -91,7 +91,8 @@ pub(super) fn word_and_status(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     let sst = ink.st(FontFace::Body, 15.0, rgba(c.dim, a));
     let width = l.captions.w;
     let line = ink.memo(status_key(st), || status_line(st));
-    let lines = ink.wrap(&line, &sst, width);
+    // one line: the captions start right under it
+    let line = ink.fit(&line, &sst, width);
     // soft dark band: legible over the ground rings
     let dark = mix(st.theme.bg_bottom, [0.0; 3], 0.6);
     let half = width * 0.5;
@@ -99,12 +100,7 @@ pub(super) fn word_and_status(c: &Ctx, p: &mut Painter, ink: &mut Ink) {
     let bottom = l.captions.bottom();
     p.shade(l.cx, (top + bottom) * 0.5, half * 0.62, (bottom - top) * 0.55 / (half * 0.62), rgba(dark, 0.6 * a));
     ink.put_center(word, l.cx, l.mode_y, &wst);
-    let lh = ink.lh(&sst);
-    let mut y = l.status_y;
-    for text in lines.iter().take(2) {
-        ink.put_center(text, l.cx, y, &sst);
-        y += lh;
-    }
+    ink.put_center(&line, l.cx, l.status_y, &sst);
 }
 
 /// Lines of the approval card at one text size, and its height.
@@ -201,7 +197,7 @@ pub(super) fn approval(c: &Ctx, p: &mut Painter, ink: &mut Ink, out: &mut BuildO
     p.ring_rect(cancel, button_h * 0.5, (1.0 + hv) * k, rgba(c.dim, a));
     let label = ink.st(FontFace::Body, 15.0, rgba(c.text, a));
     let ty = y + (button_h - ink.lh(&label)) * 0.5;
-    ink.put_center("Hold to approve", hold.cx(), ty, &label);
+    ink.put_center("Hold to approve", hold.cx(), ty, &label.color(rgba(WHITE, a)));
     ink.put_center("Cancel", cancel.cx(), ty, &label);
     y += button_h + 10.0 * k;
     ink.put_center("Ctrl + Enter also approves · Esc cancels", l.cx, y, &small);
