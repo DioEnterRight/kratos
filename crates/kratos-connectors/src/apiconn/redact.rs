@@ -48,36 +48,85 @@ const SECRET_FRAGMENTS: &[&str] = &[
     "private",
     "bearer",
     "jwt",
-    "auth",
-    "otp",
     "nonce",
+    "accesskey",
+    "access_key",
+    "access-key",
+    "authcode",
+    "authkey",
 ];
+
+/// Whole words (of a snake_case or camelCase name) that hold secrets. As
+/// fragments they would also hit `author_name` and `footprint`.
+const SECRET_WORDS: &[&str] = &["auth", "oauth", "oauth2", "authorization", "authentication", "otp", "totp"];
 
 /// Whole names (after lower-casing) that are secrets on their own.
 const SECRET_NAMES: &[&str] = &["key", "sig", "sid", "pwd", "pass", "pin", "code", "ssn", "cvv", "cvc", "card_number", "cardnumber"];
 
+/// Names of lists and objects whose whole content is secret (`api_keys`,
+/// `password: {value}`). `session` or `auth` often hold ordinary records.
+const SECRET_CONTAINERS: &[&str] = &[
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "secret",
+    "token",
+    "apikey",
+    "api_key",
+    "otp",
+    "credential",
+    "cookie",
+    "jwt",
+    "cvv",
+    "cvc",
+    "pin",
+];
+
+/// The page markers of list calls (`nextPageToken`, `continuation_token`):
+/// no credentials, and the next page needs them.
+fn is_page_marker(name: &str) -> bool {
+    const WORDS: &[&str] = &["next", "prev", "previous", "page", "paging", "pagination", "continuation", "cursor", "start", "token"];
+    let words = super::explore::words(name);
+    let joined = words.concat();
+    let known =
+        matches!(joined.as_str(), "pagetoken" | "nextpagetoken" | "prevpagetoken" | "nexttoken" | "continuationtoken" | "cursortoken");
+    known || (words.len() > 1 && words.iter().all(|w| WORDS.contains(&w.as_str())))
+}
+
+/// Names that hold a key or code on one site and `USD` or `PROJ-12` on the next.
+fn is_weak_name(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    let strong = SECRET_HEADERS.contains(&n.as_str()) || SECRET_FRAGMENTS.iter().any(|f| n.contains(f));
+    !strong && (n == "code" || n.ends_with("key"))
+}
+
 /// True when a header, query parameter or JSON field named `name` carries a secret.
 pub fn is_secret_name(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
-    if n.is_empty() {
+    if n.is_empty() || is_page_marker(name) {
         return false;
     }
     if SECRET_HEADERS.contains(&n.as_str()) || SECRET_NAMES.contains(&n.as_str()) {
         return true;
     }
-    if SECRET_FRAGMENTS.iter().any(|f| n.contains(f)) {
-        // `author`, `authors` are names of people, not credentials.
-        return !matches!(n.as_str(), "author" | "authors" | "author_id" | "authorid" | "authored");
+    if SECRET_FRAGMENTS.iter().any(|f| n.contains(f)) || super::explore::words(name).iter().any(|w| SECRET_WORDS.contains(&w.as_str())) {
+        return true;
     }
     // camelCase / snake_case endings: `uploadKey`, `x_sig`, `client_sid`.
     ["_key", "-key", "_sig", "-sig", "_sid"].iter().any(|s| n.ends_with(s)) || name.trim().ends_with("Key")
+}
+
+/// An ordinary record id: `3f2b8c1e-9d4a-4c2b-8e1f-0a1b2c3d4e5f`.
+fn is_uuid(v: &str) -> bool {
+    v.len() == 36 && v.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
 /// True when a bare value looks like an opaque credential: a JWT, a long
 /// random-looking token, or anything the core redactor recognises.
 pub fn looks_like_token(value: &str) -> bool {
     let v = value.trim();
-    if v.len() < 16 {
+    if v.len() < 16 || is_uuid(v) {
         return false;
     }
     if v.starts_with("eyJ") && v.matches('.').count() == 2 {
@@ -98,22 +147,38 @@ pub fn looks_like_token(value: &str) -> bool {
     classes >= 2 && !v.contains("--") && v.bytes().filter(|b| *b == b'-').count() < 6
 }
 
+/// True when `word`, right after an authentication scheme's name, is its
+/// credential and not the next word of a sentence ("Basic Monthly").
+fn is_scheme_value(scheme: &str, word: &str) -> bool {
+    let digits = word.bytes().any(|b| b.is_ascii_digit());
+    match scheme {
+        "bearer" => word.len() >= 12 || !word.bytes().all(|b| b.is_ascii_alphabetic()),
+        "basic" | "digest" => {
+            let base64 = word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+            let inner_upper = word.bytes().skip(1).any(|b| b.is_ascii_uppercase()) && word.bytes().any(|b| b.is_ascii_lowercase());
+            word.len() >= 12 && base64 && (digits || inner_upper || word.ends_with('='))
+        }
+        _ => false,
+    }
+}
+
 /// Free text: the core redactor, then bearer values and JWT-shaped words.
 pub fn redact_text(text: &str) -> String {
     let core = kratos_core::safety::redact_secrets(text);
     let mut out = String::with_capacity(core.len());
-    let mut mask_next = false;
+    let mut scheme = String::new();
     for piece in core.split_inclusive(char::is_whitespace) {
         let word = piece.trim_end();
         let ws = &piece[word.len()..];
         let bare = word.trim_matches(|c: char| "\"'`,;()[]{}<>".contains(c));
-        if (mask_next && !bare.is_empty() && bare != MASK) || (bare.starts_with("eyJ") && bare.matches('.').count() == 2 && bare.len() > 20)
+        if (!bare.is_empty() && bare != MASK && is_scheme_value(&scheme, bare))
+            || (bare.starts_with("eyJ") && bare.matches('.').count() == 2 && bare.len() > 20)
         {
             out.push_str(&word.replace(bare, MASK));
-            mask_next = false;
+            scheme.clear();
         } else {
             out.push_str(word);
-            mask_next = matches!(bare.to_ascii_lowercase().as_str(), "bearer" | "basic" | "digest");
+            scheme = bare.to_ascii_lowercase();
         }
         out.push_str(ws);
     }
@@ -176,25 +241,52 @@ pub fn redact_query_value(name: &str, value: &str) -> String {
     }
 }
 
-/// A JSON body with secret fields masked at any depth and free text cleaned.
+/// What [`redact_value`] protects against.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    /// Traffic that is stored: rather too much than too little.
+    Capture,
+    /// The answer of a call the user asked for: ids, codes and page markers
+    /// must stay readable or the answer is of no use.
+    Result,
+}
+
+/// A captured JSON body with secret fields masked at any depth and free text cleaned.
 pub fn redact_json(v: &Value) -> Value {
+    redact_value(v, Purpose::Capture, false)
+}
+
+/// The JSON answer of a connector call before a model sees it: secret fields
+/// and known credential shapes are masked, opaque ids are not.
+pub fn redact_result(v: &Value) -> Value {
+    redact_value(v, Purpose::Result, false)
+}
+
+fn redact_value(v: &Value, purpose: Purpose, under_secret: bool) -> Value {
+    let mask = || Value::String(MASK.into());
     match v {
         Value::Object(map) => {
             let mut out = Map::with_capacity(map.len());
             for (k, val) in map {
-                let masked = is_secret_name(k) && !matches!(val, Value::Null | Value::Bool(_) | Value::Object(_) | Value::Array(_));
-                out.insert(k.clone(), if masked { Value::String(MASK.into()) } else { redact_json(val) });
+                let weak = purpose == Purpose::Result && is_weak_name(k) && !val.as_str().is_some_and(looks_like_token);
+                let secret = under_secret || (is_secret_name(k) && !weak);
+                let masked = match val {
+                    Value::Object(_) | Value::Array(_) => {
+                        let n = k.to_ascii_lowercase();
+                        let whole = secret && SECRET_CONTAINERS.iter().any(|c| n.contains(c));
+                        redact_value(val, purpose, under_secret || whole)
+                    }
+                    Value::String(_) | Value::Number(_) if secret => mask(),
+                    _ => redact_value(val, purpose, false),
+                };
+                out.insert(k.clone(), masked);
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(redact_json).collect()),
-        Value::String(s) => {
-            if looks_like_token(s) {
-                Value::String(MASK.into())
-            } else {
-                Value::String(redact_text(s))
-            }
-        }
+        Value::Array(items) => Value::Array(items.iter().map(|i| redact_value(i, purpose, under_secret)).collect()),
+        Value::String(_) | Value::Number(_) if under_secret => mask(),
+        Value::String(s) if purpose == Purpose::Capture && looks_like_token(s) => mask(),
+        Value::String(s) => Value::String(redact_text(s)),
         other => other.clone(),
     }
 }
@@ -204,8 +296,10 @@ pub fn redact_form(body: &str) -> Vec<(String, String)> {
     url::form_urlencoded::parse(body.as_bytes()).map(|(k, v)| (k.to_string(), redact_query_value(&k, &v))).collect()
 }
 
-fn percent_decode(s: &str) -> String {
-    url::form_urlencoded::parse(format!("x={s}").as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_else(|| s.to_string())
+/// `%20` and friends back to characters; `+` stays a plus.
+pub(crate) fn percent_decode(s: &str) -> String {
+    let query = format!("x={}", s.replace('+', "%2B").replace('&', "%26"));
+    url::form_urlencoded::parse(query.as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_else(|| s.to_string())
 }
 
 #[cfg(test)]
@@ -250,6 +344,55 @@ mod tests {
         for n in ["q", "page", "limit", "author", "title", "sort", "monkeys", "id"] {
             assert!(!is_secret_name(n), "{n}");
         }
+        for n in ["author_name", "authorName", "footprint", "nextPageToken", "page_token", "pagetoken", "continuation_token"] {
+            assert!(!is_secret_name(n), "{n}");
+        }
+        for n in ["auth", "userAuth", "oauth_verifier", "x-otp", "smsOtp", "pageAccessToken", "nextAuthToken"] {
+            assert!(is_secret_name(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn results_keep_ids_codes_and_page_markers_and_lose_secrets() {
+        let id = "3f2b8c1e-9d4a-4c2b-8e1f-0a1b2c3d4e5f";
+        let marker = fake("", 60);
+        let r = redact_result(&json!({
+            "items": [{"id": id, "code": "USD", "key": "PROJ-12", "sortKey": "name", "author_name": "Asha", "doc": fake("", 44)}],
+            "nextPageToken": marker,
+            "plan": "Basic Monthly",
+            "api_keys": [fake("", 12)],
+            "otp": ["482913", 482913],
+            "password": {"value": fake("", 7), "hint": null},
+            "sessions": [{"title": "Keynote", "session_id": fake("", 12)}],
+            "key": fake("", 40),
+            "access_key": fake("", 20),
+            "note": format!("Bearer {}", fake("", 36)),
+            "jwt_text": jwt(),
+        }));
+        let item = &r["items"][0];
+        assert_eq!((item["id"].as_str(), item["code"].as_str(), item["key"].as_str()), (Some(id), Some("USD"), Some("PROJ-12")));
+        assert_eq!((item["sortKey"].as_str(), item["author_name"].as_str()), (Some("name"), Some("Asha")));
+        assert_eq!(item["doc"], json!(fake("", 44)), "an opaque document id is needed for the next call");
+        assert_eq!(r["nextPageToken"], json!(marker));
+        assert_eq!(r["plan"], "Basic Monthly");
+        assert_eq!(r["api_keys"], json!([MASK]));
+        assert_eq!(r["otp"], json!([MASK, MASK]));
+        assert_eq!(r["password"], json!({"value": MASK, "hint": null}));
+        assert_eq!(r["sessions"], json!([{"title": "Keynote", "session_id": MASK}]));
+        assert_eq!((&r["key"], &r["access_key"], &r["jwt_text"]), (&json!(MASK), &json!(MASK), &json!(MASK)));
+        assert!(!r["note"].as_str().unwrap().contains(&fake("", 36)));
+        // What is stored from a capture stays strict.
+        assert_eq!(redact_json(&json!({"code": "USD", "doc": fake("", 44)})), json!({"code": MASK, "doc": MASK}));
+    }
+
+    #[test]
+    fn everyday_words_after_a_scheme_name_stay() {
+        for t in ["Basic Monthly", "Weekly digest email", "the bearer of news", "Basic Subscription", "basic information"] {
+            assert_eq!(redact_text(t), t);
+        }
+        let login = ["dXNlcjpw", "YXNz"].concat();
+        assert_eq!(redact_text(&format!("Basic {login} ok")), format!("Basic {MASK} ok"));
+        assert_eq!(percent_decode("a%20b+c&d%2Fe"), "a b+c&d/e");
     }
 
     #[test]

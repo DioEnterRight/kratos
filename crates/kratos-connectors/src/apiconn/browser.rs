@@ -3,7 +3,8 @@
 //! DevTools on a random loopback port (`--remote-debugging-port=0`; the
 //! browser writes the port it picked to `DevToolsActivePort`). The whole
 //! process tree ends, and the temporary profile (with any sign-in cookies)
-//! is deleted, when the session is dropped.
+//! is deleted, when the session is dropped; what a crash left behind goes
+//! before the next build ([`sweep_profiles`]).
 
 use crate::{CResult, ConnError};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,41 @@ pub fn launch_args(profile: &Path) -> Vec<String> {
     ]
 }
 
+/// A profile this young may belong to a browser that is still starting.
+const STARTING: Duration = Duration::from_secs(60);
+
+/// True when a running browser uses `profile`: it holds `lockfile` open, so
+/// Windows refuses to delete it.
+fn in_use(profile: &Path) -> bool {
+    match std::fs::remove_file(profile.join("lockfile")) {
+        Ok(()) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Delete the profiles in `capture_root` that an earlier run could not (a
+/// crash, a power cut, a locked file): they are signed in to the user's
+/// accounts. Folders are named `capture-<connector>-<unix ms>`. Returns how
+/// many went.
+pub fn sweep_profiles(capture_root: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(capture_root) else { return 0 };
+    let started_before = kratos_core::unix_ms().saturating_sub(STARTING.as_millis() as u64);
+    let mut gone = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let old = name.rsplit('-').next().and_then(|ms| ms.parse::<u64>().ok()).is_none_or(|ms| ms < started_before);
+        let ours = name.starts_with(PROFILE_PREFIX) && entry.file_type().is_ok_and(|t| t.is_dir());
+        if !ours || !old || in_use(&entry.path()) {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => gone += 1,
+            Err(e) => tracing::warn!("could not delete the old capture profile {}: {e}", entry.path().display()),
+        }
+    }
+    gone
+}
+
 /// A running capture browser.
 pub struct BrowserSession {
     child: Child,
@@ -87,13 +123,13 @@ impl BrowserSession {
             return Err(ConnError::Denied(format!("{} already exists", profile.display())));
         }
         std::fs::create_dir_all(profile).map_err(|e| ConnError::Transport(e.to_string()))?;
-        let child = Command::new(exe)
-            .args(launch_args(profile))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| ConnError::Transport(format!("could not start {}: {e}", exe.display())))?;
+        let child =
+            Command::new(exe).args(launch_args(profile)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(
+                |e| {
+                    let _ = std::fs::remove_dir_all(profile);
+                    ConnError::Transport(format!("could not start {}: {e}", exe.display()))
+                },
+            )?;
         #[cfg(windows)]
         let job = crate::job::RunJob::new().filter(|j| j.adopt(&child));
         let mut session = Self {
@@ -163,5 +199,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bad = BrowserSession::launch(Path::new("nope.exe"), &dir.path().join("profile"), Duration::from_millis(10));
         assert!(matches!(bad, Err(ConnError::Denied(_))), "only capture-… folders are ever created (and deleted)");
+        let profile = dir.path().join("capture-shop-1");
+        let missing = BrowserSession::launch(&dir.path().join("nope.exe"), &profile, Duration::from_millis(10));
+        assert!(matches!(missing, Err(ConnError::Transport(_))));
+        assert!(!profile.exists(), "a browser that never started leaves no folder");
+    }
+
+    #[test]
+    fn profiles_of_a_crashed_run_are_swept_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = format!("capture-shop-{}", kratos_core::unix_ms());
+        for d in ["capture-shop-1700000000000", "capture-old", "notes", fresh.as_str()] {
+            std::fs::create_dir_all(dir.path().join(d).join("Default")).unwrap();
+            std::fs::write(dir.path().join(d).join("Default").join("Cookies"), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("capture-file-1"), "x").unwrap();
+        assert_eq!(sweep_profiles(dir.path()), 2);
+        let left = |d: &str| dir.path().join(d).exists();
+        assert!(left("notes") && left("capture-file-1") && left(&fresh));
+        assert!(!left("capture-shop-1700000000000") && !left("capture-old"));
+        assert_eq!(sweep_profiles(&dir.path().join("missing")), 0);
     }
 }

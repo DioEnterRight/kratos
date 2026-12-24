@@ -9,13 +9,16 @@
 //!    controls are skipped.
 //! 2. While KRATOS drives the page, every request is intercepted
 //!    (`Fetch.requestPaused`): only GET / HEAD / OPTIONS (not to a
-//!    destructive path) and GraphQL *queries* go out; any other request is
+//!    destructive path or query) and GraphQL *queries* go out; any other request is
 //!    failed before it leaves the browser and only its shape is recorded.
 //! 3. `window.open` is disabled, `confirm()` dialogs are dismissed, service
 //!    workers are bypassed.
 //! 4. Attempts (each navigation or click) and wall time are capped, and the
 //!    stop check (soft stop, hard stop, the stop fence) is polled between
-//!    every step and while waiting for the network.
+//!    every step and while waiting for the network or for a command. Requests
+//!    and dialogs are answered during that wait as well: Chrome holds the
+//!    reply to a navigation until its document was let through, and the reply
+//!    to a click until the dialog it opened is closed.
 
 use super::capture::{Followup, RawAuth, Recorder};
 use super::infer::Exchange;
@@ -33,13 +36,22 @@ pub const MAX_SECS: u64 = 1800;
 /// Buttons pressed per page, and pages queued at most.
 const BUTTONS_PER_PAGE: usize = 6;
 const MAX_QUEUE: usize = 400;
+/// Longest wait for the reply to one command (a slow server's first answer).
+const REPLY_WAIT: Duration = Duration::from_secs(20);
 
 /// What the explorer needs from a DevTools session (the real [`super::cdp::Cdp`]
 /// or a test double).
 pub trait Browser {
     /// Send a command and wait for its result.
     fn call(&mut self, method: &str, params: Value) -> CResult<Value>;
-    /// The next event, waiting up to `wait`.
+    /// Send a command without waiting; its result comes from [`Browser::reply`].
+    fn start(&mut self, method: &str, params: Value) -> CResult<u64>;
+    /// The result of a started command, once it has arrived (handed out once).
+    fn reply(&mut self, id: u64) -> Option<CResult<Value>>;
+    /// Send a command whose result does not matter, also not its failure: the
+    /// request or dialog it answers may be gone by now.
+    fn post(&mut self, method: &str, params: Value) -> CResult<()>;
+    /// The next event, waiting up to `wait` (less when a reply arrives).
     fn next_event(&mut self, wait: Duration) -> CResult<Option<Value>>;
 }
 
@@ -177,7 +189,7 @@ const DESTRUCTIVE_PATH_WORDS: &[&str] = &[
 ];
 
 /// Lower-case words of `text`, split at non-alphanumerics and camelCase humps.
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut prev_lower = false;
@@ -208,6 +220,10 @@ pub fn is_destructive_label(text: &str) -> bool {
     if w.iter().any(|x| DESTRUCTIVE_WORDS.contains(&x.as_str())) {
         return true;
     }
+    has_phrase(&w)
+}
+
+fn has_phrase(w: &[String]) -> bool {
     DESTRUCTIVE_PHRASES.iter().any(|ph| w.windows(ph.len()).any(|win| win.iter().zip(ph.iter()).all(|(a, b)| a == b)))
 }
 
@@ -217,6 +233,33 @@ pub fn is_destructive_path(path: &str) -> bool {
     let w = words(path);
     w.iter().any(|x| DESTRUCTIVE_PATH_WORDS.contains(&x.as_str()))
         || w.windows(2).any(|p| matches!((p[0].as_str(), p[1].as_str()), ("log" | "sign", "out") | ("check", "out")))
+}
+
+/// True when opening `u` performs an action by itself, by its path or by its
+/// query (`?action=logout`, `/cart?remove=42`, `?add-to-cart=7`).
+fn is_destructive_url(u: &url::Url) -> bool {
+    let acts = |text: &str| is_destructive_path(text) || has_phrase(&words(text));
+    is_destructive_path(u.path()) || u.query_pairs().any(|(k, v)| acts(&k) || acts(&v))
+}
+
+/// True when a path value or query value is an action rather than a name or a
+/// search text: its first word is one (`delete`, `logout`, `cancel-order`).
+pub(crate) fn names_action(value: &str) -> bool {
+    let w = words(value);
+    let first = w.first().map(String::as_str).unwrap_or("");
+    DESTRUCTIVE_PATH_WORDS.contains(&first) || (w.len() == 2 && w[1] == "out" && matches!(first, "log" | "sign" | "check"))
+}
+
+/// Query parameters that say what a request does.
+const ACTION_PARAMS: &[&str] =
+    &["action", "act", "do", "op", "operation", "cmd", "command", "method", "_method", "task", "func", "function", "event", "mode"];
+
+/// True when the query pair `key=value` makes a GET change something. A search
+/// for "cancel flights" (`q=…`) does not.
+pub(crate) fn query_acts(key: &str, value: &str) -> bool {
+    is_destructive_path(key)
+        || has_phrase(&words(key))
+        || (ACTION_PARAMS.contains(&key.to_ascii_lowercase().as_str()) && names_action(value))
 }
 
 /// A GraphQL body that only reads (`query …` / `{ … }`, no mutation).
@@ -237,8 +280,7 @@ fn is_graphql_query(body: &str) -> bool {
 
 /// The exploration policy for one request the page wants to send.
 pub fn exploration_allows(method: &str, url: &str, post_data: Option<&str>) -> bool {
-    let path = url::Url::parse(url).map(|u| u.path().to_string()).unwrap_or_else(|_| url.to_string());
-    if is_destructive_path(&path) {
+    if url::Url::parse(url).map_or_else(|_| is_destructive_path(url), |u| is_destructive_url(&u)) {
         return false;
     }
     match method.to_ascii_uppercase().as_str() {
@@ -262,10 +304,12 @@ pub struct Limits {
 impl Limits {
     pub fn new(max_attempts: Option<u32>, max_secs: Option<u64>, signin_secs: Option<u64>) -> Self {
         let secs = max_secs.unwrap_or(DEFAULT_SECS).clamp(10, MAX_SECS);
+        let signin = Duration::from_secs(signin_secs.unwrap_or(30).min(300));
         Self {
             max_attempts: max_attempts.unwrap_or(DEFAULT_ATTEMPTS).clamp(1, MAX_ATTEMPTS),
-            deadline: Instant::now() + Duration::from_secs(secs),
-            signin: Duration::from_secs(signin_secs.unwrap_or(30).min(300)),
+            // The user's sign-in does not use up the time for exploring.
+            deadline: Instant::now() + signin + Duration::from_secs(secs),
+            signin,
             settle: Duration::from_millis(4000),
         }
     }
@@ -318,6 +362,17 @@ fn strip_fragment(u: &str) -> Option<url::Url> {
     Some(u)
 }
 
+/// How a navigation went.
+#[derive(Debug, PartialEq)]
+enum Visit {
+    /// The page is there (or the run must stop, see [`Run::halt`]).
+    Loaded,
+    /// Chrome's reason why it is not (`net::ERR_NAME_NOT_RESOLVED`…).
+    Failed(String),
+    /// The server did not answer in time.
+    Slow,
+}
+
 struct Run<'a, B: Browser> {
     b: &'a mut B,
     rec: Recorder,
@@ -360,21 +415,27 @@ impl<B: Browser> Run<'_, B> {
                 let url = p.pointer("/request/url").and_then(Value::as_str).unwrap_or("");
                 let post = p.pointer("/request/postData").and_then(Value::as_str);
                 if exploration_allows(m, url, post) {
-                    self.b.call("Fetch.continueRequest", json!({ "requestId": id }))?;
+                    self.b.post("Fetch.continueRequest", json!({ "requestId": id }))?;
                 } else {
                     let headers: Vec<(String, String)> = p
                         .pointer("/request/headers")
                         .and_then(Value::as_object)
                         .map(|h| h.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect())
                         .unwrap_or_default();
-                    self.b.call("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" }))?;
-                    self.rec.record_blocked(m, url, &headers, post);
+                    self.b.post("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" }))?;
+                    // Only the page's own calls become endpoints.
+                    match p.get("resourceType").and_then(Value::as_str) {
+                        None | Some("XHR" | "Fetch") => self.rec.record_blocked(m, url, &headers, post),
+                        Some(_) => self.rec.note_blocked(m, url),
+                    }
                 }
                 Ok(true)
             }
             "Page.javascriptDialogOpening" => {
-                // "Are you sure?" and friends are always answered no.
-                self.b.call("Page.handleJavaScriptDialog", json!({ "accept": false }))?;
+                // "Are you sure?" and friends are always answered no; only
+                // "Leave this page?" gets a yes, or the walk would end there.
+                let leaving = p.get("type").and_then(Value::as_str) == Some("beforeunload");
+                self.b.post("Page.handleJavaScriptDialog", json!({ "accept": leaving }))?;
                 Ok(false)
             }
             m if m.starts_with("Network.") => {
@@ -433,14 +494,62 @@ impl<B: Browser> Run<'_, B> {
         Ok(())
     }
 
-    fn navigate(&mut self, url: &str) -> CResult<()> {
-        self.b.call("Page.navigate", json!({ "url": url }))?;
-        self.pump(self.limits.settle)
+    /// Send a command and wait for its result while requests and dialogs are
+    /// answered. `None`: the run must stop now.
+    fn command(&mut self, method: &str, params: Value) -> CResult<Option<Value>> {
+        let id = self.b.start(method, params)?;
+        let end = Instant::now() + REPLY_WAIT;
+        loop {
+            if let Some(result) = self.b.reply(id) {
+                return result.map(Some);
+            }
+            if self.halt().is_some() {
+                return Ok(None);
+            }
+            if Instant::now() >= end {
+                return Err(ConnError::Timeout(REPLY_WAIT.as_secs()));
+            }
+            if let Some(ev) = self.b.next_event(Duration::from_millis(100))? {
+                self.handle(&ev)?;
+            }
+        }
     }
 
+    fn navigate(&mut self, url: &str) -> CResult<Visit> {
+        let visit = match self.command("Page.navigate", json!({ "url": url })) {
+            Ok(r) => match r.as_ref().and_then(|r| r.get("errorText")).and_then(Value::as_str).filter(|e| !e.is_empty()) {
+                Some(why) => Visit::Failed(why.to_string()),
+                None => Visit::Loaded,
+            },
+            Err(ConnError::Timeout(_)) => Visit::Slow,
+            Err(ConnError::Protocol(why)) => Visit::Failed(why),
+            Err(e) => return Err(e),
+        };
+        if visit == Visit::Loaded {
+            self.pump(self.limits.settle)?;
+        } else if self.intercepting {
+            self.b.post("Page.stopLoading", json!({}))?;
+        }
+        Ok(visit)
+    }
+
+    /// The value of `expr` in the page; null when the page went away under it
+    /// or does not answer.
     fn eval(&mut self, expr: &str) -> CResult<Value> {
-        let r = self.b.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }))?;
-        Ok(r.pointer("/result/value").cloned().unwrap_or(Value::Null))
+        match self.command("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true })) {
+            Ok(r) => Ok(r.and_then(|r| r.pointer("/result/value").cloned()).unwrap_or(Value::Null)),
+            Err(e @ (ConnError::Protocol(_) | ConnError::Timeout(_))) => {
+                tracing::debug!("connector exploration: {e}");
+                Ok(Value::Null)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The page's address, when it is on the approved site.
+    fn here(&mut self) -> CResult<Option<url::Url>> {
+        let href = self.eval("location.href")?;
+        Ok(href.as_str().and_then(strip_fragment).filter(|u| self.rec.on_site(u.as_str())))
     }
 
     fn start_intercepting(&mut self) -> CResult<()> {
@@ -455,7 +564,9 @@ impl<B: Browser> Run<'_, B> {
 /// Explore `site` (an approved origin) and record its API traffic.
 pub fn explore<B: Browser>(b: &mut B, site: &url::Url, limits: Limits, stop: &dyn Fn() -> Option<String>) -> CResult<Outcome> {
     let site_host = site.host_str().ok_or_else(|| ConnError::Denied("the site has no host".into()))?.to_string();
-    let origin = site.origin();
+    // Where pages may be opened: the address the user gave and the one the
+    // site itself leads to (`example.com` → `www.example.com`).
+    let mut origins = vec![site.origin()];
     let mut run = Run { b, rec: Recorder::new(&site_host), limits, stop, attempts: 0, intercepting: false };
     run.b.call("Network.enable", json!({ "maxResourceBufferSize": 2_000_000, "maxTotalBufferSize": 16_000_000 }))?;
     run.b.call("Network.setBypassServiceWorker", json!({ "bypass": true }))?;
@@ -465,18 +576,31 @@ pub fn explore<B: Browser>(b: &mut B, site: &url::Url, limits: Limits, stop: &dy
     let mut skipped = 0usize;
     let start = strip_fragment(site.as_str()).ok_or_else(|| ConnError::Denied("bad site URL".into()))?;
     // Sign-in window: the user drives, nothing is intercepted.
+    let mut queue: VecDeque<String> = VecDeque::from([start.to_string()]);
+    let mut seen: HashSet<String> = HashSet::from([start.to_string()]);
     if let Some(why) = run.take_attempt() {
         ended = Some(why);
     } else {
-        run.navigate(start.as_str())?;
+        // A page that is still loading, or was replaced by another one, may
+        // yet come up during the sign-in window.
+        if let Visit::Failed(why) = run.navigate(start.as_str())? {
+            if why != "net::ERR_ABORTED" {
+                return Err(ConnError::Transport(format!("{site_host} could not be opened ({why})")));
+            }
+        }
         let signin = run.limits.signin;
         run.wait(signin)?;
-    }
-    if ended.is_none() {
+        if let Some(mut landed) = run.here()? {
+            if landed.query_pairs().any(|(k, _)| super::redact::is_secret_name(&k)) {
+                landed.set_query(None);
+            }
+            origins.push(landed.origin());
+            if !is_destructive_url(&landed) && seen.insert(landed.to_string()) {
+                queue.push_back(landed.to_string());
+            }
+        }
         run.start_intercepting()?;
     }
-    let mut queue: VecDeque<String> = VecDeque::from([start.to_string()]);
-    let mut seen: HashSet<String> = HashSet::from([start.to_string()]);
     // The start page was loaded during the sign-in window; it is loaded
     // again first, now under interception.
     'pages: while ended.is_none() {
@@ -485,24 +609,33 @@ pub fn explore<B: Browser>(b: &mut B, site: &url::Url, limits: Limits, stop: &dy
             ended = Some(why);
             break;
         }
-        run.navigate(&url)?;
+        let visit = run.navigate(&url)?;
         if let Some(why) = run.halt() {
             ended = Some(why);
             break;
         }
+        if visit != Visit::Loaded {
+            tracing::debug!("connector exploration: a page was skipped ({visit:?})");
+            continue;
+        }
         pages += 1;
         let found = run.eval(DISCOVER_JS)?;
         let here = found.get("href").and_then(Value::as_str).and_then(strip_fragment);
-        if here.as_ref().is_some_and(|h| h.origin() != origin) {
-            continue;
+        if let Some(h) = &here {
+            if pages == 1 && run.rec.on_site(h.as_str()) {
+                origins.push(h.origin());
+            }
+            if !origins.contains(&h.origin()) {
+                continue;
+            }
         }
         for link in found.get("links").and_then(Value::as_array).into_iter().flatten() {
             let text = link.get("text").and_then(Value::as_str).unwrap_or("");
             let Some(href) = link.get("href").and_then(Value::as_str).and_then(strip_fragment) else { continue };
-            if href.origin() != origin || !matches!(href.scheme(), "https" | "http") {
+            if !origins.contains(&href.origin()) || !matches!(href.scheme(), "https" | "http") {
                 continue;
             }
-            if is_destructive_label(text) || is_destructive_path(href.path()) {
+            if is_destructive_label(text) || is_destructive_url(&href) {
                 skipped += 1;
                 continue;
             }
@@ -537,7 +670,7 @@ pub fn explore<B: Browser>(b: &mut B, site: &url::Url, limits: Limits, stop: &dy
             let now = run.eval("location.href")?;
             let moved = now.as_str().and_then(strip_fragment);
             if moved.as_ref().map(url::Url::as_str) != here.as_ref().map(url::Url::as_str) {
-                if let Some(m) = moved.filter(|m| m.origin() == origin && !is_destructive_path(m.path())) {
+                if let Some(m) = moved.filter(|m| origins.contains(&m.origin()) && !is_destructive_url(m)) {
                     let key = m.to_string();
                     if queue.len() < MAX_QUEUE && seen.insert(key.clone()) {
                         queue.push_back(key);
@@ -602,6 +735,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn actions_in_a_query_are_recognised() {
+        for u in ["index.php?action=logout", "cart?remove=42", "item.php?do=delete&id=7", "shop?add-to-cart=7", "x?do=log+out"] {
+            assert!(!exploration_allows("GET", &format!("https://x.example/{u}"), None), "{u}");
+        }
+        for u in ["items?page=2&sort=name", "index.php?action=view", "search?q=blue+shoes"] {
+            assert!(exploration_allows("GET", &format!("https://x.example/{u}"), None), "{u}");
+        }
+        assert!(query_acts("action", "logout") && query_acts("_method", "DELETE") && query_acts("remove", "42"));
+        assert!(!query_acts("q", "cancel flights") && !query_acts("action", "view") && !query_acts("page", "2"));
+        for v in ["delete", "logout", "log-out", "Checkout", "deleteItem", "cancel-order"] {
+            assert!(names_action(v), "{v}");
+        }
+        for v in ["42", "", "apple-pay-guide", "how-to-cancel-a-plan", "alice"] {
+            assert!(!names_action(v), "{v}");
+        }
+    }
+
+    #[test]
     fn exploration_sends_only_reads() {
         assert!(exploration_allows("GET", "https://x.example/api/items?page=2", None));
         assert!(exploration_allows("OPTIONS", "https://x.example/api/items", None));
@@ -622,6 +773,8 @@ pub(crate) mod tests {
         assert_eq!(Limits::new(Some(5000), None, None).max_attempts, MAX_ATTEMPTS);
         assert_eq!(Limits::new(Some(0), None, None).max_attempts, 1);
         assert_eq!(Limits::new(None, None, Some(9999)).signin, Duration::from_secs(300));
+        let l = Limits::new(None, Some(10), Some(300));
+        assert!(l.deadline > Instant::now() + Duration::from_secs(305), "signing in does not use up the time for exploring");
     }
 
     /// A fake page: its links (label, href) and its button labels.
@@ -636,6 +789,11 @@ pub(crate) mod tests {
         pub calls: Vec<(String, Value)>,
         pub next: u64,
         pub sent_writes: Vec<String>,
+        pub replies: HashMap<u64, CResult<Value>>,
+        /// Addresses that lead somewhere else.
+        pub moves: HashMap<String, String>,
+        /// Addresses that cannot be opened, and why.
+        pub broken: HashMap<String, String>,
     }
 
     impl FakeSite {
@@ -661,7 +819,17 @@ pub(crate) mod tests {
             );
             pages.insert("https://shop.example/products".to_string(), page(&[("https://shop.example/products/41", "Widget")], &[]));
             pages.insert("https://shop.example/products/41".to_string(), page(&[("https://shop.example/", "Home")], &["Buy now"]));
-            Self { pages, current: String::new(), events: VecDeque::new(), calls: Vec::new(), next: 0, sent_writes: Vec::new() }
+            Self {
+                pages,
+                current: String::new(),
+                events: VecDeque::new(),
+                calls: Vec::new(),
+                next: 0,
+                sent_writes: Vec::new(),
+                replies: HashMap::new(),
+                moves: HashMap::new(),
+                broken: HashMap::new(),
+            }
         }
 
         fn api(&mut self, method: &str, url: &str, intercept: bool) {
@@ -682,9 +850,13 @@ pub(crate) mod tests {
             self.calls.push((method.to_string(), params.clone()));
             match method {
                 "Page.navigate" => {
-                    let url = params["url"].as_str().unwrap_or("").to_string();
+                    let asked = params["url"].as_str().unwrap_or("").to_string();
+                    if let Some(why) = self.broken.get(&asked) {
+                        return Ok(json!({"frameId": "F", "errorText": why}));
+                    }
+                    let url = self.moves.get(&asked).cloned().unwrap_or(asked);
                     self.current = url.clone();
-                    if let Some(rest) = url.strip_prefix("https://shop.example") {
+                    if let Some(rest) = url.replace("https://www.", "https://").strip_prefix("https://shop.example") {
                         let api =
                             format!("https://api.shop.example/v1{}", if rest == "/" { "/home".to_string() } else { rest.to_string() });
                         self.api("GET", &api, false);
@@ -724,8 +896,89 @@ pub(crate) mod tests {
             }
         }
 
+        fn start(&mut self, method: &str, params: Value) -> CResult<u64> {
+            let result = self.call(method, params);
+            self.next += 1;
+            self.replies.insert(self.next, result);
+            Ok(self.next)
+        }
+
+        fn reply(&mut self, id: u64) -> Option<CResult<Value>> {
+            self.replies.remove(&id)
+        }
+
+        fn post(&mut self, method: &str, params: Value) -> CResult<()> {
+            self.call(method, params).map(|_| ())
+        }
+
         fn next_event(&mut self, _wait: Duration) -> CResult<Option<Value>> {
             Ok(self.events.pop_front())
+        }
+    }
+
+    /// The same site behind a browser that behaves like Chrome under
+    /// interception: a navigation is answered only once its document was let
+    /// through, a click only once the dialog it opened is closed.
+    struct Holding {
+        site: FakeSite,
+        intercepting: bool,
+        next: u64,
+        /// What is waited for, by the command that releases it.
+        held: HashMap<&'static str, (u64, String, Value)>,
+        ready: HashMap<u64, CResult<Value>>,
+        /// Never answer a navigation.
+        dead: bool,
+    }
+
+    impl Holding {
+        fn new() -> Self {
+            Self { site: FakeSite::new(), intercepting: false, next: 1000, held: HashMap::new(), ready: HashMap::new(), dead: false }
+        }
+    }
+
+    impl Browser for Holding {
+        fn call(&mut self, method: &str, params: Value) -> CResult<Value> {
+            self.intercepting |= method == "Fetch.enable";
+            self.site.call(method, params)
+        }
+
+        fn start(&mut self, method: &str, params: Value) -> CResult<u64> {
+            self.next += 1;
+            let id = self.next;
+            let click = params["expression"].as_str().is_some_and(|e| e.contains("el.click()"));
+            if method == "Page.navigate" && self.intercepting {
+                self.site.events.push_back(json!({"method": "Fetch.requestPaused", "params": {"requestId": "doc", "resourceType": "Document", "request": {"url": params["url"], "method": "GET", "headers": {}}}}));
+                self.held.insert("Fetch.continueRequest", (id, method.into(), params));
+            } else if click {
+                self.site.events.push_back(json!({"method": "Page.javascriptDialogOpening", "params": {"type": "confirm"}}));
+                self.held.insert("Page.handleJavaScriptDialog", (id, method.into(), params));
+            } else {
+                let result = self.site.call(method, params);
+                self.ready.insert(id, result);
+            }
+            Ok(id)
+        }
+
+        fn reply(&mut self, id: u64) -> Option<CResult<Value>> {
+            self.ready.remove(&id)
+        }
+
+        fn post(&mut self, method: &str, params: Value) -> CResult<()> {
+            if !self.dead {
+                if let Some((id, held, args)) = self.held.remove(method) {
+                    let result = self.site.call(&held, args);
+                    self.ready.insert(id, result);
+                }
+            }
+            self.site.calls.push((method.to_string(), params));
+            Ok(())
+        }
+
+        fn next_event(&mut self, wait: Duration) -> CResult<Option<Value>> {
+            if self.site.events.is_empty() {
+                std::thread::sleep(wait.min(Duration::from_millis(5)));
+            }
+            self.site.next_event(wait)
         }
     }
 
@@ -763,6 +1016,62 @@ pub(crate) mod tests {
         assert_eq!(out.pages, 3);
         assert!(!format!("{:?} {:?}", out.exchanges, out.log).contains(&"ab".repeat(16)));
         assert!(site.calls.iter().position(|(m, _)| m == "Fetch.enable").is_some());
+    }
+
+    #[test]
+    fn navigations_and_clicks_that_chrome_holds_back_are_let_through() {
+        let mut b = Holding::new();
+        let start = url::Url::parse("https://shop.example/").unwrap();
+        let begun = Instant::now();
+        let out = explore(&mut b, &start, quick(50), &|| None).unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(15), "no command waited for its timeout");
+        assert_eq!((out.pages, out.ended), (3, None));
+        assert!(out.exchanges.iter().any(|e| e.path == "/v1/products/41"));
+        let dialogs: Vec<&Value> = b.site.calls.iter().filter(|(m, _)| m == "Page.handleJavaScriptDialog").map(|(_, p)| p).collect();
+        assert_eq!(dialogs, vec![&json!({"accept": false})], "the click's question was answered no");
+    }
+
+    #[test]
+    fn stop_ends_the_wait_for_a_server_that_does_not_answer() {
+        let mut b = Holding { dead: true, ..Holding::new() };
+        let start = url::Url::parse("https://shop.example/").unwrap();
+        let begun = Instant::now();
+        let stop = || (begun.elapsed() > Duration::from_millis(1500)).then(|| "Stop arrived".to_string());
+        let out = explore(&mut b, &start, quick(50), &stop).unwrap();
+        assert_eq!(out.ended.as_deref(), Some("Stop arrived"));
+        assert!(begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert!(!out.exchanges.is_empty(), "what the sign-in window showed is kept");
+    }
+
+    #[test]
+    fn the_address_a_site_leads_to_is_explored() {
+        let mut site = FakeSite::new();
+        let (from, to) = ("https://shop.example", "https://www.shop.example");
+        site.pages = site
+            .pages
+            .into_iter()
+            .map(|(url, (links, buttons))| {
+                let links = links.into_iter().map(|(h, t)| (h.replace(from, to), t)).collect();
+                (url.replace(from, to), (links, buttons))
+            })
+            .collect();
+        site.moves.insert(format!("{from}/"), format!("{to}/"));
+        let out = explore(&mut site, &url::Url::parse(from).unwrap(), quick(50), &|| None).unwrap();
+        assert!(out.exchanges.iter().any(|e| e.path == "/v1/products/41"), "{:?}", out.log);
+        assert!(!site.calls.iter().any(|(m, p)| m == "Page.navigate" && p["url"].as_str().unwrap().contains("evil")));
+    }
+
+    #[test]
+    fn a_site_that_cannot_be_opened_says_so_and_a_broken_page_is_skipped() {
+        let start = url::Url::parse("https://shop.example/").unwrap();
+        let mut site = FakeSite::new();
+        site.broken.insert(start.to_string(), "net::ERR_NAME_NOT_RESOLVED".into());
+        let err = explore(&mut site, &start, quick(50), &|| None).unwrap_err();
+        assert!(err.to_string().contains("shop.example could not be opened (net::ERR_NAME_NOT_RESOLVED)"), "{err}");
+        let mut site = FakeSite::new();
+        site.broken.insert("https://shop.example/products".into(), "net::ERR_ABORTED".into());
+        let out = explore(&mut site, &start, quick(50), &|| None).unwrap();
+        assert_eq!((out.pages, out.ended), (1, None), "the download is no page");
     }
 
     #[test]

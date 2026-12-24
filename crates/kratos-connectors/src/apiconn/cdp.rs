@@ -1,12 +1,13 @@
 //! A minimal Chrome DevTools Protocol client over a local WebSocket
 //! (`tungstenite`, blocking). It talks only to loopback `ws://` endpoints,
 //! attaches to one page target (flattened session) and buffers events while
-//! it waits for command results.
+//! it waits for command results. A command can also be started without
+//! waiting: some replies come only after an event has been answered.
 
 use super::explore::Browser;
 use crate::{CResult, ConnError};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
@@ -19,7 +20,18 @@ pub struct Cdp {
     next_id: u64,
     session: Option<String>,
     events: VecDeque<Value>,
+    /// Commands whose reply somebody waits for: the method, and the reply once it is here.
+    replies: HashMap<u64, (String, Option<Value>)>,
     call_timeout: Duration,
+}
+
+/// The result of `method` in its reply `v`.
+fn outcome(method: &str, v: &Value) -> CResult<Value> {
+    if let Some(err) = v.get("error") {
+        let m = err.get("message").and_then(Value::as_str).unwrap_or("error");
+        return Err(ConnError::Protocol(format!("{method}: {m}")));
+    }
+    Ok(v.get("result").cloned().unwrap_or(Value::Null))
 }
 
 /// Accept only `ws://127.0.0.1|localhost|[::1]:port/...`.
@@ -48,7 +60,7 @@ impl Cdp {
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| ConnError::Transport(e.to_string()))?;
         let (ws, _) = tungstenite::client::client(ws_url, stream).map_err(|e| ConnError::Transport(format!("DevTools handshake: {e}")))?;
-        Ok(Self { ws, next_id: 0, session: None, events: VecDeque::new(), call_timeout })
+        Ok(Self { ws, next_id: 0, session: None, events: VecDeque::new(), replies: HashMap::new(), call_timeout })
     }
 
     /// Open a new page target and attach to it (all later commands go to it).
@@ -59,6 +71,18 @@ impl Cdp {
         let session = attached.get("sessionId").and_then(Value::as_str).ok_or_else(|| ConnError::Protocol("no sessionId".into()))?;
         self.session = Some(session.to_string());
         Ok(())
+    }
+
+    /// Refuse every download for the rest of the session: exploration opens
+    /// links, and an attachment must not land in the user's folders.
+    pub fn deny_downloads(&mut self) {
+        let refuse = json!({ "behavior": "deny" });
+        if self.call_raw("Browser.setDownloadBehavior", refuse.clone(), None).is_err() {
+            let session = self.session.clone();
+            if let Err(e) = self.call_raw("Page.setDownloadBehavior", refuse, session) {
+                tracing::warn!("the browser does not refuse downloads: {e}");
+            }
+        }
     }
 
     /// Ask the browser to close (all its windows); errors are ignored.
@@ -89,7 +113,8 @@ impl Cdp {
         self.events.push_back(ev);
     }
 
-    fn call_raw(&mut self, method: &str, params: Value, session: Option<String>) -> CResult<Value> {
+    /// Write a command; its id.
+    fn write(&mut self, method: &str, params: Value, session: Option<String>) -> CResult<u64> {
         self.next_id += 1;
         let id = self.next_id;
         let mut msg = json!({ "id": id, "method": method, "params": params });
@@ -97,21 +122,41 @@ impl Cdp {
             msg["sessionId"] = json!(s);
         }
         self.ws.send(Message::Text(msg.to_string().into())).map_err(|e| ConnError::Transport(format!("DevTools send: {e}")))?;
-        let deadline = Instant::now() + self.call_timeout;
-        while Instant::now() < deadline {
-            let Some(v) = self.read_one(Duration::from_millis(100))? else { continue };
-            if v.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(err) = v.get("error") {
-                    let m = err.get("message").and_then(Value::as_str).unwrap_or("error");
-                    return Err(ConnError::Protocol(format!("{method}: {m}")));
-                }
-                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        Ok(id)
+    }
+
+    /// Put an inbound message where it belongs. A reply nobody waits for is dropped.
+    fn take_in(&mut self, v: Value) {
+        if let Some(id) = v.get("id").and_then(Value::as_u64) {
+            if let Some(slot) = self.replies.get_mut(&id) {
+                slot.1 = Some(v);
             }
-            if v.get("method").is_some() {
-                self.buffer(v);
+        } else if v.get("method").is_some() {
+            self.buffer(v);
+        }
+    }
+
+    fn start_raw(&mut self, method: &str, params: Value, session: Option<String>) -> CResult<u64> {
+        let id = self.write(method, params, session)?;
+        self.replies.insert(id, (method.to_string(), None));
+        Ok(id)
+    }
+
+    fn call_raw(&mut self, method: &str, params: Value, session: Option<String>) -> CResult<Value> {
+        let id = self.start_raw(method, params, session)?;
+        let deadline = Instant::now() + self.call_timeout;
+        loop {
+            if let Some(result) = self.reply(id) {
+                return result;
+            }
+            if Instant::now() >= deadline {
+                self.replies.remove(&id);
+                return Err(ConnError::Timeout(self.call_timeout.as_secs()));
+            }
+            if let Some(v) = self.read_one(Duration::from_millis(100))? {
+                self.take_in(v);
             }
         }
-        Err(ConnError::Timeout(self.call_timeout.as_secs()))
     }
 }
 
@@ -121,17 +166,37 @@ impl Browser for Cdp {
         self.call_raw(method, params, session)
     }
 
+    fn start(&mut self, method: &str, params: Value) -> CResult<u64> {
+        let session = self.session.clone();
+        self.start_raw(method, params, session)
+    }
+
+    fn reply(&mut self, id: u64) -> Option<CResult<Value>> {
+        self.replies.get(&id)?.1.as_ref()?;
+        let (method, v) = self.replies.remove(&id)?;
+        Some(outcome(&method, &v?))
+    }
+
+    fn post(&mut self, method: &str, params: Value) -> CResult<()> {
+        let session = self.session.clone();
+        self.write(method, params, session).map(|_| ())
+    }
+
     fn next_event(&mut self, wait: Duration) -> CResult<Option<Value>> {
-        if let Some(ev) = self.events.pop_front() {
-            return Ok(Some(ev));
-        }
         let deadline = Instant::now() + wait;
         loop {
+            if let Some(ev) = self.events.pop_front() {
+                return Ok(Some(ev));
+            }
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.read_one(left)? {
-                Some(v) if v.get("method").is_some() => return Ok(Some(v)),
-                _ if Instant::now() >= deadline => return Ok(None),
-                _ => {}
+            let read = self.read_one(left)?;
+            let is_reply = read.as_ref().is_some_and(|v| v.get("id").is_some());
+            if let Some(v) = read {
+                self.take_in(v);
+            }
+            // A reply ends the wait too: its command may be waited for.
+            if self.events.is_empty() && (is_reply || Instant::now() >= deadline) {
+                return Ok(None);
             }
         }
     }
@@ -205,6 +270,33 @@ mod tests {
         assert_eq!(seen[2]["sessionId"], "S1", "page commands go to the attached session");
         assert!(seen[0].get("sessionId").is_none(), "target commands go to the browser");
         assert_eq!(seen[2]["method"], "Page.navigate");
+    }
+
+    #[test]
+    fn commands_can_be_started_and_posted_without_waiting() {
+        let (url, server) = mock_devtools();
+        let mut cdp = Cdp::connect(&url, Duration::from_secs(5)).unwrap();
+        cdp.attach_page().unwrap();
+        cdp.deny_downloads();
+        cdp.post("Bad.method", json!({})).unwrap();
+        let id = cdp.start("Page.navigate", json!({"url": "https://shop.example/"})).unwrap();
+        let mut events = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        let reply = loop {
+            if let Some(r) = cdp.reply(id) {
+                break r;
+            }
+            assert!(Instant::now() < end, "the reply never came");
+            events.extend(cdp.next_event(Duration::from_millis(100)).unwrap());
+        };
+        assert_eq!(reply.unwrap()["frameId"], "F");
+        assert_eq!(events[0]["method"], "Network.requestWillBeSent");
+        assert!(cdp.reply(id).is_none(), "a reply is handed out once");
+        assert!(cdp.replies.is_empty(), "the refused command left nothing behind");
+        cdp.close_browser();
+        let seen = server.join().unwrap();
+        let deny = seen.iter().find(|m| m["method"] == "Browser.setDownloadBehavior").unwrap();
+        assert!(deny["params"]["behavior"] == "deny" && deny.get("sessionId").is_none());
     }
 
     #[test]

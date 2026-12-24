@@ -36,6 +36,7 @@ pub mod spec;
 pub use spec::{ConnectorSpec, CustomStore, EndpointSpec};
 
 use crate::host::ConnectorHost;
+use crate::summary::count;
 use crate::{CResult, ConnError};
 use serde_json::json;
 use std::path::Path;
@@ -73,12 +74,12 @@ impl BuildReport {
         let n = self.spec.endpoints.len();
         let reads = self.spec.reads();
         let mut s = format!(
-            "Built connector {}: {n} endpoint{} ({reads} read, {} change data) from {} pages and {} attempts.",
+            "Built connector {}: {} ({reads} read, {} change data) from {} and {}.",
             self.spec.name,
-            if n == 1 { "" } else { "s" },
+            count(n, "endpoint", "endpoints"),
             n - reads,
-            self.pages,
-            self.attempts
+            count(self.pages, "page", "pages"),
+            count(self.attempts as usize, "attempt", "attempts")
         );
         if let Some(why) = &self.ended {
             s.push_str(&format!(" Exploration ended early: {why}."));
@@ -128,19 +129,37 @@ pub fn suggest_name(site: &url::Url, taken: &dyn Fn(&str) -> bool) -> String {
 /// Turn an exploration into a saved (disabled) connector. Separate from the
 /// browser part so it is testable without one.
 pub fn finish(req: &BuildRequest, outcome: explore::Outcome, store: &CustomStore, host: &dyn ConnectorHost) -> CResult<BuildReport> {
-    let endpoints = infer::infer(&outcome.exchanges);
+    let mut endpoints = infer::infer(&outcome.exchanges);
+    // One odd address must not cost the user the whole build.
+    let seen = endpoints.len();
+    let site_host = req.site.host_str().unwrap_or_default();
+    endpoints.retain(|e| match spec::endpoint_problem(e, site_host) {
+        Some(why) => {
+            tracing::info!("connector {}: left out: {why}", req.name);
+            false
+        }
+        None => true,
+    });
+    let left_out = seen - endpoints.len();
     if endpoints.is_empty() {
         let why = outcome.ended.map(|w| format!(" (exploration ended early: {w})")).unwrap_or_default();
         return Err(ConnError::NotConfigured(format!(
-            "no API calls to {} were seen in {} pages{why}; sign in when the window opens, or the site may render on the server",
+            "no API calls to {} were seen in {}{why}; sign in when the window opens, or the site may render on the server",
             req.site.host_str().unwrap_or("the site"),
-            outcome.pages
+            count(outcome.pages, "page", "pages")
         )));
     }
     let auth = infer::auth_of(&outcome.exchanges);
     let mut notes = Vec::new();
     if outcome.blocked > 0 {
         notes.push(format!("{} requests that would change data were blocked during exploration and never sent", outcome.blocked));
+    }
+    match infer::unsupported(&outcome.exchanges) {
+        0 => {}
+        n => notes.push(format!("{} left out: a connector cannot send that kind", count(n, "request was", "requests were"))),
+    }
+    if left_out > 0 {
+        notes.push(format!("{} left out: the address cannot be called again", count(left_out, "endpoint was", "endpoints were")));
     }
     let spec = ConnectorSpec {
         version: spec::SPEC_VERSION,
@@ -185,11 +204,13 @@ pub fn build(
 ) -> CResult<BuildReport> {
     let exe = browser::find_browser()
         .ok_or_else(|| ConnError::NotConfigured("building a connector needs Google Chrome or Microsoft Edge installed".into()))?;
+    browser::sweep_profiles(capture_root);
     let profile = capture_root.join(format!("{}{}-{}", browser::PROFILE_PREFIX, req.name, kratos_core::unix_ms()));
     let outcome = {
         let session = browser::BrowserSession::launch(&exe, &profile, Duration::from_secs(20))?;
         let mut cdp = cdp::Cdp::connect(&session.ws_url, Duration::from_secs(20))?;
         cdp.attach_page()?;
+        cdp.deny_downloads();
         let limits = explore::Limits::new(req.max_attempts, req.max_secs, req.signin_secs);
         let result = explore::explore(&mut cdp, &req.site, limits, stop);
         cdp.close_browser();
@@ -263,9 +284,38 @@ mod tests {
             + &std::fs::read_to_string(dir.path().join("shop/capture.json")).unwrap();
         assert!(!on_disk.contains(&cookie[4..]), "the cookie never reaches the data dir");
         assert!(report.line().contains("stays off"));
+        assert!(report.line().contains("1 endpoint (1 read, 0 change data) from 2 pages and 3 attempts."), "{}", report.line());
+        let one = BuildReport { pages: 1, attempts: 1, ..report.clone() };
+        assert!(one.line().contains("from 1 page and 1 attempt."), "{}", one.line());
         // Nothing seen: nothing saved.
         let empty = finish(&BuildRequest { name: "none".into(), ..req.clone() }, explore::Outcome::default(), &store, &host);
         assert!(empty.is_err() && !store.exists("none"));
         let _ = (Exchange::default(), AuthSpec::default());
+    }
+
+    #[test]
+    fn one_request_a_connector_cannot_send_does_not_cost_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CustomStore::new(dir.path());
+        let req = BuildRequest {
+            site: normalize_site("cloud.example").unwrap(),
+            name: "cloud".into(),
+            max_attempts: None,
+            max_secs: None,
+            signin_secs: None,
+        };
+        let ex = |method: &str, path: &str| Exchange {
+            method: method.into(),
+            origin: "https://cloud.example".into(),
+            path: path.into(),
+            status: 200,
+            ..Default::default()
+        };
+        let exchanges = vec![ex("PROPFIND", "/dav/files"), ex("GET", "/api/files"), ex("GET", "/compare/main...dev")];
+        let outcome = explore::Outcome { exchanges, pages: 1, attempts: 1, ..Default::default() };
+        let report = finish(&req, outcome, &store, &MemoryHost::new()).unwrap();
+        assert_eq!(report.spec.endpoints.len(), 2);
+        assert!(report.spec.notes.iter().any(|n| n.starts_with("1 request was left out")), "{:?}", report.spec.notes);
+        assert_eq!(store.load("cloud").unwrap().endpoints.len(), 2);
     }
 }

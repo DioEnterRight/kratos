@@ -9,7 +9,7 @@ use super::infer::Exchange;
 use super::redact;
 use super::spec::{same_site, AuthSpec, AuthStyle};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Largest response body fetched and parsed.
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -32,14 +32,25 @@ fn is_auth_param(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "key" | "api_key" | "apikey" | "access_token" | "token" | "auth")
 }
 
-/// The latest raw credential seen on the site's API calls. Never logged:
+/// Most different credential headers (and parameters) remembered.
+const MAX_CREDENTIALS: usize = 16;
+
+/// The latest raw credentials seen on the site's API calls. Never logged:
 /// `Debug` prints only which parts are present.
 #[derive(Default, Clone)]
 pub struct RawAuth {
     authorization: Option<String>,
     cookie: Option<String>,
-    header: Option<(String, String)>,
-    query: Option<(String, String)>,
+    /// By lower-case header name; some sites use more than one.
+    header: BTreeMap<String, String>,
+    /// By parameter name.
+    query: BTreeMap<String, String>,
+}
+
+fn remember(map: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    if map.contains_key(name) || map.len() < MAX_CREDENTIALS {
+        map.insert(name.to_string(), value.to_string());
+    }
 }
 
 impl std::fmt::Debug for RawAuth {
@@ -47,8 +58,8 @@ impl std::fmt::Debug for RawAuth {
         f.debug_struct("RawAuth")
             .field("authorization", &self.authorization.is_some())
             .field("cookie", &self.cookie.is_some())
-            .field("header", &self.header.as_ref().map(|h| h.0.clone()))
-            .field("query", &self.query.as_ref().map(|q| q.0.clone()))
+            .field("header", &self.header.keys().collect::<Vec<_>>())
+            .field("query", &self.query.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -62,13 +73,10 @@ impl RawAuth {
             AuthStyle::Bearer => json!({ "authorization": self.authorization.clone()? }),
             AuthStyle::Cookie => json!({ "cookie": self.cookie.clone()? }),
             AuthStyle::Header => {
-                let (n, v) = self.header.clone().filter(|(n, _)| n.eq_ignore_ascii_case(&auth.name))?;
-                json!({ "header": n, "value": v })
+                let name = auth.name.to_ascii_lowercase();
+                json!({ "header": name, "value": self.header.get(&name)? })
             }
-            AuthStyle::Query => {
-                let (n, v) = self.query.clone().filter(|(n, _)| *n == auth.name)?;
-                json!({ "param": n, "value": v })
-            }
+            AuthStyle::Query => json!({ "param": auth.name, "value": self.query.get(&auth.name)? }),
         };
         Some(v.to_string())
     }
@@ -185,8 +193,16 @@ impl Recorder {
                 }
             }
             "Network.loadingFailed" => {
+                // A request the exploration policy refused is already recorded.
+                let refused = p.get("blockedReason").and_then(Value::as_str) == Some("inspector")
+                    || p.get("errorText").and_then(Value::as_str) == Some("net::ERR_BLOCKED_BY_CLIENT");
+                if refused {
+                    self.pending.remove(&id);
+                }
                 if self.pending.contains_key(&id) {
                     self.complete(&id, None);
+                } else {
+                    self.extra.remove(&id);
                 }
                 Vec::new()
             }
@@ -216,6 +232,15 @@ impl Recorder {
         self.blocked += 1;
         if self.on_site(url) {
             self.push(&method.to_ascii_uppercase(), url, headers, post_data, 0, None, true);
+        }
+    }
+
+    /// Count (and log) a refused request that is no API call: a page, a form
+    /// post, a beacon.
+    pub fn note_blocked(&mut self, method: &str, url: &str) {
+        self.blocked += 1;
+        if self.on_site(url) {
+            self.log.push(json!({ "method": method, "url": redact::redact_url(url), "status": 0, "blocked": true }));
         }
     }
 
@@ -276,8 +301,18 @@ impl Recorder {
             self.auth.authorization = Some(a.to_string());
             return AuthSpec { style: AuthStyle::Bearer, name: String::new() };
         }
+        // `Token …`, `Basic …` or a bare JWT: sent back as it was. A digest or
+        // Windows sign-in is made for one request and cannot be repeated.
+        let one_time = |a: &str| {
+            let scheme = a.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            matches!(scheme.as_str(), "bearer" | "digest" | "negotiate" | "ntlm")
+        };
+        if let Some(a) = header(headers, "authorization").map(str::trim).filter(|a| !a.is_empty() && !one_time(a)) {
+            remember(&mut self.auth.header, "authorization", a);
+            return AuthSpec { style: AuthStyle::Header, name: "authorization".into() };
+        }
         if let Some((n, v)) = headers.iter().find(|(n, v)| is_auth_header(n) && !v.is_empty()) {
-            self.auth.header = Some((n.to_ascii_lowercase(), v.clone()));
+            remember(&mut self.auth.header, &n.to_ascii_lowercase(), v);
             return AuthSpec { style: AuthStyle::Header, name: n.to_ascii_lowercase() };
         }
         if let Some(c) = header(headers, "cookie").filter(|c| !c.trim().is_empty()) {
@@ -285,7 +320,7 @@ impl Recorder {
             return AuthSpec { style: AuthStyle::Cookie, name: String::new() };
         }
         if let Some((n, v)) = u.query_pairs().find(|(n, v)| is_auth_param(n) && !v.is_empty()) {
-            self.auth.query = Some((n.to_string(), v.to_string()));
+            remember(&mut self.auth.query, &n, &v);
             return AuthSpec { style: AuthStyle::Query, name: n.to_string() };
         }
         AuthSpec::default()
@@ -341,6 +376,56 @@ mod tests {
         let vault = r.auth.vault_value(&AuthSpec { style: AuthStyle::Bearer, name: String::new() }).unwrap();
         assert!(vault.contains(&bearer), "the raw value goes to the vault only");
         assert!(r.auth.vault_value(&AuthSpec { style: AuthStyle::Cookie, name: String::new() }).is_none());
+    }
+
+    #[test]
+    fn every_authorization_scheme_and_every_key_header_is_kept() {
+        let mut r = Recorder::new("shop.example");
+        let send = |r: &mut Recorder, id: &str, url: &str, headers: Value| {
+            r.on_event(&sent(id, url, "GET", headers, None));
+            r.on_event(&json!({"method": "Network.loadingFinished", "params": {"requestId": id}}));
+        };
+        let (token, key, other) = (format!("Token {}", fake(20)), fake(21), fake(22));
+        send(&mut r, "1", "https://shop.example/api/a", json!({"Authorization": token}));
+        send(&mut r, "2", "https://shop.example/api/b", json!({"X-Api-Key": key}));
+        send(&mut r, "3", "https://shop.example/api/c", json!({"X-Auth-Token": other}));
+        send(&mut r, "4", "https://shop.example/api/d", json!({"Authorization": "Negotiate abc"}));
+        let styles: Vec<(AuthStyle, &str)> = r.exchanges.iter().map(|e| (e.auth.style, e.auth.name.as_str())).collect();
+        assert_eq!(
+            styles,
+            vec![
+                (AuthStyle::Header, "authorization"),
+                (AuthStyle::Header, "x-api-key"),
+                (AuthStyle::Header, "x-auth-token"),
+                (AuthStyle::None, "")
+            ]
+        );
+        for (name, value) in [("authorization", &token), ("x-api-key", &key), ("X-Auth-Token", &other)] {
+            let vault = r.auth.vault_value(&AuthSpec { style: AuthStyle::Header, name: name.into() }).unwrap();
+            assert!(vault.contains(value.as_str()), "{name}");
+        }
+        let shown = format!("{:?} {:?}", r.auth, r.log);
+        assert!(!shown.contains(&token[6..]) && !shown.contains(&key), "{shown}");
+    }
+
+    #[test]
+    fn failed_and_refused_requests_leave_nothing_behind() {
+        let mut r = Recorder::new("shop.example");
+        for i in 0..MAX_PENDING + 10 {
+            let id = format!("t{i}");
+            r.on_event(&json!({"method": "Network.requestWillBeSentExtraInfo", "params": {"requestId": id, "headers": {}}}));
+            r.on_event(&json!({"method": "Network.loadingFailed", "params": {"requestId": id, "errorText": "net::ERR_FAILED"}}));
+        }
+        assert!(r.extra.is_empty(), "failed trackers never fill the table");
+        // Refused by the policy: one record, marked as blocked.
+        r.on_event(&sent("1", "https://shop.example/api/cart", "POST", json!({}), None));
+        r.record_blocked("POST", "https://shop.example/api/cart", &[], None);
+        r.on_event(&json!({"method": "Network.loadingFailed", "params": {"requestId": "1", "blockedReason": "inspector"}}));
+        assert_eq!((r.exchanges.len(), r.log.len(), r.blocked), (1, 1, 1));
+        assert!(r.exchanges[0].blocked && r.pending.is_empty());
+        // A beacon is counted and logged, but it is no endpoint.
+        r.note_blocked("POST", "https://shop.example/analytics");
+        assert_eq!((r.exchanges.len(), r.log.len(), r.blocked), (1, 2, 2));
     }
 
     #[test]
