@@ -285,8 +285,7 @@ mod tests {
         // looking and clicking in one round
         assert_eq!(round(&mut ledger, &[look.clone(), next.clone(), look], &ok), [0, 1, 2]);
         // proof that the last click changed the screen is enough
-        let seen =
-            CapabilityOutcome::with_data("Clicked. Checked: the window changed.".into(), json!({ "verify": { "status": "observed" } }));
+        let seen = CapabilityOutcome::with_data("Clicked. Checked: the window changed.", json!({ "verify": { "status": "observed" } }));
         ledger.record(&next, &seen);
         assert_eq!(round(&mut ledger, std::slice::from_ref(&next), &ok), [0]);
         // but the same click twice in one round is one click

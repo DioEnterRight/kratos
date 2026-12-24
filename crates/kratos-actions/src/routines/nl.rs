@@ -198,7 +198,7 @@ fn find_trigger(tokens: &[String]) -> Option<(Trigger, usize, usize)> {
 
 /// Part of day that shifts a bare hour ("every evening at 7" → 19:00).
 #[derive(Clone, Copy, PartialEq)]
-enum DayPart {
+pub(crate) enum DayPart {
     Morning,
     Afternoon,
     Evening,
@@ -225,7 +225,7 @@ fn default_time(part: Option<DayPart>) -> NaiveTime {
     NaiveTime::from_hms_opt(h, 0, 0).unwrap_or_default()
 }
 
-fn shift(time: NaiveTime, part: Option<DayPart>, had_meridiem: bool) -> NaiveTime {
+pub(crate) fn shift(time: NaiveTime, part: Option<DayPart>, had_meridiem: bool) -> NaiveTime {
     use chrono::Timelike;
     let h = time.hour();
     if had_meridiem || h >= 12 {

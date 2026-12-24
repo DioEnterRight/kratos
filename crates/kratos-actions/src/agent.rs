@@ -686,7 +686,9 @@ impl Agent {
     /// turn for them is still queued.
     pub fn correct_running(&self, text: &str) -> bool {
         let correction = intent::is_correction(text);
-        if correction && matches!(self.turn.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
+        // "stop the dev server": no safety stop, but nothing else goes on meanwhile
+        let ends_it = correction || kratos_core::safety::stop_starts_a_request(text);
+        if ends_it && matches!(self.turn.try_lock(), Err(std::sync::TryLockError::WouldBlock)) {
             self.corrected.store(true, Ordering::SeqCst);
             // this withdraws a pending confirmation too, so its card goes as well
             self.engine.ctx.gate.cancel_run();

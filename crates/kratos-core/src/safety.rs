@@ -400,6 +400,52 @@ const STOP_OBJECTS: &[&str] = &[
     "updates",
 ];
 
+/// Whether the stop word is only the verb of an ordinary request: "stop
+/// Spotify", "cancel my flight to Delhi", "freeze the top row". Narrow on
+/// purpose: a sentence that may speak of what KRATOS is doing stays a stop.
+fn names_a_request(words: &[String]) -> bool {
+    const FILLER: &[&str] = &["the", "my", "our", "this", "that", "a", "an", "all", "please", "now", "right", "sir", "kratos"];
+    // KRATOS's own work, the PC under its hands, or a protest
+    const OWN: &str =
+        "you you're your yourself it no not don't dont wrong wait doing task tasks mission action actions operation operations \
+                       work job step steps plan request command commands script everything anything automation agent autopilot process \
+                       processes program system computer pc screen mouse cursor keyboard hands window deletion delete copy move email mail \
+                       message send upload install installation run search scan click clicks";
+    const PLAYERS: &[&str] = &["spotify", "youtube", "netflix", "vlc", "teams", "zoom", "discord", "steam"];
+    const SECOND: &str = "what what's when where who how why is are open play show tell find search start set send call remind close";
+    const HINGLISH_ENDS: &[&str] = &["do", "karo", "kholo", "chalao", "bajao", "batao", "dikhao", "lagao"];
+    let Some((first, rest)) = words.split_first() else { return false };
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let in_list = |list: &str, w: &str| list.split_whitespace().any(|l| l == w);
+    let objects: Vec<&str> = rest.iter().copied().filter(|w| !FILLER.contains(w) && *w != first.as_str()).collect();
+    let Some(object) = objects.first() else { return false };
+    let own = rest.iter().any(|w| in_list(OWN, w));
+    let determined = matches!(rest[0], "the" | "my" | "our");
+    match first.as_str() {
+        "halt" | "abort" | "freeze" => determined && !own && !object.ends_with("ing"),
+        "stop" | "cancel" => !own && ((determined && !object.ends_with("ing")) || (objects.len() == 1 && PLAYERS.contains(object))),
+        // "enough about that, what's on tomorrow?"
+        "enough" => rest[0] == "about" && rest.iter().skip(2).any(|w| in_list(SECOND, w)),
+        // "bas" is also "just": "bas youtube chala do"
+        "bas" => {
+            rest.len() > 2
+                && rest.last().is_some_and(|w| HINGLISH_ENDS.contains(w))
+                && !rest
+                    .iter()
+                    .any(|w| matches!(*w, "band" | "kar" | "ho" | "ab" | "abhi" | "ruk" | "ruko" | "roko" | "mat" | "rehne" | "bas"))
+        }
+        _ => false,
+    }
+}
+
+/// A new request that starts with a stop word ("stop the dev server"). It is
+/// no safety stop, but a turn still running ends before it. Known side
+/// commands ("stop the music", "cancel my timer") leave that turn alone.
+pub fn stop_starts_a_request(text: &str) -> bool {
+    let words = stop_words_of(text);
+    names_a_request(&words) && !words.iter().any(|w| STOP_OBJECTS.contains(&w.as_str()))
+}
+
 /// Classify a safety word: the whole utterance, or its first word, is one of
 /// the stop words (English and Hindi/Hinglish), case-insensitive and
 /// whole-word. Used on typed input, on final transcripts and on streaming
@@ -408,6 +454,9 @@ pub fn stop_command(text: &str) -> Option<StopWord> {
     let words = stop_words_of(text);
     let first = words.first()?.as_str();
     let joined = words.join(" ");
+    if names_a_request(&words) {
+        return None;
+    }
     const HARD_PHRASES: &[&str] = &[
         "halt",
         "abort",
@@ -875,6 +924,49 @@ mod tests {
             "",
         ] {
             assert_eq!(stop_command(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn a_stop_word_as_the_verb_of_a_request_is_no_stop() {
+        for request in [
+            "Freeze the top row in this sheet",
+            "abort the merge in git",
+            "Stop Spotify",
+            "Cancel my flight to Delhi",
+            "stop the dev server on port 3000",
+            "cancel my 3 pm meeting",
+            "cancel my 10 minute timer",
+            "stop the pomodoro",
+            "enough about that, what's on tomorrow?",
+            "Bas youtube chala do",
+        ] {
+            assert_eq!(stop_command(request), None, "{request}");
+        }
+        assert!(stop_starts_a_request("stop the dev server on port 3000"));
+        assert!(!stop_starts_a_request("cancel my 10 minute timer"), "a side command does not end the task");
+        assert!(!stop_starts_a_request("open chrome"));
+        // anything that may mean KRATOS itself still stops
+        for soft in [
+            "stop the",
+            "stop the clicking",
+            "stop the mouse",
+            "stop the deletion",
+            "stop, wrong window",
+            "stop that's not the right file",
+            "stop what you're doing",
+            "cancel the task",
+            "cancel the email",
+            "stop opening spotify",
+            "enough about that",
+            "bas kar do",
+            "bas ab band karo",
+        ] {
+            assert_eq!(stop_command(soft), Some(StopWord::Soft), "{soft}");
+        }
+        for hard in ["freeze", "freeze freeze", "abort now", "abort the task", "halt the mouse", "freeze what you are doing", "abort this"]
+        {
+            assert_eq!(stop_command(hard), Some(StopWord::Hard), "{hard}");
         }
     }
 
