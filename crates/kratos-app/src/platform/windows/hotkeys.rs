@@ -258,6 +258,10 @@ fn on_mouse(l: &Listener, ms: &MSLLHOOKSTRUCT, message: u32) {
     if is_button_event(message) {
         LAST_PRESS_INJECTED.store(injected, Ordering::Release);
     }
+    if message == WM_MOUSEMOVE {
+        // "this" and "there": two atomics unless KRATOS is listening
+        kratos_actions::signature::pointing::pointer_moved(ms.pt.x, ms.pt.y);
+    }
     if injected {
         if message == WM_MOUSEMOVE {
             set_anchor(ms.pt.x, ms.pt.y);

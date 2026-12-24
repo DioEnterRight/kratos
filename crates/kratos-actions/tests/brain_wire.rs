@@ -476,7 +476,9 @@ fn used_up_gemini_quota_moves_to_another_model_then_says_so_once() {
     assert_eq!((first.text.as_str(), first.provider.as_str()), ("Lite here.", "gemini · gemini-flash-lite-latest"));
 
     let second = chain.chat(&convo(), &tools()).unwrap();
-    assert!(second.text.starts_with("Today's Gemini limit is used up. Full answers are back in about "), "{}", second.text);
+    // the daily reset is midnight Pacific: in the hour before it the wait is minutes, and the words say so
+    let what = if second.text.contains(" min; ") { "The Gemini limit is used up for now." } else { "Today's Gemini limit is used up." };
+    assert!(second.text.starts_with(&format!("{what} Full answers are back in about ")), "{}", second.text);
     let third = chain.chat(&convo(), &tools()).unwrap();
     assert!(!third.text.contains("limit"), "said once: {}", third.text);
 
@@ -525,4 +527,31 @@ fn a_model_the_api_does_not_serve_is_skipped() {
     assert_eq!(brain.chat(&convo(), &tools()).unwrap().provider, "gemini · gemini-3.8-flash");
     let paths: Vec<String> = server.requests().iter().map(|r| r.path.clone()).collect();
     assert_eq!(paths.len(), 3, "the missing model is not asked again: {paths:?}");
+}
+
+#[test]
+fn an_overloaded_model_hands_the_turn_to_the_next() {
+    let busy = || {
+        Reply::json(503, json!({ "error": { "code": 503, "message": "This model is currently experiencing high demand." } }))
+            .header("retry-after", "0")
+    };
+    let answer =
+        Reply::ok(json!({ "candidates": [{ "finishReason": "STOP", "content": { "role": "model", "parts": [{ "text": "here" }] } }] }));
+    let server = MockServer::start(vec![busy(), busy(), answer]);
+    let brain = gemini(&server, "gemini-3.8-flash").with_alternates(&["gemini-3.6-flash"]);
+    assert_eq!(brain.chat(&convo(), &tools()).unwrap().provider, "gemini · gemini-3.6-flash");
+}
+
+#[test]
+fn a_busy_model_beside_a_used_up_one_is_not_reported_as_a_day_quota() {
+    let busy = || {
+        Reply::json(503, json!({ "error": { "code": 503, "message": "This model is currently experiencing high demand." } }))
+            .header("retry-after", "0")
+    };
+    let daily =
+        Reply::json(429, json!({ "error": { "code": 429, "message": "Quota exceeded: GenerateRequestsPerDayPerProjectPerModel" } }));
+    let server = MockServer::start(vec![busy(), busy(), daily]);
+    let brain = gemini(&server, "gemini-3.8-flash").with_alternates(&["gemini-3.6-flash"]);
+    let err = brain.chat(&convo(), &tools()).unwrap_err().to_string();
+    assert!(err.contains("Gemini is busy") && !err.contains("used up"), "{err}");
 }

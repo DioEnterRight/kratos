@@ -1,0 +1,43 @@
+name: Release tools
+
+# Checks the workflows and the release scripts themselves. check-release.ps1 is tested in
+# build-windows.yml, where the real binaries are.
+
+on:
+  push:
+    branches: ["feat/**"]
+    paths: ["scripts/**", ".github/**"]
+  pull_request:
+    paths: ["scripts/**", ".github/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-tools-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tools:
+    name: Workflows and release scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -color
+      - name: Publish scripts
+        run: bash scripts/test-publish.sh
+      - name: Every PowerShell script parses, and the soak judge works
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem scripts -Filter *.ps1) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { throw "$($file.Name): $($errors[0].Message) (line $($errors[0].Extent.StartLineNumber))" }
+          }
+          ./scripts/soak.ps1 -SelfTest

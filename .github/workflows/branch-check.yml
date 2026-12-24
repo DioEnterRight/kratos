@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: branch-check-${{ github.ref }}
+  # The caller is part of the group, or a manual build would cancel the check of the same branch.
+  group: branch-check-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
@@ -42,12 +43,18 @@ jobs:
       matrix:
         include:
           - name: fmt + clippy
+            cache: clippy
+            save: true
             run: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings
           - name: tests (actions)
+            cache: tests
             run: cargo test -p kratos-actions --locked --no-fail-fast
           - name: tests (app)
+            cache: tests
+            save: true
             run: cargo test -p kratos-app --locked --no-fail-fast
           - name: tests (everything else)
+            cache: tests
             run: cargo test --workspace --exclude kratos-actions --exclude kratos-app --locked --no-fail-fast
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,11 +64,21 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ matrix.name }}
-          cache-on-failure: true
+          # GitHub keeps 10 GB per repository, and a branch can only restore its own caches and
+          # main's. Two caches per branch (about 0.7 GB) leave room for ten branches: the test
+          # jobs share the one the app tests save, because those need nearly every dependency.
+          # Pull requests only restore. cache-prune.yml removes what is left behind.
+          shared-key: ${{ matrix.cache }}
+          save-if: ${{ matrix.save == true && github.event_name != 'pull_request' }}
       - name: ${{ matrix.name }}
         shell: bash
-        run: ${{ matrix.run }}
+        # A failed test may save the cache (1 and 101 are cargo's own exit codes). A cancelled run
+        # must not: a half-built cache is never replaced until Cargo.lock changes.
+        run: |
+          code=0
+          { ${{ matrix.run }}; } || code=$?
+          if [[ $code == 1 || $code == 101 ]]; then echo "CACHE_ON_FAILURE=true" >> "$GITHUB_ENV"; fi
+          exit $code
 
   supply-chain:
     name: supply chain

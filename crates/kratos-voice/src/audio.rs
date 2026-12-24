@@ -122,6 +122,8 @@ pub struct CaptureHandle {
     pub sample_rate: u32,
     pub channels: u16,
     pub device_name: String,
+    /// The configured microphone this one stands in for (it is not connected).
+    pub missing: Option<String>,
     ring: Arc<SampleRing>,
     dropped_chunks: Arc<AtomicUsize>,
     fault: Arc<StreamFault>,
@@ -186,17 +188,54 @@ impl CaptureHandle {
     }
 }
 
-fn pick_device(
-    devices: Vec<(cpal::Device, AudioDeviceInfo)>,
-    wanted: Option<&str>,
-    fallback: &str,
-) -> Result<(cpal::Device, AudioDeviceInfo), String> {
-    if let Some(name) = wanted.filter(|n| !n.trim().is_empty()) {
-        let needle = name.to_ascii_lowercase();
-        let hit = devices.into_iter().find(|(_, info)| info.name.to_ascii_lowercase().contains(&needle));
-        return hit.ok_or_else(|| format!("audio device matching \"{name}\" was not found"));
+/// Which device a stream opens on.
+#[derive(Debug, PartialEq, Eq)]
+enum Choice {
+    /// The enumerated device at this index.
+    Listed(usize),
+    /// Whatever the system uses now; `missing` names the configured device that is not there.
+    Default { missing: Option<String> },
+}
+
+/// The configured device by name, else the system default. A configured device
+/// that is absent is an error when `strict`.
+fn choose_device(names: &[String], wanted: Option<&str>, strict: bool) -> Result<Choice, String> {
+    let Some(name) = wanted.map(str::trim).filter(|n| !n.is_empty()) else { return Ok(Choice::Default { missing: None }) };
+    let needle = name.to_ascii_lowercase();
+    // the exact name first: two devices may share a prefix
+    let exact = names.iter().position(|n| n.eq_ignore_ascii_case(name));
+    match exact.or_else(|| names.iter().position(|n| n.to_ascii_lowercase().contains(&needle))) {
+        Some(at) => Ok(Choice::Listed(at)),
+        None if strict => Err(format!("audio device matching \"{name}\" was not found")),
+        None => Ok(Choice::Default { missing: Some(name.to_string()) }),
     }
-    devices.into_iter().find(|(_, info)| info.is_default).ok_or_else(|| format!("no default {fallback} device"))
+}
+
+/// The device to open, its name, and the configured device it stands in for.
+/// The default is opened as "the default", never as the endpoint it is right
+/// now: the backend then ends the stream when the user switches devices, and
+/// the engine reopens it on the new one.
+fn target_device(input: bool, wanted: Option<&str>, strict: bool) -> Result<(cpal::Device, String, Option<String>), String> {
+    let named = wanted.is_some_and(|w| !w.trim().is_empty());
+    let mut listed = match (named, input) {
+        (false, _) => Vec::new(),
+        (true, true) => input_devices()?,
+        (true, false) => output_devices()?,
+    };
+    let names: Vec<String> = listed.iter().map(|(_, info)| info.name.clone()).collect();
+    match choose_device(&names, wanted, strict)? {
+        Choice::Listed(at) => {
+            let (device, info) = listed.swap_remove(at);
+            Ok((device, info.name, None))
+        }
+        Choice::Default { missing } => {
+            let host = cpal::default_host();
+            let device = if input { host.default_input_device() } else { host.default_output_device() };
+            let device = device.ok_or_else(|| format!("no default {} device", if input { "input" } else { "output" }))?;
+            let name = device_name(&device);
+            Ok((device, name, missing))
+        }
+    }
 }
 
 fn run_input<T>(
@@ -264,20 +303,26 @@ fn build_input(
 /// Start capturing from the default microphone (or the first device whose name
 /// contains `device_name`). The returned handle stops capture when dropped.
 pub fn start_capture(device_name: Option<&str>) -> Result<CaptureHandle, String> {
-    let candidates = input_devices()?;
-    let (device, info) = pick_device(candidates, device_name, "input")?;
-    let supported = device.default_input_config().map_err(|e| format!("microphone \"{}\" has no usable input config: {e}", info.name))?;
+    open_capture(device_name, true)
+}
+
+/// [`start_capture`]; unless `strict`, a configured microphone that is not
+/// connected is replaced by the default one (see [`CaptureHandle::missing`]).
+pub fn open_capture(device_name: Option<&str>, strict: bool) -> Result<CaptureHandle, String> {
+    let (device, name, missing) = target_device(true, device_name, strict)?;
+    let supported = device.default_input_config().map_err(|e| format!("microphone \"{name}\" has no usable input config: {e}"))?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let ring = Arc::new(SampleRing::new(CAPTURE_RING));
     let dropped = Arc::new(AtomicUsize::new(0));
     let fault = Arc::new(StreamFault::default());
-    let stream = build_input(&device, config, format, ring.clone(), dropped.clone(), fault.clone(), &info.name)?;
+    let stream = build_input(&device, config, format, ring.clone(), dropped.clone(), fault.clone(), &name)?;
     Ok(CaptureHandle {
         _stream: stream,
         sample_rate: config.sample_rate,
         channels: config.channels,
-        device_name: info.name,
+        device_name: name,
+        missing,
         ring,
         dropped_chunks: dropped,
         fault,
@@ -390,7 +435,12 @@ pub struct StreamQueue {
     target: AtomicUsize,
     /// Underruns observed mid-stream since the player opened.
     underruns: AtomicUsize,
+    /// Playing at [`DUCK_GAIN`].
+    ducked: AtomicBool,
 }
+
+/// Playback level while the user talks over KRATOS (about -12 dB).
+const DUCK_GAIN: f32 = 0.25;
 
 /// Adaptive jitter buffer run inside the device callback: playback starts
 /// once `target` samples are queued (≈60 ms at first) or once a short tail
@@ -490,6 +540,7 @@ impl StreamQueue {
             fresh: AtomicBool::new(false),
             target: AtomicUsize::new(0),
             underruns: AtomicUsize::new(0),
+            ducked: AtomicBool::new(false),
         }
     }
 
@@ -528,11 +579,27 @@ impl StreamQueue {
         }
     }
 
+    /// Quieter playback while the user talks over KRATOS; [`Self::clear`] ends it.
+    pub fn duck(&self, on: bool) {
+        self.ducked.store(on, Ordering::Relaxed);
+    }
+
+    /// Everything still queued, in order (only once the device stopped reading).
+    fn drain_all(&self) -> Vec<f32> {
+        let mut backlog = self.backlog.lock().unwrap_or_else(|p| p.into_inner());
+        let mut out = vec![0.0f32; self.ring.len()];
+        let got = self.ring.pop_into(&mut out);
+        out.truncate(got);
+        out.extend(backlog.drain(..));
+        out
+    }
+
     /// Drop everything queued (barge-in, hard stop).
     pub fn clear(&self) {
         let mut backlog = self.backlog.lock().unwrap_or_else(|p| p.into_inner());
         backlog.clear();
         self.ring.clear();
+        self.ducked.store(false, Ordering::Relaxed);
         self.fresh.store(true, Ordering::Relaxed);
         self.level.store(0f32.to_bits(), Ordering::Relaxed);
     }
@@ -569,6 +636,8 @@ pub struct StreamingPlayer {
     pub queue: Arc<StreamQueue>,
     pub sample_rate: u32,
     pub device_name: String,
+    /// The configured speaker this one stands in for (it is not connected).
+    pub missing: Option<String>,
     /// One resampler per stream: chunk boundaries keep their phase (a fresh
     /// resampler per chunk clicked at every boundary).
     resampler: Mutex<Option<(u32, crate::dsp::LinearResampler)>>,
@@ -591,6 +660,20 @@ impl StreamingPlayer {
             Err(_) => crate::dsp::LinearResampler::new(rate, self.sample_rate).process(samples),
         };
         self.queue.push(&out);
+    }
+
+    /// Play quieter (someone is talking over KRATOS) or at full level again.
+    pub fn duck(&self, on: bool) {
+        self.queue.duck(on);
+    }
+
+    /// Close a stream whose device went away and return what it did not play
+    /// yet, with its rate, for the stream that replaces it.
+    pub fn into_unplayed(self) -> (Vec<f32>, u32) {
+        let (queue, rate) = (self.queue.clone(), self.sample_rate);
+        // joins the device thread: nobody else reads the ring from here on
+        drop(self);
+        (queue.drain_all(), rate)
     }
 
     /// Drop queued audio; the next push starts a new stream.
@@ -654,13 +737,14 @@ where
                 // Realtime thread: wait-free ring reads only (no lock, no allocation).
                 let frames = data.len() / channels;
                 let play = jitter.admit(queue.ring.len(), frames, &queue);
+                let gain = if queue.ducked.load(Ordering::Relaxed) { DUCK_GAIN } else { 1.0 };
                 let mut dried = false;
                 for frame in data.chunks_mut(channels) {
                     let next = if play { queue.ring.pop() } else { None };
                     if play && next.is_none() {
                         dried = true;
                     }
-                    let v = soft_clip(next.unwrap_or(0.0));
+                    let v = soft_clip(next.unwrap_or(0.0)) * gain;
                     sum += v * v;
                     n += 1;
                     queue.tap.put(tap_at, v);
@@ -688,22 +772,27 @@ where
 
 /// Open a streaming player on the default (or named) output device.
 pub fn start_streaming_player(device_name: Option<&str>) -> Result<StreamingPlayer, String> {
-    let candidates = output_devices()?;
-    let (device, info) = pick_device(candidates, device_name, "output")?;
-    let supported = device.default_output_config().map_err(|e| format!("speaker \"{}\" has no usable output config: {e}", info.name))?;
+    open_player(device_name, true)
+}
+
+/// [`start_streaming_player`]; unless `strict`, a configured speaker that is
+/// not connected is replaced by the default one (see [`StreamingPlayer::missing`]).
+pub fn open_player(device_name: Option<&str>, strict: bool) -> Result<StreamingPlayer, String> {
+    let (device, name, missing) = target_device(false, device_name, strict)?;
+    let supported = device.default_output_config().map_err(|e| format!("speaker \"{name}\" has no usable output config: {e}"))?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let rate = config.sample_rate;
     let queue = Arc::new(StreamQueue::new());
     let stream = match format {
-        SampleFormat::I16 => run_streaming::<i16>(&device, config, queue.clone(), &info.name)?,
-        SampleFormat::I32 => run_streaming::<i32>(&device, config, queue.clone(), &info.name)?,
-        SampleFormat::U16 => run_streaming::<u16>(&device, config, queue.clone(), &info.name)?,
-        SampleFormat::F32 => run_streaming::<f32>(&device, config, queue.clone(), &info.name)?,
-        SampleFormat::F64 => run_streaming::<f64>(&device, config, queue.clone(), &info.name)?,
+        SampleFormat::I16 => run_streaming::<i16>(&device, config, queue.clone(), &name)?,
+        SampleFormat::I32 => run_streaming::<i32>(&device, config, queue.clone(), &name)?,
+        SampleFormat::U16 => run_streaming::<u16>(&device, config, queue.clone(), &name)?,
+        SampleFormat::F32 => run_streaming::<f32>(&device, config, queue.clone(), &name)?,
+        SampleFormat::F64 => run_streaming::<f64>(&device, config, queue.clone(), &name)?,
         other => return Err(format!("unsupported output sample format: {other}")),
     };
-    Ok(StreamingPlayer { _stream: stream, queue, sample_rate: rate, device_name: info.name, resampler: Mutex::new(None) })
+    Ok(StreamingPlayer { _stream: stream, queue, sample_rate: rate, device_name: name, missing, resampler: Mutex::new(None) })
 }
 
 /// RMS level of a capture chunk mapped to a 0..1 meter value.
@@ -822,9 +911,8 @@ pub fn play_samples(samples: &[f32], rate: u32, device_name: Option<&str>) -> Re
     if samples.is_empty() {
         return Err("nothing to play".into());
     }
-    let candidates = output_devices()?;
-    let (device, info) = pick_device(candidates, device_name, "output")?;
-    let supported = device.default_output_config().map_err(|e| format!("speaker \"{}\" has no usable output config: {e}", info.name))?;
+    let (device, name, _) = target_device(false, device_name, true)?;
+    let supported = device.default_output_config().map_err(|e| format!("speaker \"{name}\" has no usable output config: {e}"))?;
     let format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let device_rate = config.sample_rate;
@@ -840,8 +928,8 @@ pub fn play_samples(samples: &[f32], rate: u32, device_name: Option<&str>) -> Re
         finished: AtomicBool::new(false),
         fault: StreamFault::default(),
     });
-    let stream = build_output(&device, config, format, state.clone(), &info.name)?;
-    Ok(PlaybackHandle { _stream: stream, state, sample_rate: device_rate, device_name: info.name })
+    let stream = build_output(&device, config, format, state.clone(), &name)?;
+    Ok(PlaybackHandle { _stream: stream, state, sample_rate: device_rate, device_name: name })
 }
 
 #[cfg(test)]
@@ -966,6 +1054,29 @@ mod tests {
         let q = StreamQueue::new();
         assert!(!q.has_failed());
         assert!(q.failure().is_empty());
+    }
+
+    #[test]
+    fn a_missing_configured_device_gives_way_to_the_default() {
+        let names = vec!["Headset (USB)".to_string(), "Headset".to_string(), "Laptop".to_string()];
+        assert_eq!(choose_device(&names, None, false), Ok(Choice::Default { missing: None }), "no name: the default, not today's endpoint");
+        assert_eq!(choose_device(&names, Some("  "), true), Ok(Choice::Default { missing: None }));
+        assert_eq!(choose_device(&names, Some("headset"), false), Ok(Choice::Listed(1)), "the exact name wins");
+        assert_eq!(choose_device(&names, Some("usb"), false), Ok(Choice::Listed(0)));
+        assert_eq!(choose_device(&names, Some("Buds"), false), Ok(Choice::Default { missing: Some("Buds".into()) }));
+        assert!(choose_device(&names, Some("Buds"), true).unwrap_err().contains("not found"));
+    }
+
+    #[test]
+    fn what_a_lost_speaker_did_not_play_is_kept_in_order() {
+        let q = StreamQueue::new();
+        let long: Vec<f32> = (0..PLAYBACK_RING + 500).map(|i| (i % 97) as f32).collect();
+        q.push(&long);
+        assert_eq!(q.drain_all(), long);
+        assert_eq!(q.queued(), 0);
+        q.duck(true);
+        q.clear();
+        assert!(!q.ducked.load(Ordering::Relaxed), "a new stream starts at full level");
     }
 
     #[test]

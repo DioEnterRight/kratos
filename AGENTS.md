@@ -19,6 +19,7 @@ Coding agents read this file before every change. Add anything they should alway
 - Linux build deps: `libasound2-dev` + `pkg-config` (cpal/ALSA), `gcc-mingw-w64-x86-64` (windows-gnu builds), `mesa-vulkan-drivers` (lavapipe, for offscreen HUD snapshots), `wine64` (smoke tests).
 - `sysinfo` is pinned to `=0.38.4`. `windows` is pinned to **0.61** on purpose: wgpu pulls `windows` 0.62 with a large feature set and Cargo unifies features per major version, so 0.62 here would make that build heavier.
 - Release binaries: windows-gnu cross-build (`RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=std,panic_abort --target x86_64-pc-windows-gnu -p kratos-app -p kratos-console`, ~2.5 min warm, ~1.5 GB peak). MSVC builds come from CI.
+- **Release tooling:** `scripts/check-release.ps1 -Tag vX.Y.Z` checks a published release (files, checksums, attestation, version, doctor). `scripts/publish-release.sh` and `publish-mobile.sh` are the only way assets get onto a release (`mobile/RELEASE.md`). `soak.yml` + `scripts/soak.ps1` use the real HUD for 20 minutes on a runner and fail on growing handles, GDI/USER objects, threads or memory; fix the leak, do not raise the allowance.
 
 ## Workspace layout
 - `kratos-core`: `config` (all `[sections]` incl. `[hud]`, `[orb]`, validation, `Secrets` + `with_credential_store`, `user_data_dir()` = `%APPDATA%\Kratos`), `safety` (`SafetyGate`), `events` (`EventBus`, `KratosEvent` incl. `Stats`/`Lock`, `LiveLevels` with 48-band spectra), `types`.

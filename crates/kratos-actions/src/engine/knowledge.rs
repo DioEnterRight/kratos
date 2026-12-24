@@ -419,18 +419,7 @@ pub fn file_controller(e: &CapabilityEngine, a: &Args, confirmed: bool) -> Resul
             let done = files::organize(&dir, &journal, false, limit)?;
             outcome(format!("Organized {} files in {}. Say \"undo organize\" to reverse it.", done["count"], dir.display()), done)
         }
-        "undo" | "undo_organize" => {
-            let v = files::undo_organize(&journal)?;
-            let restored = v["restored"].as_u64().unwrap_or(0);
-            outcome(
-                if restored == 0 {
-                    "There was nothing to undo.".to_string()
-                } else {
-                    format!("Restored {restored} file(s) to their original places.")
-                },
-                v,
-            )
-        }
+        "undo" | "undo_organize" => crate::signature::undo_organize(e, &journal),
         "trash" | "delete" | "recycle" | "remove" => {
             let path = a.path("path").ok_or_else(|| KratosError::Denied("`path` is required".into()))?;
             refuse_protected(&path, "remove")?;

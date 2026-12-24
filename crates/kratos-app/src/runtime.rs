@@ -680,13 +680,15 @@ impl KratosRuntime {
         if self.with_voice && rebuild {
             let next = cfg.voice.enabled.then(|| {
                 let host: Arc<dyn VoiceHost> = Arc::new(AppVoiceHost::new(self.agent.clone(), self.lock.clone()).with_config(cfg.clone()));
-                Arc::new(VoiceEngine::start(probed_voice_settings(&cfg, &secrets), host, self.bus.clone(), self.gate.clone()))
+                // the old engine finishes its sentence; hands-free listening carries over
+                let settings = probed_voice_settings(&cfg, &secrets);
+                Arc::new(VoiceEngine::start_after(self.voice(), settings, host, self.bus.clone(), self.gate.clone()))
             });
             if let Some(voice) = &next {
                 install_speaker(&self.engine, Arc::downgrade(voice));
             }
             let previous = self.voice.write().ok().map(|mut slot| std::mem::replace(&mut *slot, next));
-            // dropping the old engine joins its thread (microphone and speaker released)
+            // the new engine closes the old one; with voice off, dropping it joins its thread
             drop(previous);
             if self.voice().is_none() {
                 self.bus.emit(KratosEvent::Voice {
@@ -809,6 +811,7 @@ impl KratosRuntime {
     /// Latch the hard stop and tell every surface.
     pub fn hard_stop(&self, reason: &str) {
         self.gate.hard_stop();
+        kratos_actions::selflearn::playbooks::discard(&self.agent.engine);
         // Every other KRATOS process of this session (`kratos mcp`, console
         // tools) halts too; only a local resume clears the shared latch.
         platform::set_global_stop(true);
@@ -995,6 +998,8 @@ impl KratosRuntime {
         match std::thread::Builder::new().name(format!("kratos-{name}")).spawn(move || work(rt)) {
             Ok(handle) => {
                 if let Ok(mut workers) = self.workers.lock() {
+                    // An ended worker keeps its Windows thread handle until it is dropped here.
+                    workers.retain(|w| !w.is_finished());
                     workers.push(handle);
                 }
             }
@@ -1101,6 +1106,7 @@ impl KratosRuntime {
                     if self.signal.is_set() {
                         break;
                     }
+                    kratos_actions::selflearn::playbooks::flush_quiet(&self.agent.engine);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.shutdown();
@@ -1155,6 +1161,7 @@ impl KratosRuntime {
                             return true;
                         }
                         if self.busy.load(Ordering::SeqCst) {
+                            self.agent.correct_running(&text);
                             self.bus.feed(FeedKind::Info, "Queued", truncate(&text, 120), None, None);
                         }
                         if jobs.send(Job::Directive(text)).is_err() {
@@ -1517,6 +1524,10 @@ impl KratosRuntime {
             return;
         }
         self.signal.trigger();
+        // a request cut off by quitting was never finished, so it is not kept
+        if !self.busy.load(Ordering::SeqCst) {
+            kratos_actions::selflearn::playbooks::flush(&self.agent.engine);
+        }
         self.phone.shutdown();
         if let Some(voice) = self.voice() {
             voice.send(VoiceCommand::Shutdown);
@@ -1828,6 +1839,7 @@ impl VoiceHost for AppVoiceHost {
         // the realtime voice model acts on what the user just said
         let (result, out) = {
             let _origin = kratos_core::autopilot::enter(kratos_core::autopilot::Origin::Voice);
+            engine.signature.join_task();
             let turn = kratos_actions::sense::Turn::begin();
             let done = self.agent.execute_tool(&call);
             engine.sense.live_calls(turn.end());
@@ -1883,6 +1895,7 @@ impl VoiceHost for AppVoiceHost {
         let engine = &self.agent.engine;
         engine.guard.set_utterance(user_turn);
         engine.guard.owner_said(user_turn);
+        engine.signature.continue_task(user_turn);
         if intent::is_feedback(&intent::clean(user_turn)) {
             engine.ctx.bus.feed(FeedKind::Safety, "Feedback, not a command", truncate(user_turn, 120), Some(true), None);
             return Some(json!({
@@ -2425,6 +2438,65 @@ pub(crate) mod testkit {
 mod tests {
     use super::testkit::*;
     use super::*;
+
+    /// Run by hand (`cargo test -p kratos-app live_gemini -- --ignored --nocapture`):
+    /// which Gemini models the stored key is offered, whether each answers a
+    /// tool call, and how fast. Prints names and timings only, never the key.
+    #[test]
+    #[ignore = "calls the real Gemini API with the key saved in the vault"]
+    fn live_gemini_model_check() {
+        use kratos_actions::brain::{GEMINI_ALTERNATES, GEMINI_API_BASE, GEMINI_DEFAULT};
+        let cfg = KratosConfig::default();
+        let secrets = with_vault(Secrets::default(), &cfg, &platform::NativeHooks::new());
+        let key = secrets.get(&cfg.voice.gemini_key_env).expect("no Gemini key saved on this PC").to_string();
+        let listed: Value = reqwest::blocking::Client::new()
+            .get(format!("{GEMINI_API_BASE}/models?pageSize=200"))
+            .header("x-goog-api-key", &key)
+            .send()
+            .and_then(|r| r.json())
+            .expect("the models list");
+        for m in listed["models"].as_array().into_iter().flatten() {
+            let name = m["name"].as_str().unwrap_or("").trim_start_matches("models/");
+            let chats = m["supportedGenerationMethods"].as_array().is_some_and(|s| s.iter().any(|v| v == "generateContent"));
+            if name.starts_with("gemini") && chats {
+                println!("listed {name} · {}", m["version"].as_str().unwrap_or("?"));
+            }
+        }
+        // one tool call per candidate, twice: does it call the tool, how fast,
+        // and which model version answered
+        let body = json!({
+            "contents": [{ "role": "user", "parts": [{ "text": "Call report_status with status \"ok\" now." }] }],
+            "tools": [{ "functionDeclarations": [{ "name": "report_status", "description": "Report the status.",
+                "parameters": { "type": "OBJECT", "properties": { "status": { "type": "STRING" } } } }] }],
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": "low" } },
+        });
+        let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(45)).build().expect("client");
+        let candidates =
+            std::iter::once(GEMINI_DEFAULT).chain(GEMINI_ALTERNATES.iter().copied()).chain(["gemini-4-hydrogen", "gemini-flash-latest"]);
+        for model in candidates.collect::<Vec<_>>().repeat(2) {
+            let started = std::time::Instant::now();
+            let sent =
+                client.post(format!("{GEMINI_API_BASE}/models/{model}:generateContent")).header("x-goog-api-key", &key).json(&body).send();
+            let ms = started.elapsed().as_millis();
+            match sent {
+                Ok(r) => {
+                    let status = r.status().as_u16();
+                    let v: Value = r.json().unwrap_or_default();
+                    let called = v
+                        .pointer("/candidates/0/content/parts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|p| p.iter().any(|x| x.get("functionCall").is_some()));
+                    let note = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
+                    let version = v["modelVersion"].as_str().unwrap_or("-");
+                    println!("probe {model}: {status} tool_call={called} · {ms} ms · {version} {}", kratos_actions::truncate(note, 90));
+                }
+                Err(e) => {
+                    let why = std::error::Error::source(&e).map(ToString::to_string).unwrap_or_default();
+                    println!("probe {model}: no answer (timeout={} connect={}) after {ms} ms {why}", e.is_timeout(), e.is_connect());
+                }
+            }
+        }
+    }
     use kratos_core::{Button, ConfirmView, MediaAction};
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -2700,6 +2772,19 @@ mod tests {
             other => panic!("no reply caption: {other:?}"),
         }
         rt.shutdown();
+    }
+
+    #[test]
+    fn ended_workers_are_let_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, _, _events) = runtime(dir.path());
+        rt.spawn("first", |_| {});
+        let deadline = Instant::now() + WAIT;
+        while !rt.workers.lock().unwrap().iter().all(|w| w.is_finished()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.spawn("second", |_| {});
+        assert_eq!(rt.workers.lock().unwrap().len(), 1, "starting a worker drops the ones that ended");
     }
 
     #[test]

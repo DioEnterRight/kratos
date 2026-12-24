@@ -585,6 +585,19 @@ impl App {
         self.state.focused = true;
     }
 
+    /// A second launch shows our hidden window from its own process
+    /// (`platform::activate_existing_hud`). Without this the HUD stood there frozen, the orb
+    /// stayed on top of it, and closing did nothing: winit still took the window for hidden.
+    fn adopt_outside_show(&mut self) {
+        if self.hud_visible {
+            return;
+        }
+        if let Some(gfx) = self.gfx.as_ref().filter(|gfx| gfx.window.is_visible() == Some(true)) {
+            gfx.window.set_visible(true);
+            self.hud_visible = true;
+        }
+    }
+
     fn apply_effects(&mut self, event_loop: &ActiveEventLoop) {
         for effect in self.state.take_effects() {
             match effect {
@@ -1087,6 +1100,7 @@ impl App {
             }
             WindowEvent::Focused(focused) => {
                 self.state.focused = focused;
+                self.adopt_outside_show();
                 if !focused {
                     self.release_holds();
                     self.mods = ModifiersState::empty();
@@ -1228,6 +1242,8 @@ impl App {
                 self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                // shown, but Windows refused it the focus: the first paint tells
+                self.adopt_outside_show();
                 if self.minimized || self.occluded || !self.hud_visible {
                     return;
                 }

@@ -1,0 +1,39 @@
+# Weekly dependency updates, bundled so they stay two small pull requests. GitHub reads this file
+# from the default branch only. Security updates arrive on their own, outside the schedule.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "CI"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps"
+    groups:
+      # Compatible updates come as one pull request; each breaking one stays on its own.
+      crates:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # Pinned on purpose, see "Toolchain" in AGENTS.md.
+      - dependency-name: sysinfo
+      - dependency-name: windows
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: windows-sys
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]

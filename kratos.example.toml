@@ -72,7 +72,7 @@ speak_on_start = true
 #        → OpenAI (if OPENAI_API_KEY exists) → offline.
 provider = "auto"
 # Model for the primary provider. Left at "llama3.2", cloud providers use their own
-# default (gpt-4o-mini, deepseek-chat, openai/gpt-4o-mini, llama-3.3-70b-versatile, gemini-helium).
+# default (gpt-4o-mini, deepseek-chat, openai/gpt-4o-mini, llama-3.3-70b-versatile, gemini-4-hydrogen).
 model = "llama3.2"
 # OpenAI-compatible base URL for local providers (Ollama: :11434/v1, LM Studio: :1234/v1).
 # Left at the Ollama default, cloud providers use their official endpoints.
@@ -83,7 +83,10 @@ local_model = false
 local_model_name = "qwen3.5:4b-q4_K_M"
 # Strong model for hard tasks only (long briefs, "think hard", many tool steps):
 # "provider:model" (e.g. "gemini:gemini-4-carbon", a paid model) or a model of `provider`.
-# Empty = none.
+# At most three calls of a turn, only for requests made at this PC. Empty = none.
+# Keys: gemini uses [voice].gemini_key_env and openai OPENAI_API_KEY. deepseek, openrouter
+# and groq only have api_key_env below, so one of them cannot be the expert beside another
+# cloud provider that uses that key (`kratos doctor` says so).
 expert_model = ""
 # Name of the secret holding the API key for openai / deepseek / openrouter / groq.
 api_key_env = "KRATOS_API_KEY"
@@ -425,6 +428,13 @@ pace = "normal"
 # The particle orb overlay: an always-on-top orb of GPU particles that takes over
 # from the HUD while you work in other apps. Click it to open the HUD, right-click
 # for colours / listen / hide / quit, drag it anywhere (the position is remembered).
+# Rewind ("undo that"), receipts ("prove it") and the three second pointer trail
+# behind "this" and "there". Each can also be switched off by voice.
+[history]
+rewind = true
+receipts = true
+pointer = true
+
 [orb]
 enabled = true
 # auto = shown while the HUD is not the foreground window | always | never.
