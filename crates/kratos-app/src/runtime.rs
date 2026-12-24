@@ -778,6 +778,7 @@ impl KratosRuntime {
                 pending: self.gate.pending_view(),
                 halted: false,
                 failed: false,
+                acted: false,
                 elapsed_ms: 0.0,
             };
         }
