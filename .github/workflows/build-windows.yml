@@ -439,8 +439,14 @@ jobs:
           $next = '{0}.{1}.{2}' -f $parts[0], $parts[1], ([int]$parts[2] + 1)
           "UPGRADE_VERSION=$next" | Add-Content -Path $env:GITHUB_ENV
           # The second installer only exists to test an upgrade; it is never published.
-          foreach ($build in @{ V = $env:VERSION; N = $numeric; Out = "$PWD\setup" }, @{ V = $next; N = $next; Out = "$PWD\setup-next" }) {
-            & $iscc /Qp "/DAppVersion=$($build.V)" "/DAppNumericVersion=$($build.N)" "/DBinDir=$PWD\dist" "/DOutputDir=$($build.Out)" packaging\windows\kratos.iss
+          # Its kratos.exe gets a few bytes behind the program, so that it is another build like after a
+          # real update: full access must pause until the new build is approved.
+          Copy-Item -Recurse dist dist-next
+          $tail = [System.IO.File]::Open("$PWD\dist-next\kratos.exe", 'Append')
+          $tail.Write([byte[]](1..16), 0, 16)
+          $tail.Dispose()
+          foreach ($build in @{ V = $env:VERSION; N = $numeric; Bin = "$PWD\dist"; Out = "$PWD\setup" }, @{ V = $next; N = $next; Bin = "$PWD\dist-next"; Out = "$PWD\setup-next" }) {
+            & $iscc /Qp "/DAppVersion=$($build.V)" "/DAppNumericVersion=$($build.N)" "/DBinDir=$($build.Bin)" "/DOutputDir=$($build.Out)" packaging\windows\kratos.iss
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed (exit $LASTEXITCODE)" }
           }
           $mb = [math]::Round((Get-Item setup\kratos-setup.exe).Length / 1MB, 2)
