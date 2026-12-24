@@ -10,9 +10,12 @@ dry=false
 [[ "${1:-}" != --dry-run ]] || dry=true
 
 caches=$(gh api --paginate "repos/$GH_REPO/actions/caches?per_page=100" --jq '.actions_caches[]' | jq -s .)
-live=$( { gh api --paginate "repos/$GH_REPO/branches?per_page=100" --jq '.[] | "refs/heads/" + .name'
-  gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" --jq '.[] | "refs/pull/\(.number)/merge"'; } | jq -R . | jq -s .)
-[[ "$live" != "[]" ]] || { echo "no live branches found: not pruning" >&2; exit 1; }
+# Two assignments, so that a failed request stops the script: a missing answer would look like
+# branches that are gone.
+branches=$(gh api --paginate "repos/$GH_REPO/branches?per_page=100" --jq '.[] | "refs/heads/" + .name')
+pulls=$(gh api --paginate "repos/$GH_REPO/pulls?state=open&per_page=100" --jq '.[] | "refs/pull/\(.number)/merge"')
+[[ -n "$branches" ]] || { echo "no live branches found: not pruning" >&2; exit 1; }
+live=$(jq -Rn '[inputs | select(. != "")]' <<< "$branches"$'\n'"$pulls")
 
 # A rust-cache key ends in two hashes (environment, lock file); the rest names the kind.
 doomed=$(jq -r --argjson live "$live" '
@@ -22,13 +25,16 @@ doomed=$(jq -r --argjson live "$live" '
      | map(sort_by(.created_at) | .[:-1][]) | map(. + {why: "replaced by a newer one"})) as $old
   | ($gone + $old)[] | [.id, .size_in_bytes, .ref, .why, .key] | @tsv' <<< "$caches")
 
-freed=0
+freed=0 failed=0
 while IFS=$'\t' read -r id size ref why key; do
   [[ -n "$id" ]] || continue
   echo "delete $((size / 1048576)) MB  $ref  $key  ($why)"
-  # Another run may have deleted it first.
-  $dry || gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" > /dev/null || echo "  already gone"
+  if ! $dry && ! answer=$(gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" 2>&1); then
+    # Another run may have deleted it first. Anything else is a failure.
+    if [[ "$answer" == *"HTTP 404"* ]]; then echo "  already gone"; else echo "  not deleted: $answer"; failed=$((failed + 1)); continue; fi
+  fi
   freed=$((freed + size))
 done <<< "$doomed"
 total=$(jq 'map(.size_in_bytes) | add // 0' <<< "$caches")
 echo "Actions cache: $(((total - freed) / 1048576)) MB kept, $((freed / 1048576)) MB freed, limit 10240 MB"
+if ((failed)); then echo "$failed caches could not be deleted" >&2; exit 1; fi

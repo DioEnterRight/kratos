@@ -35,4 +35,5 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        shell: bash # with pipefail: a failed script must not hide behind tee
         run: bash scripts/prune-caches.sh | tee -a "$GITHUB_STEP_SUMMARY"

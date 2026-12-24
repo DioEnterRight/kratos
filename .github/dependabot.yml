@@ -35,5 +35,8 @@ updates:
       - dependency-name: sysinfo
       - dependency-name: windows
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # Must be the version `windows` uses: the code its macros write names this crate.
+      - dependency-name: windows-core
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: windows-sys
         update-types: ["version-update:semver-minor", "version-update:semver-major"]

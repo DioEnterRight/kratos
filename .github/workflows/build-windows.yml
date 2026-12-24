@@ -497,7 +497,7 @@ jobs:
   release:
     name: Publish the GitHub release
     needs: [checks, version, build, installer]
-    # A tag publishes only when everything passed; a dry run does not wait for the checks.
+    # A tag publishes only when everything passed; a dry run ignores the result of the checks.
     if: >-
       ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' && needs.installer.result == 'success' &&
       ((needs.checks.result == 'success' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.dry_run) }}

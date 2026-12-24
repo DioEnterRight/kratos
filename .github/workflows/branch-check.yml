@@ -11,8 +11,13 @@ on:
       - "crates/**"
       - "preview/**"
       - "mobile/protocol/**"
+      # Tests compare these two with the code.
+      - "README.md"
+      - "kratos.example.toml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "rustfmt.toml"
       - ".github/workflows/branch-check.yml"
       - "deny.toml"
   workflow_dispatch:

@@ -42,6 +42,9 @@ mobile() { bash "$here/publish-mobile.sh" "$@"; }
 package android kratos-android-debugsigned.apk
 expect ok "the first job creates the release" mobile "v$version" "$work/android"
 called "release create v$version"
+called "--prerelease"
+not_called "--prerelease=false"
+not_called "--latest"
 called "kratos-android-debugsigned.apk.sha256"
 package ios kratos-ios-unsigned.ipa
 expect ok "a later job only uploads" mobile "v$version" "$work/ios"
@@ -52,6 +55,13 @@ called "release upload v$version"
 echo "notes" > "$work/notes.md"
 expect ok "the Windows job sets the notes" bash "$here/publish-release.sh" "v$version" "$work/notes.md" "$work"/android/*
 called "--notes-file $work/notes.md"
+[[ "$version" == *-* ]] || called "--prerelease=false --latest"
+grep -n -m1 "release upload" "$work/calls" | cut -d: -f1 > "$work/upload"
+grep -n -m1 "release edit" "$work/calls" | cut -d: -f1 > "$work/edit"
+[[ $(< "$work/upload") -lt $(< "$work/edit") ]] || { echo "FAIL: the release was made the latest before its files were there"; exit 1; }
+rm "$work/exists"
+expect ok "the Windows job creates the release when it is first" bash "$here/publish-release.sh" "v$version" "$work/notes.md" "$work"/android/*
+called "release create v$version --verify-tag --prerelease --title"
 
 expect ok "dry run without a tag" mobile --dry-run "" "$work/ios"
 [[ ! -s "$work/calls" ]] || { echo "FAIL: a dry run called gh"; exit 1; }
@@ -70,3 +80,40 @@ expect refused "two packages in one folder" mobile "v$version" "$work/two"
 mkdir "$work/none"
 expect refused "an empty folder" mobile "v$version" "$work/none"
 echo "publish scripts: all passed"
+
+# prune-caches.sh: a stand-in with one cache of a branch that is gone and one of a live branch.
+cat > "$work/bin/gh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$work/calls"
+case "\$*" in
+  *DELETE*) if [[ -e "$work/delete" ]]; then cat "$work/delete" >&2; exit 1; fi ;;
+  *actions/caches*) echo '{"id":1,"size_in_bytes":2097152,"ref":"refs/heads/gone","key":"a","created_at":"1"}'
+    echo '{"id":2,"size_in_bytes":1048576,"ref":"refs/heads/main","key":"b","created_at":"1"}' ;;
+  */branches*) [[ ! -e "$work/no-branches" ]] || exit 1; echo refs/heads/main ;;
+  */pulls*) echo refs/pull/7/merge ;;
+esac
+STUB
+export GH_REPO=owner/name
+printed() { grep -qF -- "$1" "$work/out" || { echo "FAIL: did not print '$1'"; cat "$work/out"; exit 1; }; }
+prune() { # prune <ok|refused> <name>
+  local got=ok
+  : > "$work/calls"
+  bash "$here/prune-caches.sh" > "$work/out" 2>&1 || got=refused
+  [[ "$got" == "$1" ]] || { echo "FAIL: $2: $got, wanted $1"; cat "$work/out"; exit 1; }
+  echo "  ok: $2"
+}
+prune ok "only the cache of the branch that is gone is deleted"
+called "DELETE repos/owner/name/actions/caches/1"
+not_called "actions/caches/2"
+printed "1 MB kept, 2 MB freed"
+echo "gh: Not Found (HTTP 404)" > "$work/delete"
+prune ok "a cache another run deleted is no failure"
+printed "already gone"
+echo "gh: Resource not accessible by integration (HTTP 403)" > "$work/delete"
+prune refused "a cache that cannot be deleted is reported"
+printed "3 MB kept, 0 MB freed"
+rm "$work/delete"
+touch "$work/no-branches"
+prune refused "no answer about the branches deletes nothing"
+not_called DELETE
+echo "cache prune: all passed"

@@ -6,7 +6,9 @@
 #
 # Refuses unless the tag is v<Cargo workspace version> and every asset is covered by a checksum:
 # its own <asset>.sha256, or a SHA256SUMS, passed along with it. Creates the release when it is
-# missing, sets the notes when a notes file is given, and uploads (replacing same-named assets).
+# missing and uploads (replacing same-named assets). It starts as a prerelease, so "latest" keeps
+# pointing at the old version; the call with a notes file (Windows) sets the notes and makes it the
+# latest release once its files are there.
 # Needs GH_TOKEN and GH_REPO, except with --dry-run.
 set -euo pipefail
 
@@ -50,11 +52,12 @@ fi
 # Another job may have created the release already, or be creating it right now.
 if ! gh release view "$tag" > /dev/null 2>&1; then
   if [[ "$notes" == - ]]; then text=(--notes "KRATOS $version"); else text=(--notes-file "$notes"); fi
-  gh release create "$tag" --verify-tag --prerelease="$pre" --title "KRATOS $version" "${text[@]}" ||
+  gh release create "$tag" --verify-tag --prerelease --title "KRATOS $version" "${text[@]}" ||
     gh release view "$tag" > /dev/null
 fi
-if [[ "$notes" != - ]]; then
-  gh release edit "$tag" --prerelease="$pre" --title "KRATOS $version" --notes-file "$notes"
-fi
 gh release upload "$tag" "$@" --clobber
+if [[ "$notes" != - ]]; then
+  if $pre; then state=(--prerelease); else state=(--prerelease=false --latest); fi
+  gh release edit "$tag" "${state[@]}" --title "KRATOS $version" --notes-file "$notes"
+fi
 gh release view "$tag" --json url,assets --jq '.url, (.assets[] | "\(.name)  \(.size)")'
