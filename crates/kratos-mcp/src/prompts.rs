@@ -72,7 +72,7 @@ pub fn catalog() -> Vec<PromptSpec> {
             name: "plan_task",
             title: "Plan a desktop task",
             description:
-                "Turn a goal into a step-by-step plan of KRATOS capability calls, flagging which steps need local HUD confirmation.",
+                "Turn a goal into a step-by-step plan of KRATOS capability calls, flagging which steps only you can run on this PC.",
             arguments: vec![
                 PromptArg { name: "goal", title: "Goal", description: "What you want done on this PC", required: true },
                 PromptArg {
@@ -161,7 +161,7 @@ pub fn get<B: DesktopBridge + ?Sized>(bridge: &B, name: &str, args: &Map<String,
                 "user",
                 format!(
                     "Brief me the way J.A.R.V.I.S. briefs Tony Stark: crisp, confident, under 120 words, spoken style. Focus: {focus}. \
-Lead with anything that needs my attention (a pending HUD confirmation, a latched hard stop, CPU/memory/disk pressure), then the essentials. \
+Lead with anything that needs my attention (a latched hard stop, CPU/memory/disk pressure), then the essentials. \
 Use the live KRATOS data embedded below; call system_snapshot, memory_search or capabilities_list if you need more. Do not invent numbers."
                 ),
             )];
@@ -177,7 +177,7 @@ Use the live KRATOS data embedded below; call system_snapshot, memory_search or 
         "status_report" => {
             let detail = argument(args, "detail").unwrap_or_else(|| "brief".into()).to_ascii_lowercase();
             let shape = if detail == "full" {
-                "Give a full report: safety state, pending confirmation, CPU (total and busiest cores), memory, swap, disk, network, uptime and process count, then recommendations."
+                "Give a full report: safety state, CPU (total and busiest cores), memory, swap, disk, network, uptime and process count, then recommendations."
             } else {
                 "Give a brief report: one line on safety state, one on resources, one recommendation."
             };
@@ -205,7 +205,7 @@ Use the live KRATOS data embedded below; call system_snapshot, memory_search or 
                     format!(
                         "Plan this task on my Windows PC using KRATOS capabilities.\nGoal: {goal}{constraints}\n\n\
 Return numbered steps. For each step give the exact `capability_invoke` call ({{\"id\": ..., \"args\": {{\"op\": ...}}}}) and mark steps that are destructive — \
-those return needs_confirmation and wait for me to confirm locally in the HUD; never try to confirm them yourself. Prefer reversible operations (trash over delete, dry_run first). {execution}"
+KRATOS refuses those from here and queues nothing, so leave them for me to run in the KRATOS HUD or with `kratos invoke ... --confirm`. Prefer reversible operations (trash over delete, dry_run first). {execution}"
                     ),
                 ),
                 embedded(bridge, MANUAL_URI),

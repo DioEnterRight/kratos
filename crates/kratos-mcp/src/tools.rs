@@ -142,16 +142,14 @@ fn action_schema() -> Value {
             "title": { "type": "string", "description": "Window title substring, or \"active\"" },
             "zone": { "type": "string", "enum": ["left", "right", "top", "bottom", "center", "top_left", "top_right", "bottom_left", "bottom_right"] },
             "app": { "type": "string" },
-            "args": { "type": ["array", "object"], "description": "open_app: argument strings; capability: operation object" },
+            "args": { "type": "array", "items": { "type": "string" }, "description": "open_app: argument strings" },
             "command": { "type": "string" },
             "cwd": { "type": "string" },
             "path": { "type": "string" },
             "permanent": { "type": "boolean" },
             "from": { "type": "string" },
             "to": { "type": "string" },
-            "action": { "type": "string", "enum": ["play_pause", "next", "previous", "stop", "volume_up", "volume_down", "mute"] },
-            "id": { "type": "string" },
-            "summary": { "type": "string" }
+            "action": { "type": "string", "enum": ["play_pause", "next", "previous", "stop", "volume_up", "volume_down", "mute"] }
         },
         "required": ["type"]
     })
@@ -201,7 +199,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "desktop_act",
             title: "Act on desktop",
-            description: "Run one desktop action: pointer, typing, keys, scroll, drag, window control, app launch, shell, clipboard, files or media. Destructive actions are never executed from MCP: they return pending_confirmation and run only after the user confirms locally in the KRATOS HUD.",
+            description: "Run one desktop action: pointer, typing, keys, scroll, drag, window control, app launch, shell, clipboard, files or media. Destructive actions are never executed from MCP: they are refused with a notice, nothing is queued, and the user runs them on this PC.",
             input: json!({
                 "type": "object",
                 "properties": { "action": action_schema() },
@@ -224,7 +222,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "overlay_annotate",
             title: "Annotate overlay",
-            description: "Draw box, circle or arrow annotations (with optional labels), hand-drawn underlines, marker highlights, handwritten text or freehand strokes, in any colour, on the click-through overlay. An empty list or a `clear` shape erases it.",
+            description: "Draw box, circle or arrow annotations (with optional labels), hand-drawn underlines, marker highlights, handwritten text or freehand strokes, in any colour, on the click-through overlay. An empty list or a `clear` shape erases it. Refused when no KRATOS HUD is attached to this server.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -268,7 +266,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "session_status",
             title: "Session status",
-            description: "Return the KRATOS safety mode, revision, pending confirmation, brain engine/model, capability count and memory size.",
+            description: "Return the KRATOS safety mode, revision, brain engine/model, capability count and memory size.",
             input: no_params(),
             output: Some(json!({
                 "type": "object",
@@ -414,7 +412,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "capability_invoke",
             title: "Invoke capability",
-            description: "Run one of the 53 native capabilities (ids and operations: capabilities_list or the kratos://manual resource). Destructive operations return needs_confirmation=true and execute only after the user confirms locally in the KRATOS HUD.",
+            description: "Run one of the 53 native capabilities (ids and operations: capabilities_list or the kratos://manual resource). Destructive operations are refused with a notice, nothing is queued, and the user runs them on this PC.",
             input: json!({
                 "type": "object",
                 "properties": {
@@ -439,7 +437,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "kratos_command",
             title: "Command KRATOS",
-            description: "Give KRATOS a natural-language directive; it plans, runs capabilities itself (destructive steps still wait for local HUD confirmation) and replies with what it did.",
+            description: "Give KRATOS a natural-language directive; it plans, runs capabilities itself (destructive steps are refused with a notice and left to the user) and replies with what it did.",
             input: json!({
                 "type": "object",
                 "properties": { "text": { "type": "string", "minLength": 1, "maxLength": 4000 } },
@@ -542,6 +540,18 @@ fn held_note(view: &ConfirmView) -> String {
     )
 }
 
+/// The answer to a `session_stop` that is latched.
+pub(crate) fn stopped() -> ToolResult {
+    ToolResult::structured(json!({ "stopped": true })).log(LogEvent::new(
+        LogLevel::Warning,
+        "kratos.safety",
+        json!({ "tool": "session_stop", "message": "hard stop latched by the MCP client" }),
+    ))
+}
+
+/// Said for a `capability` action, by its tag or as a parsed action.
+const NO_CAPABILITY_ACTION: &str = "\"capability\" is no raw input action; call capability_invoke for capabilities (the engine writes their confirmation text, never the client)";
+
 fn invalid(tool: &str, message: impl std::fmt::Display) -> ToolResult {
     let message = message.to_string();
     ToolResult::error(format!("Invalid arguments for {tool}: {message}")).log(LogEvent::new(
@@ -628,6 +638,9 @@ pub fn call<B: DesktopBridge + ?Sized>(bridge: &B, name: &str, arguments: Value)
             }
         }
     }
+    if name == "desktop_act" && args["action"]["type"] == "capability" {
+        return Ok(invalid(name, NO_CAPABILITY_ACTION));
+    }
     if let Err(message) = schema::validate(&spec.input, &args) {
         return Ok(invalid(name, message));
     }
@@ -666,10 +679,7 @@ fn run<B: DesktopBridge + ?Sized>(bridge: &B, name: &str, args: &Value) -> krato
                 Err(err) => return Ok(invalid(name, format!("action: {err}"))),
             };
             if matches!(action, Action::Capability { .. }) {
-                return Ok(invalid(
-                    name,
-                    "desktop_act takes raw input actions only; call capability_invoke for capabilities (the engine writes their confirmation text, never the client)",
-                ));
+                return Ok(invalid(name, NO_CAPABILITY_ACTION));
             }
             let kind = action_kind(&action);
             let outcome = bridge.act(action)?;
@@ -703,11 +713,7 @@ fn run<B: DesktopBridge + ?Sized>(bridge: &B, name: &str, args: &Value) -> krato
         )),
         "session_stop" => {
             bridge.stop()?;
-            ToolResult::structured(json!({ "stopped": true })).log(LogEvent::new(
-                LogLevel::Warning,
-                "kratos.safety",
-                json!({ "tool": name, "message": "hard stop latched by the MCP client" }),
-            ))
+            stopped()
         }
         "system_snapshot" => ToolResult::structured(object_or_wrap(bridge.system("snapshot", json!({}))?, "snapshot")),
         "memory_remember" => {
@@ -891,8 +897,20 @@ mod tests {
         let types = desktop_act_types();
         assert_eq!(types.len(), ACTION_TYPES.len() - 1);
         assert!(!types.contains(&"capability"));
-        let schema = action_schema();
-        let advertised = schema["properties"]["type"]["enum"].as_array().expect("enum");
+        let action = action_schema();
+        let advertised = action["properties"]["type"]["enum"].as_array().expect("enum");
         assert!(advertised.iter().all(|t| t != "capability"));
+        for leftover in ["id", "summary"] {
+            assert!(action["properties"].get(leftover).is_none(), "{leftover}");
+        }
+        let object = json!({ "type": "open_app", "app": "notepad", "args": { "op": "open" } });
+        assert!(schema::validate(&action, &object).unwrap_err().contains("must be array"));
+    }
+
+    #[test]
+    fn no_description_promises_a_card_that_never_appears() {
+        for tool in catalog() {
+            assert!(!tool.description.contains("confirms locally") && !tool.description.contains("needs_confirmation"), "{}", tool.name);
+        }
     }
 }

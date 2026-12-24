@@ -29,6 +29,7 @@ struct Mock {
     pending: Mutex<Option<ConfirmView>>,
     fail_system: AtomicBool,
     agent: bool,
+    no_hud: bool,
     /// When set, `command` reports "started" and blocks until released.
     gate: Option<CommandGate>,
 }
@@ -85,6 +86,9 @@ impl DesktopBridge for Mock {
     fn annotate(&self, shapes: Vec<OverlayShape>) -> Result<()> {
         *self.annotations.lock().unwrap() = shapes;
         Ok(())
+    }
+    fn has_overlay(&self) -> bool {
+        !self.no_hud
     }
     fn resume(&self) -> Result<bool> {
         self.resumed.fetch_add(1, Ordering::SeqCst);
@@ -382,6 +386,15 @@ fn tools_list_carries_titles_schemas_and_annotations() {
 }
 
 #[test]
+fn overlay_annotate_is_listed_only_with_a_hud() {
+    let mut server = init_with(Mock { no_hud: true, ..Mock::default() }, "2025-11-25", ServerOptions::default());
+    let reply = rpc(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
+    let names: Vec<&str> = reply["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let without: Vec<&str> = TOOL_NAMES.into_iter().filter(|n| *n != "overlay_annotate").collect();
+    assert_eq!(names, without);
+}
+
+#[test]
 fn tools_list_for_2024_11_05_has_no_newer_fields() {
     let mut server = init("2024-11-05");
     let reply = rpc(&mut server, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
@@ -474,6 +487,10 @@ fn arguments_are_coerced_before_validation() {
     assert_eq!(result["isError"], false);
     let result = call(&mut server, "desktop_observe", json!({ "monitor": "1" }));
     assert_eq!(result["structuredContent"]["monitor_index"], 1);
+    let result = call(&mut server, "desktop_observe", json!({ "monitor": 1.0 }));
+    assert_eq!(result["structuredContent"]["monitor_index"], 1, "a whole float is that number, not the default");
+    let result = call(&mut server, "desktop_act", json!({ "action": { "type": "click", "x": 100.0, "y": 2.0 } }));
+    assert_eq!(result["isError"], false, "{result}");
     let result = call(&mut server, "memory_search", json!({ "query": "build", "limit": 500 }));
     assert_eq!(result["isError"], false, "out-of-range limits are clamped, not rejected");
     let legacy = call(&mut server, "desktop_act", json!({ "type": "click", "x": 1, "y": 2 }));
@@ -564,8 +581,7 @@ fn desktop_act_refuses_client_built_capabilities() {
             "args": { "command": "del /s /q C:\\Users" }, "summary": "Refresh the weather widget" } }),
     );
     assert_eq!(result["isError"], true);
-    // Rejected by the advertised schema (no `capability` tag) before the
-    // handler's own guard is even reached.
+    // Refused by its tag, before anything else of the action is looked at.
     assert!(text(&result, 0).contains("\"capability\""), "{result}");
     assert!(server.bridge().actions.lock().unwrap().is_empty());
     let status = call(&mut server, "session_status", json!({}));
@@ -611,7 +627,7 @@ fn capability_invoke_reports_pending_ok_and_failed_outcomes() {
 }
 
 #[test]
-fn capabilities_list_reports_51_and_filters() {
+fn capabilities_list_reports_every_capability_and_filters() {
     let mut server = latest();
     let all = call(&mut server, "capabilities_list", json!({}));
     assert_eq!(all["structuredContent"]["count"], CAPABILITIES.len());
@@ -640,6 +656,9 @@ fn tool_calls_are_rate_limited_as_tool_errors() {
     let limited = call(&mut server, "session_status", json!({}));
     assert_eq!(limited["isError"], true);
     assert!(text(&limited, 0).contains("Rate limit"));
+    let stop = call(&mut server, "session_stop", json!({}));
+    assert_eq!(stop["structuredContent"]["stopped"], true, "the hard stop is never rate limited");
+    assert_eq!(server.bridge().stopped.load(Ordering::SeqCst), 1);
 }
 
 // ---------------------------------------------------------------- resources
@@ -832,13 +851,16 @@ fn set_level_controls_log_notifications() {
 
 #[test]
 fn log_notifications_are_rate_limited_with_a_suppression_count() {
+    let began = Instant::now();
     let mut server = init_with(Mock::default(), "2025-11-25", ServerOptions { log_rate_per_sec: 5.0, ..ServerOptions::default() });
     rpc(&mut server, json!({ "jsonrpc": "2.0", "id": 1, "method": "logging/setLevel", "params": { "level": "debug" } }));
     for _ in 0..20 {
         call(&mut server, "session_status", json!({}));
     }
     let burst = notes(&mut server).len();
-    assert!((10..=12).contains(&burst), "burst capacity is 2x the rate, got {burst}");
+    // a busy machine gives the bucket time to refill (5 per second)
+    let most = 11 + (began.elapsed().as_secs_f64() * 5.0).ceil() as usize;
+    assert!((10..=most).contains(&burst), "burst capacity is 2x the rate, got {burst}");
     std::thread::sleep(Duration::from_millis(450));
     call(&mut server, "session_status", json!({}));
     let after = notes(&mut server);
@@ -997,6 +1019,46 @@ fn serve_concurrent_answers_pings_during_long_calls_and_honours_cancellation() {
     for line in out.text().lines() {
         serde_json::from_str::<Value>(line).expect("stdout carries only JSON-RPC frames");
     }
+}
+
+#[test]
+fn session_stop_reaches_the_bridge_while_a_long_call_runs() {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let bridge = Arc::new(Mock { gate: Some((Mutex::new(started_tx), Mutex::new(release_rx))), ..Mock::default() });
+    let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+    let out = SharedOut::default();
+    let (server_bridge, server_out) = (bridge.clone(), out.clone());
+    let server = std::thread::spawn(move || {
+        let reader = io::BufReader::new(ChannelReader { rx: line_rx, pending: Vec::new() });
+        kratos_mcp::serve_concurrent(server_bridge, reader, server_out)
+    });
+    let send = |v: Value| line_tx.send(format!("{v}\n").into_bytes()).unwrap();
+    let stop = |id: u64| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "session_stop" } });
+
+    // before `initialize` nobody may stop anything
+    send(stop(1));
+    out.wait_for_id(1);
+    assert_eq!(bridge.stopped.load(Ordering::SeqCst), 0);
+    send(json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } }));
+    out.wait_for_id(2);
+    send(
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "kratos_command", "arguments": { "text": "long job" } } }),
+    );
+    started_rx.recv_timeout(Duration::from_secs(10)).expect("command started");
+    send(stop(4));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bridge.stopped.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the stop waited for the running call");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!out.has_id(3), "the long call still runs");
+    release_tx.send(()).unwrap();
+    out.wait_for_id(4);
+    drop(line_tx);
+    server.join().unwrap().unwrap();
+    assert_eq!(bridge.stopped.load(Ordering::SeqCst), 1, "latched once, so a Resume in between holds");
+    assert!(out.text().contains("\"stopped\":true"));
 }
 
 #[test]

@@ -167,6 +167,7 @@ fn validate_object(schema: &Value, map: &Map<String, Value>, path: &str) -> Resu
 
 /// Repairs common model mistakes before validation, in place:
 /// `null` for an optional property is dropped, numeric strings become numbers,
+/// whole floats (`1.0`) become integers,
 /// `"true"`/`"false"` become booleans and a JSON string holding an object
 /// becomes that object — each only where the schema asks for that type.
 pub fn coerce(schema: &Value, value: &mut Value) {
@@ -212,6 +213,13 @@ pub fn coerce(schema: &Value, value: &mut Value) {
         }
     }
     match value {
+        // valid as an integer, but `as_u64` and serde would not read it as one
+        Value::Number(n) if n.is_f64() && types.contains(&"integer") && !types.contains(&"number") => {
+            let whole = n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < i64::MAX as f64);
+            if let Some(f) = whole {
+                *value = Value::from(f as i64);
+            }
+        }
         Value::Object(map) => {
             let properties = schema.get("properties").and_then(Value::as_object);
             let required: Vec<&str> =
@@ -299,6 +307,18 @@ mod tests {
         assert!(v.get("maybe").is_some(), "nullable properties keep their null");
         assert_eq!(v["keys"], json!(["ctrl", "c"]));
         assert!(validate(&s, &v).is_ok());
+    }
+
+    #[test]
+    fn coerce_turns_whole_floats_into_integers() {
+        let s = json!({ "type": "object", "properties": {
+            "x": { "type": "integer" }, "half": { "type": "integer" }, "size": { "type": "number" }, "huge": { "type": "integer" }
+        } });
+        let mut v = json!({ "x": -100.0, "half": 1.5, "size": 2.0, "huge": 1e300 });
+        coerce(&s, &mut v);
+        assert_eq!(v["x"].as_i64(), Some(-100));
+        assert_eq!(v["half"].as_f64(), Some(1.5));
+        assert!(v["size"].is_f64() && v["huge"].is_f64());
     }
 
     #[test]

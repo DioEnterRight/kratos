@@ -16,8 +16,8 @@ use std::time::Instant;
 /// Instructions returned from `initialize`.
 pub const INSTRUCTIONS: &str = "KRATOS is a native Windows 11 assistant that controls this PC through a hardware safety gate. \
 Ground coordinates with desktop_observe before desktop_act. Prefer capability_invoke (ids and operations: capabilities_list or the kratos://manual resource) \
-or kratos_command for multi-step goals. Destructive actions return pending_confirmation / needs_confirmation and run only after the user confirms locally \
-in the KRATOS HUD — MCP clients can never confirm or resume. session_stop latches the hard stop immediately. Live state: kratos://session, kratos://telemetry, \
+or kratos_command for multi-step goals. Destructive actions are refused with a notice and nothing is queued: the user runs them on this PC, in the KRATOS HUD \
+or with `kratos invoke ... --confirm`. MCP clients can never confirm or resume. session_stop latches the hard stop immediately. Live state: kratos://session, kratos://telemetry, \
 kratos://memory/recent. Prompts: briefing, status_report, plan_task.";
 
 /// Arc-reactor glyph served as the implementation icon (2025-11-25+).
@@ -70,6 +70,8 @@ pub struct McpServer<B: DesktopBridge> {
     tool_bucket: Option<TokenBucket>,
     log_bucket: TokenBucket,
     suppressed_logs: u64,
+    /// The hard stop this message asks for is latched already.
+    stop_latched: bool,
 }
 
 impl<B: DesktopBridge> McpServer<B> {
@@ -94,7 +96,14 @@ impl<B: DesktopBridge> McpServer<B> {
             tool_bucket,
             log_bucket,
             suppressed_logs: 0,
+            stop_latched: false,
         }
+    }
+
+    /// The next message is a `session_stop` that the transport has carried out:
+    /// answer it without stopping again.
+    pub(crate) fn already_stopped(&mut self, stopped: bool) {
+        self.stop_latched = stopped;
     }
 
     pub fn bridge(&self) -> &B {
@@ -264,7 +273,13 @@ impl<B: DesktopBridge> McpServer<B> {
             _ if self.phase != Phase::Ready => {
                 Err(RpcError::invalid_request(format!("Server not initialized: send initialize before {method}")))
             }
-            "tools/list" => self.list("tools", tools::definitions(self.version), &params),
+            "tools/list" => {
+                let mut tools = tools::definitions(self.version);
+                if !self.bridge.has_overlay() {
+                    tools.retain(|t| t["name"] != "overlay_annotate");
+                }
+                self.list("tools", tools, &params)
+            }
             "tools/call" => self.call_tool(&params),
             "resources/list" => self.list("resources", resources::definitions(self.version), &params),
             "resources/templates/list" => self.list("resourceTemplates", resources::templates(self.version), &params),
@@ -359,7 +374,9 @@ impl<B: DesktopBridge> McpServer<B> {
                 RpcError::invalid_params(format!("Unknown tool: {name}")).with_data(json!({ "tool": name, "available": tools::names() }))
             );
         }
-        if let Some(bucket) = self.tool_bucket.as_mut() {
+        // the hard stop is never refused, least of all to a client that floods
+        let stop = name == "session_stop";
+        if let Some(bucket) = self.tool_bucket.as_mut().filter(|_| !stop) {
             if let Err(wait) = bucket.try_take(Instant::now()) {
                 let retry_ms = if wait == std::time::Duration::MAX {
                     u64::MAX
@@ -379,7 +396,8 @@ impl<B: DesktopBridge> McpServer<B> {
                 return Ok(tools::ToolResult::error(message).to_value(self.version));
             }
         }
-        let result = tools::call(&self.bridge, &name, arguments)?;
+        let latched = std::mem::take(&mut self.stop_latched);
+        let result = if stop && latched { tools::stopped() } else { tools::call(&self.bridge, &name, arguments)? };
         for event in result.logs.clone() {
             self.log(event);
         }

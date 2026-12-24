@@ -35,7 +35,7 @@ pub fn catalog() -> Vec<ResourceSpec> {
             uri: SESSION_URI,
             name: "session",
             title: "KRATOS session",
-            description: "Live safety mode, pending local confirmation, brain engine/model and memory size.",
+            description: "Live safety mode, brain engine/model and memory size.",
             mime_type: "application/json",
             audience: &["user", "assistant"],
             priority: 0.9,
@@ -123,7 +123,7 @@ pub fn manual_markdown() -> String {
 KRATOS drives this Windows 11 PC through a hardware safety gate.\n\n\
 ## Rules for MCP clients\n\n\
 - Call a capability with `capability_invoke {id, args}`; `args.op` selects the operation listed below.\n\
-- Destructive operations (deleting, moving or trashing files, killing processes, power transitions, closing windows, shell commands, messages to new recipients) return `needs_confirmation: true`. Nothing runs until the user confirms **locally in the HUD**. MCP clients can never confirm.\n\
+- Destructive operations (deleting, moving or trashing files, killing processes, power transitions, closing windows, shell commands, messages to new recipients) are refused with a notice and nothing is queued. The user runs them **on this PC**, in the HUD or with `kratos invoke <id> --args ... --confirm`. MCP clients can never confirm.\n\
 - `session_stop` latches the hard stop (same as Esc Esc). Only the user can resume, locally. `session_resume` always reports `false`.\n\
 - Ground pointer coordinates with `desktop_observe` before `desktop_act`.\n",
     );
@@ -196,6 +196,7 @@ mod tests {
             assert_eq!(manual.matches(&format!("**{id}**")).count(), 1, "{id}");
         }
         assert!(manual.contains("MCP clients can never confirm"));
+        assert!(!manual.contains("needs_confirmation"), "no card appears for an MCP request");
     }
 
     #[test]
