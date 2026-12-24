@@ -260,6 +260,7 @@ fn voice_fault(title: &str) -> Option<&'static str> {
         "Microphone unavailable" => "Can't use the microphone.",
         "Waiting for the microphone" => "Waiting for the microphone.",
         "Voice link refused" => "Live voice was refused. Check the key and quota in Settings.",
+        "Live voice is used up" => "Live voice is used up for today. Typing still works.",
         "Speaker lost" => "Speaker disconnected.",
         "Speaker unavailable" => "Can't use the speaker.",
         "Speaker stalled" => "Speaker stopped. Reconnecting.",

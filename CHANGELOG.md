@@ -15,6 +15,7 @@ All notable changes to KRATOS. Versions follow [Semantic Versioning](https://sem
 - One look a day for a newer version (`[general] update_check`), and `check for updates`.
 
 ### Changed
+- Live voice uses `gemini-live-duplex-1`, which listens and talks at the same time. A model whose free sessions of the day are used up is passed over in silence until midnight Pacific; only when none is left KRATOS says so, with the hour. Sessions stay open for ten minutes instead of 45 seconds, so far fewer of them are used up.
 - A calm HUD: one word and one line say what KRATOS is doing, the side panels show the running task step by step, what comes next, recent activity and what is wrong in plain words. One approval card with the whole text, one command bar with a menu, and Tab, Enter and Esc reach everything. "Show full detail" brings the instruments back; "make the text bigger" and similar change the captions.
 - Settings is one screen with sections and a search. Every switch saves at once and only its own key, keys and instructions keep a Save, and whatever deletes or removes waits for a one second hold. Phone pairing, connectors, memory and routines live there too.
 - One safety gate judges every key, click, web step and command by the window and control it lands in. The takeover brake acts while KRATOS works on the desktop, and typing into KRATOS itself no longer cancels its work.
