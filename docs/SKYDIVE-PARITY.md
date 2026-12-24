@@ -17,5 +17,5 @@ Source: OpenAI's public announcement, December 2026. Speed figures there are Ope
 | Never stores screen or audio | captures folder for explicit screenshots | live frames stay in memory only |
 | Waits for slow apps | winwatch, verify | keep |
 
-Our measure: `kratos bench` row "see to click": a changed target in our own test window until the click lands, median and p95,
+Planned measure: a `kratos bench` row "see to click": a changed target in our own test window until the click lands, median and p95,
 split into capture, model and input time.

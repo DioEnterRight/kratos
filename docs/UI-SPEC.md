@@ -2,7 +2,7 @@
 
 Implements `DESIGN.md`. Where this file and `DESIGN.md` disagree, `DESIGN.md` wins.
 
-**Reading the references.** Base path is `kratos/crates`. `H/` = `kratos-app/src/hud/`, `R` = `kratos-app/src/runtime.rs`,
+**Reading the references.** Base path is `crates/`. `H/` = `kratos-app/src/hud/`, `R` = `kratos-app/src/runtime.rs`,
 `C/` = `kratos-core/src/`, `A/` = `kratos-actions/src/`. `NEW` means it does not exist yet. Line numbers were taken from
 0.2.5 and drift: search for the name or the quoted string, not the line. This is a specification of the target. "Current"
 columns quote 0.2.5; some of those strings have changed since.
