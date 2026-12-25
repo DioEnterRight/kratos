@@ -86,9 +86,8 @@ class Device(private val ctx: Context, private val speaker: (String) -> String?)
     fun canNotify(): Boolean = NotificationManagerCompat.from(ctx).areNotificationsEnabled() &&
         ctx.getSystemService(NotificationManager::class.java).getNotificationChannel(CH_ALERTS)?.importance != NotificationManager.IMPORTANCE_NONE
 
-    fun notify(title: String, text: String, tap: Intent? = null): Outcome {
+    fun notify(title: String, text: String, tap: Intent? = null, id: Int = ids.getAndIncrement()): Outcome {
         if (!canNotify()) return Outcome(false, "Turn on notifications for KRATOS first.")
-        val id = ids.getAndIncrement()
         // on a locked screen only "new alert" shows: the words may be private
         val cover = NotificationCompat.Builder(ctx, CH_ALERTS)
             .setSmallIcon(R.drawable.ic_stat).setContentTitle("KRATOS").setContentText("New alert").build()

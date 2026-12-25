@@ -45,6 +45,8 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, ctx.getString(R.string.ch_control), NotificationManager.IMPORTANCE_DEFAULT).apply { setSound(null, null); enableVibration(false) },
         )
+        // answered once the switch is on; left there it would fold away the sign that carries Stop
+        scope.launch { ControlService.on.collect { if (it) nm.cancel(OFFER) } }
         // an app that is not on screen may not open others, except through the service the person switched on
         device.starter = { intent -> if (check() != null) false else ControlService.live?.let { it.startActivity(intent); true } ?: false }
     }
@@ -80,7 +82,7 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
         offeredAt = now
         val page = Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_CONTROL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (AppVisibility.visible) ctx.startActivity(page)
-        else device.notify("Let your PC use this phone?", "Tap to turn on KRATOS control.", page)
+        else device.notify("Let your PC use this phone?", "Tap to turn on KRATOS control.", page, OFFER)
     }
 
     /** The sign with Stop would show: without it nobody could see or end what happens. */
@@ -198,6 +200,7 @@ class Control(private val ctx: Context, private val scope: CoroutineScope, priva
     private companion object {
         const val CHANNEL = "kratos_control"
         const val NOTE = 79
+        const val OFFER = 80
         /** The PC waits ten seconds for an answer. */
         const val STEP_MS = 8_500L
         const val OPEN_MS = 4_000L
