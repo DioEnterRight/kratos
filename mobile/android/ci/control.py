@@ -53,8 +53,16 @@ def shot(name):
         f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True, timeout=60).stdout)
 
 
-def press(text, scroll=True):
-    """A finger on something by its words. uiautomator pauses KRATOS control for a moment while it looks."""
+def middle(node):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", node.get("bounds")))
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def press(text, scroll=True, unfold=None):
+    """A finger on something by its words. uiautomator pauses KRATOS control for a moment while it looks.
+
+    unfold: the title of a notification. A folded one shows no buttons, so its arrow is pressed first.
+    """
     nodes = []
     for _ in range(4):
         sh("uiautomator dump /sdcard/ui.xml >/dev/null 2>&1")
@@ -66,10 +74,16 @@ def press(text, scroll=True):
         # the whole name first: "Pair" is the button, "Pair with ..." the title above it
         found = [n for t, n in said if t == text] or [n for t, n in said if t.startswith(text)]
         if found:
-            x1, y1, x2, y2 = map(int, re.findall(r"\d+", found[0].get("bounds")))
-            sh(f"input tap {(x1 + x2) // 2} {(y1 + y2) // 2}")
+            x, y = middle(found[0])
+            sh(f"input tap {x} {y}")
             return True
-        if scroll:
+        title = next((middle(n) for t, n in said if t == unfold), None)
+        arrows = [middle(n) for t, n in said if t == "Expand"]
+        if title and arrows:
+            x, y = min(arrows, key=lambda a: abs(a[1] - title[1]))
+            say(f"opening the folded notification to reach {text}")
+            sh(f"input tap {x} {y}")
+        elif scroll:
             sh("input swipe 500 1500 500 900 300")
         time.sleep(1)
     said = [t for t in (n.get("text") or n.get("content-desc") for n in nodes) if t]
@@ -92,7 +106,7 @@ class Pc:
     def read(self):
         for line in self.p.stdout:
             self.lines.append((time.time(), line.strip()))
-            if not line.startswith("kratos://"):
+            if not line.startswith(("kratos://", "answer ")):
                 say("pc: " + line.strip()[:160])
 
     def wait(self, start, since=0.0, seconds=30.0):
@@ -114,6 +128,8 @@ class Pc:
         a.setdefault("ok", False)
         a["screen"] = (a.get("data") or {}).get("screen") or {}
         a["why"] = (a.get("data") or {}).get("why", "")
+        changed = (a.get("data") or {}).get("changed")
+        say(f"pc: {op} ok={a['ok']} why={a['why']} changed={changed} app={a['screen'].get('package')} {a['took']} s {a.get('error', '')}")
         return a
 
 
@@ -152,23 +168,30 @@ if not check("paired and linked", pc.wait("online", seconds=30) is not None):
     sys.exit(1)
 
 # ---- what it was like: without the background service, another app in front ends the link
-sh(f"am start -W -n {PKG}/.MainActivity --es kratos.screen settings")
+def service_runs():
+    return "isForeground=true" in sh(f"dumpsys activity services {PKG}/.svc.LinkService")
+
+
+# the app is already open, so it is taken to its settings the way a person goes there
+press("Settings")
 time.sleep(2)
 shot("settings")
 press("Stay linked in the background")
 time.sleep(2)
+check("the background service is off for the measuring", not service_runs())
 left = time.time()
 sh(f"am start -W -n {SETTINGS}/.Settings")
-drop = pc.wait("offline", left, 60)
-say(f"MEASURED without the service the link {'dropped %.1f s after' % (drop[0] - left) if drop else 'stayed up 60 s with'} another app in front")
+# the PC gives a silent phone 90 s; after 120 s the app hangs up by itself, which would prove nothing
+drop = pc.wait("offline", left, 115)
+say(f"MEASURED without the service the link {'dropped %.1f s after' % (drop[0] - left) if drop else 'stayed up 115 s with'} another app in front")
 back = time.time()
-sh(f"am start -W -n {PKG}/.MainActivity --es kratos.screen settings")
+sh(f"am start -W -n {PKG}/.MainActivity")
 if drop:
     check("linked again in the app", pc.wait("online", back, 30) is not None)
 time.sleep(2)
 press("Stay linked in the background")
 time.sleep(2)
-check("the background service runs", "isForeground=true" in sh(f"dumpsys activity services {PKG}/.svc.LinkService"))
+check("the background service runs", service_runs())
 
 # ---- A. the link stays
 since = time.time()
@@ -195,13 +218,17 @@ time.sleep(1)
 a = pc.ask("screen")
 check("control off says so", not a["ok"] and a["why"] == "control_off" and "KRATOS control" in a.get("text", ""), a.get("text", ""))
 time.sleep(1)
-check("and the phone offers the switch", "Let your PC use this phone?" in sh("dumpsys notification --noredact"))
+offer = f"|{PKG}|80|"
+offered = "Let your PC use this phone?" in sh("dumpsys notification --noredact")
+check("and the phone offers the switch", offered and offer in sh("cmd notification list"))
 sh(f"settings put secure enabled_accessibility_services {SERVICE}")
 sh("settings put secure accessibility_enabled 1")
 time.sleep(4)
+check("the offer goes once control is on", offer not in sh("cmd notification list"))
 
 # ---- D. locked
-say("lock: " + sh("locksettings set-disabled false; locksettings set-pin 1234").strip())
+pin = sh("locksettings set-disabled false; locksettings set-pin 1234").strip()
+check("a PIN is set", "Pin set" in pin, pin)
 sh("input keyevent KEYCODE_SLEEP")
 time.sleep(6)
 sh("input keyevent KEYCODE_WAKEUP")
@@ -256,9 +283,15 @@ if check("found a row to tap", row is not None):
 a = pc.ask("screen")
 search = item(a, "search")
 if search:
-    a = pc.ask("tap", item=search, app=a["screen"]["package"])
-    time.sleep(1)
-    field = item(a, "", "field") or item(pc.ask("screen"), "", "field")
+    pc.ask("tap", item=search, app=a["screen"]["package"])
+    # the search is an app of its own and may take longer to appear than the tap's answer waits:
+    # the field and the app named with it have to come from one and the same look
+    for _ in range(10):
+        time.sleep(1)
+        a = pc.ask("screen")
+        field = item(a, "", "field")
+        if field:
+            break
     a = pc.ask("type", text="battery", item=field, app=a["screen"]["package"])
     field = next((i for i in a["screen"].get("items", []) if i["role"] == "field"), None)
     check("typing into a field", a["ok"] and field is not None and field.get("value") == "battery", f"{a.get('text')} {field}")
@@ -287,7 +320,7 @@ time.sleep(1)
 shot("control-notification")
 t = pc.ask("tap", x=500, y=500, over="", app=SETTINGS)
 check("a page under the notifications is not touched", not t["ok"] and t["why"] in ("stale", "covered"), t["why"])
-if press("Stop", scroll=False):
+if press("Stop", scroll=False, unfold="KRATOS is using the phone"):
     check("Stop reaches the PC", pc.wait("cancel", since, 5) is not None)
     time.sleep(3)
     a = pc.ask("screen")
